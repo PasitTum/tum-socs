@@ -1,0 +1,252 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.Json;
+using Tum.Trust.Security.Core.Models.Sigma;
+
+namespace Tum.Trust.Security.Infrastructure.Sigma
+{
+    /// <summary>
+    /// Parses and validates the <c>correlation:</c> block of Sigma correlation rules (specification v2).
+    /// Supported types: <c>event_count</c>, <c>value_count</c>. Temporal correlations are rejected explicitly.
+    /// </summary>
+    public static class SigmaCorrelationParser
+    {
+        /// <summary>Parses the indented lines that followed <c>correlation:</c> in a YAML rule.</summary>
+        /// <exception cref="ArgumentException">Unsupported correlation type or malformed value.</exception>
+        public static SigmaCorrelation ParseYamlBlock(IReadOnlyList<(int Indent, string Text)> lines)
+        {
+            var correlation = new SigmaCorrelation();
+            if (lines.Count == 0)
+            {
+                return correlation;
+            }
+
+            int baseIndent = lines.Where(l => !l.Text.StartsWith("-", StringComparison.Ordinal)).Select(l => l.Indent).DefaultIfEmpty(lines[0].Indent).Min();
+            string? listKey = null;
+            bool inCondition = false;
+
+            foreach (var (indent, text) in lines)
+            {
+                if (text.StartsWith("-", StringComparison.Ordinal))
+                {
+                    if (listKey != null)
+                    {
+                        AddListValue(correlation, listKey, Unquote(text.Substring(1)));
+                    }
+
+                    continue;
+                }
+
+                SplitKeyValue(text, out string key, out string value);
+                if (indent > baseIndent && inCondition)
+                {
+                    SetConditionBound(correlation.Condition, key, value);
+                    continue;
+                }
+
+                listKey = null;
+                inCondition = false;
+                switch (key)
+                {
+                    case "type":
+                        correlation.Type = ParseType(value);
+                        break;
+                    case "rules":
+                    case "group-by":
+                        if (value.Length == 0)
+                        {
+                            listKey = key;
+                        }
+                        else
+                        {
+                            foreach (string item in ParseInlineList(value))
+                            {
+                                AddListValue(correlation, key, item);
+                            }
+                        }
+
+                        break;
+                    case "timespan":
+                        correlation.Timespan = ParseTimespan(value);
+                        break;
+                    case "field":
+                        correlation.Field = value;
+                        break;
+                    case "generate":
+                        correlation.Generate = ParseBool(value);
+                        break;
+                    case "condition":
+                        if (value.Length == 0)
+                        {
+                            inCondition = true;
+                        }
+                        else
+                        {
+                            // Inline map: { gte: 20, lt: 100 }
+                            foreach (string pair in value.Trim('{', '}').Split(','))
+                            {
+                                if (pair.Trim().Length == 0) continue;
+                                SplitKeyValue(pair.Trim(), out string op, out string bound);
+                                SetConditionBound(correlation.Condition, op, bound);
+                            }
+                        }
+
+                        break;
+                }
+            }
+
+            return correlation;
+        }
+
+        /// <summary>Parses a JSON <c>correlation</c> object.</summary>
+        public static SigmaCorrelation ParseJson(JsonElement obj)
+        {
+            var correlation = new SigmaCorrelation();
+            foreach (var prop in obj.EnumerateObject())
+            {
+                string key = prop.Name.ToLowerInvariant();
+                var v = prop.Value;
+                switch (key)
+                {
+                    case "type":
+                        correlation.Type = ParseType(v.GetString() ?? string.Empty);
+                        break;
+                    case "rules":
+                    case "group-by":
+                    case "groupby":
+                        string listKey = key == "rules" ? "rules" : "group-by";
+                        if (v.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var item in v.EnumerateArray())
+                            {
+                                AddListValue(correlation, listKey, item.ToString());
+                            }
+                        }
+                        else if (v.ValueKind == JsonValueKind.String)
+                        {
+                            AddListValue(correlation, listKey, v.GetString() ?? string.Empty);
+                        }
+
+                        break;
+                    case "timespan":
+                        correlation.Timespan = ParseTimespan(v.GetString() ?? string.Empty);
+                        break;
+                    case "field":
+                        correlation.Field = v.GetString();
+                        break;
+                    case "generate":
+                        correlation.Generate = v.ValueKind == JsonValueKind.True ||
+                                               (v.ValueKind == JsonValueKind.String && ParseBool(v.GetString() ?? string.Empty));
+                        break;
+                    case "condition" when v.ValueKind == JsonValueKind.Object:
+                        foreach (var bound in v.EnumerateObject())
+                        {
+                            SetConditionBound(correlation.Condition, bound.Name.ToLowerInvariant(), bound.Value.ToString());
+                        }
+
+                        break;
+                }
+            }
+
+            return correlation;
+        }
+
+        /// <summary>Returns a reason the correlation cannot run, or null if it is valid.</summary>
+        public static string? Validate(SigmaCorrelation correlation)
+        {
+            if (correlation.Rules.Count == 0)
+                return "correlation.rules must reference at least one rule";
+            if (correlation.Timespan <= TimeSpan.Zero)
+                return "correlation.timespan must be a positive duration such as 5m";
+            if (!correlation.Condition.HasLowerBound)
+                return "correlation.condition needs gt, gte or eq (absence of events cannot be detected in streaming mode)";
+            foreach (string field in correlation.GroupBy)
+            {
+                if (!SigmaFieldMap.TryResolve(field, out _))
+                    return $"correlation.group-by field '{field}' is not a known log field";
+            }
+
+            if (correlation.Type == SigmaCorrelationType.ValueCount)
+            {
+                if (string.IsNullOrWhiteSpace(correlation.Field))
+                    return "value_count correlations require correlation.field";
+                if (!SigmaFieldMap.TryResolve(correlation.Field, out _))
+                    return $"correlation.field '{correlation.Field}' is not a known log field";
+            }
+
+            return null;
+        }
+
+        /// <summary>Parses Sigma durations: a positive integer followed by s, m, h or d (e.g. 30s, 5m, 1h, 2d).</summary>
+        public static TimeSpan ParseTimespan(string value)
+        {
+            string v = value.Trim().ToLowerInvariant();
+            if (v.Length >= 2 &&
+                long.TryParse(v.AsSpan(0, v.Length - 1), NumberStyles.None, CultureInfo.InvariantCulture, out long n) && n > 0)
+            {
+                switch (v[^1])
+                {
+                    case 's': return TimeSpan.FromSeconds(n);
+                    case 'm': return TimeSpan.FromMinutes(n);
+                    case 'h': return TimeSpan.FromHours(n);
+                    case 'd': return TimeSpan.FromDays(n);
+                }
+            }
+
+            throw new ArgumentException($"Invalid correlation timespan '{value}'. Use a number followed by s, m, h or d (e.g. 5m).");
+        }
+
+        private static SigmaCorrelationType ParseType(string value) => value.Trim().ToLowerInvariant() switch
+        {
+            "event_count" => SigmaCorrelationType.EventCount,
+            "value_count" => SigmaCorrelationType.ValueCount,
+            "temporal" or "temporal_ordered" => throw new ArgumentException(
+                $"Correlation type '{value}' is not supported yet; supported types are event_count and value_count."),
+            _ => throw new ArgumentException($"Unknown correlation type '{value}'.")
+        };
+
+        private static void SetConditionBound(SigmaCorrelationCondition condition, string op, string value)
+        {
+            if (!long.TryParse(Unquote(value), NumberStyles.Integer, CultureInfo.InvariantCulture, out long n))
+            {
+                throw new ArgumentException($"Correlation condition '{op}' needs an integer value, got '{value}'.");
+            }
+
+            switch (op)
+            {
+                case "gt": condition.Gt = n; break;
+                case "gte": condition.Gte = n; break;
+                case "lt": condition.Lt = n; break;
+                case "lte": condition.Lte = n; break;
+                case "eq": condition.Eq = n; break;
+                default: throw new ArgumentException($"Unknown correlation condition operator '{op}'.");
+            }
+        }
+
+        private static void AddListValue(SigmaCorrelation correlation, string listKey, string value)
+        {
+            value = Unquote(value);
+            if (value.Length == 0) return;
+            (listKey == "rules" ? correlation.Rules : correlation.GroupBy).Add(value);
+        }
+
+        private static IEnumerable<string> ParseInlineList(string value)
+            => value.Trim().TrimStart('[').TrimEnd(']').Split(',').Select(Unquote).Where(s => s.Length > 0);
+
+        private static void SplitKeyValue(string text, out string key, out string value)
+        {
+            int colon = text.IndexOf(':');
+            key = (colon < 0 ? text : text.Substring(0, colon)).Trim().ToLowerInvariant();
+            value = colon < 0 ? string.Empty : Unquote(text.Substring(colon + 1));
+        }
+
+        private static bool ParseBool(string value) => value.Trim().ToLowerInvariant() is "true" or "yes";
+
+        private static string Unquote(string value) => value.Trim().Trim('\'', '"').Trim();
+    }
+}

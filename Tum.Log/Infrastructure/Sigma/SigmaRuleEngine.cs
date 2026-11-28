@@ -32,6 +32,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         private readonly List<CompiledSigmaRule> _universalRules = new();
         private readonly object _lock = new();
         private readonly ILogger<SigmaRuleEngine> _logger;
+        private readonly SigmaCorrelationEngine _correlations = new();
 
         private static readonly MethodInfo StringContainsMethod = typeof(string).GetMethod(
             nameof(string.Contains),
@@ -56,7 +57,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 lock (_lock)
                 {
-                    return _rules.Count(r => r.Rule.Enabled);
+                    return _rules.Count(r => r.Rule.Enabled) + _correlations.Rules.Count(r => r.Enabled);
                 }
             }
         }
@@ -66,7 +67,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         {
             lock (_lock)
             {
-                return _rules.Select(r => r.Rule).ToList().AsReadOnly();
+                return _rules.Select(r => r.Rule).Concat(_correlations.Rules).ToList().AsReadOnly();
             }
         }
 
@@ -82,6 +83,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 int removed = _rules.RemoveAll(r =>
                     string.Equals(r.Rule.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (_correlations.Remove(ruleId.Trim()))
+                {
+                    removed++;
+                }
+
                 if (removed > 0)
                 {
                     RebuildIndicesUnderLock();
@@ -103,6 +109,16 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             lock (_lock)
             {
+                var correlation = _correlations.Rules.FirstOrDefault(r =>
+                    string.Equals(r.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (correlation != null)
+                {
+                    correlation.Enabled = enabled;
+                    _correlations.RefreshSuppression();
+                    _logger.LogInformation("Set Sigma correlation rule '{RuleId}' enabled={Enabled}", ruleId, enabled);
+                    return true;
+                }
+
                 var target = _rules.FirstOrDefault(r =>
                     string.Equals(r.Rule.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
                 if (target == null)
@@ -136,6 +152,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         {
             if (rule == null) throw new ArgumentNullException(nameof(rule));
 
+            if (rule.Correlation != null)
+            {
+                RegisterCorrelationRule(rule);
+                return;
+            }
+
             try
             {
                 var evaluator = CompileRuleExpression(rule);
@@ -153,6 +175,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 lock (_lock)
                 {
                     _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
+                    _correlations.Remove(rule.Id);
                     _rules.Add(new CompiledSigmaRule { Rule = rule, Evaluator = evaluator });
                     RebuildIndicesUnderLock();
                 }
@@ -163,6 +186,35 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 _logger.LogError(ex, "Failed to compile Sigma rule '{Title}' ({Id}): {Message}", rule.Title, rule.Id, ex.Message);
                 throw;
             }
+        }
+
+        private void RegisterCorrelationRule(SigmaRule rule)
+        {
+            string? problem = SigmaCorrelationParser.Validate(rule.Correlation!);
+            lock (_lock)
+            {
+                _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
+                RebuildIndicesUnderLock();
+                if (problem != null)
+                {
+                    _correlations.Remove(rule.Id);
+                }
+                else
+                {
+                    _correlations.Register(rule);
+                }
+            }
+
+            if (problem != null)
+            {
+                _logger.LogWarning("Rejected Sigma correlation rule '{Title}' ({Id}): {Problem}.", rule.Title, rule.Id, problem);
+                return;
+            }
+
+            var c = rule.Correlation!;
+            _logger.LogInformation(
+                "Registered Sigma correlation rule '{Title}' ({Id}): {Type} over {Timespan} by [{GroupBy}] when {Condition}",
+                rule.Title, rule.Id, c.Type, c.Timespan, string.Join(", ", c.GroupBy), c.Condition);
         }
 
         /// <inheritdoc />
@@ -227,6 +279,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             }
 
             var matches = new List<SigmaMatchResult>();
+            var matchedIdentifiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var suppressedMatches = new HashSet<SigmaMatchResult>();
             for (int i = 0; i < candidates.Count; i++)
             {
                 var item = candidates[i];
@@ -234,6 +288,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 {
                     if (item.Evaluator(entry))
                     {
+                        matchedIdentifiers.Add(item.Rule.Id);
+                        if (!string.IsNullOrWhiteSpace(item.Rule.Name))
+                        {
+                            matchedIdentifiers.Add(item.Rule.Name!);
+                        }
+
                         matches.Add(new SigmaMatchResult
                         {
                             RuleId = item.Rule.Id,
@@ -243,6 +303,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                             LogId = entry.LogId,
                             MatchedAtUtc = DateTimeOffset.UtcNow
                         });
+
+                        if (_correlations.IsSuppressed(item.Rule.Id) || _correlations.IsSuppressed(item.Rule.Name))
+                        {
+                            suppressedMatches.Add(matches[matches.Count - 1]);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -251,7 +316,16 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
-            return matches;
+            // Correlations see every match (including suppressed ones); suppression only affects what is reported.
+            var correlated = _correlations.Process(entry, matchedIdentifiers);
+            if (correlated.Count == 0 && suppressedMatches.Count == 0)
+            {
+                return matches;
+            }
+
+            // Correlation matches first: they are the higher-signal finding (alert titles use the first match).
+            correlated.AddRange(matches.Where(m => !suppressedMatches.Contains(m)));
+            return correlated;
         }
 
         /// <inheritdoc />
@@ -262,6 +336,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 _rules.Clear();
                 _indexedCategoryRules.Clear();
                 _universalRules.Clear();
+                _correlations.Clear();
             }
         }
 
@@ -611,23 +686,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
         private static Expression? ResolvePropertyExpression(ParameterExpression entryParam, string fieldName)
         {
-            string? mappedName = fieldName.ToLowerInvariant() switch
-            {
-                "eventname" or "event_name" => nameof(TumLogEntry.EventName),
-                "payload" or "payloadsanitized" or "commandline" or "message" => nameof(TumLogEntry.PayloadSanitized),
-                "clientip" or "client_ip" or "ip" or "src_ip" => nameof(TumLogEntry.ClientIp),
-                "requestpath" or "request_path" or "path" or "uri" or "url" => nameof(TumLogEntry.RequestPath),
-                "httpmethod" or "http_method" or "method" => nameof(TumLogEntry.HttpMethod),
-                "statuscode" or "status_code" or "status" => nameof(TumLogEntry.StatusCode),
-                "userid" or "user_id" or "user" or "username" => nameof(TumLogEntry.UserId),
-                "severity" => nameof(TumLogEntry.Severity),
-                "standardaction" or "action" => nameof(TumLogEntry.StandardAction),
-                "applicationname" or "app" => nameof(TumLogEntry.ApplicationName),
-                "environment" or "env" => nameof(TumLogEntry.Environment),
-                _ => null
-            };
-
-            if (mappedName == null) return null;
+            if (!SigmaFieldMap.TryResolve(fieldName, out string mappedName)) return null;
 
             var prop = typeof(TumLogEntry).GetProperty(mappedName);
             if (prop == null) return null;

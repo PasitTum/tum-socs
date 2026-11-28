@@ -36,6 +36,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             string currentSelector = string.Empty;
             string currentField = string.Empty;
             int? detectionSelectorIndent = null;
+            var correlationLines = new List<(int Indent, string Text)>();
 
             while ((line = reader.ReadLine()) != null)
             {
@@ -65,6 +66,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         {
                             case "title":
                                 rule.Title = val;
+                                break;
+                            case "name":
+                                rule.Name = val;
+                                break;
+                            case "correlation":
+                                currentSection = "correlation";
                                 break;
                             case "id":
                                 rule.Id = val;
@@ -96,7 +103,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
 
                 // Sub-sections
-                if (currentSection == "tags" && trimmed.StartsWith("-"))
+                if (currentSection == "correlation")
+                {
+                    correlationLines.Add((indent, trimmed));
+                }
+                else if (currentSection == "tags" && trimmed.StartsWith("-"))
                 {
                     rule.Tags.Add(trimmed.Substring(1).Trim().Trim('\'', '"'));
                 }
@@ -176,6 +187,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
+            if (correlationLines.Count > 0)
+            {
+                rule.Correlation = SigmaCorrelationParser.ParseYamlBlock(correlationLines);
+            }
+
             return rule;
         }
 
@@ -219,7 +235,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 if (string.IsNullOrWhiteSpace(doc)) continue;
                 var rule = ParseYaml(doc);
-                if (!string.IsNullOrWhiteSpace(rule.Title) || rule.Selections.Count > 0)
+                if (!string.IsNullOrWhiteSpace(rule.Title) || rule.Selections.Count > 0 || rule.Correlation != null)
                 {
                     results.Add(rule);
                 }
@@ -297,6 +313,10 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 rule.Id = id;
             if (TryGetStringIgnoreCase(obj, "title", out var title))
                 rule.Title = title;
+            if (TryGetStringIgnoreCase(obj, "name", out var name) && !string.IsNullOrWhiteSpace(name))
+                rule.Name = name;
+            if (TryGetPropertyIgnoreCase(obj, "correlation", out var correlationEl) && correlationEl.ValueKind == JsonValueKind.Object)
+                rule.Correlation = SigmaCorrelationParser.ParseJson(correlationEl);
             if (TryGetStringIgnoreCase(obj, "description", out var desc))
                 rule.Description = desc;
             if (TryGetStringIgnoreCase(obj, "status", out var status) && !string.IsNullOrWhiteSpace(status))

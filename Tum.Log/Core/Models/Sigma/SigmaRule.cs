@@ -44,6 +44,18 @@ namespace Tum.Trust.Security.Core.Models.Sigma
         public string Title { get; set; } = string.Empty;
 
         /// <summary>
+        /// Gets or sets the optional unique rule name (Sigma <c>name:</c>), which correlation rules may use
+        /// instead of the id to reference this rule.
+        /// </summary>
+        public string? Name { get; set; }
+
+        /// <summary>
+        /// Gets or sets the correlation definition. When set, this is a correlation rule: it has no detection
+        /// block and fires on aggregated matches of the rules it references.
+        /// </summary>
+        public SigmaCorrelation? Correlation { get; set; }
+
+        /// <summary>
         /// Gets or sets the description of the threat or technique detected.
         /// </summary>
         public string Description { get; set; } = string.Empty;
