@@ -17,6 +17,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Persistence;
 using Tum.Trust.Security.Core.Models.Logging;
 
 namespace Tum.Siem.Server.Services;
@@ -77,40 +78,53 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
     private readonly HttpClient? _directHttpClient;
     private readonly ILogger<AlertChannelManagerService> _logger;
     private readonly string _channelsFilePath;
+    private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly object _channelsLock = new();
     private readonly List<PersistedAlertChannel> _channels = new();
+    private bool _storeLoaded;
 
     [ActivatorUtilitiesConstructor]
     public AlertChannelManagerService(
         TumLogOptions tumLogOptions,
         IHttpClientFactory httpClientFactory,
-        ILogger<AlertChannelManagerService>? logger = null)
+        ILogger<AlertChannelManagerService>? logger = null,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         ArgumentNullException.ThrowIfNull(tumLogOptions);
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _logger = logger ?? NullLogger<AlertChannelManagerService>.Instance;
+        _controlPlaneStore = controlPlaneStore;
         _channelsFilePath = ResolveChannelsFilePath(tumLogOptions.StorageDirectory);
 
-        LoadChannelsFromDisk();
+        if (_controlPlaneStore == null)
+        {
+            LoadChannelsFromDisk();
+        }
     }
 
     public AlertChannelManagerService(
         TumLogOptions tumLogOptions,
         HttpClient httpClient,
-        ILogger<AlertChannelManagerService>? logger = null)
+        ILogger<AlertChannelManagerService>? logger = null,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         ArgumentNullException.ThrowIfNull(tumLogOptions);
         _directHttpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _logger = logger ?? NullLogger<AlertChannelManagerService>.Instance;
+        _controlPlaneStore = controlPlaneStore;
         _channelsFilePath = ResolveChannelsFilePath(tumLogOptions.StorageDirectory);
 
-        LoadChannelsFromDisk();
+        if (_controlPlaneStore == null)
+        {
+            LoadChannelsFromDisk();
+        }
     }
 
     public IReadOnlyList<AlertChannelDto> GetChannels()
     {
         lock (_channelsLock)
         {
+            EnsureStoreLoadedLocked();
             return _channels
                 .OrderBy(c => c.CreatedAtUtc)
                 .Select(ToDto)
@@ -163,8 +177,17 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
 
         lock (_channelsLock)
         {
-            _channels.Add(entity);
-            PersistChannelsAtomicallyLocked();
+            EnsureStoreLoadedLocked();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertAlertChannel(ToStoreRecord(entity));
+                _channels.Add(entity);
+            }
+            else
+            {
+                _channels.Add(entity);
+                PersistChannelsAtomicallyLocked();
+            }
         }
 
         _logger.LogInformation("Created alert channel '{ChannelId}' ({ChannelType}) named '{ChannelName}'", entity.Id, entity.Type, entity.Name);
@@ -224,6 +247,7 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
         string trimmedId = id.Trim();
         lock (_channelsLock)
         {
+            EnsureStoreLoadedLocked();
             int idx = _channels.FindIndex(c => string.Equals(c.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
             if (idx < 0)
             {
@@ -241,8 +265,16 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             };
 
-            _channels[idx] = updated;
-            PersistChannelsAtomicallyLocked();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertAlertChannel(ToStoreRecord(updated));
+                _channels[idx] = updated;
+            }
+            else
+            {
+                _channels[idx] = updated;
+                PersistChannelsAtomicallyLocked();
+            }
 
             _logger.LogInformation("Updated alert channel '{ChannelId}' ({ChannelType})", updated.Id, updated.Type);
             return (ToDto(updated), null);
@@ -259,6 +291,7 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
         string trimmedId = id.Trim();
         lock (_channelsLock)
         {
+            EnsureStoreLoadedLocked();
             int idx = _channels.FindIndex(c => string.Equals(c.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
             if (idx < 0)
             {
@@ -266,8 +299,16 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
             }
 
             var removed = _channels[idx];
-            _channels.RemoveAt(idx);
-            PersistChannelsAtomicallyLocked();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.DeleteAlertChannel(removed.Id);
+                _channels.RemoveAt(idx);
+            }
+            else
+            {
+                _channels.RemoveAt(idx);
+                PersistChannelsAtomicallyLocked();
+            }
 
             _logger.LogInformation("Deleted alert channel '{ChannelId}' ({ChannelName})", removed.Id, removed.Name);
             return (true, null);
@@ -287,6 +328,7 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
         PersistedAlertChannel? channel;
         lock (_channelsLock)
         {
+            EnsureStoreLoadedLocked();
             channel = _channels.FirstOrDefault(c => string.Equals(c.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
         }
 
@@ -499,21 +541,81 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
     {
         lock (_channelsLock)
         {
+            EnsureStoreLoadedLocked();
             int idx = _channels.FindIndex(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
             if (idx < 0)
             {
                 return;
             }
 
-            _channels[idx] = _channels[idx] with
+            var updated = _channels[idx] with
             {
                 LastTestedAtUtc = testedAtUtc,
                 LastTestSucceeded = succeeded
             };
 
-            PersistChannelsAtomicallyLocked();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertAlertChannel(ToStoreRecord(updated));
+                _channels[idx] = updated;
+            }
+            else
+            {
+                _channels[idx] = updated;
+                PersistChannelsAtomicallyLocked();
+            }
         }
     }
+
+    private void EnsureStoreLoadedLocked()
+    {
+        if (_controlPlaneStore == null || _storeLoaded)
+        {
+            return;
+        }
+
+        var loaded = _controlPlaneStore.LoadAlertChannels();
+        _channels.Clear();
+        foreach (var item in loaded)
+        {
+            if (string.IsNullOrWhiteSpace(item.ChannelId) ||
+                string.IsNullOrWhiteSpace(item.Name) ||
+                !AlertChannelTypes.TryNormalize(item.ChannelType, out string normalizedType))
+            {
+                continue;
+            }
+
+            _channels.Add(new PersistedAlertChannel
+            {
+                Id = item.ChannelId.Trim(),
+                Name = item.Name.Trim(),
+                Type = normalizedType,
+                EndpointUrl = (item.EndpointUrl ?? string.Empty).Trim(),
+                Enabled = item.Enabled,
+                MinRiskScore = Math.Clamp(item.MinRiskScore, 0, 100),
+                CreatedAtUtc = item.CreatedAtUtc,
+                UpdatedAtUtc = item.UpdatedAtUtc,
+                LastTestedAtUtc = item.LastTestedAtUtc,
+                LastTestSucceeded = item.LastTestSucceeded
+            });
+        }
+
+        _storeLoaded = true;
+    }
+
+    private static ControlPlaneAlertChannelRecord ToStoreRecord(PersistedAlertChannel entity) => new()
+    {
+        ChannelId = entity.Id,
+        Name = entity.Name,
+        ChannelType = entity.Type,
+        EndpointUrl = entity.EndpointUrl,
+        Enabled = entity.Enabled,
+        MinRiskScore = entity.MinRiskScore,
+        CreatedAtUtc = entity.CreatedAtUtc,
+        UpdatedAtUtc = entity.UpdatedAtUtc,
+        LastTestedAtUtc = entity.LastTestedAtUtc,
+        LastTestSucceeded = entity.LastTestSucceeded
+    };
 
     private static AlertChannelDto ToDto(PersistedAlertChannel entity) => new()
     {

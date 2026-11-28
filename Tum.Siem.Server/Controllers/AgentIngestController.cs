@@ -1,0 +1,261 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Text;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Services;
+using Tum.Trust.Security.Core.Models.Logging;
+
+namespace Tum.Siem.Server.Controllers;
+
+/// <summary>
+/// Batch envelope submitted by enrolled standalone endpoint agents to POST /api/agents/{agentId}/events.
+/// </summary>
+public sealed record AgentEventBatchRequest
+{
+    public IReadOnlyList<AgentSubmittedEventDto>? Events { get; init; }
+}
+
+/// <summary>
+/// Individual FIM alert or tailed log event submitted by an authenticated endpoint agent.
+/// </summary>
+public sealed record AgentSubmittedEventDto
+{
+    public string? EventName { get; init; }
+    public string? Severity { get; init; }
+    public string? Message { get; init; }
+    public string? SourcePath { get; init; }
+    public string? FileHashBefore { get; init; }
+    public string? FileHashAfter { get; init; }
+    public string? Category { get; init; }
+    public DateTimeOffset? TimestampUtc { get; init; }
+}
+
+/// <summary>
+/// Response returned after ingesting a validated endpoint agent event batch.
+/// </summary>
+public sealed record AgentEventBatchResponse
+{
+    public string AgentId { get; init; } = string.Empty;
+    public string Hostname { get; init; } = string.Empty;
+    public int IngestedCount { get; init; }
+    public IReadOnlyList<string> LogIds { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<IngestLogResponse> Results { get; init; } = Array.Empty<IngestLogResponse>();
+}
+
+/// <summary>
+/// Dedicated endpoint for enrolled endpoint agents to submit FIM alerts and tailed log batches
+/// authenticated via constant-time X-Agent-Token verification.
+/// </summary>
+[AllowAnonymous]
+[ApiController]
+[Route("api/agents")]
+[Produces("application/json")]
+public sealed class AgentIngestController : ControllerBase
+{
+    public const int MaxEventsPerBatch = 100;
+
+    private static readonly IReadOnlyDictionary<string, string> CanonicalSeverities =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Trace"] = "Trace",
+            ["Debug"] = "Debug",
+            ["Information"] = "Information",
+            ["Info"] = "Information",
+            ["Warning"] = "Warning",
+            ["Warn"] = "Warning",
+            ["Error"] = "Error",
+            ["Critical"] = "Critical"
+        };
+
+    private readonly IAgentFleetService _agentFleet;
+    private readonly IEventIngestionPipeline _pipeline;
+
+    public AgentIngestController(
+        IAgentFleetService agentFleet,
+        IEventIngestionPipeline pipeline)
+    {
+        _agentFleet = agentFleet ?? throw new ArgumentNullException(nameof(agentFleet));
+        _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
+    }
+
+    /// <summary>
+    /// Ingests a batch of up to 100 FIM or tailed log events from an enrolled endpoint agent
+    /// directly into the WORM Merkle ledger, PII masking, Sigma rule engine, and live attack feed.
+    /// </summary>
+    [HttpPost("{agentId}/events")]
+    [ProducesResponseType(typeof(AgentEventBatchResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> IngestEvents(
+        string agentId,
+        [FromBody] AgentEventBatchRequest? request,
+        CancellationToken cancellationToken = default)
+    {
+        // Fail-closed authentication first via X-Agent-Token constant-time verification.
+        string? agentToken = Request?.Headers[AgentsController.AgentTokenHeaderName].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(agentToken))
+        {
+            return Unauthorized(new ProblemDetails
+            {
+                Title = "Agent Authentication Required",
+                Detail = $"Missing required '{AgentsController.AgentTokenHeaderName}' header.",
+                Status = StatusCodes.Status401Unauthorized
+            });
+        }
+
+        AgentSummaryDto? agent = _agentFleet.RecordHeartbeat(agentId, agentToken, new AgentHeartbeatRequest());
+        if (agent == null)
+        {
+            return Unauthorized(new ProblemDetails
+            {
+                Title = "Agent Authentication Failed",
+                Detail = "Invalid agent identifier or X-Agent-Token.",
+                Status = StatusCodes.Status401Unauthorized
+            });
+        }
+
+        if (request?.Events == null || request.Events.Count == 0)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Agent Event Batch",
+                Detail = "A non-empty 'events' array is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        if (request.Events.Count > MaxEventsPerBatch)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Agent Event Batch Too Large",
+                Detail = $"A maximum of {MaxEventsPerBatch} events may be submitted per batch.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        string clientIp = !string.IsNullOrWhiteSpace(agent.IpAddress)
+            ? agent.IpAddress
+            : HttpContext?.Connection?.RemoteIpAddress?.ToString() ?? "unknown";
+
+        string applicationName = $"agent:{agent.Hostname}";
+        var logIds = new List<string>(request.Events.Count);
+        var results = new List<IngestLogResponse>(request.Events.Count);
+
+        foreach (AgentSubmittedEventDto submitted in request.Events)
+        {
+            if (submitted == null)
+            {
+                continue;
+            }
+
+            TumLogEntry entry = MapToLogEntry(submitted, agent, applicationName, clientIp);
+            IngestLogResponse ingested = await _pipeline.IngestAsync(entry, cancellationToken).ConfigureAwait(false);
+            logIds.Add(ingested.LogId);
+            results.Add(ingested);
+        }
+
+        if (results.Count == 0)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Agent Event Batch",
+                Detail = "Batch contained no valid event entries.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        return Ok(new AgentEventBatchResponse
+        {
+            AgentId = agent.AgentId,
+            Hostname = agent.Hostname,
+            IngestedCount = results.Count,
+            LogIds = logIds,
+            Results = results
+        });
+    }
+
+    private static TumLogEntry MapToLogEntry(
+        AgentSubmittedEventDto submitted,
+        AgentSummaryDto agent,
+        string applicationName,
+        string clientIp)
+    {
+        string eventName = string.IsNullOrWhiteSpace(submitted.EventName)
+            ? "AGENT.EVENT"
+            : submitted.EventName.Trim();
+
+        bool isFimEvent = eventName.StartsWith("FIM.", StringComparison.OrdinalIgnoreCase) ||
+                          !string.IsNullOrWhiteSpace(submitted.FileHashBefore) ||
+                          !string.IsNullOrWhiteSpace(submitted.FileHashAfter);
+
+        string severity = NormalizeSeverity(submitted.Severity);
+        LogCategory category = ParseCategory(submitted.Category, isFimEvent);
+
+        var payloadBuilder = new StringBuilder();
+        if (!string.IsNullOrWhiteSpace(submitted.Message))
+        {
+            payloadBuilder.Append(submitted.Message.Trim());
+        }
+
+        AppendMetadataField(payloadBuilder, "agentId", agent.AgentId);
+        AppendMetadataField(payloadBuilder, "sourcePath", submitted.SourcePath);
+        AppendMetadataField(payloadBuilder, "fileHashBefore", submitted.FileHashBefore);
+        AppendMetadataField(payloadBuilder, "fileHashAfter", submitted.FileHashAfter);
+
+        return new TumLogEntry
+        {
+            TimestampUtc = submitted.TimestampUtc ?? DateTimeOffset.UtcNow,
+            EventName = eventName,
+            Category = category,
+            Severity = severity,
+            ApplicationName = applicationName,
+            ClientIp = clientIp,
+            RequestPath = string.IsNullOrWhiteSpace(submitted.SourcePath) ? null : submitted.SourcePath.Trim(),
+            StandardAction = isFimEvent ? "FILE.INTEGRITY" : "ENDPOINT.TELEMETRY",
+            PayloadSanitized = payloadBuilder.ToString()
+        };
+    }
+
+    private static void AppendMetadataField(StringBuilder sb, string key, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        if (sb.Length > 0)
+        {
+            sb.Append(" | ");
+        }
+
+        sb.Append(key).Append('=').Append(value.Trim());
+    }
+
+    private static string NormalizeSeverity(string? severity)
+    {
+        if (!string.IsNullOrWhiteSpace(severity) &&
+            CanonicalSeverities.TryGetValue(severity.Trim(), out string? canonical))
+        {
+            return canonical;
+        }
+
+        return "Information";
+    }
+
+    private static LogCategory ParseCategory(string? category, bool isFimEvent)
+    {
+        if (!string.IsNullOrWhiteSpace(category) &&
+            Enum.TryParse<LogCategory>(category.Trim(), ignoreCase: true, out LogCategory parsed) &&
+            Enum.IsDefined(typeof(LogCategory), parsed))
+        {
+            return parsed;
+        }
+
+        return isFimEvent ? LogCategory.SecurityThreat : LogCategory.AuditTrail;
+    }
+}

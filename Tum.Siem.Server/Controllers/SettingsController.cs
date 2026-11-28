@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Persistence;
 using Tum.Trust.Security.Core.Models.Logging;
 
 namespace Tum.Siem.Server.Controllers;
@@ -29,6 +30,7 @@ namespace Tum.Siem.Server.Controllers;
 public sealed class SettingsController : ControllerBase
 {
     private const string SettingsFileName = "system_settings.json";
+    private const string SystemSettingsKey = "system";
     private const int MinWormRetentionDays = 90;
     private const int MaxWormRetentionDays = 3650;
     private const double MinAlertRiskThreshold = 10.0;
@@ -60,16 +62,19 @@ public sealed class SettingsController : ControllerBase
     private readonly TumLogOptions _tumLogOptions;
     private readonly SiemServerOptions _siemOptions;
     private readonly ILogger<SettingsController> _logger;
+    private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly string _settingsFilePath;
 
     public SettingsController(
         TumLogOptions tumLogOptions,
         IOptions<SiemServerOptions> siemOptions,
-        ILogger<SettingsController>? logger = null)
+        ILogger<SettingsController>? logger = null,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _siemOptions = siemOptions?.Value ?? throw new ArgumentNullException(nameof(siemOptions));
         _logger = logger ?? NullLogger<SettingsController>.Instance;
+        _controlPlaneStore = controlPlaneStore;
         _settingsFilePath = ResolveSettingsFilePath(_tumLogOptions.StorageDirectory, _siemOptions.StorageDirectory);
     }
 
@@ -79,12 +84,26 @@ public sealed class SettingsController : ControllerBase
     [Authorize]
     [HttpGet("system")]
     [ProducesResponseType(typeof(SystemSettingsDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
     public IActionResult GetSystemSettings()
     {
-        lock (SettingsLock)
+        try
         {
-            DateTimeOffset? updatedAt = ApplyPersistedSettingsIfPresentLocked();
-            return Ok(BuildDto(updatedAt));
+            lock (SettingsLock)
+            {
+                DateTimeOffset? updatedAt = ApplyPersistedSettingsIfPresentLocked();
+                return Ok(BuildDto(updatedAt));
+            }
+        }
+        catch (ControlPlanePersistenceException ex)
+        {
+            _logger.LogError(ex, "Control-plane persistence unavailable while reading system settings.");
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+            {
+                Title = "Control-Plane Persistence Unavailable",
+                Detail = "PostgreSQL control-plane persistence is unavailable. Operation failed closed.",
+                Status = StatusCodes.Status503ServiceUnavailable
+            });
         }
     }
 
@@ -95,6 +114,7 @@ public sealed class SettingsController : ControllerBase
     [HttpPut("system")]
     [ProducesResponseType(typeof(SystemSettingsDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
     public IActionResult UpdateSystemSettings([FromBody] UpdateSystemSettingsRequest? request)
     {
         if (request == null)
@@ -226,93 +246,87 @@ public sealed class SettingsController : ControllerBase
                 .ToArray();
         }
 
-        lock (SettingsLock)
+        try
         {
-            // Ensure any prior persisted values are loaded before merging partial updates.
-            ApplyPersistedSettingsIfPresentLocked();
-
-            if (nextAppName != null)
+            lock (SettingsLock)
             {
-                _tumLogOptions.ApplicationName = nextAppName;
-                _siemOptions.ApplicationName = nextAppName;
+                // Ensure any prior persisted values are loaded before merging partial updates.
+                ApplyPersistedSettingsIfPresentLocked();
+
+                string resolvedAppName = nextAppName ?? _tumLogOptions.ApplicationName;
+                string resolvedEnv = nextEnvironment ?? _tumLogOptions.Environment;
+                double resolvedRisk = request.AlertRiskThreshold ?? _siemOptions.AlertRiskThreshold;
+                bool resolvedPii = request.EnableAutoPiiMasking ?? _tumLogOptions.EnableAutoPiiMasking;
+                bool resolvedThreat = request.EnableThreatDetection ?? _tumLogOptions.EnableThreatDetection;
+                bool resolvedMerkle = request.EnableMerkleChaining ?? _tumLogOptions.EnableMerkleChaining;
+                int resolvedRetention = request.WormRetentionDays ?? _tumLogOptions.WormRetentionDays;
+                string resolvedNtp = nextNtpHost ?? _tumLogOptions.NtpServerHost;
+                ThreatDefenseMode resolvedDefenseMode = parsedDefenseMode ?? _tumLogOptions.DefenseMode;
+                string[] resolvedCors = normalizedCorsOrigins ?? _siemOptions.CorsOrigins ?? Array.Empty<string>();
+
+                DateTimeOffset updatedAt = DateTimeOffset.UtcNow;
+                var persisted = new PersistedSystemSettings
+                {
+                    ApplicationName = resolvedAppName,
+                    Environment = resolvedEnv,
+                    AlertRiskThreshold = resolvedRisk,
+                    EnableAutoPiiMasking = resolvedPii,
+                    EnableThreatDetection = resolvedThreat,
+                    EnableMerkleChaining = resolvedMerkle,
+                    WormRetentionDays = resolvedRetention,
+                    NtpServerHost = resolvedNtp,
+                    DefenseMode = resolvedDefenseMode.ToString(),
+                    CorsOrigins = resolvedCors,
+                    UpdatedAtUtc = updatedAt
+                };
+
+                if (_controlPlaneStore != null)
+                {
+                    string json = JsonSerializer.Serialize(persisted, IndentedJsonOptions);
+                    _controlPlaneStore.UpsertSettingJson(SystemSettingsKey, json, User?.Identity?.Name, updatedAt);
+                }
+
+                _tumLogOptions.ApplicationName = resolvedAppName;
+                _siemOptions.ApplicationName = resolvedAppName;
+                _tumLogOptions.Environment = resolvedEnv;
+                _siemOptions.Environment = resolvedEnv;
+                _siemOptions.AlertRiskThreshold = resolvedRisk;
+                _tumLogOptions.EnableAutoPiiMasking = resolvedPii;
+                _siemOptions.EnableAutoPiiMasking = resolvedPii;
+                _tumLogOptions.EnableThreatDetection = resolvedThreat;
+                _siemOptions.EnableThreatDetection = resolvedThreat;
+                _tumLogOptions.EnableMerkleChaining = resolvedMerkle;
+                _siemOptions.EnableMerkleChaining = resolvedMerkle;
+                _tumLogOptions.WormRetentionDays = resolvedRetention;
+                _siemOptions.WormRetentionDays = resolvedRetention;
+                _tumLogOptions.NtpServerHost = resolvedNtp;
+                _siemOptions.NtpServerHost = resolvedNtp;
+                _tumLogOptions.DefenseMode = resolvedDefenseMode;
+                _siemOptions.CorsOrigins = resolvedCors;
+
+                if (_controlPlaneStore == null)
+                {
+                    PersistSettingsAtomicallyLocked(persisted);
+                }
+
+                _logger.LogInformation(
+                    "System settings updated: wormRetentionDays={RetentionDays}, alertRiskThreshold={RiskThreshold}, defenseMode={DefenseMode}",
+                    _tumLogOptions.WormRetentionDays,
+                    _siemOptions.AlertRiskThreshold,
+                    _tumLogOptions.DefenseMode);
+
+                return Ok(BuildDto(updatedAt));
             }
-
-            if (nextEnvironment != null)
+        }
+        catch (ControlPlanePersistenceException ex)
+        {
+            _logger.LogError(ex, "Control-plane persistence unavailable while updating system settings.");
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
             {
-                _tumLogOptions.Environment = nextEnvironment;
-                _siemOptions.Environment = nextEnvironment;
-            }
-
-            if (request.AlertRiskThreshold.HasValue)
-            {
-                _siemOptions.AlertRiskThreshold = request.AlertRiskThreshold.Value;
-            }
-
-            if (request.EnableAutoPiiMasking.HasValue)
-            {
-                _tumLogOptions.EnableAutoPiiMasking = request.EnableAutoPiiMasking.Value;
-                _siemOptions.EnableAutoPiiMasking = request.EnableAutoPiiMasking.Value;
-            }
-
-            if (request.EnableThreatDetection.HasValue)
-            {
-                _tumLogOptions.EnableThreatDetection = request.EnableThreatDetection.Value;
-                _siemOptions.EnableThreatDetection = request.EnableThreatDetection.Value;
-            }
-
-            if (request.EnableMerkleChaining.HasValue)
-            {
-                _tumLogOptions.EnableMerkleChaining = request.EnableMerkleChaining.Value;
-                _siemOptions.EnableMerkleChaining = request.EnableMerkleChaining.Value;
-            }
-
-            if (request.WormRetentionDays.HasValue)
-            {
-                _tumLogOptions.WormRetentionDays = request.WormRetentionDays.Value;
-                _siemOptions.WormRetentionDays = request.WormRetentionDays.Value;
-            }
-
-            if (nextNtpHost != null)
-            {
-                _tumLogOptions.NtpServerHost = nextNtpHost;
-                _siemOptions.NtpServerHost = nextNtpHost;
-            }
-
-            if (parsedDefenseMode.HasValue)
-            {
-                _tumLogOptions.DefenseMode = parsedDefenseMode.Value;
-            }
-
-            if (normalizedCorsOrigins != null)
-            {
-                _siemOptions.CorsOrigins = normalizedCorsOrigins;
-            }
-
-            DateTimeOffset updatedAt = DateTimeOffset.UtcNow;
-            var persisted = new PersistedSystemSettings
-            {
-                ApplicationName = _tumLogOptions.ApplicationName,
-                Environment = _tumLogOptions.Environment,
-                AlertRiskThreshold = _siemOptions.AlertRiskThreshold,
-                EnableAutoPiiMasking = _tumLogOptions.EnableAutoPiiMasking,
-                EnableThreatDetection = _tumLogOptions.EnableThreatDetection,
-                EnableMerkleChaining = _tumLogOptions.EnableMerkleChaining,
-                WormRetentionDays = _tumLogOptions.WormRetentionDays,
-                NtpServerHost = _tumLogOptions.NtpServerHost,
-                DefenseMode = _tumLogOptions.DefenseMode.ToString(),
-                CorsOrigins = _siemOptions.CorsOrigins ?? Array.Empty<string>(),
-                UpdatedAtUtc = updatedAt
-            };
-
-            PersistSettingsAtomicallyLocked(persisted);
-
-            _logger.LogInformation(
-                "System settings updated: wormRetentionDays={RetentionDays}, alertRiskThreshold={RiskThreshold}, defenseMode={DefenseMode}",
-                _tumLogOptions.WormRetentionDays,
-                _siemOptions.AlertRiskThreshold,
-                _tumLogOptions.DefenseMode);
-
-            return Ok(BuildDto(updatedAt));
+                Title = "Control-Plane Persistence Unavailable",
+                Detail = "PostgreSQL control-plane persistence is unavailable. Operation failed closed.",
+                Status = StatusCodes.Status503ServiceUnavailable
+            });
         }
     }
 
@@ -358,6 +372,24 @@ public sealed class SettingsController : ControllerBase
 
     private DateTimeOffset? ApplyPersistedSettingsIfPresentLocked()
     {
+        if (_controlPlaneStore != null)
+        {
+            var record = _controlPlaneStore.LoadSettingJson(SystemSettingsKey);
+            if (record == null || string.IsNullOrWhiteSpace(record.SettingValueJson))
+            {
+                return null;
+            }
+
+            var persistedFromStore = JsonSerializer.Deserialize<PersistedSystemSettings>(record.SettingValueJson, IndentedJsonOptions);
+            if (persistedFromStore == null)
+            {
+                return record.UpdatedAtUtc;
+            }
+
+            ApplyPersistedSettingsRecordLocked(persistedFromStore);
+            return persistedFromStore.UpdatedAtUtc ?? record.UpdatedAtUtc;
+        }
+
         if (!System.IO.File.Exists(_settingsFilePath))
         {
             return null;
@@ -372,70 +404,74 @@ public sealed class SettingsController : ControllerBase
                 return null;
             }
 
-            if (!string.IsNullOrWhiteSpace(persisted.ApplicationName))
-            {
-                _tumLogOptions.ApplicationName = persisted.ApplicationName.Trim();
-                _siemOptions.ApplicationName = _tumLogOptions.ApplicationName;
-            }
-
-            if (!string.IsNullOrWhiteSpace(persisted.Environment))
-            {
-                _tumLogOptions.Environment = persisted.Environment.Trim();
-                _siemOptions.Environment = _tumLogOptions.Environment;
-            }
-
-            if (persisted.AlertRiskThreshold is >= MinAlertRiskThreshold and <= MaxAlertRiskThreshold)
-            {
-                _siemOptions.AlertRiskThreshold = persisted.AlertRiskThreshold.Value;
-            }
-
-            if (persisted.EnableAutoPiiMasking.HasValue)
-            {
-                _tumLogOptions.EnableAutoPiiMasking = persisted.EnableAutoPiiMasking.Value;
-                _siemOptions.EnableAutoPiiMasking = persisted.EnableAutoPiiMasking.Value;
-            }
-
-            if (persisted.EnableThreatDetection.HasValue)
-            {
-                _tumLogOptions.EnableThreatDetection = persisted.EnableThreatDetection.Value;
-                _siemOptions.EnableThreatDetection = persisted.EnableThreatDetection.Value;
-            }
-
-            if (persisted.EnableMerkleChaining.HasValue)
-            {
-                _tumLogOptions.EnableMerkleChaining = persisted.EnableMerkleChaining.Value;
-                _siemOptions.EnableMerkleChaining = persisted.EnableMerkleChaining.Value;
-            }
-
-            if (persisted.WormRetentionDays is >= MinWormRetentionDays and <= MaxWormRetentionDays)
-            {
-                _tumLogOptions.WormRetentionDays = persisted.WormRetentionDays.Value;
-                _siemOptions.WormRetentionDays = persisted.WormRetentionDays.Value;
-            }
-
-            if (!string.IsNullOrWhiteSpace(persisted.NtpServerHost))
-            {
-                _tumLogOptions.NtpServerHost = persisted.NtpServerHost.Trim();
-                _siemOptions.NtpServerHost = _tumLogOptions.NtpServerHost;
-            }
-
-            if (!string.IsNullOrWhiteSpace(persisted.DefenseMode) &&
-                TryParseDefenseMode(persisted.DefenseMode, out var mode))
-            {
-                _tumLogOptions.DefenseMode = mode;
-            }
-
-            if (persisted.CorsOrigins != null)
-            {
-                _siemOptions.CorsOrigins = persisted.CorsOrigins;
-            }
-
+            ApplyPersistedSettingsRecordLocked(persisted);
             return persisted.UpdatedAtUtc;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to load persisted system settings from {Path}.", _settingsFilePath);
             return null;
+        }
+    }
+
+    private void ApplyPersistedSettingsRecordLocked(PersistedSystemSettings persisted)
+    {
+        if (!string.IsNullOrWhiteSpace(persisted.ApplicationName))
+        {
+            _tumLogOptions.ApplicationName = persisted.ApplicationName.Trim();
+            _siemOptions.ApplicationName = _tumLogOptions.ApplicationName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(persisted.Environment))
+        {
+            _tumLogOptions.Environment = persisted.Environment.Trim();
+            _siemOptions.Environment = _tumLogOptions.Environment;
+        }
+
+        if (persisted.AlertRiskThreshold is >= MinAlertRiskThreshold and <= MaxAlertRiskThreshold)
+        {
+            _siemOptions.AlertRiskThreshold = persisted.AlertRiskThreshold.Value;
+        }
+
+        if (persisted.EnableAutoPiiMasking.HasValue)
+        {
+            _tumLogOptions.EnableAutoPiiMasking = persisted.EnableAutoPiiMasking.Value;
+            _siemOptions.EnableAutoPiiMasking = persisted.EnableAutoPiiMasking.Value;
+        }
+
+        if (persisted.EnableThreatDetection.HasValue)
+        {
+            _tumLogOptions.EnableThreatDetection = persisted.EnableThreatDetection.Value;
+            _siemOptions.EnableThreatDetection = persisted.EnableThreatDetection.Value;
+        }
+
+        if (persisted.EnableMerkleChaining.HasValue)
+        {
+            _tumLogOptions.EnableMerkleChaining = persisted.EnableMerkleChaining.Value;
+            _siemOptions.EnableMerkleChaining = persisted.EnableMerkleChaining.Value;
+        }
+
+        if (persisted.WormRetentionDays is >= MinWormRetentionDays and <= MaxWormRetentionDays)
+        {
+            _tumLogOptions.WormRetentionDays = persisted.WormRetentionDays.Value;
+            _siemOptions.WormRetentionDays = persisted.WormRetentionDays.Value;
+        }
+
+        if (!string.IsNullOrWhiteSpace(persisted.NtpServerHost))
+        {
+            _tumLogOptions.NtpServerHost = persisted.NtpServerHost.Trim();
+            _siemOptions.NtpServerHost = _tumLogOptions.NtpServerHost;
+        }
+
+        if (!string.IsNullOrWhiteSpace(persisted.DefenseMode) &&
+            TryParseDefenseMode(persisted.DefenseMode, out var mode))
+        {
+            _tumLogOptions.DefenseMode = mode;
+        }
+
+        if (persisted.CorsOrigins != null)
+        {
+            _siemOptions.CorsOrigins = persisted.CorsOrigins;
         }
     }
 
