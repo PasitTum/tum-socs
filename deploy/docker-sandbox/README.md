@@ -1,70 +1,91 @@
-# TUM-OpenSIEM Docker Sandbox Installer
+# TUM-OpenSIEM Docker Sandbox Installer (Mandatory End-to-End SSL/TLS)
 
-ชุดติดตั้งแบบ Sandbox สำหรับ **TUM-OpenSIEM** (จัดโครงสร้างในรูปแบบเดียวกับ `wazuh-docker/single-node`) โดย **แยกฐานข้อมูลฝั่ง Application Control-Plane ออกจากระบบจัดเก็บ Log อย่างเด็ดขาด**
-
-## สถาปัตยกรรมที่แยกชั้นชัดเจน
-
-| Service | บทบาท | เปิดใช้งาน |
-| :--- | :--- | :--- |
-| **`tum-app-db`** (`postgres:16-alpine`) | **ฐานข้อมูลของตัวแอพ (Control-Plane DB)** สำหรับโครงสร้าง Users/RBAC, System Settings, AI Provider Configs, Alert Channels, Detection Rules Metadata, Agents และ Incident Cases (**ไม่ใช้เก็บ Log ปริมาณมาก**) | Default |
-| **`tum-app-cache`** (`redis:7-alpine`) | Cache, Rate-Limiting และ Ephemeral Session Broker | Default |
-| **`tum-siem-server`** (`.NET 8 + React Console`) | เว็บคอนโซล, REST API, Detection Rules Engine, BYOM AI Threat Analyzer และ WORM SHA-256 Ledger (`/app/tum_logs`) | Default |
-| **`tum-local-ai`** (`ollama/ollama`) | รัน Local LLM ในเครื่อง (On-Premises / PDPA-safe) สำหรับวิเคราะห์การโจมตี | `--profile local-ai` |
-| **`tum-log-clickhouse`** (`clickhouse-server:24.3`) | **Dedicated Log Analytics Store** (แยกขาดจาก PostgreSQL ของแอพ) | `--profile log-store` |
-| **`tum-cyber-range`** (`node:22-alpine`) | สนามจำลองระบบ (Gateway → Banking → Vault → Adversary Bot) สำหรับยิงโจมตีทดสอบเข้า SIEM | `--profile cyber-range` |
-
-> **หมายเหตุความโปร่งใส (EI-VS Rule 1):**
-> ปัจจุบัน `tum-app-db` (PostgreSQL 16) ถูกสร้างพร้อม Schema ควบคุม (`config/postgres/01-init-app-schema.sql`) และส่ง `ConnectionStrings__AppDatabase` / `ConnectionStrings__Redis` เข้า `tum-siem-server` ครบถ้วนแล้ว โดยบางบริการในเวอร์ชันปัจจุบัน (เช่น `AuthService` และ `AiThreatAnalyzerService`) ยังอ่าน/เขียนผ่านไฟล์ JSON ภายในโวลุ่มคอนเทนเนอร์อยู่ระหว่างทยอยย้ายเข้า PostgreSQL repository
+ชุดติดตั้งแบบ Sandbox สำหรับ **TUM-OpenSIEM** ที่ใช้มาตรฐานความปลอดภัยและ PKI เดียวกับ `wazuh-docker/single-node` โดย **บังคับเข้ารหัส SSL/TLS (TLS 1.2/1.3) ครบทุกโหนด** และ **แยกฐานข้อมูลฝั่ง Application Control-Plane ออกจากระบบจัดเก็บ Log อย่างเด็ดขาด**
 
 ---
 
-## วิธีติดตั้งและรัน (Single-Node Sandbox)
+## 1. ข้อกำหนดของเครื่องโฮสต์ (Host Requirements)
 
-### 1. สร้างไฟล์ `.env` ด้วยรหัสผ่านสุ่มปลอดภัย (ไม่ hardcode)
+| รายการ | ขั้นต่ำ (Single-Node Sandbox) | แนะนำ (Production) |
+| :--- | :--- | :--- |
+| **CPU** | 2 Cores | 4+ Cores |
+| **RAM** | 4 GB | 8+ GB |
+| **Disk Space** | 5 GB ว่าง (SSD แนะนำ) | 50–100+ GB (WORM 90+ วัน) |
+| **Docker Engine** | `>= 20.10.0` + Docker Compose v2 | เวอร์ชันล่าสุด |
+| **Linux Kernel (`--profile log-store`)** | `vm.max_map_count >= 262144` | `sudo sysctl -w vm.max_map_count=262144` |
+| **SSL/TLS PKI** | **บังคับ (Fail-Closed)** — ออกผ่าน `generate-certs.yml` | นำเข้า CA/Cert ขององค์กรแทนได้ |
+
+---
+
+## 2. สถาปัตยกรรมและการเข้ารหัส SSL/TLS ทุกเส้นทาง
+
+| Service | บทบาท | Transport Security (Enforced) |
+| :--- | :--- | :--- |
+| **`cert-generator`** (`generate-certs.yml`) | ออก Root CA (RSA-4096) และใบรับรอง X.509 v3 SAN ให้ทุกโหนดด้วย OpenSSL พร้อม `openssl verify` | เก็บใน `config/tum_ssl_certs/` (ถูก `.gitignore`) |
+| **`tum-siem-server`** (`.NET 8 + React`) | เว็บคอนโซล, REST API, Rules Engine, Decoders, SCA/CVE, BYOM AI และ WORM SHA-256 Ledger | **Kestrel HTTPS TLS 1.2/1.3** (`TUM_REQUIRE_TLS=true`, fail-closed หากไม่มีใบรับรอง) |
+| **`tum-app-db`** (`postgres:16-alpine`) | Control-Plane DB (`app_users`, `auth_revoked_tokens`, `system_settings`, `ai_provider_configs`, `alert_channels`, `endpoint_agents`, `security_incidents`) | **PostgreSQL `ssl=on` (TLSv1.2+)** + Npgsql **`SSL Mode=VerifyFull`** ตรวจกับ `root-ca.pem` |
+| **`tum-app-cache`** (`redis:7-alpine`) | Cache & Rate-Limit Broker | **TLS-Only (`--tls-port 6379 --port 0`)** ปิดพอร์ต plaintext ถาวร |
+| **`tum-local-ai`** (`--profile local-ai`) | Local LLM (Ollama — On-Premises / PDPA-safe) | Internal Docker bridge network |
+| **`tum-log-clickhouse`** (`--profile log-store`) | Dedicated Log Analytics Store แยกจาก Control-Plane DB | Internal Docker bridge network |
+| **`tum-cyber-range`** (`--profile cyber-range`) | สนามจำลองการโจมตี | ใช้ `NODE_EXTRA_CA_CERTS=/certs/root-ca.pem` เชื่อมต่อ `https://tum-siem-server:5200` |
+
+---
+
+## 3. วิธีติดตั้งและรัน (Single-Node Sandbox)
+
+### แบบอัตโนมัติ (ตรวจ Preflight + สร้าง `.env` + ออก SSL/TLS Certs + รัน Compose)
 
 **Windows (PowerShell):**
 ```powershell
 cd deploy\docker-sandbox\single-node
-.\setup-sandbox.ps1
+.\setup-sandbox.ps1 -Up
 ```
 
 **Linux / macOS:**
 ```bash
 cd deploy/docker-sandbox/single-node
 chmod +x setup-sandbox.sh
-./setup-sandbox.sh
+./setup-sandbox.sh --up
 ```
 
-### 2. สั่งรัน Docker Compose
-
-**ชุดพื้นฐาน (App DB + Redis + TUM-OpenSIEM):**
+### แบบแยกขั้นตอน (เหมือน `wazuh-docker`)
 ```bash
+# 1. สร้าง .env และตรวจสอบความพร้อมโฮสต์
+./setup-sandbox.sh --skip-cert-gen
+
+# 2. ออกใบรับรอง X.509 SSL/TLS (Root CA + Server + PostgreSQL + Redis + Agent)
+docker compose -f generate-certs.yml run --rm cert-generator
+
+# 3. เปิดใช้งาน stack
 docker compose up -d --build
 ```
 
-**ชุดพร้อม Local AI (Ollama) เพื่อวิเคราะห์การโจมตีแบบออฟไลน์:**
-```bash
-docker compose --profile local-ai up -d --build
-# ดาวน์โหลดโมเดลเข้า Ollama ครั้งแรก
-docker exec -it tum-sandbox-local-ai ollama pull llama3.1:8b
+**หมุนเวียนใบรับรอง (Rotate Certificates):**
+```powershell
+.\setup-sandbox.ps1 -ForceCerts -Up
 ```
 
-**ชุดเต็ม Sandbox (App DB + Redis + SIEM + Local AI + ClickHouse Log Store + Cyber Range):**
-```bash
-docker compose --profile local-ai --profile log-store --profile cyber-range up -d --build
-```
+---
 
-### 3. เข้าใช้งาน
-- **Web Console:** `http://localhost:5200` (ใช้บัญชี `admin` และรหัสผ่านที่ `setup-sandbox` พิมพ์ออกมา / บันทึกไว้ใน `.env`)
-- **Application DB (PostgreSQL):** `127.0.0.1:5432` (Database: `tum_siem_app`)
+## 4. การเข้าใช้งานและการยืนยันใบรับรอง SSL/TLS
+
+- **HTTPS Web Console:** `https://localhost:5200` (ใช้บัญชี `admin` และรหัสผ่านใน `.env`)
+- **Root CA Certificate:** `deploy/docker-sandbox/single-node/config/tum_ssl_certs/root-ca.pem`
+  - ทดสอบผ่าน CLI แบบยืนยัน CA จริง:
+    ```bash
+    curl --cacert config/tum_ssl_certs/root-ca.pem https://localhost:5200/health
+    ```
+  - สามารถติดตั้ง `root-ca.pem` ลง Trusted Root CA ของเบราว์เซอร์/OS เพื่อให้ขึ้นแม่กุญแจเขียวโดยไม่มีคำเตือน self-signed
+- **PostgreSQL 16 TLS:** `127.0.0.1:5432` (`sslmode=verify-full`, `sslrootcert=config/tum_ssl_certs/root-ca.pem`)
 - **Syslog Ingestion:** `UDP/TCP 5514`
-- **Local AI (เมื่อเปิด profile `local-ai`):** `http://tum-local-ai:11434` (จากภายใน compose) หรือ `http://127.0.0.1:11434`
 
-### 4. หยุดหรือล้าง Sandbox
+---
+
+## 5. หยุดหรือล้าง Sandbox
 ```bash
-# หยุดคอนเทนเนอร์ (เก็บข้อมูลใน Volume ไว้)
+# หยุดคอนเทนเนอร์ (เก็บ Volume และใบรับรองไว้)
 docker compose --profile local-ai --profile log-store --profile cyber-range down
 
-# ล้างทั้งหมดรวม Volume เพื่อเริ่มใหม่สะอาด 100%
+# ล้างทั้งหมดรวม Volume
 docker compose --profile local-ai --profile log-store --profile cyber-range down -v
 ```

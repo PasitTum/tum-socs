@@ -11,6 +11,8 @@ import { LiveAttackFeed } from './components/dashboard/LiveAttackFeed';
 import { AttackGraphView } from './components/dashboard/AttackGraphView';
 import { LogExplorerView } from './components/explorer/LogExplorerView';
 import { SigmaRulesView } from './components/rules/SigmaRulesView';
+import { DecodersView } from './components/decoders/DecodersView';
+import { PostureCveView } from './components/posture/PostureCveView';
 import { AiThreatAnalyzerView } from './components/ai/AiThreatAnalyzerView';
 import { ComplianceView } from './components/compliance/ComplianceView';
 import { DeploymentView } from './components/deployment/DeploymentView';
@@ -120,6 +122,8 @@ export const App: React.FC = () => {
       graph: t.navGraph,
       incidents: t.navIncidents,
       rules: t.navRules,
+      decoders: t.navDecoders,
+      posture: t.navPosture,
       agents: t.navAgents,
       ai: t.navAi,
       compliance: t.navCompliance,
@@ -377,6 +381,12 @@ export const App: React.FC = () => {
           )}
 
           {activeTab === 'rules' && <SigmaRulesView />}
+
+          {activeTab === 'decoders' && (
+            <DecodersView lang={lang} onIngested={() => void fetchTelemetry()} />
+          )}
+
+          {activeTab === 'posture' && <PostureCveView lang={lang} status={status} />}
 
           {activeTab === 'agents' && <AgentsView lang={lang} user={user} />}
 

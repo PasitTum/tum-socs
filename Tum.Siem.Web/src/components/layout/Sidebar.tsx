@@ -8,6 +8,8 @@ import {
   Network,
   Briefcase,
   FileCode,
+  Workflow,
+  ShieldCheck,
   Server,
   Cpu,
   Scale,
@@ -26,6 +28,8 @@ export type ActiveTab =
   | 'graph'
   | 'incidents'
   | 'rules'
+  | 'decoders'
+  | 'posture'
   | 'agents'
   | 'ai'
   | 'compliance'
@@ -73,6 +77,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'graph', label: t.navGraph, icon: Network },
     { id: 'incidents', label: t.navIncidents, icon: Briefcase },
     { id: 'rules', label: t.navRules, icon: FileCode },
+    { id: 'decoders', label: t.navDecoders, icon: Workflow },
+    { id: 'posture', label: t.navPosture, icon: ShieldCheck },
     { id: 'agents', label: t.navAgents, icon: Server },
     { id: 'ai', label: t.navAi, icon: Cpu },
     { id: 'compliance', label: t.navCompliance, icon: Scale },
@@ -175,6 +181,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <dt className="text-[var(--ink-muted)]">{t.sigmaRules}</dt>
             <dd className="font-tabular text-[11px] text-[var(--ink-primary)]">
               {status?.activeSigmaRules != null ? `${status.activeSigmaRules}` : 'N/A'}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-[var(--ink-muted)]">{t.controlPlane}</dt>
+            <dd
+              className={`font-tabular text-[11px] truncate ${
+                status?.controlPlaneHealthy === false
+                  ? 'text-[var(--state-critical)] font-semibold'
+                  : status?.controlPlaneBackend === 'PostgreSQL'
+                    ? 'text-[var(--state-verified)] font-semibold'
+                    : 'text-[var(--ink-primary)]'
+              }`}
+              title={status?.controlPlaneBackend ?? 'N/A'}
+            >
+              {status?.controlPlaneBackend ?? 'N/A'}
             </dd>
           </div>
         </dl>
