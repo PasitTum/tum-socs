@@ -179,7 +179,8 @@ namespace Tum.Trust.Security.Tests
                 var complianceAudit = await analytics.GenerateComplianceAuditAsync();
                 Assert.True(complianceAudit.ComputerCrimeActSec26Compliant);
                 Assert.True(complianceAudit.ThaiPdpaCompliant);
-                Assert.True(complianceAudit.Iso27001Compliant);
+                Assert.False(complianceAudit.Iso27001Compliant);
+                Assert.False(complianceAudit.NtpStratum1Synchronized);
                 Assert.Equal("time.navy.mi.th", complianceAudit.NtpServerHost);
                 Assert.NotEmpty(complianceAudit.ImmutableWormChainHead);
                 Assert.NotEmpty(complianceAudit.GlobalMerkleRoot);

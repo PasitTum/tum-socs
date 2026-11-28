@@ -3,7 +3,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -22,11 +24,13 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     /// </summary>
     public class TamperProofLogChain : ITamperProofLogStorage
     {
+        private const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
+
         private readonly TumLogOptions _options;
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly List<TumLogEntry> _memoryIndex = new();
-        private string _lastBlockHash = "0000000000000000000000000000000000000000000000000000000000000000"; // Genesis Hash
-        private string _currentMerkleRoot = "0000000000000000000000000000000000000000000000000000000000000000";
+        private string _lastBlockHash = GenesisHash;
+        private string _currentMerkleRoot = GenesisHash;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TamperProofLogChain"/> class.
@@ -36,6 +40,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         {
             _options = options ?? new TumLogOptions();
             EnsureStorageDirectoryExists();
+            LoadPersistedLedgerFromDisk();
         }
 
         /// <inheritdoc />
@@ -49,24 +54,19 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                // Link previous block hash
+                // Link previous block hash and compute chain hashes before persisting
                 entry.PreviousEntryHash = _lastBlockHash;
-
-                // Compute entry hash
                 entry.TamperProofHash = ComputeEntryHash(entry);
 
-                // Update rolling Merkle root
-                _currentMerkleRoot = ComputeMerkleNode(_currentMerkleRoot, entry.TamperProofHash);
-                entry.MerkleRoot = _currentMerkleRoot;
+                string nextMerkleRoot = ComputeMerkleNode(_currentMerkleRoot, entry.TamperProofHash);
+                entry.MerkleRoot = nextMerkleRoot;
 
-                // Update head pointer
-                _lastBlockHash = entry.TamperProofHash;
-
-                // In-memory indexing
-                _memoryIndex.Add(entry);
-
-                // Persist to WORM disk storage
+                // Persist durably to WORM disk storage BEFORE mutating in-memory head state (fail closed)
                 await PersistEntryToFileAsync(entry, cancellationToken).ConfigureAwait(false);
+
+                _currentMerkleRoot = nextMerkleRoot;
+                _lastBlockHash = entry.TamperProofHash;
+                _memoryIndex.Add(entry);
 
                 return new TamperProofReceipt
                 {
@@ -91,40 +91,35 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (_memoryIndex.Count == 0)
+                return await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Explicitly resets the in-memory chain state and removes persisted ledger files during an
+        /// administrator-authorized demo/test dataset purge. Unauthorized external deletion of ledger
+        /// files continues to fail integrity checks via <see cref="VerifyChainIntegrityAsync"/>.
+        /// </summary>
+        public async Task ResetGenesisForAdminPurgeAsync(CancellationToken cancellationToken = default)
+        {
+            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (Directory.Exists(_options.StorageDirectory))
                 {
-                    return true;
+                    foreach (var file in Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl"))
+                    {
+                        File.Delete(file);
+                    }
                 }
 
-                string expectedPrev = "0000000000000000000000000000000000000000000000000000000000000000";
-                string rollingMerkle = "0000000000000000000000000000000000000000000000000000000000000000";
-
-                foreach (var entry in _memoryIndex)
-                {
-                    // Verify chain link
-                    if (entry.PreviousEntryHash != expectedPrev)
-                    {
-                        return false;
-                    }
-
-                    // Recompute hash
-                    string recalculated = ComputeEntryHash(entry);
-                    if (entry.TamperProofHash != recalculated)
-                    {
-                        return false;
-                    }
-
-                    // Verify Merkle Root
-                    rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
-                    if (entry.MerkleRoot != rollingMerkle)
-                    {
-                        return false;
-                    }
-
-                    expectedPrev = entry.TamperProofHash;
-                }
-
-                return true;
+                _memoryIndex.Clear();
+                _lastBlockHash = GenesisHash;
+                _currentMerkleRoot = GenesisHash;
             }
             finally
             {
@@ -160,25 +155,31 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                bool chainIntact = await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
+
                 var filtered = new List<TumLogEntry>();
+                var entryHashes = new List<string>();
                 foreach (var e in _memoryIndex)
                 {
                     if (e.TimestampUtc >= fromUtc && e.TimestampUtc <= toUtc)
                     {
                         filtered.Add(e);
+                        entryHashes.Add(e.TamperProofHash);
                     }
                 }
+
+                string globalMerkleRoot = ComputeBinaryMerkleRoot(entryHashes);
 
                 var bundle = new TumAuditExportBundle
                 {
                     AuditCertification = "TUM-TRUST-SECURITY-COMPLIANCE-CCA2560-SEC26",
                     ComplianceStandard = "Thai Computer Crime Act B.E. 2560 Section 26 & PDPA B.E. 2562",
                     GeneratedUtc = DateTimeOffset.UtcNow,
-                    NtpSynchronizedWith = _options.NtpServerHost,
+                    NtpSynchronizedWith = "UNSYNCHRONIZED (Local UTC)",
                     TotalEntriesAudited = filtered.Count,
                     ChainHeadHash = _lastBlockHash,
-                    GlobalMerkleRoot = _currentMerkleRoot,
-                    ChainIntegrityVerified = true,
+                    GlobalMerkleRoot = globalMerkleRoot,
+                    ChainIntegrityVerified = chainIntact,
                     Entries = filtered
                 };
 
@@ -190,58 +191,223 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
+        private async Task<bool> VerifyChainIntegrityCoreAsync(CancellationToken cancellationToken)
+        {
+            if (!Directory.Exists(_options.StorageDirectory))
+            {
+                return _memoryIndex.Count == 0;
+            }
+
+            string[] ledgerFiles = Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
+                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            if (ledgerFiles.Length == 0)
+            {
+                return _memoryIndex.Count == 0;
+            }
+
+            string expectedPrev = GenesisHash;
+            string rollingMerkle = GenesisHash;
+            int diskEntryCount = 0;
+
+            foreach (string file in ledgerFiles)
+            {
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                using var reader = new StreamReader(fs, Encoding.UTF8);
+
+                string? line;
+                while ((line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    TumLogEntry? entry;
+                    try
+                    {
+                        entry = JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
+                    }
+                    catch (JsonException)
+                    {
+                        return false;
+                    }
+
+                    if (entry == null)
+                    {
+                        return false;
+                    }
+
+                    if (!string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    string recalculated = ComputeEntryHash(entry);
+                    if (!string.Equals(entry.TamperProofHash, recalculated, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
+                    if (!string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    expectedPrev = entry.TamperProofHash;
+                    diskEntryCount++;
+                }
+            }
+
+            if (diskEntryCount != _memoryIndex.Count)
+            {
+                return false;
+            }
+
+            if (diskEntryCount > 0 && !string.Equals(expectedPrev, _lastBlockHash, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private void LoadPersistedLedgerFromDisk()
+        {
+            if (!Directory.Exists(_options.StorageDirectory))
+            {
+                return;
+            }
+
+            string[] ledgerFiles = Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
+                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            foreach (string file in ledgerFiles)
+            {
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
+                using var reader = new StreamReader(fs, Encoding.UTF8);
+
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var entry = JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
+                        if (entry != null)
+                        {
+                            _memoryIndex.Add(entry);
+                            _lastBlockHash = entry.TamperProofHash;
+                            _currentMerkleRoot = entry.MerkleRoot;
+                        }
+                    }
+                    catch (JsonException)
+                    {
+                        // Leave partial/corrupted state detectable by VerifyChainIntegrityAsync
+                    }
+                }
+            }
+        }
+
         private static string ComputeEntryHash(TumLogEntry entry)
         {
-            string payload = $"{entry.LogId}:{entry.TimestampUtc.ToUnixTimeMilliseconds()}:{entry.EventName}:{(int)entry.Category}:{entry.ClientIp}:{entry.PayloadSanitized}:{entry.PreviousEntryHash}";
-            using var sha = SHA256.Create();
-            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(payload));
-            return BitConverter.ToString(hash).Replace("-", string.Empty).ToLowerInvariant();
+            string statusCode = entry.StatusCode.HasValue
+                ? entry.StatusCode.Value.ToString(CultureInfo.InvariantCulture)
+                : string.Empty;
+
+            string payload = string.Join("|",
+                EscapeHashField(entry.LogId),
+                entry.TimestampUtc.UtcTicks.ToString(CultureInfo.InvariantCulture),
+                EscapeHashField(entry.EventName),
+                ((int)entry.Category).ToString(CultureInfo.InvariantCulture),
+                EscapeHashField(entry.ClientIp),
+                EscapeHashField(entry.UserId),
+                EscapeHashField(entry.RequestPath),
+                EscapeHashField(entry.HttpMethod),
+                statusCode,
+                EscapeHashField(entry.StandardAction),
+                EscapeHashField(entry.PayloadSanitized),
+                ((uint)entry.ComplianceFlags).ToString(CultureInfo.InvariantCulture),
+                EscapeHashField(entry.PreviousEntryHash));
+
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
+
+        private static string EscapeHashField(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return "0:";
+            }
+
+            return $"{value.Length.ToString(CultureInfo.InvariantCulture)}:{value}";
         }
 
         private static string ComputeMerkleNode(string leftHash, string rightHash)
         {
             string combined = $"{leftHash}:{rightHash}";
-            using var sha = SHA256.Create();
-            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(combined));
-            return BitConverter.ToString(hash).Replace("-", string.Empty).ToLowerInvariant();
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(combined));
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
+
+        private static string ComputeBinaryMerkleRoot(IReadOnlyList<string> leafHashes)
+        {
+            if (leafHashes.Count == 0)
+            {
+                return GenesisHash;
+            }
+
+            var currentLevel = new List<string>(leafHashes);
+            while (currentLevel.Count > 1)
+            {
+                var nextLevel = new List<string>((currentLevel.Count + 1) / 2);
+                for (int i = 0; i < currentLevel.Count; i += 2)
+                {
+                    string left = currentLevel[i];
+                    string right = (i + 1 < currentLevel.Count) ? currentLevel[i + 1] : currentLevel[i];
+                    nextLevel.Add(ComputeMerkleNode(left, right));
+                }
+
+                currentLevel = nextLevel;
+            }
+
+            return currentLevel[0];
         }
 
         private void EnsureStorageDirectoryExists()
         {
-            try
+            if (!Directory.Exists(_options.StorageDirectory))
             {
-                if (!Directory.Exists(_options.StorageDirectory))
-                {
-                    Directory.CreateDirectory(_options.StorageDirectory);
-                }
-            }
-            catch
-            {
-                // Fallback for restricted environments
+                Directory.CreateDirectory(_options.StorageDirectory);
             }
         }
 
         private async Task PersistEntryToFileAsync(TumLogEntry entry, CancellationToken cancellationToken)
         {
-            try
-            {
-                EnsureStorageDirectoryExists();
-                string dateFile = Path.Combine(_options.StorageDirectory, $"tumlog_{DateTime.UtcNow:yyyyMMdd}.jsonl");
-                string jsonLine = JsonSerializer.Serialize(entry, TumLogJsonSerializerContext.Default.TumLogEntry) + Environment.NewLine;
-#if NET5_0
-                byte[] bytes = Encoding.UTF8.GetBytes(jsonLine);
-                using (var fs = new FileStream(dateFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
-                {
-                    await fs.WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
-                }
-#else
-                await File.AppendAllTextAsync(dateFile, jsonLine, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-#endif
-            }
-            catch
-            {
-                // High-performance resilient fallback: memory index remains intact
-            }
+            EnsureStorageDirectoryExists();
+            string dateFile = Path.Combine(_options.StorageDirectory, $"tumlog_{DateTime.UtcNow:yyyyMMdd}.jsonl");
+            string jsonLine = JsonSerializer.Serialize(entry, TumLogJsonSerializerContext.Default.TumLogEntry) + Environment.NewLine;
+            byte[] bytes = Encoding.UTF8.GetBytes(jsonLine);
+
+            using var fs = new FileStream(
+                dateFile,
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.Read,
+                4096,
+                FileOptions.WriteThrough | FileOptions.Asynchronous);
+
+            await fs.WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
+            await fs.FlushAsync(cancellationToken).ConfigureAwait(false);
+            fs.Flush(flushToDisk: true);
         }
     }
 }

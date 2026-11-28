@@ -54,25 +54,52 @@ namespace Tum.Trust.Security.Infrastructure.Query
 
             var sb = new StringBuilder();
             var tokens = Tokenize(query.Trim());
+            bool prevWasOperand = false;
 
             for (int i = 0; i < tokens.Count; i++)
             {
                 var token = tokens[i];
-                if (token.Equals("AND", StringComparison.OrdinalIgnoreCase))
+                if (token == "(")
+                {
+                    if (prevWasOperand)
+                    {
+                        sb.Append(" AND ");
+                    }
+                    sb.Append('(');
+                    prevWasOperand = false;
+                }
+                else if (token == ")")
+                {
+                    sb.Append(')');
+                    prevWasOperand = true;
+                }
+                else if (token.Equals("AND", StringComparison.OrdinalIgnoreCase))
                 {
                     sb.Append(" AND ");
+                    prevWasOperand = false;
                 }
                 else if (token.Equals("OR", StringComparison.OrdinalIgnoreCase))
                 {
                     sb.Append(" OR ");
+                    prevWasOperand = false;
                 }
                 else if (token.Equals("NOT", StringComparison.OrdinalIgnoreCase))
                 {
-                    sb.Append(" NOT ");
+                    if (prevWasOperand)
+                    {
+                        sb.Append(" AND ");
+                    }
+                    sb.Append("NOT ");
+                    prevWasOperand = false;
                 }
                 else
                 {
+                    if (prevWasOperand)
+                    {
+                        sb.Append(" AND ");
+                    }
                     sb.Append(TokenToSqlCondition(token));
+                    prevWasOperand = true;
                 }
             }
 
@@ -128,11 +155,15 @@ namespace Tum.Trust.Security.Infrastructure.Query
             };
         }
 
+        private static readonly Regex TokenizerRegex = new(
+            @"\(|\)|(?:[^\s""'()]+|""[^""]*""|'[^']*')+",
+            RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(100));
+
         private static List<string> Tokenize(string query)
         {
             var tokens = new List<string>();
-            var regex = new Regex(@"(?:[^\s""']+|""[^""]*""|'[^']*')+", RegexOptions.Compiled);
-            var matches = regex.Matches(query);
+            var matches = TokenizerRegex.Matches(query);
 
             foreach (Match m in matches)
             {
@@ -148,66 +179,95 @@ namespace Tum.Trust.Security.Infrastructure.Query
 
         private static Func<TumLogEntry, bool> BuildFilterDelegate(List<string> tokens)
         {
-            var termPredicates = new List<(Func<TumLogEntry, bool> Predicate, string Op)>();
-            string currentOp = "AND";
-
-            for (int i = 0; i < tokens.Count; i++)
+            if (tokens.Count == 0)
             {
-                string token = tokens[i];
-
-                if (token.Equals("AND", StringComparison.OrdinalIgnoreCase))
-                {
-                    currentOp = "AND";
-                }
-                else if (token.Equals("OR", StringComparison.OrdinalIgnoreCase))
-                {
-                    currentOp = "OR";
-                }
-                else if (token.Equals("NOT", StringComparison.OrdinalIgnoreCase))
-                {
-                    currentOp = "NOT";
-                }
-                else
-                {
-                    var singlePred = ParseSingleCondition(token);
-                    termPredicates.Add((singlePred, currentOp));
-                    currentOp = "AND"; // reset to default
-                }
+                return _ => true;
             }
 
-            return entry =>
+            int index = 0;
+            return ParseOr(tokens, ref index);
+        }
+
+        private static Func<TumLogEntry, bool> ParseOr(List<string> tokens, ref int index)
+        {
+            var left = ParseAnd(tokens, ref index);
+            while (index < tokens.Count && tokens[index].Equals("OR", StringComparison.OrdinalIgnoreCase))
             {
-                if (termPredicates.Count == 0) return true;
-
-                bool result = true;
-                for (int i = 0; i < termPredicates.Count; i++)
+                index++;
+                if (index >= tokens.Count || tokens[index] == ")")
                 {
-                    var (pred, op) = termPredicates[i];
-                    bool matches = pred(entry);
+                    break;
+                }
+                var right = ParseAnd(tokens, ref index);
+                var capturedLeft = left;
+                left = entry => capturedLeft(entry) || right(entry);
+            }
+            return left;
+        }
 
-                    if (i == 0)
+        private static Func<TumLogEntry, bool> ParseAnd(List<string> tokens, ref int index)
+        {
+            var left = ParseNot(tokens, ref index);
+            while (index < tokens.Count &&
+                   tokens[index] != ")" &&
+                   !tokens[index].Equals("OR", StringComparison.OrdinalIgnoreCase))
+            {
+                if (tokens[index].Equals("AND", StringComparison.OrdinalIgnoreCase))
+                {
+                    index++;
+                    if (index >= tokens.Count || tokens[index] == ")")
                     {
-                        result = op == "NOT" ? !matches : matches;
-                    }
-                    else
-                    {
-                        if (op == "OR")
-                        {
-                            result = result || matches;
-                        }
-                        else if (op == "NOT")
-                        {
-                            result = result && !matches;
-                        }
-                        else
-                        {
-                            result = result && matches;
-                        }
+                        break;
                     }
                 }
 
-                return result;
-            };
+                var right = ParseNot(tokens, ref index);
+                var capturedLeft = left;
+                left = entry => capturedLeft(entry) && right(entry);
+            }
+            return left;
+        }
+
+        private static Func<TumLogEntry, bool> ParseNot(List<string> tokens, ref int index)
+        {
+            if (index < tokens.Count && tokens[index].Equals("NOT", StringComparison.OrdinalIgnoreCase))
+            {
+                index++;
+                var inner = ParseNot(tokens, ref index);
+                return entry => !inner(entry);
+            }
+            return ParsePrimary(tokens, ref index);
+        }
+
+        private static Func<TumLogEntry, bool> ParsePrimary(List<string> tokens, ref int index)
+        {
+            if (index >= tokens.Count)
+            {
+                return _ => true;
+            }
+
+            string token = tokens[index];
+            if (token == "(")
+            {
+                index++;
+                var inner = ParseOr(tokens, ref index);
+                if (index < tokens.Count && tokens[index] == ")")
+                {
+                    index++;
+                }
+                return inner;
+            }
+
+            if (token == ")" ||
+                token.Equals("AND", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("OR", StringComparison.OrdinalIgnoreCase))
+            {
+                index++;
+                return _ => false;
+            }
+
+            index++;
+            return ParseSingleCondition(token);
         }
 
         private static Func<TumLogEntry, bool> ParseSingleCondition(string token)

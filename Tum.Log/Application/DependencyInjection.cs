@@ -52,6 +52,8 @@ namespace Tum.Log
             services.TryAddSingleton<ITumLogEngine, TumLogEngine>();
             services.TryAddSingleton<ClickHouseSinkAdapter>();
             services.TryAddSingleton<DuckDbSinkAdapter>();
+            services.AddSingleton<IColumnarSinkAdapter>(sp => sp.GetRequiredService<ClickHouseSinkAdapter>());
+            services.AddSingleton<IColumnarSinkAdapter>(sp => sp.GetRequiredService<DuckDbSinkAdapter>());
 
             // Sprint 2: Native Sigma Rule Engine, Dynamic Risk Engine, and Alert Dispatcher
             services.TryAddSingleton<ISigmaRuleEngine, SigmaRuleEngine>();

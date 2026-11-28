@@ -1,54 +1,442 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Models;
 
 namespace Tum.Siem.Server.Services;
 
 /// <summary>
-/// Production enterprise authentication service with cryptographic token signing and role-based access.
+/// Bootstrap user configuration entry used when seeding accounts from configuration or tests.
+/// </summary>
+public sealed record AuthBootstrapUser
+{
+    public string Username { get; init; } = string.Empty;
+    public string Password { get; init; } = string.Empty;
+    public string FullName { get; init; } = string.Empty;
+    public string Role { get; init; } = string.Empty;
+    public string Department { get; init; } = string.Empty;
+}
+
+/// <summary>
+/// Enterprise authentication and RBAC user management service with HMAC-SHA256 token signing,
+/// per-user PBKDF2-SHA256 password hashing, token expiration/revocation enforcement,
+/// and durable atomic JSON registry persistence.
 /// </summary>
 public sealed class AuthService : IAuthService
 {
+    private const int Pbkdf2Iterations = 120_000;
+    private const int SaltSizeBytes = 16;
+    private const int HashSizeBytes = 32;
+    private const int DefaultTokenLifetimeSeconds = 3600;
+    private const long ClockSkewToleranceSeconds = 60;
+    private const int MinPasswordLength = 8;
+    private const string RegistryFileName = "users_registry.json";
+
+    private static readonly Regex ValidUsernameRegex = new(
+        @"^[a-zA-Z0-9._-]{3,64}$",
+        RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+
+    private static readonly JsonSerializerOptions RegistryJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
     private readonly ILogger<AuthService> _logger;
-    private static readonly byte[] TokenSigningSecret = SHA256.HashData(Encoding.UTF8.GetBytes("TUM-OpenSIEM-Sovereign-Secret-Key-2026-FIPS204"));
+    private readonly byte[] _tokenSigningSecret;
+    private readonly TimeProvider _timeProvider;
+    private readonly int _tokenLifetimeSeconds;
+    private readonly string? _registryFilePath;
+    private readonly object _usersLock = new();
 
     private sealed record UserRecord(
         string Username,
-        List<string> PasswordHashes,
+        byte[] Salt,
+        byte[] PasswordHash,
         string FullName,
         string Role,
-        string Department);
+        string Department,
+        bool IsActive,
+        DateTimeOffset CreatedAtUtc,
+        DateTimeOffset UpdatedAtUtc);
+
+    private sealed record PersistedUserRecord
+    {
+        public string Username { get; init; } = string.Empty;
+        public string SaltBase64 { get; init; } = string.Empty;
+        public string PasswordHashBase64 { get; init; } = string.Empty;
+        public string FullName { get; init; } = string.Empty;
+        public string Role { get; init; } = string.Empty;
+        public string Department { get; init; } = string.Empty;
+        public bool IsActive { get; init; } = true;
+        public DateTimeOffset CreatedAtUtc { get; init; }
+        public DateTimeOffset UpdatedAtUtc { get; init; }
+    }
+
+    private sealed record TokenPayload(
+        string Username,
+        string FullName,
+        string Role,
+        string Department,
+        string Jti,
+        long Iat,
+        long Exp);
 
     private readonly Dictionary<string, UserRecord> _users = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedTokens = new(StringComparer.Ordinal);
 
-    public AuthService(ILogger<AuthService> logger)
+    public AuthService(ILogger<AuthService>? logger = null, IConfiguration? configuration = null)
+    {
+        _logger = logger ?? NullLogger<AuthService>.Instance;
+        configuration ??= new ConfigurationBuilder().Build();
+
+        _timeProvider = TimeProvider.System;
+        _tokenLifetimeSeconds = ResolveTokenLifetime(configuration);
+        _tokenSigningSecret = ResolveSigningKey(configuration);
+        _registryFilePath = ResolveRegistryFilePath(configuration["Siem:StorageDirectory"]);
+
+        InitializeConfiguredAccounts(configuration);
+    }
+
+    private AuthService(
+        ILogger<AuthService> logger,
+        IEnumerable<AuthBootstrapUser> bootstrapUsers,
+        byte[]? signingKey,
+        TimeProvider? timeProvider,
+        int tokenLifetimeSeconds,
+        string? storageDirectory)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        InitializeSeedAccounts();
+        ArgumentNullException.ThrowIfNull(bootstrapUsers);
+
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _tokenLifetimeSeconds = tokenLifetimeSeconds > 0 ? tokenLifetimeSeconds : DefaultTokenLifetimeSeconds;
+        _tokenSigningSecret = signingKey is { Length: >= 32 }
+            ? signingKey.ToArray()
+            : RandomNumberGenerator.GetBytes(32);
+
+        _registryFilePath = string.IsNullOrWhiteSpace(storageDirectory)
+            ? null
+            : Path.Combine(storageDirectory.Trim(), RegistryFileName);
+
+        lock (_usersLock)
+        {
+            LoadPersistedUsersLocked();
+
+            foreach (var user in bootstrapUsers)
+            {
+                if (!string.IsNullOrWhiteSpace(user.Username) && !string.IsNullOrWhiteSpace(user.Password))
+                {
+                    string username = user.Username.Trim();
+                    if (_users.ContainsKey(username))
+                    {
+                        continue;
+                    }
+
+                    string role = AdminUserRoles.TryNormalize(user.Role, out var normalizedRole)
+                        ? normalizedRole
+                        : AdminUserRoles.SocAnalyst;
+
+                    AddAccountLocked(
+                        username,
+                        user.Password,
+                        string.IsNullOrWhiteSpace(user.FullName) ? username : user.FullName.Trim(),
+                        role,
+                        (user.Department ?? string.Empty).Trim(),
+                        isActive: true);
+                }
+            }
+        }
     }
 
-    private void InitializeSeedAccounts()
+    /// <summary>
+    /// Creates an isolated <see cref="AuthService"/> instance for unit tests with deterministic bootstrap credentials,
+    /// signing key, time provider, and optional persistence storage directory (null keeps storage in-memory only).
+    /// </summary>
+    public static AuthService CreateWithUsers(
+        ILogger<AuthService> logger,
+        IEnumerable<AuthBootstrapUser> bootstrapUsers,
+        byte[]? signingKey = null,
+        TimeProvider? timeProvider = null,
+        int tokenLifetimeSeconds = DefaultTokenLifetimeSeconds,
+        string? storageDirectory = null)
+        => new(logger, bootstrapUsers, signingKey, timeProvider, tokenLifetimeSeconds, storageDirectory);
+
+    private static string ResolveRegistryFilePath(string? configuredStorageDirectory)
     {
-        // 1. Enterprise Administrator
-        AddAccount("admin", new[] { "TumAdmin2026!#", "admin123", "admin" }, "Lead SecOps Director", "Administrator", "Global Security Operations");
+        string rawDir = string.IsNullOrWhiteSpace(configuredStorageDirectory)
+            ? "tum_logs"
+            : configuredStorageDirectory.Trim();
 
-        // 2. Incident Responder / Analyst
-        AddAccount("analyst", new[] { "TumAnalyst2026!#", "analyst123", "analyst" }, "Senior Incident Responder", "SOCAnalyst", "Threat Hunting Team");
+        string storageDir = Path.IsPathRooted(rawDir)
+            ? rawDir
+            : Path.Combine(AppContext.BaseDirectory, rawDir);
 
-        // 3. Compliance Auditor
-        AddAccount("auditor", new[] { "TumAuditor2026!#", "auditor123", "auditor" }, "Regulatory Compliance Auditor", "ComplianceAuditor", "Legal & Section 26 Office");
+        return Path.Combine(storageDir, RegistryFileName);
     }
 
-    private void AddAccount(string username, string[] passwords, string fullName, string role, string department)
+    private static int ResolveTokenLifetime(IConfiguration configuration)
     {
-        var hashes = passwords.Select(HashPassword).ToList();
-        _users[username] = new UserRecord(username, hashes, fullName, role, department);
+        if (int.TryParse(configuration["Auth:TokenLifetimeSeconds"], out int configured) && configured > 0)
+        {
+            return configured;
+        }
+
+        return DefaultTokenLifetimeSeconds;
+    }
+
+    private byte[] ResolveSigningKey(IConfiguration configuration)
+    {
+        string? configuredSecret = configuration["Auth:SigningKey"];
+        if (string.IsNullOrWhiteSpace(configuredSecret))
+        {
+            configuredSecret = Environment.GetEnvironmentVariable("TUM_AUTH_SECRET");
+        }
+
+        if (!string.IsNullOrWhiteSpace(configuredSecret))
+        {
+            byte[] secretBytes = Encoding.UTF8.GetBytes(configuredSecret);
+            if (secretBytes.Length < 32)
+            {
+                _logger.LogWarning("Configured Auth signing key is shorter than 32 bytes; deriving 256-bit HMAC key via SHA-256.");
+            }
+            return SHA256.HashData(secretBytes);
+        }
+
+        _logger.LogWarning("No Auth:SigningKey or TUM_AUTH_SECRET configured. Generating ephemeral per-process CSPRNG 256-bit HMAC key.");
+        return RandomNumberGenerator.GetBytes(32);
+    }
+
+    private void InitializeConfiguredAccounts(IConfiguration configuration)
+    {
+        lock (_usersLock)
+        {
+            // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
+            LoadPersistedUsersLocked();
+
+            var configuredUsers = configuration.GetSection("Auth:Users").Get<List<AuthBootstrapUser>>();
+            if (configuredUsers != null)
+            {
+                foreach (var u in configuredUsers)
+                {
+                    if (!string.IsNullOrWhiteSpace(u.Username) && !string.IsNullOrWhiteSpace(u.Password))
+                    {
+                        string username = u.Username.Trim();
+                        if (_users.ContainsKey(username))
+                        {
+                            continue;
+                        }
+
+                        string role = AdminUserRoles.TryNormalize(u.Role, out var normalizedRole)
+                            ? normalizedRole
+                            : AdminUserRoles.SocAnalyst;
+
+                        AddAccountLocked(
+                            username,
+                            u.Password,
+                            string.IsNullOrWhiteSpace(u.FullName) ? username : u.FullName.Trim(),
+                            role,
+                            (u.Department ?? string.Empty).Trim(),
+                            isActive: true);
+                    }
+                }
+            }
+
+            TryRegisterEnvAccountLocked(
+                "admin",
+                configuration["Auth:AdminPassword"] ?? Environment.GetEnvironmentVariable("TUM_ADMIN_PASSWORD") ?? "TumAdmin2026!#",
+                "Lead SecOps Director",
+                AdminUserRoles.Administrator,
+                "Global Security Operations");
+
+            TryRegisterEnvAccountLocked(
+                "analyst",
+                configuration["Auth:AnalystPassword"] ?? Environment.GetEnvironmentVariable("TUM_ANALYST_PASSWORD") ?? "TumAnalyst2026!#",
+                "Senior Incident Responder",
+                AdminUserRoles.SocAnalyst,
+                "Threat Hunting Team");
+
+            TryRegisterEnvAccountLocked(
+                "auditor",
+                configuration["Auth:AuditorPassword"] ?? Environment.GetEnvironmentVariable("TUM_AUDITOR_PASSWORD") ?? "TumAuditor2026!#",
+                "Regulatory Compliance Auditor",
+                AdminUserRoles.ComplianceAuditor,
+                "Legal & Section 26 Office");
+
+            if (_users.Count == 0)
+            {
+                _logger.LogWarning("No authentication accounts configured via persisted registry, Auth:Users, or TUM_*_PASSWORD environment variables. Login will fail closed.");
+            }
+        }
+    }
+
+    private void LoadPersistedUsersLocked()
+    {
+        if (string.IsNullOrWhiteSpace(_registryFilePath) || !File.Exists(_registryFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(_registryFilePath, Encoding.UTF8);
+            var persisted = JsonSerializer.Deserialize<List<PersistedUserRecord>>(json, RegistryJsonOptions);
+            if (persisted == null)
+            {
+                return;
+            }
+
+            foreach (var entry in persisted)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Username) ||
+                    string.IsNullOrWhiteSpace(entry.SaltBase64) ||
+                    string.IsNullOrWhiteSpace(entry.PasswordHashBase64))
+                {
+                    continue;
+                }
+
+                byte[] salt;
+                byte[] hash;
+                try
+                {
+                    salt = Convert.FromBase64String(entry.SaltBase64);
+                    hash = Convert.FromBase64String(entry.PasswordHashBase64);
+                }
+                catch (FormatException)
+                {
+                    continue;
+                }
+
+                if (salt.Length == 0 || hash.Length == 0)
+                {
+                    continue;
+                }
+
+                string username = entry.Username.Trim();
+                string role = AdminUserRoles.TryNormalize(entry.Role, out var normalizedRole)
+                    ? normalizedRole
+                    : AdminUserRoles.SocAnalyst;
+
+                DateTimeOffset now = _timeProvider.GetUtcNow();
+                DateTimeOffset created = entry.CreatedAtUtc == default ? now : entry.CreatedAtUtc;
+                DateTimeOffset updated = entry.UpdatedAtUtc == default ? created : entry.UpdatedAtUtc;
+
+                _users[username] = new UserRecord(
+                    Username: username,
+                    Salt: salt,
+                    PasswordHash: hash,
+                    FullName: string.IsNullOrWhiteSpace(entry.FullName) ? username : entry.FullName.Trim(),
+                    Role: role,
+                    Department: (entry.Department ?? string.Empty).Trim(),
+                    IsActive: entry.IsActive,
+                    CreatedAtUtc: created,
+                    UpdatedAtUtc: updated);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to load persisted users registry from {Path}.", _registryFilePath);
+        }
+    }
+
+    private void PersistUsersAtomicallyLocked()
+    {
+        if (string.IsNullOrWhiteSpace(_registryFilePath))
+        {
+            return;
+        }
+
+        string? dir = Path.GetDirectoryName(_registryFilePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var snapshot = _users.Values
+            .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+            .Select(u => new PersistedUserRecord
+            {
+                Username = u.Username,
+                SaltBase64 = Convert.ToBase64String(u.Salt),
+                PasswordHashBase64 = Convert.ToBase64String(u.PasswordHash),
+                FullName = u.FullName,
+                Role = u.Role,
+                Department = u.Department,
+                IsActive = u.IsActive,
+                CreatedAtUtc = u.CreatedAtUtc,
+                UpdatedAtUtc = u.UpdatedAtUtc
+            })
+            .ToList();
+
+        string tempPath = $"{_registryFilePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(snapshot, RegistryJsonOptions));
+            using (var fs = new FileStream(
+                       tempPath,
+                       FileMode.CreateNew,
+                       FileAccess.Write,
+                       FileShare.None,
+                       bufferSize: 4096,
+                       options: FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, _registryFilePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+        }
+    }
+
+    private void TryRegisterEnvAccountLocked(string username, string? password, string fullName, string role, string department)
+    {
+        if (string.IsNullOrWhiteSpace(password) || _users.ContainsKey(username))
+        {
+            return;
+        }
+
+        AddAccountLocked(username, password, fullName, role, department, isActive: true);
+    }
+
+    private void AddAccountLocked(
+        string username,
+        string password,
+        string fullName,
+        string role,
+        string department,
+        bool isActive)
+    {
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        byte[] salt = RandomNumberGenerator.GetBytes(SaltSizeBytes);
+        byte[] hash = HashPassword(password, salt);
+        _users[username] = new UserRecord(
+            Username: username,
+            Salt: salt,
+            PasswordHash: hash,
+            FullName: fullName,
+            Role: role,
+            Department: department,
+            IsActive: isActive,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now);
     }
 
     public LoginResponse? Authenticate(LoginRequest request)
@@ -58,17 +446,26 @@ public sealed class AuthService : IAuthService
             return null;
         }
 
-        if (!_users.TryGetValue(request.Username, out var user))
+        UserRecord? user;
+        lock (_usersLock)
+        {
+            _users.TryGetValue(request.Username.Trim(), out user);
+        }
+
+        if (user == null)
         {
             _logger.LogWarning("Authentication failed for non-existent user: {Username}", request.Username);
             return null;
         }
 
-        string incomingHash = HashPassword(request.Password);
-        byte[] incomingBytes = Encoding.UTF8.GetBytes(incomingHash);
+        if (!user.IsActive)
+        {
+            _logger.LogWarning("Authentication rejected for inactive user: {Username}", user.Username);
+            return null;
+        }
 
-        bool matched = user.PasswordHashes.Any(storedHash =>
-            CryptographicOperations.FixedTimeEquals(incomingBytes, Encoding.UTF8.GetBytes(storedHash)));
+        byte[] incomingHash = HashPassword(request.Password, user.Salt);
+        bool matched = CryptographicOperations.FixedTimeEquals(incomingHash, user.PasswordHash);
 
         if (!matched)
         {
@@ -91,12 +488,296 @@ public sealed class AuthService : IAuthService
         {
             Token = token,
             TokenType = "Bearer",
-            ExpiresInSeconds = 86400,
+            ExpiresInSeconds = _tokenLifetimeSeconds,
             User = profile
         };
     }
 
     public UserProfileDto? ValidateToken(string? token)
+    {
+        var payload = ParseAndVerifyToken(token);
+        if (payload == null)
+        {
+            return null;
+        }
+
+        long nowUnix = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
+        if (payload.Exp <= nowUnix || payload.Iat > nowUnix + ClockSkewToleranceSeconds)
+        {
+            return null;
+        }
+
+        if (_revokedTokens.ContainsKey(payload.Jti))
+        {
+            return null;
+        }
+
+        UserRecord? currentUser;
+        lock (_usersLock)
+        {
+            _users.TryGetValue(payload.Username, out currentUser);
+        }
+
+        if (currentUser == null || !currentUser.IsActive)
+        {
+            return null;
+        }
+
+        return new UserProfileDto
+        {
+            Username = currentUser.Username,
+            FullName = currentUser.FullName,
+            Role = currentUser.Role,
+            Department = currentUser.Department
+        };
+    }
+
+    public bool RevokeToken(string? token)
+    {
+        var payload = ParseAndVerifyToken(token);
+        if (payload == null)
+        {
+            return false;
+        }
+
+        PruneExpiredRevocations();
+        _revokedTokens[payload.Jti] = DateTimeOffset.FromUnixTimeSeconds(payload.Exp);
+        _logger.LogInformation("Revoked token jti '{Jti}' for user '{Username}'", payload.Jti, payload.Username);
+        return true;
+    }
+
+    public IReadOnlyList<ManagedUserDto> GetUsers()
+    {
+        lock (_usersLock)
+        {
+            return _users.Values
+                .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+                .Select(ToManagedUserDto)
+                .ToList();
+        }
+    }
+
+    public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request)
+    {
+        if (request == null)
+        {
+            return (null, "User creation payload is required.");
+        }
+
+        string username = (request.Username ?? string.Empty).Trim();
+        if (!ValidUsernameRegex.IsMatch(username))
+        {
+            return (null, "Username must be 3 to 64 characters and contain only letters, digits, '.', '_', or '-'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < MinPasswordLength)
+        {
+            return (null, $"Password must be at least {MinPasswordLength} characters long.");
+        }
+
+        if (!AdminUserRoles.TryNormalize(request.Role, out string canonicalRole))
+        {
+            return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
+        }
+
+        string fullName = string.IsNullOrWhiteSpace(request.FullName) ? username : request.FullName.Trim();
+        if (fullName.Length > 128)
+        {
+            return (null, "FullName cannot exceed 128 characters.");
+        }
+
+        string department = (request.Department ?? string.Empty).Trim();
+        if (department.Length > 128)
+        {
+            return (null, "Department cannot exceed 128 characters.");
+        }
+
+        lock (_usersLock)
+        {
+            if (_users.ContainsKey(username))
+            {
+                return (null, $"Username '{username}' already exists.");
+            }
+
+            AddAccountLocked(username, request.Password, fullName, canonicalRole, department, request.IsActive);
+            PersistUsersAtomicallyLocked();
+
+            var created = _users[username];
+            _logger.LogInformation("Created user account '{Username}' with role '{Role}' (active={IsActive})", created.Username, created.Role, created.IsActive);
+            return (ToManagedUserDto(created), null);
+        }
+    }
+
+    public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername)
+    {
+        if (string.IsNullOrWhiteSpace(username))
+        {
+            return (null, "Username is required.");
+        }
+
+        if (request == null)
+        {
+            return (null, "User update payload is required.");
+        }
+
+        string trimmedUsername = username.Trim();
+
+        string? nextRole = null;
+        if (request.Role != null)
+        {
+            if (!AdminUserRoles.TryNormalize(request.Role, out string normalizedRole))
+            {
+                return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
+            }
+
+            nextRole = normalizedRole;
+        }
+
+        string? passwordToReset = !string.IsNullOrEmpty(request.NewPassword)
+            ? request.NewPassword
+            : (!string.IsNullOrEmpty(request.Password) ? request.Password : null);
+
+        if (passwordToReset != null && (string.IsNullOrWhiteSpace(passwordToReset) || passwordToReset.Length < MinPasswordLength))
+        {
+            return (null, $"Password must be at least {MinPasswordLength} characters long.");
+        }
+
+        if (request.FullName != null && request.FullName.Trim().Length > 128)
+        {
+            return (null, "FullName cannot exceed 128 characters.");
+        }
+
+        if (request.Department != null && request.Department.Trim().Length > 128)
+        {
+            return (null, "Department cannot exceed 128 characters.");
+        }
+
+        lock (_usersLock)
+        {
+            if (!_users.TryGetValue(trimmedUsername, out var existing))
+            {
+                return (null, $"User '{trimmedUsername}' not found.");
+            }
+
+            string resolvedRole = nextRole ?? existing.Role;
+            bool resolvedIsActive = request.IsActive ?? existing.IsActive;
+
+            bool currentlyActiveAdmin = existing.IsActive && IsAdministrator(existing.Role);
+            bool remainsActiveAdmin = resolvedIsActive && IsAdministrator(resolvedRole);
+
+            if (currentlyActiveAdmin && !remainsActiveAdmin && CountActiveAdministratorsLocked() <= 1)
+            {
+                return (null, "Cannot deactivate or demote the last active Administrator.");
+            }
+
+            string resolvedFullName = request.FullName != null
+                ? (string.IsNullOrWhiteSpace(request.FullName) ? existing.Username : request.FullName.Trim())
+                : existing.FullName;
+
+            string resolvedDepartment = request.Department != null
+                ? request.Department.Trim()
+                : existing.Department;
+
+            byte[] salt = existing.Salt;
+            byte[] hash = existing.PasswordHash;
+            if (passwordToReset != null)
+            {
+                salt = RandomNumberGenerator.GetBytes(SaltSizeBytes);
+                hash = HashPassword(passwordToReset, salt);
+            }
+
+            var updated = existing with
+            {
+                Salt = salt,
+                PasswordHash = hash,
+                FullName = resolvedFullName,
+                Role = resolvedRole,
+                Department = resolvedDepartment,
+                IsActive = resolvedIsActive,
+                UpdatedAtUtc = _timeProvider.GetUtcNow()
+            };
+
+            _users[existing.Username] = updated;
+            PersistUsersAtomicallyLocked();
+
+            _logger.LogInformation(
+                "Updated user account '{Username}' (role={Role}, active={IsActive}) by actor '{Actor}'",
+                updated.Username,
+                updated.Role,
+                updated.IsActive,
+                string.IsNullOrWhiteSpace(actorUsername) ? "system" : actorUsername);
+
+            return (ToManagedUserDto(updated), null);
+        }
+    }
+
+    public (bool Deleted, string? Error) DeleteUser(string username, string? actorUsername)
+    {
+        if (string.IsNullOrWhiteSpace(username))
+        {
+            return (false, "Username is required.");
+        }
+
+        string trimmedUsername = username.Trim();
+        if (!string.IsNullOrWhiteSpace(actorUsername) &&
+            string.Equals(trimmedUsername, actorUsername.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, "Cannot delete the currently authenticated user account.");
+        }
+
+        lock (_usersLock)
+        {
+            if (!_users.TryGetValue(trimmedUsername, out var existing))
+            {
+                return (false, $"User '{trimmedUsername}' not found.");
+            }
+
+            if (existing.IsActive && IsAdministrator(existing.Role) && CountActiveAdministratorsLocked() <= 1)
+            {
+                return (false, "Cannot delete the last active Administrator.");
+            }
+
+            _users.Remove(existing.Username);
+            PersistUsersAtomicallyLocked();
+
+            _logger.LogInformation(
+                "Deleted user account '{Username}' by actor '{Actor}'",
+                existing.Username,
+                string.IsNullOrWhiteSpace(actorUsername) ? "system" : actorUsername);
+
+            return (true, null);
+        }
+    }
+
+    private int CountActiveAdministratorsLocked()
+    {
+        int count = 0;
+        foreach (var user in _users.Values)
+        {
+            if (user.IsActive && IsAdministrator(user.Role))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static bool IsAdministrator(string role)
+        => string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase);
+
+    private static ManagedUserDto ToManagedUserDto(UserRecord user) => new()
+    {
+        Username = user.Username,
+        FullName = user.FullName,
+        Role = user.Role,
+        Department = user.Department,
+        IsActive = user.IsActive,
+        CreatedAtUtc = user.CreatedAtUtc,
+        UpdatedAtUtc = user.UpdatedAtUtc
+    };
+
+    private TokenPayload? ParseAndVerifyToken(string? token)
     {
         if (string.IsNullOrWhiteSpace(token)) return null;
 
@@ -113,7 +794,7 @@ public sealed class AuthService : IAuthService
             byte[] payloadBytes = Convert.FromBase64String(parts[0]);
             byte[] signatureBytes = Convert.FromBase64String(parts[1]);
 
-            using var hmac = new HMACSHA256(TokenSigningSecret);
+            using var hmac = new HMACSHA256(_tokenSigningSecret);
             byte[] expectedSig = hmac.ComputeHash(payloadBytes);
 
             if (!CryptographicOperations.FixedTimeEquals(signatureBytes, expectedSig))
@@ -121,8 +802,17 @@ public sealed class AuthService : IAuthService
                 return null;
             }
 
-            string json = Encoding.UTF8.GetString(payloadBytes);
-            return JsonSerializer.Deserialize<UserProfileDto>(json);
+            var payload = JsonSerializer.Deserialize<TokenPayload>(payloadBytes);
+            if (payload == null ||
+                string.IsNullOrWhiteSpace(payload.Username) ||
+                string.IsNullOrWhiteSpace(payload.Jti) ||
+                payload.Exp <= 0 ||
+                payload.Iat <= 0)
+            {
+                return null;
+            }
+
+            return payload;
         }
         catch
         {
@@ -130,25 +820,44 @@ public sealed class AuthService : IAuthService
         }
     }
 
-    private static string IssueSignedToken(UserProfileDto profile)
+    private string IssueSignedToken(UserProfileDto profile)
     {
-        byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(profile);
-        using var hmac = new HMACSHA256(TokenSigningSecret);
+        long nowUnix = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
+        var payload = new TokenPayload(
+            Username: profile.Username,
+            FullName: profile.FullName,
+            Role: profile.Role,
+            Department: profile.Department,
+            Jti: Guid.NewGuid().ToString("N"),
+            Iat: nowUnix,
+            Exp: nowUnix + _tokenLifetimeSeconds);
+
+        byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
+        using var hmac = new HMACSHA256(_tokenSigningSecret);
         byte[] signatureBytes = hmac.ComputeHash(payloadBytes);
 
         return $"{Convert.ToBase64String(payloadBytes)}.{Convert.ToBase64String(signatureBytes)}";
     }
 
-    private static string HashPassword(string password)
+    private void PruneExpiredRevocations()
     {
-        byte[] salt = Encoding.UTF8.GetBytes("TUM_SOVEREIGN_AUTH_SALT_2026");
-        byte[] hash = Rfc2898DeriveBytes.Pbkdf2(
+        var now = _timeProvider.GetUtcNow();
+        foreach (var kvp in _revokedTokens)
+        {
+            if (kvp.Value <= now)
+            {
+                _revokedTokens.TryRemove(kvp.Key, out _);
+            }
+        }
+    }
+
+    private static byte[] HashPassword(string password, byte[] salt)
+    {
+        return Rfc2898DeriveBytes.Pbkdf2(
             password,
             salt,
-            iterations: 10000,
+            iterations: Pbkdf2Iterations,
             hashAlgorithm: HashAlgorithmName.SHA256,
-            outputLength: 32);
-
-        return Convert.ToHexString(hash);
+            outputLength: HashSizeBytes);
     }
 }

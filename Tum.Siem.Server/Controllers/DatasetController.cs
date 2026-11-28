@@ -1,6 +1,7 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
@@ -8,6 +9,7 @@ using Tum.Siem.Server.Services;
 
 namespace Tum.Siem.Server.Controllers;
 
+[Authorize]
 [ApiController]
 [Route("api/[controller]")]
 [Produces("application/json")]
@@ -45,6 +47,7 @@ public sealed class DatasetController : ControllerBase
     /// <summary>
     /// Purges all test and demonstration telemetry, resetting storage and Merkle seals to pristine state for customer delivery.
     /// </summary>
+    [Authorize(Roles = "Admin")]
     [HttpPost("purge")]
     [ProducesResponseType(typeof(DatasetOperationResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> PurgeForProduction(CancellationToken cancellationToken)

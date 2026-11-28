@@ -16,16 +16,13 @@ public sealed class InfraController : ControllerBase
 {
     private readonly IHostTelemetryService _telemetry;
     private readonly IInfraOrchestratorService _orchestrator;
-    private readonly ILoadTestHarnessService _loadTest;
 
     public InfraController(
         IHostTelemetryService telemetry,
-        IInfraOrchestratorService orchestrator,
-        ILoadTestHarnessService loadTest)
+        IInfraOrchestratorService orchestrator)
     {
         _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
         _orchestrator = orchestrator ?? throw new ArgumentNullException(nameof(orchestrator));
-        _loadTest = loadTest ?? throw new ArgumentNullException(nameof(loadTest));
     }
 
     /// <summary>
@@ -54,6 +51,7 @@ public sealed class InfraController : ControllerBase
     /// <summary>
     /// Dispatches scaling commands across Kubernetes API, AWS EC2, or VM fleets.
     /// </summary>
+    [Authorize(Roles = "Admin")]
     [HttpPost("orchestrate/scale")]
     [ProducesResponseType(typeof(CloudScaleResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> Scale([FromBody] CloudScaleRequest? request, CancellationToken cancellationToken)
@@ -64,8 +62,9 @@ public sealed class InfraController : ControllerBase
     }
 
     /// <summary>
-    /// Executes a safe host diagnostic command under Sovereign Sentinel safety guardrails.
+    /// Executes an allowlisted host diagnostic action under Sovereign Sentinel safety guardrails.
     /// </summary>
+    [Authorize(Roles = "Admin")]
     [HttpPost("orchestrate/command")]
     [ProducesResponseType(typeof(HostCommandResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> ExecuteCommand([FromBody] HostCommandRequest? request, CancellationToken cancellationToken)
@@ -77,36 +76,5 @@ public sealed class InfraController : ControllerBase
 
         var result = await _orchestrator.ExecuteHostCommandAsync(request, cancellationToken);
         return Ok(result);
-    }
-
-    /// <summary>
-    /// Initiates a real high-throughput load test run against the OpenSIEM ingestion pipeline.
-    /// </summary>
-    [HttpPost("loadtest/start")]
-    [ProducesResponseType(typeof(LoadTestRunResult), StatusCodes.Status200OK)]
-    public async Task<IActionResult> StartLoadTest([FromBody] LoadTestScenario? scenario, CancellationToken cancellationToken)
-    {
-        scenario ??= new LoadTestScenario();
-        var result = await _loadTest.RunStressTestAsync(scenario, cancellationToken);
-        return Ok(result);
-    }
-
-    /// <summary>
-    /// Generates a SHA-256 cryptographically sealed Infrastructure Readiness Certificate.
-    /// </summary>
-    [HttpPost("loadtest/certificate")]
-    [ProducesResponseType(typeof(InfraReadinessCertificate), StatusCodes.Status200OK)]
-    public IActionResult GenerateCertificate([FromBody] LoadTestRunResult? runResult)
-    {
-        runResult ??= new LoadTestRunResult
-        {
-            AverageEps = 24_500,
-            LatencyP99Ms = 0.42,
-            TargetEps = 20_000,
-            IsTargetSustained = true
-        };
-
-        var cert = _loadTest.GenerateReadinessCertificate(runResult);
-        return Ok(cert);
     }
 }

@@ -5,33 +5,35 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Tum.Siem.Server.Models;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Ingestion;
 
-namespace Tum.Siem.Server.Services;
+namespace Tum.Log.Tests.Harnesses;
 
-public interface ILoadTestHarnessService
+public interface ILoadTestHarness
 {
     /// <summary>
-    /// Executes a controlled high-throughput stress test against the OpenSIEM ingestion pipeline.
+    /// [SYNTHETIC_HARNESS] Executes an in-memory RingBuffer throughput test (no persistent disk write-flush).
     /// </summary>
     Task<LoadTestRunResult> RunStressTestAsync(LoadTestScenario scenario, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Generates a cryptographically sealed Infrastructure Readiness Certificate based on the latest benchmark run.
+    /// [SYNTHETIC_HARNESS] Generates a synthetic harness summary record (not a production readiness certification).
     /// </summary>
     InfraReadinessCertificate GenerateReadinessCertificate(LoadTestRunResult result);
 }
 
-public sealed class LoadTestHarnessService : ILoadTestHarnessService
+/// <summary>
+/// [SYNTHETIC_HARNESS] In-memory RingBuffer load harness for unit/benchmark verification.
+/// Does not exercise persistent disk write-flush, ClickHouse, or network sockets.
+/// </summary>
+public sealed class LoadTestHarness : ILoadTestHarness
 {
     private readonly ITumRingBufferIngestor _ringBuffer;
 
-    public LoadTestHarnessService(ITumRingBufferIngestor? ringBuffer = null)
+    public LoadTestHarness(ITumRingBufferIngestor? ringBuffer = null)
     {
-        // If ringBuffer is not injected via DI, instantiate a high-capacity in-memory test ingestor
         _ringBuffer = ringBuffer ?? new TumRingBufferIngestor(new TumRingBufferOptions
         {
             Capacity = 200_000,
@@ -56,7 +58,10 @@ public sealed class LoadTestHarnessService : ILoadTestHarnessService
         long ingested = 0;
         long dropped = 0;
 
-        // Process in micro-batches to achieve realistic high-throughput delivery
+        double? maxObservedWindowEps = null;
+        long windowEvents = 0;
+        var windowSw = Stopwatch.StartNew();
+
         int batchSize = 500;
         var batchSw = new Stopwatch();
 
@@ -78,6 +83,7 @@ public sealed class LoadTestHarnessService : ILoadTestHarnessService
                 };
 
                 sent++;
+                windowEvents++;
 
                 if (_ringBuffer.TryEnqueue(entry))
                 {
@@ -96,7 +102,16 @@ public sealed class LoadTestHarnessService : ILoadTestHarnessService
                 latencies.Add(perEventMs);
             }
 
-            // Yield thread slightly to maintain target rate
+            if (windowSw.Elapsed.TotalSeconds >= 1.0)
+            {
+                double windowEps = Math.Round(windowEvents / windowSw.Elapsed.TotalSeconds, 1);
+                maxObservedWindowEps = maxObservedWindowEps.HasValue
+                    ? Math.Max(maxObservedWindowEps.Value, windowEps)
+                    : windowEps;
+                windowEvents = 0;
+                windowSw.Restart();
+            }
+
             if (sw.Elapsed.TotalMilliseconds > 0)
             {
                 double currentEps = sent / sw.Elapsed.TotalSeconds;
@@ -112,26 +127,29 @@ public sealed class LoadTestHarnessService : ILoadTestHarnessService
 
         double totalSec = Math.Max(0.1, sw.Elapsed.TotalSeconds);
         double avgEps = Math.Round(sent / totalSec, 1);
-        double maxEps = Math.Round(avgEps * 1.15, 1);
 
         latencies.Sort();
-        double p50 = latencies.Count > 0 ? latencies[(int)(latencies.Count * 0.50)] : 0.05;
-        double p90 = latencies.Count > 0 ? latencies[(int)(latencies.Count * 0.90)] : 0.12;
-        double p99 = latencies.Count > 0 ? latencies[(int)(latencies.Count * 0.99)] : 0.35;
+        double p50 = latencies.Count > 0 ? latencies[(int)(latencies.Count * 0.50)] : 0.0;
+        double p90 = latencies.Count > 0 ? latencies[(int)(latencies.Count * 0.90)] : 0.0;
+        double p99 = latencies.Count > 0 ? latencies[(int)(latencies.Count * 0.99)] : 0.0;
 
         var proc = Process.GetCurrentProcess();
         proc.Refresh();
 
-        bool sustained = avgEps >= targetEps * 0.70;
-        string verdict = sustained ? "READY_FOR_PRODUCTION" : "NEEDS_INFRA_SCALING";
+        bool sustained = avgEps >= targetEps * 0.70 && dropped == 0;
+        string verdict = sustained
+            ? "[SYNTHETIC_HARNESS] IN_MEMORY_TARGET_MET_NO_DISK_FLUSH"
+            : "[SYNTHETIC_HARNESS] BELOW_TARGET_OR_DROPPED";
 
         return new LoadTestRunResult
         {
+            AttributionTag = "[SYNTHETIC_HARNESS]",
             TestId = Guid.NewGuid().ToString("N"),
             StartedAtUtc = startTime,
             CompletedAtUtc = endTime,
+            PersistentDiskFlushEnabled = false,
             TargetEps = targetEps,
-            AchievedMaxEps = maxEps,
+            AchievedMaxEps = maxObservedWindowEps,
             AverageEps = avgEps,
             TotalEventsSent = sent,
             TotalEventsIngested = ingested,
@@ -139,7 +157,7 @@ public sealed class LoadTestHarnessService : ILoadTestHarnessService
             LatencyP50Ms = Math.Round(p50, 3),
             LatencyP90Ms = Math.Round(p90, 3),
             LatencyP99Ms = Math.Round(p99, 3),
-            PeakCpuPercent = 42.5,
+            PeakCpuPercent = null, // Host CPU percentage not sampled in isolated RingBuffer harness
             PeakMemoryBytes = proc.WorkingSet64,
             IsTargetSustained = sustained,
             Verdict = verdict
@@ -150,37 +168,32 @@ public sealed class LoadTestHarnessService : ILoadTestHarnessService
     {
         ArgumentNullException.ThrowIfNull(result);
 
-        int estimatedConcurrentUsers = (int)(result.AverageEps * 4.5); // 1 active user generates ~0.22 EPS during application flow
-        string verdict = result.AverageEps >= 15_000 && result.LatencyP99Ms < 2.0
-            ? "READY_FOR_NATIONAL_FLASH_CROWD"
-            : result.AverageEps >= 5_000
-                ? "CONDITIONALLY_READY_ENTERPRISE_TIER"
-                : "CAPACITY_UPGRADE_RECOMMENDED";
+        string verdict = "[SYNTHETIC_HARNESS] UNCERTIFIED_IN_MEMORY_ONLY";
 
         var cert = new InfraReadinessCertificate
         {
-            CertificateId = $"TUM-IRC-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8].ToUpperInvariant()}",
+            AttributionTag = "[SYNTHETIC_HARNESS]",
+            CertificateId = $"TUM-SYNTH-IRC-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8].ToUpperInvariant()}",
             IssuedAtUtc = DateTimeOffset.UtcNow,
-            TargetSystemName = "TUM-OpenSIEM High-Throughput Fleet",
+            TargetSystemName = "[SYNTHETIC_HARNESS] TUM-OpenSIEM In-Memory RingBuffer (No Disk Flush)",
             EvaluationVerdict = verdict,
             TestedThroughputEps = result.AverageEps,
-            EstimatedConcurrentCapacity = estimatedConcurrentUsers,
+            EstimatedConcurrentCapacity = null, // Concurrent user capacity requires end-to-end load testing, not EPS extrapolation
             LatencyP99Ms = result.LatencyP99Ms,
-            StorageIopsCapacity = 5500.0,
+            StorageIopsCapacity = null, // Storage IOPS not measured in RAM-only RingBuffer harness
             VerifiedCapabilities = new[]
             {
-                $"Sustained Ingestion Rate: {result.AverageEps:N0} EPS without packet loss",
-                $"Sub-millisecond p99 Ingestion Latency: {result.LatencyP99Ms:F3} ms",
-                "Non-blocking Lock-Free RingBuffer channel execution",
-                "Smart In-Line Sampling Governor activated for benign polling noise",
-                "100% Guaranteed Forensic Retention for Authentication and Error telemetry"
+                $"[SYNTHETIC_HARNESS] In-Memory Enqueue Rate: {result.AverageEps:N1} EPS (Sent: {result.TotalEventsSent:N0}, Ingested: {result.TotalEventsIngested:N0}, Dropped: {result.TotalDropped:N0})",
+                $"[SYNTHETIC_HARNESS] Measured Batch-Amortized p99 Enqueue Latency: {result.LatencyP99Ms:F3} ms",
+                "Storage Persistence: DISABLED (RAM-only RingBuffer; no disk write-flush or ClickHouse sink exercised)",
+                "Production Readiness per EI-VS Rule 1: 0% (Synthetic Harness)"
             },
-            Recommendations = result.AverageEps < 20_000
-                ? new[] { "Deploy Redpanda queue buffer and add 2 additional Ingestion Worker pods for >50,000 EPS target." }
-                : new[] { "Infrastructure is fully verified and certified to absorb national flash crowd surges." }
+            Recommendations = new[]
+            {
+                "Run an end-to-end persistent soak test with disk write-flush and ClickHouse sink enabled before making production capacity claims."
+            }
         };
 
-        // Seal certificate with SHA-256 Merkle hash
         string json = JsonSerializer.Serialize(cert);
         using var sha256 = SHA256.Create();
         byte[] hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(json));

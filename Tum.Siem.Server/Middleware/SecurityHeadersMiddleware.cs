@@ -19,13 +19,18 @@ public sealed class SecurityHeadersMiddleware
 
     public async Task InvokeAsync(HttpContext context)
     {
-        var headers = context.Response.Headers;
+        if (!context.Response.HasStarted)
+        {
+            var headers = context.Response.Headers;
 
-        headers.Append("X-Content-Type-Options", "nosniff");
-        headers.Append("X-Frame-Options", "DENY");
-        headers.Append("X-XSS-Protection", "1; mode=block");
-        headers.Append("Referrer-Policy", "strict-origin-when-cross-origin");
-        headers.Append("X-Permitted-Cross-Domain-Policies", "none");
+            headers["X-Content-Type-Options"] = "nosniff";
+            headers["X-Frame-Options"] = "DENY";
+            headers["X-XSS-Protection"] = "1; mode=block";
+            headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+            headers["X-Permitted-Cross-Domain-Policies"] = "none";
+            headers["Content-Security-Policy"] =
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+        }
 
         await _next(context);
     }

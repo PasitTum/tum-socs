@@ -16,4 +16,5 @@ public interface IDigitalReceiptService
     int GetLedgerCount();
     /// <summary>Returns merkle root and ledger count in a single synchronized snapshot (no race).</summary>
     (string merkleRoot, int count) GetLedgerSnapshot();
+    string ComputeSignatureHex(ReceiptSubmissionRequest request);
 }

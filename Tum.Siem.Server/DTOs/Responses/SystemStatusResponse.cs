@@ -15,7 +15,7 @@ public sealed record SystemStatusResponse
     public string LastTamperProofHash { get; init; } = string.Empty;
     public string GlobalMerkleRoot { get; init; } = string.Empty;
     public int ActiveSigmaRules { get; init; }
-    public string NtpSynchronizedWith { get; init; } = string.Empty;
+    public string? NtpSynchronizedWith { get; init; }
     public int WormRetentionDays { get; init; }
     public DateTimeOffset TimestampUtc { get; init; } = DateTimeOffset.UtcNow;
 }
