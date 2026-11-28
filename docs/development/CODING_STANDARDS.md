@@ -36,7 +36,7 @@
 - **Fail-Closed Security Boundaries:** Auth, RBAC, OIDC PKCE/RS256 verification, cryptographic chain checks, SSRF validators, and ClickHouse external TLS enforcement must fail closed with explicit error codes (`401`/`403`/`503`/startup exception) — never fall back to synthetic success.
 - **No Unsanitized SQL or Command Injection:** Parameterize PostgreSQL (`Npgsql`) and ClickHouse (`param_*` + strict `^[A-Za-z_][A-Za-z0-9_]{0,127}$` identifier checks).
 - **Zero-Mock in Production Directories:** Never place mock classes, fake telemetry generators (`Random.Shared`), or test helpers inside `Tum.Log/`, `Tum.Siem.*`, or `Tum.Siem.Agent/`. All test doubles stay strictly under `tests/`.
-- **Atomic File Persistence:** When writing JSON state or checkpoints to disk, write temporary files and atomically move (`File.Move(..., overwrite: true)`) with `finally` cleanup on error.
+- **Atomic File Persistence:** When writing JSON state or checkpoints to disk, create the temporary file **inside the exact same destination directory/filesystem** as the target path and atomically move (`File.Move(..., overwrite: true)`) with `finally` cleanup on error (cross-volume moves degrade to non-atomic copy/delete).
 
 ---
 

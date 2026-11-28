@@ -51,12 +51,12 @@ dotnet build Tum.Socs.sln -c Release
 dotnet test Tum.Socs.sln --configuration Release --no-build
 
 # 4. If modifying frontend files (Tum.Siem.Web/)
-Push-Location Tum.Siem.Web
+pushd Tum.Siem.Web
 npm ci
 npm run lint
 npx tsc -b --noEmit
 npm run build
-Pop-Location
+popd
 ```
 
 For environment variables, Docker Compose / ClickHouse / PostgreSQL setup, see [DEVELOPMENT_SETUP.md](docs/development/DEVELOPMENT_SETUP.md).

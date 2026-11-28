@@ -9,7 +9,7 @@
 | Tool | Required Version | Verification Command |
 | :--- | :--- | :--- |
 | **.NET SDK** | `.NET 8.0` (`global.json` pins `8.0.x`, `rollForward: latestFeature`) | `dotnet --version` |
-| **Node.js & npm** | Node `22.x` LTS (for `Tum.Siem.Web`) | `node --version` |
+| **Node.js & npm** | Node `>= 22.12.0` (`^20.19.0 \|\| >=22.12.0` required by Vite 8 / `@vitejs/plugin-react`; CI uses Node `22`) | `node --version` |
 | **Git** | `2.40+` | `git --version` |
 | **Docker & Compose** *(optional)* | Docker `24+` with Compose v2 (required for ClickHouse / container stack) | `docker compose version` |
 
@@ -28,8 +28,10 @@ dotnet test Tum.Socs.sln --configuration Release --no-build
 ### Running `Tum.Siem.Server` Locally
 
 ```bash
-dotnet run --project Tum.Siem.Server --launch-profile http
+dotnet run --project Tum.Siem.Server --launch-profile Tum.Siem.Server
 ```
+
+The `Tum.Siem.Server` launch profile (`Tum.Siem.Server/Properties/launchSettings.json`) binds `https://localhost:5001;http://localhost:5000` with `ASPNETCORE_ENVIRONMENT=Development` (Swagger enabled).
 
 Or run ClickHouse alongside the containerized server via Docker Compose:
 
@@ -50,6 +52,8 @@ cd Tum.Siem.Web
 npm ci
 npm run dev      # Vite dev server at http://localhost:5173
 ```
+
+> **Vite Proxy Requirement:** `Tum.Siem.Web/vite.config.ts` proxies `/api`, `/oauth2`, and `/.well-known` to `https://localhost:5001` (served by `dotnet run --project Tum.Siem.Server --launch-profile Tum.Siem.Server`). If you run Docker Compose (`http://localhost:5200`), access the Console directly at `http://localhost:5200` rather than Vite `:5173` unless the proxy target is updated.
 
 Before pushing frontend edits, run the full Web verification suite:
 
