@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Models;
@@ -25,6 +26,7 @@ public sealed record AuthBootstrapUser
     public string FullName { get; init; } = string.Empty;
     public string Role { get; init; } = string.Empty;
     public string Department { get; init; } = string.Empty;
+    public IReadOnlyList<string>? Permissions { get; init; }
 }
 
 /// <summary>
@@ -71,6 +73,7 @@ public sealed class AuthService : IAuthService
         string Role,
         string Department,
         bool IsActive,
+        IReadOnlyList<string> Permissions,
         DateTimeOffset CreatedAtUtc,
         DateTimeOffset UpdatedAtUtc);
 
@@ -83,6 +86,7 @@ public sealed class AuthService : IAuthService
         public string Role { get; init; } = string.Empty;
         public string Department { get; init; } = string.Empty;
         public bool IsActive { get; init; } = true;
+        public List<string>? Permissions { get; init; }
         public DateTimeOffset CreatedAtUtc { get; init; }
         public DateTimeOffset UpdatedAtUtc { get; init; }
     }
@@ -301,7 +305,8 @@ public sealed class AuthService : IAuthService
                     string.IsNullOrWhiteSpace(u.FullName) ? username : u.FullName.Trim(),
                     role,
                     (u.Department ?? string.Empty).Trim(),
-                    isActive: true);
+                    isActive: true,
+                    permissions: SiemPermissions.ResolveEffectivePermissions(role, u.Permissions));
             }
 
             if (_users.Count == 0)
@@ -344,6 +349,7 @@ public sealed class AuthService : IAuthService
                 Role: role,
                 Department: (entry.Department ?? string.Empty).Trim(),
                 IsActive: entry.IsActive,
+                Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions),
                 CreatedAtUtc: entry.CreatedAtUtc,
                 UpdatedAtUtc: entry.UpdatedAtUtc);
         }
@@ -380,7 +386,8 @@ public sealed class AuthService : IAuthService
                 string.IsNullOrWhiteSpace(u.FullName) ? username : u.FullName.Trim(),
                 role,
                 (u.Department ?? string.Empty).Trim(),
-                isActive: true);
+                isActive: true,
+                permissions: SiemPermissions.ResolveEffectivePermissions(role, u.Permissions));
 
             _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(record));
             _users[username] = record;
@@ -403,6 +410,7 @@ public sealed class AuthService : IAuthService
         Role = user.Role,
         Department = user.Department,
         IsActive = user.IsActive,
+        Permissions = user.Permissions.ToArray(),
         CreatedAtUtc = user.CreatedAtUtc,
         UpdatedAtUtc = user.UpdatedAtUtc
     };
@@ -466,6 +474,7 @@ public sealed class AuthService : IAuthService
                     Role: role,
                     Department: (entry.Department ?? string.Empty).Trim(),
                     IsActive: entry.IsActive,
+                    Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions),
                     CreatedAtUtc: created,
                     UpdatedAtUtc: updated);
             }
@@ -500,6 +509,7 @@ public sealed class AuthService : IAuthService
                 Role = u.Role,
                 Department = u.Department,
                 IsActive = u.IsActive,
+                Permissions = u.Permissions.ToList(),
                 CreatedAtUtc = u.CreatedAtUtc,
                 UpdatedAtUtc = u.UpdatedAtUtc
             })
@@ -538,7 +548,8 @@ public sealed class AuthService : IAuthService
         string fullName,
         string role,
         string department,
-        bool isActive)
+        bool isActive,
+        IReadOnlyList<string>? permissions = null)
     {
         DateTimeOffset now = _timeProvider.GetUtcNow();
         byte[] salt = RandomNumberGenerator.GetBytes(SaltSizeBytes);
@@ -551,6 +562,7 @@ public sealed class AuthService : IAuthService
             Role: role,
             Department: department,
             IsActive: isActive,
+            Permissions: SiemPermissions.ResolveEffectivePermissions(role, permissions),
             CreatedAtUtc: now,
             UpdatedAtUtc: now);
     }
@@ -561,9 +573,10 @@ public sealed class AuthService : IAuthService
         string fullName,
         string role,
         string department,
-        bool isActive)
+        bool isActive,
+        IReadOnlyList<string>? permissions = null)
     {
-        _users[username] = BuildNewUserRecord(username, password, fullName, role, department, isActive);
+        _users[username] = BuildNewUserRecord(username, password, fullName, role, department, isActive, permissions);
     }
 
     public LoginResponse? Authenticate(LoginRequest request)
@@ -606,7 +619,8 @@ public sealed class AuthService : IAuthService
             Username = user.Username,
             FullName = user.FullName,
             Role = user.Role,
-            Department = user.Department
+            Department = user.Department,
+            Permissions = user.Permissions
         };
 
         string token = IssueSignedToken(profile);
@@ -657,7 +671,8 @@ public sealed class AuthService : IAuthService
             Username = currentUser.Username,
             FullName = currentUser.FullName,
             Role = currentUser.Role,
-            Department = currentUser.Department
+            Department = currentUser.Department,
+            Permissions = currentUser.Permissions
         };
     }
 
@@ -743,6 +758,26 @@ public sealed class AuthService : IAuthService
             return (null, "Department cannot exceed 128 characters.");
         }
 
+        IReadOnlyList<string> resolvedPermissions;
+        if (request.Permissions == null)
+        {
+            resolvedPermissions = SiemPermissions.GetDefaultPermissionsForRole(canonicalRole);
+        }
+        else
+        {
+            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+            {
+                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+            }
+
+            if (normalizedPerms.Count == 0)
+            {
+                return (null, "At least one valid permission must be assigned, or omit permissions to inherit the role template.");
+            }
+
+            resolvedPermissions = normalizedPerms;
+        }
+
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
@@ -751,7 +786,7 @@ public sealed class AuthService : IAuthService
                 return (null, $"Username '{username}' already exists.");
             }
 
-            var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive);
+            var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive, resolvedPermissions);
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(created));
@@ -763,7 +798,7 @@ public sealed class AuthService : IAuthService
                 PersistUsersAtomicallyLocked();
             }
 
-            _logger.LogInformation("Created user account '{Username}' with role '{Role}' (active={IsActive})", created.Username, created.Role, created.IsActive);
+            _logger.LogInformation("Created user account '{Username}' with role '{Role}' ({PermissionCount} permissions, active={IsActive})", created.Username, created.Role, created.Permissions.Count, created.IsActive);
             return (ToManagedUserDto(created), null);
         }
     }
@@ -791,6 +826,22 @@ public sealed class AuthService : IAuthService
             }
 
             nextRole = normalizedRole;
+        }
+
+        IReadOnlyList<string>? explicitPermissions = null;
+        if (request.Permissions != null)
+        {
+            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+            {
+                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+            }
+
+            if (normalizedPerms.Count == 0)
+            {
+                return (null, "At least one valid permission must be assigned to a user account.");
+            }
+
+            explicitPermissions = normalizedPerms;
         }
 
         string? passwordToReset = !string.IsNullOrEmpty(request.NewPassword)
@@ -822,6 +873,10 @@ public sealed class AuthService : IAuthService
 
             string resolvedRole = nextRole ?? existing.Role;
             bool resolvedIsActive = request.IsActive ?? existing.IsActive;
+            IReadOnlyList<string> resolvedPermissions = explicitPermissions
+                ?? (nextRole != null && !string.Equals(nextRole, existing.Role, StringComparison.OrdinalIgnoreCase)
+                    ? SiemPermissions.GetDefaultPermissionsForRole(resolvedRole)
+                    : existing.Permissions);
 
             bool currentlyActiveAdmin = existing.IsActive && IsAdministrator(existing.Role);
             bool remainsActiveAdmin = resolvedIsActive && IsAdministrator(resolvedRole);
@@ -829,6 +884,14 @@ public sealed class AuthService : IAuthService
             if (currentlyActiveAdmin && !remainsActiveAdmin && CountActiveAdministratorsLocked() <= 1)
             {
                 return (null, "Cannot deactivate or demote the last active Administrator.");
+            }
+
+            bool currentlyHasUsersManage = existing.IsActive && HasPermission(existing.Permissions, SiemPermissions.UsersManage);
+            bool remainsHasUsersManage = resolvedIsActive && HasPermission(resolvedPermissions, SiemPermissions.UsersManage);
+
+            if (currentlyHasUsersManage && !remainsHasUsersManage && CountActiveUsersWithPermissionLocked(SiemPermissions.UsersManage) <= 1)
+            {
+                return (null, "Cannot remove 'users:manage' permission from the last active Administrator.");
             }
 
             string resolvedFullName = request.FullName != null
@@ -855,6 +918,7 @@ public sealed class AuthService : IAuthService
                 Role = resolvedRole,
                 Department = resolvedDepartment,
                 IsActive = resolvedIsActive,
+                Permissions = resolvedPermissions,
                 UpdatedAtUtc = _timeProvider.GetUtcNow()
             };
 
@@ -870,9 +934,10 @@ public sealed class AuthService : IAuthService
             }
 
             _logger.LogInformation(
-                "Updated user account '{Username}' (role={Role}, active={IsActive}) by actor '{Actor}'",
+                "Updated user account '{Username}' (role={Role}, permissions={PermissionCount}, active={IsActive}) by actor '{Actor}'",
                 updated.Username,
                 updated.Role,
+                updated.Permissions.Count,
                 updated.IsActive,
                 string.IsNullOrWhiteSpace(actorUsername) ? "system" : actorUsername);
 
@@ -905,6 +970,12 @@ public sealed class AuthService : IAuthService
             if (existing.IsActive && IsAdministrator(existing.Role) && CountActiveAdministratorsLocked() <= 1)
             {
                 return (false, "Cannot delete the last active Administrator.");
+            }
+
+            if (existing.IsActive && HasPermission(existing.Permissions, SiemPermissions.UsersManage) &&
+                CountActiveUsersWithPermissionLocked(SiemPermissions.UsersManage) <= 1)
+            {
+                return (false, "Cannot delete the last active account with 'users:manage' permission.");
             }
 
             if (_controlPlaneStore != null)
@@ -941,6 +1012,33 @@ public sealed class AuthService : IAuthService
         return count;
     }
 
+    private int CountActiveUsersWithPermissionLocked(string permission)
+    {
+        int count = 0;
+        foreach (var user in _users.Values)
+        {
+            if (user.IsActive && HasPermission(user.Permissions, permission))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static bool HasPermission(IReadOnlyList<string> permissions, string permission)
+    {
+        for (int i = 0; i < permissions.Count; i++)
+        {
+            if (string.Equals(permissions[i], permission, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsAdministrator(string role)
         => string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase);
 
@@ -951,6 +1049,7 @@ public sealed class AuthService : IAuthService
         Role = user.Role,
         Department = user.Department,
         IsActive = user.IsActive,
+        Permissions = user.Permissions,
         CreatedAtUtc = user.CreatedAtUtc,
         UpdatedAtUtc = user.UpdatedAtUtc
     };
