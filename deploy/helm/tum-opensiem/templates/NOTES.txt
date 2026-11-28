@@ -1,8 +1,8 @@
 ==============================================================================
-TUM-OpenSIEM Commercial Enterprise Appliance deployed successfully!
+TUM-OpenSIEM Appliance deployed.
 ==============================================================================
 
-1. Access the Hallmark Console Web HUD:
+1. Access the Web Console & REST API:
 {{- if .Values.ingress.enabled }}
 {{- range $host := .Values.ingress.hosts }}
   http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}
@@ -13,9 +13,9 @@ TUM-OpenSIEM Commercial Enterprise Appliance deployed successfully!
   echo "Visit http://127.0.0.1:5200"
 {{- end }}
 
-2. Syslog Ingestion Endpoints (RFC 5424 / RFC 3164):
-  UDP Port: 514
-  TCP Port: 514
+2. Syslog Service Endpoints (mapped to unprivileged containerPort {{ .Values.service.syslogContainerPort }}):
+  UDP Port: {{ .Values.service.syslogUdpPort }} -> {{ .Values.service.syslogContainerPort }}
+  TCP Port: {{ .Values.service.syslogTcpPort }} -> {{ .Values.service.syslogContainerPort }}
 
 3. Telemetry ClickHouse Storage:
 {{- if .Values.clickhouse.enabled }}
@@ -25,7 +25,7 @@ TUM-OpenSIEM Commercial Enterprise Appliance deployed successfully!
   External Endpoint: {{ .Values.clickhouse.externalEndpoint }}
 {{- end }}
 
-4. Regulatory Compliance:
-  Thai CCA B.E. 2560 Section 26: 90-day WORM Merkle Ledger Active
-  PDPA B.E. 2562: Automated Zero-Leak PII Sanitization Masking Active
-  FIPS 204: Quantum-Resistant ML-DSA-65 Verification Armed
+4. Configuration Summary:
+  WORM Retention Days : {{ .Values.siemConfig.wormRetentionDays }}
+  Auto PII Masking    : {{ .Values.siemConfig.enableAutoPiiMasking }}
+  Merkle Chaining     : {{ .Values.siemConfig.enableMerkleChaining }}
