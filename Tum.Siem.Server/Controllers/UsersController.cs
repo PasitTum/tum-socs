@@ -175,6 +175,172 @@ public sealed class UsersController : ControllerBase
         });
     }
 
+    /// <summary>
+    /// Lists all configured RBAC permission groups, assigned permissions, and member usernames.
+    /// </summary>
+    [HttpGet("groups")]
+    [ProducesResponseType(typeof(IReadOnlyList<PermissionGroupDto>), StatusCodes.Status200OK)]
+    public IActionResult GetPermissionGroups()
+    {
+        return Ok(_authService.GetPermissionGroups());
+    }
+
+    /// <summary>
+    /// Creates a new RBAC permission group with module permissions and member assignments.
+    /// </summary>
+    [HttpPost("groups")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status201Created)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    public IActionResult CreatePermissionGroup([FromBody] UpsertPermissionGroupRequest? request)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Group Payload",
+                Detail = "Permission group payload is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActorUsername());
+        if (error != null)
+        {
+            if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
+            {
+                return Conflict(new ProblemDetails
+                {
+                    Title = "Permission Group Already Exists",
+                    Detail = error,
+                    Status = StatusCodes.Status409Conflict
+                });
+            }
+
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Permission Group Creation Failed",
+                Detail = error,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        return Created($"/api/users/groups/{Uri.EscapeDataString(group!.GroupId)}", group);
+    }
+
+    /// <summary>
+    /// Updates an RBAC permission group's name, description, permissions, and members.
+    /// </summary>
+    [HttpPut("groups/{groupId}")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult UpdatePermissionGroup(string groupId, [FromBody] UpsertPermissionGroupRequest? request)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Group Update Payload",
+                Detail = "Permission group update payload is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActorUsername());
+        if (error != null)
+        {
+            if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
+            {
+                return NotFound(new ProblemDetails
+                {
+                    Title = "Permission Group Not Found",
+                    Detail = error,
+                    Status = StatusCodes.Status404NotFound
+                });
+            }
+
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Permission Group Update Failed",
+                Detail = error,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        return Ok(group);
+    }
+
+    /// <summary>
+    /// Adds a user to an existing RBAC permission group.
+    /// </summary>
+    [HttpPost("groups/{groupId}/members/{username}")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult AddUserToGroup(string groupId, string username)
+    {
+        var (group, error) = _authService.AddUserToGroup(groupId, username, ResolveActorUsername());
+        if (error != null)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Group Membership Update Failed",
+                Detail = error,
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(group);
+    }
+
+    /// <summary>
+    /// Removes a user from an existing RBAC permission group.
+    /// </summary>
+    [HttpDelete("groups/{groupId}/members/{username}")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult RemoveUserFromGroup(string groupId, string username)
+    {
+        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername());
+        if (error != null)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Group Membership Update Failed",
+                Detail = error,
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(group);
+    }
+
+    /// <summary>
+    /// Deletes an RBAC permission group.
+    /// </summary>
+    [HttpDelete("groups/{groupId}")]
+    [ProducesResponseType(typeof(DeletePermissionGroupResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult DeletePermissionGroup(string groupId)
+    {
+        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername());
+        if (!deleted)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Permission Group Not Found",
+                Detail = error ?? "Permission group not found.",
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(new DeletePermissionGroupResponse
+        {
+            Deleted = true,
+            GroupId = groupId.Trim()
+        });
+    }
+
     private string? ResolveActorUsername()
         => User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? User?.Identity?.Name;
 }
