@@ -85,3 +85,14 @@ Every AI coding agent operating within `tum-socs` must strictly adhere to the fo
 4. **`Tum.Siem.Server`** (`Controllers/`, `Middleware/`, `Authentication/`, `DTOs/`, `Extensions/`):
    - Thin Presentation / Composition Root ONLY. Controllers and Middleware inject `Tum.Siem.Application` ports, never concrete `Tum.Siem.Infrastructure` types.
    - Strictly prohibited: adding `.cs` files under `Tum.Siem.Server/Services/`, `Persistence/`, `Models/`, `Authorization/`, or `Configuration/`.
+
+## 5. Documentation & AI Governance (`RFC-DOCS-001`)
+
+All developers and autonomous AI agents operating on `TUMOhm/tum-socs` MUST enforce:
+1. Read `docs/architecture/SYSTEM_ARCHITECTURE.md` and target `Tum.Siem.*` ports before modifying code.
+2. Never silently alter REST API contracts or DTO schemas without updating tests and corresponding documentation.
+3. Never bypass Authentication, `SiemPermissions` authorization policies, or Tenant Isolation invariants.
+4. Always add or update automated tests (`tests/Tum.Log.Tests`) whenever modifying features or fixing bugs.
+5. Never commit directly to `main` or `develop`; open Pull Requests targeting `develop`, or targeting `main` for `hotfix/*` branches as defined in `GIT_FLOW.md`, and wait for CI (`Build & Test`, `CodeQL`, `Trivy`, `CodeRabbit`) + human approval.
+6. Never claim a capability is `IMPLEMENTED` without verified source files and executed passing tests; classify capabilities strictly using `IMPLEMENTED`, `PARTIAL`, `IN_PROGRESS`, `PLANNED`, or `DEPRECATED` per [`docs/RFC-DOCS-001.md`](docs/RFC-DOCS-001.md).
+7. Validate documentation edits with `python scripts/validate-docs.py` (see [`docs/ai/AI_DEVELOPMENT_WORKFLOW.md`](docs/ai/AI_DEVELOPMENT_WORKFLOW.md) and [`docs/ai/AI_APPROVAL_POLICY.md`](docs/ai/AI_APPROVAL_POLICY.md)).
