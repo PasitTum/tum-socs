@@ -36,11 +36,13 @@ Every AI coding agent operating within `tum-socs` must strictly adhere to the fo
      dotnet build Tum.Socs.sln
      dotnet test Tum.Socs.sln --configuration Release
      ```
-   - For frontend changes (`Tum.Siem.Web/`), also run:
+   - For frontend changes (`Tum.Siem.Web/`), run from `Tum.Siem.Web`:
      ```powershell
+     Push-Location Tum.Siem.Web
      npm run lint
      npx tsc -b --noEmit
      npm run build
+     Pop-Location
      ```
 
 ---

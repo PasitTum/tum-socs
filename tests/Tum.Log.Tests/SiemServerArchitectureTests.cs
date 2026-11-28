@@ -431,6 +431,7 @@ detection:
                     "application/json");
                 var third = await client.PostAsync("/api/auth/login", thirdPayload);
                 Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
+                Assert.Equal("application/problem+json", third.Content.Headers.ContentType?.MediaType);
             }
             finally
             {

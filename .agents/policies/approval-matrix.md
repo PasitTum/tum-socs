@@ -13,7 +13,7 @@ Maps workflow Risk Classes (`R0`–`R3`) to Delegation of Authority (DoA) levels
 | Authn / Authz / RBAC / OIDC | R3 | Yes | Yes (Level 2) | Security specialist | Yes (**Level 2 Mandatory**) |
 | Cryptography / key management | R3 | Yes | Yes (Level 2) | Security specialist | Yes (**Level 2 Mandatory**) |
 | Ingestion / WORM Merkle / retention | R3 | Yes | Yes (Level 2) | Security + domain specialist | Yes (**Level 2 Mandatory**) |
-| Detection engine / Sigma rules | R3 | Yes | Yes | Detection engineer | Yes (Level 2/3 per scope) |
+| Detection engine / Sigma rules | R3 | Yes | Yes (Level 2) | Detection engineer | Yes (**Level 2 Mandatory**) |
 | CI permissions / secrets / deployment | R3 | Yes | Yes (Level 2) | Security / DevOps | Yes (**Level 2 Mandatory**) |
 | `GEMINI.md` / EI-VS amendments | — | RFC/PR only | Yes (**Level 1**) | CTA / Chairman | Yes (**Level 1 Mandatory**) |
 | Production release / deployment | R3 | Prepare only | Yes | As applicable | Human executes |

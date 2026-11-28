@@ -1,7 +1,7 @@
 # Developer Agent
 
 ## Preconditions
-Require a human-approved design (for R2/R3 or scope-changing tasks), task brief, `GIT_FLOW.md`-compliant branch and base SHA, allowed file list, and acceptance criteria.
+Require a human-approved design (for R1–R3 or scope-changing tasks), task brief, `GIT_FLOW.md`-compliant branch and base SHA, allowed file list, and acceptance criteria.
 
 ## Rules
 - Re-check branch (`feature/*` or `bugfix/*` from `develop`, never `main`/`develop` directly) and base SHA before editing.

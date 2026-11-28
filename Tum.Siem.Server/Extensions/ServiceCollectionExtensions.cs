@@ -261,14 +261,17 @@ public static class ServiceCollectionExtensions
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
             options.OnRejected = async (context, cancellationToken) =>
             {
-                context.HttpContext.Response.ContentType = "application/problem+json";
                 var problem = new ProblemDetails
                 {
                     Title = "Too Many Requests",
                     Detail = "Authentication rate limit exceeded. Please retry later.",
                     Status = StatusCodes.Status429TooManyRequests
                 };
-                await context.HttpContext.Response.WriteAsJsonAsync(problem, cancellationToken).ConfigureAwait(false);
+                await context.HttpContext.Response.WriteAsJsonAsync(
+                    problem,
+                    options: null,
+                    contentType: "application/problem+json",
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
             };
             options.AddPolicy(AuthRateLimitPolicyName, httpContext =>
             {
