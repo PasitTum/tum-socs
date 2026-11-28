@@ -72,7 +72,8 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (user, error) = _authService.CreateUser(request);
+        string? actorUsername = ResolveActorUsername();
+        var (user, error) = _authService.CreateUser(request, actorUsername);
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
