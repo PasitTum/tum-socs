@@ -515,4 +515,92 @@ public sealed class RbacPermissionsTests
             CleanupDir(dir);
         }
     }
+
+    [Fact]
+    public async Task HttpPipeline_Should_Create_UpdatePermissions_ManageMembers_And_Delete_RbacPermissionGroups()
+    {
+        string dir = CreateTempDir("rbac_groups_http");
+        WebApplication? app = null;
+        try
+        {
+            var (startedApp, client) = await StartTestServerAsync(dir);
+            app = startedApp;
+            using (client)
+            {
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+
+                // 1. Create permission group assigning audit:read + deployment:read to analyst
+                var createResp = await client.PostAsJsonAsync("/api/users/groups", new UpsertPermissionGroupRequest
+                {
+                    Name = "SOC Tier-2 Audit",
+                    Description = "Extended audit and deployment view for tier-2 responders",
+                    Permissions = new[] { SiemPermissions.AuditRead, SiemPermissions.DeploymentRead },
+                    MemberUsernames = new[] { "analyst" }
+                });
+                Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
+                var created = await createResp.Content.ReadFromJsonAsync<PermissionGroupDto>();
+                Assert.NotNull(created);
+                Assert.Equal("soc-tier-2-audit", created!.GroupId);
+                Assert.Single(created.MemberUsernames, "analyst");
+
+                // Verify analyst immediately inherits group permissions on login & requests
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+
+                // 2. Admin edits group: remove deployment:read, add settings:manage
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                var updateResp = await client.PutAsJsonAsync($"/api/users/groups/{created.GroupId}", new UpsertPermissionGroupRequest
+                {
+                    Name = "SOC Tier-2 Audit Updated",
+                    Description = "Auditing + System view only",
+                    Permissions = new[] { SiemPermissions.AuditRead, SiemPermissions.SettingsManage },
+                    MemberUsernames = new[] { "analyst" }
+                });
+                Assert.Equal(HttpStatusCode.OK, updateResp.StatusCode);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/settings/system")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+
+                // 3. Admin removes analyst from group -> group-granted permissions revoked immediately
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                var removeMemberResp = await client.DeleteAsync($"/api/users/groups/{created.GroupId}/members/analyst");
+                Assert.Equal(HttpStatusCode.OK, removeMemberResp.StatusCode);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/audit/web")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+
+                // 4. Re-add analyst, verify restoration, then delete the entire group -> permissions revoked
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/users/groups/{created.GroupId}/members/analyst", null)).StatusCode);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web")).StatusCode);
+
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.DeleteAsync($"/api/users/groups/{created.GroupId}")).StatusCode);
+
+                var groupsAfter = await client.GetFromJsonAsync<List<PermissionGroupDto>>("/api/users/groups");
+                Assert.NotNull(groupsAfter);
+                Assert.Empty(groupsAfter!);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/audit/web")).StatusCode);
+            }
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
 }
