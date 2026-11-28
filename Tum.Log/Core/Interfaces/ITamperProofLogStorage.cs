@@ -44,6 +44,12 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
 
         /// <summary>
         /// Generates a standardized audit report export for regulatory submission to the Thai Ministry of Digital Economy and Society (MDES).
+        /// <para>
+        /// Contract: the export contains each entry exactly as it was sealed into the ledger at append time.
+        /// Delivery status to other sinks (<c>DispatchedSinks</c>, <c>FailedSinks</c>) is set after sealing, is
+        /// not part of the entry hash, and is therefore operational telemetry rather than evidence: exported
+        /// entries show it in its append-time state. Delivery outcomes belong in operational monitoring.
+        /// </para>
         /// </summary>
         /// <param name="fromUtc">Start timestamp in UTC.</param>
         /// <param name="toUtc">End timestamp in UTC.</param>
