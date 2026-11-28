@@ -53,6 +53,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\Tum.Log\Tum.Log.csproj" />
     <ProjectReference Include="..\..\Tum.Siem.Server\Tum.Siem.Server.csproj" />
+    <ProjectReference Include="..\..\Tum.Siem.Agent\Tum.Siem.Agent.csproj" />
   </ItemGroup>
 
 </Project>
