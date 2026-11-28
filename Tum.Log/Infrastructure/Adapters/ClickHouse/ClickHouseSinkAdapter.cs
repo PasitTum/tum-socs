@@ -208,11 +208,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             string payload = FormatJsonEachRowPayload(batch);
             string endpoint = _options.EndpointUri.TrimEnd('/');
             string insertQuery = $"INSERT INTO {_options.Database}.{_options.TableName} FORMAT JSONEachRow";
-
-            // The dispatcher writes one entry per call. Synchronous single-row inserts each create a
-            // MergeTree part and trip ClickHouse's "too many parts" limit under load, so let the server
-            // buffer them (async_insert) while still acknowledging only after the flush (wait_for_async_insert).
-            string requestUrl = $"{endpoint}/?query={Uri.EscapeDataString(insertQuery)}&async_insert=1&wait_for_async_insert=1";
+            string requestUrl = $"{endpoint}/?query={Uri.EscapeDataString(insertQuery)}";
 
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
             var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken).ConfigureAwait(false);
@@ -229,6 +225,10 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         }
 
         /// <inheritdoc />
+        /// <remarks>
+        /// ReplacingMergeTree keyed on (timestamp, log_id): the table is a projection of the WORM ledger, and
+        /// a batch re-sent after a crash (between insert and checkpoint) collapses to one row per entry on merge.
+        /// </remarks>
         public string GetSchemaDefinitionSql()
         {
             return $@"CREATE TABLE IF NOT EXISTS {_options.Database}.{_options.TableName} (
@@ -254,9 +254,9 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
     standard_action LowCardinality(String),
     defense_mode LowCardinality(String),
     compliance_flags UInt32
-) ENGINE = MergeTree()
+) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (timestamp, category, severity, application_name);";
+ORDER BY (timestamp, log_id);";
         }
 
         /// <summary>

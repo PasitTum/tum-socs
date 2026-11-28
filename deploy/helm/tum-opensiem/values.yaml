@@ -84,6 +84,8 @@ siemConfig:
 clickhouse:
   enabled: true
   externalEndpoint: ""
+  # Only for an external http:// endpoint on a private network; prefer https://. Ignored when enabled=true.
+  allowInsecureTransport: false
   image:
     repository: clickhouse/clickhouse-server
     tag: "24.3-alpine"

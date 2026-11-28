@@ -7,43 +7,60 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
+using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Extensions;
 using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Trust.Security.Infrastructure.Serialization;
 using Xunit;
 
 namespace Tum.Trust.Security.Tests
 {
-    /// <summary>
-    /// Verifies that the server actually writes to ClickHouse when (and only when)
-    /// Siem:Storage:ClickHouse:Endpoint is configured.
-    /// </summary>
-    public class ClickHouseStorageWiringTests : IDisposable
+    /// <summary>Temp ledger directory with helpers to write ledger lines directly.</summary>
+    public abstract class LedgerDirectoryFixture : IDisposable
     {
-        private readonly string _storageDir = Path.Combine(Path.GetTempPath(), "ch_wiring_" + Guid.NewGuid().ToString("N"));
+        protected readonly string Dir = Path.Combine(Path.GetTempPath(), "ledger_repl_" + Guid.NewGuid().ToString("N"));
+
+        protected LedgerDirectoryFixture() => Directory.CreateDirectory(Dir);
 
         public void Dispose()
         {
-            if (Directory.Exists(_storageDir))
+            if (Directory.Exists(Dir))
             {
-                try { Directory.Delete(_storageDir, true); } catch { }
+                try { Directory.Delete(Dir, true); } catch { }
             }
         }
 
+        protected static string Line(string logId)
+            => JsonSerializer.Serialize(new TumLogEntry { LogId = logId, EventName = "AUTH.FAIL" }, TumLogJsonSerializerContext.Default.TumLogEntry);
+
+        protected void WriteLedger(string day, params string[] logIds)
+            => File.AppendAllText(Path.Combine(Dir, $"tumlog_{day}.jsonl"), string.Concat(logIds.Select(id => Line(id) + "\n")));
+
+        protected void AppendRaw(string day, string text)
+            => File.AppendAllText(Path.Combine(Dir, $"tumlog_{day}.jsonl"), text);
+
+        protected string CheckpointPath => Path.Combine(Dir, ".replication", "test.checkpoint.json");
+    }
+
+    public class ClickHouseStorageWiringTests : LedgerDirectoryFixture
+    {
         private ServiceProvider BuildProvider(Dictionary<string, string?> extraConfig)
         {
             var values = new Dictionary<string, string?>
             {
-                ["Siem:StorageDirectory"] = _storageDir,
+                ["Siem:StorageDirectory"] = Dir,
                 ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_test"
             };
             foreach (var kv in extraConfig)
@@ -59,71 +76,73 @@ namespace Tum.Trust.Security.Tests
             return services.BuildServiceProvider();
         }
 
-        private static bool HasInitializer(ServiceProvider provider)
-            => provider.GetServices<IHostedService>().OfType<ColumnarStorageInitializer>().Any();
+        private static bool HasReplicationService(ServiceProvider provider)
+            => provider.GetServices<IHostedService>().OfType<ColumnarReplicationService>().Any();
 
         [Fact]
-        public void Without_Endpoint_ClickHouse_Is_Not_A_Destination_And_No_Initializer_Runs()
+        public void Without_Endpoint_Nothing_ClickHouse_Is_Registered()
         {
             using var provider = BuildProvider(new Dictionary<string, string?>());
 
-            var options = provider.GetRequiredService<TumLogOptions>();
-            Assert.DoesNotContain(options.Destinations, d => d.SinkType == StorageSinkType.ClickHouseColumnar);
-            Assert.False(HasInitializer(provider));
+            Assert.False(HasReplicationService(provider));
+            Assert.Empty(provider.GetServices<ColumnarLedgerReplicator>());
         }
 
         [Fact]
-        public void With_Endpoint_ClickHouse_Is_A_Destination_And_Adapter_Uses_Configured_Target()
+        public void With_Endpoint_Replication_Feeds_ClickHouse_From_The_Ledger_Not_From_The_Dispatcher()
         {
             using var provider = BuildProvider(new Dictionary<string, string?>
             {
-                ["Siem:Storage:ClickHouse:Endpoint"] = " http://clickhouse:8123 ",
+                ["Siem:Storage:ClickHouse:Endpoint"] = " http://127.0.0.1:8123 ",
                 ["Siem:Storage:ClickHouse:Database"] = "siem_prod",
                 ["Siem:Storage:ClickHouse:Table"] = "events",
                 ["Siem:Storage:ClickHouse:Username"] = "writer",
-                ["Siem:Storage:ClickHouse:Password"] = "s3cret"
+                ["Siem:Storage:ClickHouse:Password"] = "s3cret",
+                ["Siem:Storage:ClickHouse:BatchSize"] = "250"
             });
-
-            var options = provider.GetRequiredService<TumLogOptions>();
-            var destination = Assert.Single(options.Destinations, d => d.SinkType == StorageSinkType.ClickHouseColumnar);
-            Assert.Equal("http://clickhouse:8123", destination.EndpointUri);
-            Assert.Equal("siem_prod.events", destination.TargetName);
 
             var sinkOptions = provider.GetRequiredService<ClickHouseSinkOptions>();
-            Assert.Equal("http://clickhouse:8123", sinkOptions.EndpointUri);
+            Assert.Equal("http://127.0.0.1:8123", sinkOptions.EndpointUri);
             Assert.Equal("writer", sinkOptions.Username);
             Assert.Equal("s3cret", sinkOptions.Password);
+            Assert.Contains("CREATE TABLE IF NOT EXISTS siem_prod.events", provider.GetRequiredService<ClickHouseSinkAdapter>().GetSchemaDefinitionSql());
 
-            var adapter = provider.GetRequiredService<ClickHouseSinkAdapter>();
-            Assert.Contains("CREATE TABLE IF NOT EXISTS siem_prod.events", adapter.GetSchemaDefinitionSql());
+            var replicator = Assert.Single(provider.GetServices<ColumnarLedgerReplicator>());
+            Assert.Equal(StorageSinkType.ClickHouseColumnar, replicator.SinkType);
+            Assert.Equal(250, replicator.BatchSize);
+            Assert.True(HasReplicationService(provider));
 
-            Assert.True(HasInitializer(provider));
+            // Ingestion must not wait on ClickHouse: it is not a per-entry dispatcher destination.
+            var tumOptions = provider.GetRequiredService<TumLogOptions>();
+            Assert.DoesNotContain(tumOptions.Destinations, d => d.SinkType == StorageSinkType.ClickHouseColumnar);
         }
 
-        [Fact]
-        public async Task Dispatcher_Writes_To_ClickHouse_With_Async_Insert_Settings()
+        [Theory]
+        [InlineData("http://clickhouse:8123", "writer", "pw", null, false)]
+        [InlineData("http://clickhouse:8123", "writer", "pw", "true", true)]
+        [InlineData("https://clickhouse:8443", "writer", "pw", null, true)]
+        [InlineData("http://localhost:8123", "writer", "pw", null, true)]
+        [InlineData("http://127.0.0.1:8123", "writer", "pw", null, true)]
+        [InlineData("http://clickhouse:8123", null, null, null, true)]
+        [InlineData("ftp://clickhouse", null, null, null, false)]
+        public void Cleartext_Credentials_To_Remote_Hosts_Require_Explicit_Opt_In(
+            string endpoint, string? user, string? password, string? allowInsecure, bool accepted)
         {
-            var handler = new RecordingHandler();
-            var tumOptions = new TumLogOptions { StorageDirectory = _storageDir };
-            tumOptions.AddClickHouseSink("http://clickhouse:8123", "siem_prod", "events");
-            var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions
+            var options = new ClickHouseStorageOptions
             {
-                EndpointUri = "http://clickhouse:8123",
-                Database = "siem_prod",
-                TableName = "events",
-                CustomHttpMessageHandler = handler
-            });
-            var dispatcher = new LogSinkDispatcher(tumOptions, new TamperProofLogChain(tumOptions), new[] { adapter });
+                Endpoint = endpoint,
+                Username = user,
+                Password = password,
+                AllowInsecureTransport = allowInsecure == "true"
+            };
 
-            var entry = new TumLogEntry { LogId = "ch-wiring-1", EventName = "AUTH.FAIL", ClientIp = "203.0.113.7" };
-            var sinks = await dispatcher.DispatchAsync(entry);
-
-            Assert.Contains(StorageSinkType.ClickHouseColumnar, sinks);
-            Assert.Empty(entry.FailedSinks);
-            string query = Uri.UnescapeDataString(handler.Requests.Single().RequestUri!.Query);
-            Assert.Contains("INSERT INTO siem_prod.events FORMAT JSONEachRow", query);
-            Assert.Contains("async_insert=1", query);
-            Assert.Contains("wait_for_async_insert=1", query);
+            var ex = Record.Exception(options.Validate);
+            Assert.Equal(accepted, ex == null);
+            if (!accepted)
+            {
+                Assert.IsType<InvalidOperationException>(ex);
+                Assert.DoesNotContain("pw", ex!.Message);
+            }
         }
 
         [Theory]
@@ -142,94 +161,238 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
-        public async Task Initializer_Retries_Until_Success_And_Skips_Sinks_That_Are_Not_Destinations()
+        public async Task Adapter_Inserts_A_Whole_Batch_In_One_Request()
         {
-            var tumOptions = new TumLogOptions();
-            tumOptions.AddClickHouseSink();
-            var clickHouse = new FakeAdapter(StorageSinkType.ClickHouseColumnar, failuresBeforeSuccess: 2);
-            var duckDb = new FakeAdapter(StorageSinkType.DuckDbEmbedded, failuresBeforeSuccess: 0);
+            var handler = new RecordingHandler();
+            var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions
+            {
+                EndpointUri = "http://clickhouse:8123",
+                Database = "siem_prod",
+                TableName = "events",
+                CustomHttpMessageHandler = handler
+            });
 
-            var initializer = new ColumnarStorageInitializer(
-                new IColumnarSinkAdapter[] { clickHouse, duckDb },
-                tumOptions,
-                NullLogger<ColumnarStorageInitializer>.Instance,
-                initialRetryDelay: TimeSpan.FromMilliseconds(1));
+            var batch = Enumerable.Range(0, 3).Select(i => new TumLogEntry { LogId = $"b{i}" }).ToList();
+            Assert.Equal(3, await adapter.IngestBatchAsync(batch));
 
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await initializer.StartAsync(timeout.Token);
-            await initializer.ExecuteTask!.WaitAsync(timeout.Token);
-
-            Assert.Equal(3, clickHouse.InitializeCalls);
-            Assert.True(clickHouse.Initialized);
-            Assert.Equal(0, duckDb.InitializeCalls);
-        }
-
-        [Fact]
-        public async Task Initializer_Stops_Retrying_When_Host_Shuts_Down()
-        {
-            var tumOptions = new TumLogOptions();
-            tumOptions.AddClickHouseSink();
-            var neverUp = new FakeAdapter(StorageSinkType.ClickHouseColumnar, failuresBeforeSuccess: int.MaxValue);
-
-            var initializer = new ColumnarStorageInitializer(
-                new IColumnarSinkAdapter[] { neverUp },
-                tumOptions,
-                NullLogger<ColumnarStorageInitializer>.Instance,
-                initialRetryDelay: TimeSpan.FromMilliseconds(1));
-
-            await initializer.StartAsync(CancellationToken.None);
-            await Task.Delay(50);
-            await initializer.StopAsync(CancellationToken.None);
-
-            Assert.True(initializer.ExecuteTask!.IsCompletedSuccessfully);
-            Assert.False(neverUp.Initialized);
+            var request = Assert.Single(handler.Requests);
+            string query = Uri.UnescapeDataString(request.Url);
+            Assert.Contains("INSERT INTO siem_prod.events FORMAT JSONEachRow", query);
+            Assert.DoesNotContain("async_insert", query);
+            Assert.Equal(3, request.Body.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
         }
 
         private sealed class RecordingHandler : HttpMessageHandler
         {
-            public List<HttpRequestMessage> Requests { get; } = new();
+            public List<(string Url, string Body)> Requests { get; } = new();
 
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
-                Requests.Add(request);
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(string.Empty) });
+                Requests.Add((request.RequestUri!.AbsoluteUri, request.Content == null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken)));
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(string.Empty) };
             }
         }
+    }
 
-        private sealed class FakeAdapter : IColumnarSinkAdapter
+    public class LedgerFileReaderTests : LedgerDirectoryFixture
+    {
+        [Fact]
+        public async Task Reads_Across_Files_In_Order_Honors_Max_And_Resumes()
         {
-            private readonly int _failuresBeforeSuccess;
-            private int _calls;
+            WriteLedger("20261101", "a1", "a2");
+            WriteLedger("20261102", "b1", "b2", "b3");
+            var reader = new LedgerFileReader(Dir);
 
-            public FakeAdapter(StorageSinkType sinkType, int failuresBeforeSuccess)
+            var first = await reader.ReadAsync(null, 3);
+            Assert.Equal(new[] { "a1", "a2", "b1" }, first.Entries.Select(e => e.LogId));
+
+            var second = await reader.ReadAsync(first.Next, 10);
+            Assert.Equal(new[] { "b2", "b3" }, second.Entries.Select(e => e.LogId));
+
+            var caughtUp = await reader.ReadAsync(second.Next, 10);
+            Assert.Empty(caughtUp.Entries);
+            Assert.Equal(second.Next, caughtUp.Next);
+        }
+
+        [Fact]
+        public async Task Line_Still_Being_Written_Is_Not_Consumed_Until_Complete()
+        {
+            WriteLedger("20261101", "a1");
+            string full = Line("a2");
+            AppendRaw("20261101", full.Substring(0, 20));
+            var reader = new LedgerFileReader(Dir);
+
+            var partial = await reader.ReadAsync(null, 10);
+            Assert.Equal(new[] { "a1" }, partial.Entries.Select(e => e.LogId));
+
+            AppendRaw("20261101", full.Substring(20) + "\n");
+            var completed = await reader.ReadAsync(partial.Next, 10);
+            Assert.Equal(new[] { "a2" }, completed.Entries.Select(e => e.LogId));
+        }
+
+        [Fact]
+        public async Task Partial_Tail_In_An_Older_File_Is_Skipped()
+        {
+            WriteLedger("20261101", "a1");
+            AppendRaw("20261101", "{\"LogId\":\"torn");
+            WriteLedger("20261102", "b1");
+
+            var result = await new LedgerFileReader(Dir).ReadAsync(null, 10);
+            Assert.Equal(new[] { "a1", "b1" }, result.Entries.Select(e => e.LogId));
+            Assert.Equal("tumlog_20261102.jsonl", result.Next!.FileName);
+        }
+
+        [Fact]
+        public async Task Missing_Checkpoint_File_Continues_With_Later_File_And_Shrunk_File_Restarts()
+        {
+            WriteLedger("20261103", "c1");
+            var reader = new LedgerFileReader(Dir);
+
+            var afterDeletedFile = await reader.ReadAsync(new LedgerPosition("tumlog_20261101.jsonl", 999), 10);
+            Assert.Equal(new[] { "c1" }, afterDeletedFile.Entries.Select(e => e.LogId));
+
+            var recreated = await reader.ReadAsync(new LedgerPosition("tumlog_20261103.jsonl", 1_000_000), 10);
+            Assert.Equal(new[] { "c1" }, recreated.Entries.Select(e => e.LogId));
+        }
+
+        [Fact]
+        public async Task Corrupt_Lines_Are_Counted_And_Passed_Over()
+        {
+            WriteLedger("20261101", "a1");
+            AppendRaw("20261101", "not json\n\n");
+            WriteLedger("20261101", "a2");
+
+            var result = await new LedgerFileReader(Dir).ReadAsync(null, 10);
+            Assert.Equal(new[] { "a1", "a2" }, result.Entries.Select(e => e.LogId));
+            Assert.Equal(1, result.SkippedLines);
+        }
+    }
+
+    public class ColumnarLedgerReplicatorTests : LedgerDirectoryFixture
+    {
+        private ColumnarLedgerReplicator Create(FakeSink sink, int batchSize = 2)
+            => new(sink, new LedgerFileReader(Dir), CheckpointPath, batchSize);
+
+        [Fact]
+        public async Task Replicates_In_Batches_And_Resumes_From_Checkpoint_After_Restart()
+        {
+            WriteLedger("20261101", "a1", "a2", "a3");
+            var sink = new FakeSink();
+
+            var replicator = Create(sink);
+            Assert.Equal(2, await replicator.ReplicateBatchAsync());
+            Assert.Equal(1, await replicator.ReplicateBatchAsync());
+            Assert.Equal(0, await replicator.ReplicateBatchAsync());
+
+            WriteLedger("20261101", "a4");
+            var restarted = Create(sink);
+            Assert.Equal(1, await restarted.ReplicateBatchAsync());
+
+            Assert.Equal(new[] { "a1", "a2", "a3", "a4" }, sink.Written.Select(e => e.LogId));
+            Assert.Equal(2, sink.InitializeCalls); // once per replicator instance, not per batch
+        }
+
+        [Fact]
+        public async Task Failed_Insert_Keeps_The_Checkpoint_So_The_Batch_Is_Retried()
+        {
+            WriteLedger("20261101", "a1", "a2");
+            var sink = new FakeSink { FailIngestTimes = 1 };
+            var replicator = Create(sink, batchSize: 10);
+
+            await Assert.ThrowsAsync<HttpRequestException>(() => replicator.ReplicateBatchAsync());
+            Assert.Null(replicator.Checkpoint);
+
+            Assert.Equal(2, await replicator.ReplicateBatchAsync());
+            Assert.Equal(new[] { "a1", "a2" }, sink.Written.Select(e => e.LogId));
+        }
+
+        [Fact]
+        public async Task Entries_Written_Before_The_Table_Exists_Are_Delivered_Once_It_Does()
+        {
+            WriteLedger("20261101", "early1", "early2");
+            var sink = new FakeSink { FailInitializeTimes = 2 };
+            var replicator = Create(sink, batchSize: 10);
+
+            await Assert.ThrowsAsync<HttpRequestException>(() => replicator.ReplicateBatchAsync());
+            await Assert.ThrowsAsync<HttpRequestException>(() => replicator.ReplicateBatchAsync());
+            Assert.Equal(2, await replicator.ReplicateBatchAsync());
+            Assert.Equal(new[] { "early1", "early2" }, sink.Written.Select(e => e.LogId));
+        }
+
+        [Fact]
+        public async Task Unreadable_Checkpoint_Restarts_From_The_Beginning()
+        {
+            WriteLedger("20261101", "a1");
+            Directory.CreateDirectory(Path.GetDirectoryName(CheckpointPath)!);
+            File.WriteAllText(CheckpointPath, "{broken");
+
+            var sink = new FakeSink();
+            Assert.Equal(1, await Create(sink).ReplicateBatchAsync());
+            Assert.Equal("tumlog_20261101.jsonl", JsonSerializer.Deserialize(File.ReadAllText(CheckpointPath),
+                TumLogJsonSerializerContext.Default.LedgerPosition)!.FileName);
+        }
+
+        [Fact]
+        public async Task Service_Retries_Until_The_Sink_Recovers_And_Stops_Cleanly()
+        {
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
+            for (int i = 0; i < 5; i++)
             {
-                SinkType = sinkType;
-                _failuresBeforeSuccess = failuresBeforeSuccess;
+                await chain.AppendEntryAsync(new TumLogEntry { LogId = $"live{i}" });
             }
 
-            public StorageSinkType SinkType { get; }
+            var sink = new FakeSink { FailIngestTimes = 2 };
+            var service = new ColumnarReplicationService(
+                new[] { Create(sink, batchSize: 100) },
+                NullLogger<ColumnarReplicationService>.Instance,
+                pollInterval: TimeSpan.FromMilliseconds(10),
+                initialRetryDelay: TimeSpan.FromMilliseconds(5));
+
+            await service.StartAsync(CancellationToken.None);
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (sink.Written.Count < 5 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            await service.StopAsync(CancellationToken.None);
+            Assert.Equal(Enumerable.Range(0, 5).Select(i => $"live{i}"), sink.Written.Select(e => e.LogId));
+            Assert.True(service.ExecuteTask!.IsCompletedSuccessfully);
+        }
+
+        private sealed class FakeSink : IColumnarSinkAdapter
+        {
+            private readonly object _gate = new();
+            private readonly List<TumLogEntry> _written = new();
+
+            public int FailIngestTimes { get; set; }
+            public int FailInitializeTimes { get; set; }
+            public int InitializeCalls { get; private set; }
+
+            public List<TumLogEntry> Written
+            {
+                get { lock (_gate) return _written.ToList(); }
+            }
+
+            public StorageSinkType SinkType => StorageSinkType.ClickHouseColumnar;
             public bool IsEnabled => true;
-            public int InitializeCalls => Volatile.Read(ref _calls);
-            public bool Initialized { get; private set; }
 
             public Task InitializeAsync(CancellationToken cancellationToken = default)
             {
-                if (Interlocked.Increment(ref _calls) <= _failuresBeforeSuccess)
-                {
-                    throw new HttpRequestException("store unreachable");
-                }
-
-                Initialized = true;
+                InitializeCalls++;
+                if (FailInitializeTimes-- > 0) throw new HttpRequestException("table missing / store down");
                 return Task.CompletedTask;
             }
 
             public Task<int> IngestBatchAsync(IReadOnlyList<TumLogEntry> batch, CancellationToken cancellationToken = default)
-                => Task.FromResult(batch.Count);
+            {
+                if (FailIngestTimes-- > 0) throw new HttpRequestException("store down");
+                lock (_gate) _written.AddRange(batch);
+                return Task.FromResult(batch.Count);
+            }
 
             public string GetSchemaDefinitionSql() => string.Empty;
-
             public void Dispose() { }
-
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
     }

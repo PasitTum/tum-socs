@@ -154,6 +154,7 @@ services:
       Siem__Storage__ClickHouse__Database: ${CLICKHOUSE_DATABASE:-tum_siem_logs}
       Siem__Storage__ClickHouse__Username: ${CLICKHOUSE_USER:-tum_log_writer}
       Siem__Storage__ClickHouse__Password: ${CLICKHOUSE_PASSWORD:-}
+      Siem__Storage__ClickHouse__AllowInsecureTransport: ${CLICKHOUSE_ALLOW_INSECURE_TRANSPORT:-false}
     volumes:
       - tum_worm_ledger:/app/tum_logs
       - ../../../rules:/app/rules:ro

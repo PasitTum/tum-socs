@@ -54,6 +54,9 @@ spec:
               value: {{ .Values.clickhouse.database | quote }}
             - name: Siem__Storage__ClickHouse__Username
               value: {{ .Values.clickhouse.user | quote }}
+            - name: Siem__Storage__ClickHouse__AllowInsecureTransport
+              # In-cluster ClickHouse is reached over the cluster network; external endpoints should use https.
+              value: {{ if .Values.clickhouse.enabled }}"true"{{ else }}{{ .Values.clickhouse.allowInsecureTransport | default false | quote }}{{ end }}
             - name: Siem__Storage__ClickHouse__Password
               valueFrom:
                 secretKeyRef:

@@ -19,6 +19,7 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 using Tum.Trust.Security.Infrastructure.Analytics;
+using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Query;
 
 namespace Tum.Siem.Server.Extensions;
@@ -35,11 +36,17 @@ public static class ServiceCollectionExtensions
         var siemSection = configuration.GetSection(SiemServerOptions.SectionName);
         services.Configure<SiemServerOptions>(siemSection);
         var siemOptions = siemSection.Get<SiemServerOptions>() ?? new SiemServerOptions();
+        string storageDirectory = Path.IsPathRooted(siemOptions.StorageDirectory)
+            ? siemOptions.StorageDirectory
+            : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
 
         // 1.5 ClickHouse columnar log store (registered ONLY when Siem:Storage:ClickHouse:Endpoint is configured).
+        // ClickHouse is a projection of the WORM ledger: ColumnarReplicationService tails the ledger files and
+        // writes batches from a persisted checkpoint, so ingestion never waits on (or loses data to) ClickHouse.
         // Registered before AddTumLog so its TryAdd registration of ClickHouseSinkAdapter picks up these options.
         var clickHouseOptions = configuration.GetSection(ClickHouseStorageOptions.SectionName).Get<ClickHouseStorageOptions>()
             ?? new ClickHouseStorageOptions();
+        clickHouseOptions.Validate();
         if (clickHouseOptions.IsConfigured)
         {
             services.AddSingleton(new ClickHouseSinkOptions
@@ -49,28 +56,28 @@ public static class ServiceCollectionExtensions
                 TableName = clickHouseOptions.Table,
                 Username = clickHouseOptions.Username,
                 Password = clickHouseOptions.Password,
+                BatchSize = clickHouseOptions.BatchSize,
                 IsEnabled = true
             });
-            services.AddHostedService<ColumnarStorageInitializer>();
+            services.AddSingleton(sp => new ColumnarLedgerReplicator(
+                sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                new LedgerFileReader(storageDirectory),
+                Path.Combine(storageDirectory, ".replication", "clickhouse.checkpoint.json"),
+                clickHouseOptions.BatchSize,
+                sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>()));
+            services.AddHostedService<ColumnarReplicationService>();
         }
 
         // 2. Add OpenSIEM / TumLog Core
         services.AddTumLog(opts =>
         {
-            if (clickHouseOptions.IsConfigured)
-            {
-                opts.AddClickHouseSink(clickHouseOptions.Endpoint!.Trim(), clickHouseOptions.Database, clickHouseOptions.Table);
-            }
-
             opts.ApplicationName = siemOptions.ApplicationName;
             opts.Environment = siemOptions.Environment;
             opts.EnableAutoPiiMasking = siemOptions.EnableAutoPiiMasking;
             opts.EnableThreatDetection = siemOptions.EnableThreatDetection;
             opts.EnableMerkleChaining = siemOptions.EnableMerkleChaining;
             opts.WormRetentionDays = siemOptions.WormRetentionDays;
-            opts.StorageDirectory = Path.IsPathRooted(siemOptions.StorageDirectory)
-                ? siemOptions.StorageDirectory
-                : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
+            opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
         });
 

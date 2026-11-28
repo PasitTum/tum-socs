@@ -1,6 +1,8 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using System.Net;
+
 namespace Tum.Siem.Server.Configuration;
 
 /// <summary>
@@ -19,5 +21,45 @@ public sealed class ClickHouseStorageOptions
     public string? Username { get; set; }
     public string? Password { get; set; }
 
+    /// <summary>
+    /// Allow sending credentials over plain <c>http://</c> to a non-loopback host. Set this only when the
+    /// network path is private (e.g. a docker-compose network or an in-cluster Service).
+    /// </summary>
+    public bool AllowInsecureTransport { get; set; }
+
+    /// <summary>Ledger entries written to ClickHouse per insert.</summary>
+    public int BatchSize { get; set; } = 5000;
+
     public bool IsConfigured => !string.IsNullOrWhiteSpace(Endpoint);
+
+    /// <summary>
+    /// Fails start-up if credentials would cross a network in cleartext without an explicit opt-in.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Insecure configuration.</exception>
+    public void Validate()
+    {
+        if (!IsConfigured)
+        {
+            return;
+        }
+
+        if (!Uri.TryCreate(Endpoint!.Trim(), UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException($"{SectionName}:Endpoint must be an absolute http(s) URL.");
+        }
+
+        if (BatchSize < 1)
+        {
+            throw new InvalidOperationException($"{SectionName}:BatchSize must be at least 1.");
+        }
+
+        bool sendsCredentials = !string.IsNullOrEmpty(Username) || !string.IsNullOrEmpty(Password);
+        bool isLoopback = uri.IsLoopback || (IPAddress.TryParse(uri.Host, out var ip) && IPAddress.IsLoopback(ip));
+        if (sendsCredentials && uri.Scheme == Uri.UriSchemeHttp && !isLoopback && !AllowInsecureTransport)
+        {
+            throw new InvalidOperationException(
+                $"{SectionName}: credentials would be sent in cleartext to {uri.Host}. Use an https:// endpoint, " +
+                $"or set {SectionName}:AllowInsecureTransport=true if the network path is private.");
+        }
+    }
 }
