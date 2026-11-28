@@ -3,10 +3,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using DuckDB.NET.Data;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Tum.Trust.Security.Core.Interfaces.Logging;
@@ -16,14 +19,22 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
 {
     /// <summary>
     /// Embedded Columnar Storage Adapter streaming audit and threat telemetry to DuckDB.
-    /// Optimized for edge deployments, offline nodes, and ultra-fast vectorized OLAP queries.
+    /// Supports both native embedded DuckDB execution via <see cref="DuckDBConnection"/>
+    /// and custom command execution delegates via <see cref="DuckDbSinkOptions.CustomCommandExecutor"/>.
     /// </summary>
     public class DuckDbSinkAdapter : IColumnarSinkAdapter
     {
+        private static readonly Regex ValidTableNameRegex = new(
+            @"^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+            RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(100));
+
         private readonly DuckDbSinkOptions _options;
         private readonly ILogger<DuckDbSinkAdapter> _logger;
-        private bool _isInitialized;
         private readonly SemaphoreSlim _lock = new(1, 1);
+        private DuckDBConnection? _connection;
+        private bool _isInitialized;
+        private bool _disposed;
 
         /// <inheritdoc />
         public StorageSinkType SinkType => StorageSinkType.DuckDbEmbedded;
@@ -47,12 +58,9 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
         /// <inheritdoc />
         public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
-            if (!_options.IsEnabled)
-            {
-                return;
-            }
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (_isInitialized)
+            if (!_options.IsEnabled || _isInitialized)
             {
                 return;
             }
@@ -60,25 +68,14 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
                 if (_isInitialized)
                 {
                     return;
                 }
 
-                if (_options.CustomCommandExecutor == null)
-                {
-                    _logger.LogError("DuckDB initialization failed closed: no CustomCommandExecutor or native DuckDB driver is configured.");
-                    throw new InvalidOperationException("DuckDB initialization failed closed: no native DuckDB driver or CustomCommandExecutor is configured.");
-                }
-
-                if (_options.AutoCreateSchema)
-                {
-                    string ddl = GetSchemaDefinitionSql();
-                    await _options.CustomCommandExecutor(ddl, cancellationToken).ConfigureAwait(false);
-                    _logger.LogInformation("DuckDB table '{TableName}' schema initialized successfully", _options.TableName);
-                }
-
-                _isInitialized = true;
+                await InitializeLockedAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -94,25 +91,46 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
         /// <inheritdoc />
         public async Task<int> IngestBatchAsync(IReadOnlyList<TumLogEntry> batch, CancellationToken cancellationToken = default)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
             if (batch == null || batch.Count == 0 || !_options.IsEnabled)
             {
                 return 0;
             }
 
-            if (_options.CustomCommandExecutor == null)
+            if (_options.CustomCommandExecutor != null)
             {
-                _logger.LogError("DuckDB ingestion failed closed for {Count} entries: no native DuckDB driver or CustomCommandExecutor is configured.", batch.Count);
-                throw new InvalidOperationException("DuckDB ingestion failed closed: no native DuckDB driver or CustomCommandExecutor is configured.");
+                string insertSql = FormatBatchInsertSql(batch);
+                await _options.CustomCommandExecutor(insertSql, cancellationToken).ConfigureAwait(false);
+                return batch.Count;
             }
 
-            string insertSql = FormatBatchInsertSql(batch);
-            await _options.CustomCommandExecutor(insertSql, cancellationToken).ConfigureAwait(false);
-            return batch.Count;
+            ValidateNativeDatabasePath();
+            ValidateTableName();
+
+            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                if (!_isInitialized || _connection == null)
+                {
+                    await InitializeLockedAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                return await IngestBatchNativeLockedAsync(batch, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _lock.Release();
+            }
         }
 
         /// <inheritdoc />
         public string GetSchemaDefinitionSql()
         {
+            ValidateTableName();
+
             return $@"CREATE TABLE IF NOT EXISTS {_options.TableName} (
     log_id VARCHAR PRIMARY KEY,
     timestamp TIMESTAMP WITH TIME ZONE,
@@ -146,6 +164,8 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
         /// <returns>SQL INSERT statement.</returns>
         public string FormatBatchInsertSql(IReadOnlyList<TumLogEntry> batch)
         {
+            ValidateTableName();
+
             var sb = new StringBuilder(batch.Count * 256);
             sb.Append($"INSERT INTO {_options.TableName} VALUES ");
 
@@ -159,7 +179,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
                 var e = batch[i];
                 sb.Append('(');
                 sb.Append(SqlEscape(e.LogId)).Append(", ");
-                sb.Append('\'').Append(e.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fffzzz")).Append("', ");
+                sb.Append('\'').Append(e.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fffzzz", CultureInfo.InvariantCulture)).Append("', ");
                 sb.Append(SqlEscape(e.EventName)).Append(", ");
                 sb.Append(SqlEscape(e.Category.ToString())).Append(", ");
                 sb.Append(SqlEscape(e.Severity)).Append(", ");
@@ -169,22 +189,223 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
                 sb.Append(SqlEscape(e.ClientIp)).Append(", ");
                 sb.Append(SqlNullableEscape(e.RequestPath)).Append(", ");
                 sb.Append(SqlNullableEscape(e.HttpMethod)).Append(", ");
-                sb.Append(e.StatusCode?.ToString() ?? "NULL").Append(", ");
-                sb.Append(e.ExecutionDurationMs.ToString("F3", System.Globalization.CultureInfo.InvariantCulture)).Append(", ");
+                sb.Append(e.StatusCode?.ToString(CultureInfo.InvariantCulture) ?? "NULL").Append(", ");
+                sb.Append(e.ExecutionDurationMs.ToString("F3", CultureInfo.InvariantCulture)).Append(", ");
                 sb.Append(SqlEscape(e.PayloadSanitized)).Append(", ");
-                sb.Append(e.PiiRedactedCount).Append(", ");
+                sb.Append(e.PiiRedactedCount.ToString(CultureInfo.InvariantCulture)).Append(", ");
                 sb.Append(SqlEscape(e.TamperProofHash)).Append(", ");
                 sb.Append(SqlEscape(e.PreviousEntryHash)).Append(", ");
                 sb.Append(SqlEscape(e.MerkleRoot)).Append(", ");
                 sb.Append(SqlEscape(e.CorrelationId)).Append(", ");
                 sb.Append(SqlEscape(e.StandardAction)).Append(", ");
                 sb.Append(SqlEscape(e.DefenseModeApplied.ToString())).Append(", ");
-                sb.Append((long)e.ComplianceFlags);
+                sb.Append(((long)e.ComplianceFlags).ToString(CultureInfo.InvariantCulture));
                 sb.Append(')');
             }
 
             sb.Append(';');
             return sb.ToString();
+        }
+
+        private async Task InitializeLockedAsync(CancellationToken cancellationToken)
+        {
+            ValidateTableName();
+
+            if (_options.CustomCommandExecutor != null)
+            {
+                if (_options.AutoCreateSchema)
+                {
+                    string ddl = GetSchemaDefinitionSql();
+                    await _options.CustomCommandExecutor(ddl, cancellationToken).ConfigureAwait(false);
+                    _logger.LogInformation("DuckDB table '{TableName}' schema initialized successfully via custom executor", _options.TableName);
+                }
+
+                _isInitialized = true;
+                return;
+            }
+
+            ValidateNativeDatabasePath();
+
+            string dbPath = _options.DatabasePath.Trim();
+            if (!IsInMemoryDatabasePath(dbPath))
+            {
+                string? directory = Path.GetDirectoryName(dbPath);
+                if (!string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+            }
+
+            var connection = new DuckDBConnection($"Data Source={dbPath}");
+            try
+            {
+                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+                if (_options.AutoCreateSchema)
+                {
+                    using var command = connection.CreateCommand();
+                    command.CommandText = GetSchemaDefinitionSql();
+                    await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    _logger.LogInformation(
+                        "Native DuckDB table '{TableName}' schema initialized at '{DatabasePath}'",
+                        _options.TableName,
+                        dbPath);
+                }
+
+                _connection = connection;
+                _isInitialized = true;
+            }
+            catch
+            {
+                connection.Dispose();
+                throw;
+            }
+        }
+
+        private async Task<int> IngestBatchNativeLockedAsync(
+            IReadOnlyList<TumLogEntry> batch,
+            CancellationToken cancellationToken)
+        {
+            if (_connection == null)
+            {
+                throw new InvalidOperationException("Native DuckDB connection is not initialized.");
+            }
+
+            using var transaction = _connection.BeginTransaction();
+            try
+            {
+                using var command = _connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = $@"INSERT INTO {_options.TableName} (
+    log_id, timestamp, event_name, category, severity, application_name, environment,
+    user_id, client_ip, request_path, http_method, status_code, execution_duration_ms,
+    payload_sanitized, pii_redacted_count, tamper_proof_hash, previous_entry_hash,
+    merkle_root, correlation_id, standard_action, defense_mode, compliance_flags
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7,
+    $8, $9, $10, $11, $12, $13,
+    $14, $15, $16, $17,
+    $18, $19, $20, $21, $22
+);";
+
+                var pLogId = new DuckDBParameter();
+                var pTimestamp = new DuckDBParameter();
+                var pEventName = new DuckDBParameter();
+                var pCategory = new DuckDBParameter();
+                var pSeverity = new DuckDBParameter();
+                var pAppName = new DuckDBParameter();
+                var pEnvironment = new DuckDBParameter();
+                var pUserId = new DuckDBParameter();
+                var pClientIp = new DuckDBParameter();
+                var pRequestPath = new DuckDBParameter();
+                var pHttpMethod = new DuckDBParameter();
+                var pStatusCode = new DuckDBParameter();
+                var pDurationMs = new DuckDBParameter();
+                var pPayload = new DuckDBParameter();
+                var pPiiCount = new DuckDBParameter();
+                var pTamperHash = new DuckDBParameter();
+                var pPrevHash = new DuckDBParameter();
+                var pMerkleRoot = new DuckDBParameter();
+                var pCorrelationId = new DuckDBParameter();
+                var pStandardAction = new DuckDBParameter();
+                var pDefenseMode = new DuckDBParameter();
+                var pComplianceFlags = new DuckDBParameter();
+
+                command.Parameters.Add(pLogId);
+                command.Parameters.Add(pTimestamp);
+                command.Parameters.Add(pEventName);
+                command.Parameters.Add(pCategory);
+                command.Parameters.Add(pSeverity);
+                command.Parameters.Add(pAppName);
+                command.Parameters.Add(pEnvironment);
+                command.Parameters.Add(pUserId);
+                command.Parameters.Add(pClientIp);
+                command.Parameters.Add(pRequestPath);
+                command.Parameters.Add(pHttpMethod);
+                command.Parameters.Add(pStatusCode);
+                command.Parameters.Add(pDurationMs);
+                command.Parameters.Add(pPayload);
+                command.Parameters.Add(pPiiCount);
+                command.Parameters.Add(pTamperHash);
+                command.Parameters.Add(pPrevHash);
+                command.Parameters.Add(pMerkleRoot);
+                command.Parameters.Add(pCorrelationId);
+                command.Parameters.Add(pStandardAction);
+                command.Parameters.Add(pDefenseMode);
+                command.Parameters.Add(pComplianceFlags);
+
+                int inserted = 0;
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var e = batch[i];
+                    pLogId.Value = e.LogId ?? string.Empty;
+                    pTimestamp.Value = e.TimestampUtc;
+                    pEventName.Value = e.EventName ?? string.Empty;
+                    pCategory.Value = e.Category.ToString();
+                    pSeverity.Value = e.Severity ?? string.Empty;
+                    pAppName.Value = e.ApplicationName ?? string.Empty;
+                    pEnvironment.Value = e.Environment ?? string.Empty;
+                    pUserId.Value = e.UserId != null ? e.UserId : DBNull.Value;
+                    pClientIp.Value = e.ClientIp ?? string.Empty;
+                    pRequestPath.Value = e.RequestPath != null ? e.RequestPath : DBNull.Value;
+                    pHttpMethod.Value = e.HttpMethod != null ? e.HttpMethod : DBNull.Value;
+                    pStatusCode.Value = e.StatusCode.HasValue ? e.StatusCode.Value : DBNull.Value;
+                    pDurationMs.Value = e.ExecutionDurationMs;
+                    pPayload.Value = e.PayloadSanitized ?? string.Empty;
+                    pPiiCount.Value = e.PiiRedactedCount;
+                    pTamperHash.Value = e.TamperProofHash ?? string.Empty;
+                    pPrevHash.Value = e.PreviousEntryHash ?? string.Empty;
+                    pMerkleRoot.Value = e.MerkleRoot ?? string.Empty;
+                    pCorrelationId.Value = e.CorrelationId ?? string.Empty;
+                    pStandardAction.Value = e.StandardAction ?? string.Empty;
+                    pDefenseMode.Value = e.DefenseModeApplied.ToString();
+                    pComplianceFlags.Value = (long)e.ComplianceFlags;
+
+                    await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    inserted++;
+                }
+
+                transaction.Commit();
+                return inserted;
+            }
+            catch
+            {
+                try
+                {
+                    transaction.Rollback();
+                }
+                catch
+                {
+                    // Preserve original ingestion exception
+                }
+
+                throw;
+            }
+        }
+
+        private void ValidateNativeDatabasePath()
+        {
+            if (string.IsNullOrWhiteSpace(_options.DatabasePath))
+            {
+                _logger.LogError("DuckDB operation failed closed: DatabasePath is empty and no CustomCommandExecutor is configured.");
+                throw new InvalidOperationException(
+                    "DuckDB operation failed closed: DatabasePath must be configured when CustomCommandExecutor is not set.");
+            }
+        }
+
+        private void ValidateTableName()
+        {
+            if (string.IsNullOrWhiteSpace(_options.TableName) || !ValidTableNameRegex.IsMatch(_options.TableName))
+            {
+                throw new InvalidOperationException(
+                    $"DuckDB table name '{_options.TableName}' is invalid. Allowed format: ^[A-Za-z_][A-Za-z0-9_]{{0,127}}$.");
+            }
+        }
+
+        private static bool IsInMemoryDatabasePath(string path)
+        {
+            return string.Equals(path, ":memory:", StringComparison.OrdinalIgnoreCase) ||
+                   path.StartsWith(":memory:", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string SqlEscape(string? value)
@@ -202,15 +423,37 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
         /// <inheritdoc />
         public void Dispose()
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _connection?.Dispose();
+            _connection = null;
+            _isInitialized = false;
             _lock.Dispose();
             GC.SuppressFinalize(this);
         }
 
         /// <inheritdoc />
-        public ValueTask DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
-            Dispose();
-            return ValueTask.CompletedTask;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_connection != null)
+            {
+                await _connection.DisposeAsync().ConfigureAwait(false);
+                _connection = null;
+            }
+
+            _isInitialized = false;
+            _lock.Dispose();
+            GC.SuppressFinalize(this);
         }
     }
 }
