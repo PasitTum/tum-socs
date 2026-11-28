@@ -1,0 +1,60 @@
+# RBAC, Permission Scopes & Tenant Isolation
+
+- **Status:** `IMPLEMENTED` (35 granular permissions, Permission Groups, server/UI gates) · **`PLANNED`** (Multi-Tenant Isolation / `TenantId`)
+- **Source Reference:** [`Tum.Siem.Domain/Authorization/SiemPermissions.cs`](../../Tum.Siem.Domain/Authorization/SiemPermissions.cs) · `AuthService.cs` · `RbacPermissionsTests.cs`
+
+---
+
+## 1. Canonical Roles & Default Permission Inheritance
+
+`AuthService` binds three built-in role templates (`Administrator`, `SOCAnalyst`, `ComplianceAuditor`), combines them with Permission Group grants (`groups:manage`), and allows explicit per-user overrides (`users_registry.json` or PostgreSQL `permissions_json`):
+
+| Role | Default Scope & Responsibilities | Notable Restrictions |
+| :--- | :--- | :--- |
+| **`Administrator`** | Full grant of all **35** `SiemPermissions` across system configuration, user/group management, OIDC, AI setup, integrations, Sigma rules, and operations. | Protected against self-deletion and deletion/demotion of the last active Administrator (fail-closed `400`). |
+| **`SOCAnalyst`** | Operational monitoring, log ingestion/query, incident triage (`incidents:read/write`), Sigma read/sandbox (`rules:read`), posture scans, agents read, AI analysis (`ai:analyze`). | Cannot modify users/groups, alerts, system settings, OIDC, AI credentials, or delete rules/incidents/agents. |
+| **`ComplianceAuditor`** | Read-only radar/logs/incidents/rules/posture + Compliance read (`compliance:read`) + Web Activity Audit read & export (`audit:read`, `audit:export`). | Strictly cannot ingest logs, mutate rules/settings, operate infra/connectors, or manage accounts. |
+
+---
+
+## 2. Complete 35-Permission Catalog (`SiemPermissions`)
+
+| Module | Permission Code | Default Roles |
+| :--- | :--- | :--- |
+| **Radar & Graph** | `radar:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
+| **Log Explorer & Ingest** | `logs:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
+| | `logs:ingest` | `Administrator`, `SOCAnalyst` |
+| **Incidents** | `incidents:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
+| | `incidents:write` | `Administrator`, `SOCAnalyst` |
+| | `incidents:delete` | `Administrator` |
+| **Detection Rules** | `rules:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
+| | `rules:write`, `rules:delete` | `Administrator` |
+| **Log Decoders** | `decoders:read` | `Administrator`, `SOCAnalyst` |
+| **Posture & CVE** | `posture:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
+| | `posture:scan` | `Administrator`, `SOCAnalyst` |
+| **Endpoint Agents** | `agents:read` | `Administrator`, `SOCAnalyst` |
+| | `agents:manage`, `agents:delete` | `Administrator` |
+| **AI Analyzer** | `ai:analyze` | `Administrator`, `SOCAnalyst` |
+| | `ai:configure` | `Administrator` |
+| **Compliance & Audit** | `compliance:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
+| | `compliance:write` | `Administrator` |
+| | `audit:read`, `audit:export` | `Administrator`, `ComplianceAuditor` |
+| **Cloud & Docker** | `integrations:read`, `integrations:operate` | `Administrator` |
+| **Deployment & Infra** | `deployment:read`, `infra:operate` | `Administrator` |
+| **Administration** | `users:read`, `users:manage`, `users:delete`, `groups:manage` | `Administrator` |
+| | `alerts:read`, `alerts:manage`, `alerts:delete` | `Administrator` |
+| | `settings:read`, `settings:manage`, `oidc:manage` | `Administrator` |
+
+---
+
+## 3. Permission Scope & Tenant Isolation
+
+### Current Scope Model (`IMPLEMENTED`)
+Every permission above operates at **Single-Tenant Instance Scope** (`permission` JWT claim verified via ASP.NET Core authorization policies on every endpoint and mirrored in `Tum.Siem.Web` route guards).
+
+### Multi-Tenant Isolation Model (`PLANNED`)
+A repository-wide search across `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, and `Tum.Log` confirms **no `TenantId` isolation layer is currently implemented in C# code** (`Phase 3` / `Phase 6` Commercial Enterprise milestone). Before supporting multi-tenant hosting:
+1. **Identity Claim Binding:** Add an immutable server-verified `tenant_id` claim issued during login/OIDC exchange (never trusted from client query/body parameters).
+2. **Row-Level / Partition Scoping:** Scope PostgreSQL control-plane tables (`tenant_id` composite keys / Row-Level Security), WORM ledger directories (`{StorageDirectory}/{tenant_id}/`), and ClickHouse `WHERE tenant_id = {t_id:String}` mandatory query filters.
+3. **Agent Enrollment Isolation:** Bind each endpoint agent token (`agents_registry`) to a single `tenant_id` so compromised agent credentials cannot ingest into or query another tenant.
+4. **Adversarial Cross-Tenant Tests:** Require negative integration tests proving `403`/`404` fail-closed isolation before marking multi-tenancy `IMPLEMENTED`.
