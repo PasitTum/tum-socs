@@ -1,7 +1,7 @@
 # TUM-SOCS – AI Code Review Strategy & Configuration
 
 **Project:** TUM-SOCS / TUM-OpenSIEM  
-**Repository:** https://github.com/PasitTum/tum-socs  
+**Repository:** https://github.com/TUMOhm/tum-socs  
 **Status:** Active  
 **Review Architecture:** Multi-AI Code Review  
 **Approval Model:** Human Approval Required
@@ -25,7 +25,7 @@
 
 Repository ที่ใช้เป็นฐานในการออกแบบ:
 
-`PasitTum/tum-socs`
+`TUMOhm/tum-socs` (ย้ายจาก `PasitTum/tum-socs`)
 
 | Item | Current State |
 |---|---|
@@ -156,94 +156,14 @@ AI Review รองรับ PR ที่ Target ไปยังทั้ง `ma
 
 ## 5. CodeRabbit Configuration (`.coderabbit.yaml`)
 
-```yaml
-# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-
-language: en-US
-
-reviews:
-  profile: chill
-  request_changes_workflow: false
-  high_level_summary: true
-  review_status: true
-
-  auto_review:
-    enabled: true
-    auto_incremental_review: true
-    drafts: false
-    base_branches:
-      - ".*"
-
-  path_filters:
-    - "!**/node_modules/**"
-    - "!**/dist/**"
-    - "!**/build/**"
-    - "!**/coverage/**"
-    - "!**/.venv/**"
-    - "!**/vendor/**"
-
-  path_instructions:
-    - path: "**/*.cs"
-      instructions: |
-        Review C# code for correctness, security,
-        reliability, performance and maintainability.
-
-        Pay particular attention to:
-        - Async/await and concurrency safety
-        - Resource and memory management
-        - Null handling and exception handling
-        - Dependency injection and lifecycle management
-        - API contract consistency
-        - .NET 8 compatibility
-        - Native AOT compatibility where applicable
-
-        Report actionable defects rather than speculative
-        refactoring suggestions.
-
-    - path: "**/rules/**/*.yml"
-      instructions: |
-        Review Sigma detection rules for correctness,
-        detection coverage and false-positive risks.
-
-        Validate:
-        - Detection logic
-        - Selection and filter conditions
-        - Log source definitions
-        - MITRE ATT&CK tags
-        - False-positive documentation
-        - YAML syntax and consistency
-
-    - path: "**/*.csproj"
-      instructions: |
-        Review project configuration, dependency versions,
-        build settings, security settings and Native AOT
-        compatibility where applicable.
-
-    - path: ".github/workflows/**"
-      instructions: |
-        Review GitHub Actions workflows for:
-        - Least-privilege permissions
-        - Untrusted input handling
-        - Third-party action pinning
-        - Secret exposure
-        - Supply-chain security
-        - Workflow trigger safety
-
-    - path: "**/Dockerfile*"
-      instructions: |
-        Review container security, non-root execution,
-        image provenance, dependency management and
-        unnecessary privileges.
-
-    - path: "**/SECURITY.md"
-      instructions: |
-        Check that security reporting procedures and
-        supported-version policies are clear and consistent.
-```
+See the live repository configuration at [`.coderabbit.yaml`](../.coderabbit.yaml), which instructs CodeRabbit to enforce:
+- Clean Architecture layer boundaries (`Server -> Infrastructure -> Application -> Domain`, no `.cs` files under legacy `Tum.Siem.Server/{Services,Persistence,Models,Authorization,Configuration}`).
+- C# async/concurrency safety, resource lifecycle, .NET 8 / C# 12 & Native AOT compatibility.
+- Sigma YAML detection rule checks (`**/rules/**/*.yml`), GitHub Actions security, Dockerfile non-root checks, and `SECURITY.md` consistency.
 
 ## 6. Sourcery Configuration
 
-ติดตั้ง Sourcery GitHub Integration และเปิดใช้งานสำหรับ Repository `PasitTum/tum-socs`
+ติดตั้ง Sourcery GitHub Integration (optional secondary reviewer) สำหรับ Repository `TUMOhm/tum-socs` (หมายเหตุ: `.sourcery.yaml` ปิด automated PR branches ไว้และข้ามอัตโนมัติในโหมดปัจจุบัน)
 
 การตั้งค่าที่แนะนำ:
 
