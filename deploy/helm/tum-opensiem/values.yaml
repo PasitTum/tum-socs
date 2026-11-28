@@ -36,6 +36,8 @@ service:
   httpPort: 5200
   syslogUdpPort: 514
   syslogTcpPort: 514
+  # Non-root container binds unprivileged port 5514; Service maps 514 -> 5514
+  syslogContainerPort: 5514
   annotations: {}
 
 ingress:
@@ -75,17 +77,24 @@ siemConfig:
   enableMerkleChaining: true
   wormRetentionDays: 90
   ntpServerHost: "time.navy.mi.th"
+  corsOrigins:
+    - "https://siem.tum-enterprise.internal"
 
 # Embedded ClickHouse Sub-Deployment (Can be disabled if external ClickHouse cluster is used)
 clickhouse:
   enabled: true
+  externalEndpoint: ""
   image:
     repository: clickhouse/clickhouse-server
     tag: "24.3-alpine"
     pullPolicy: IfNotPresent
   database: tum_siem
   user: tum_admin
-  password: tum_sovereign_2026
+  # Provide an existing Kubernetes Secret name or override via --set clickhouse.password=...
+  # If neither is set at install time, secret.yaml generates a random 24-char password.
+  existingSecret: ""
+  existingSecretKey: "clickhouse-password"
+  password: ""
   persistence:
     size: 200Gi
     storageClass: ""

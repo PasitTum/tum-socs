@@ -5,7 +5,7 @@
  * High-throughput asynchronous telemetry forwarder streaming multi-layer logs into TUM-OpenSIEM Core.
  */
 export class TelemetryForwarder {
-  constructor(siemBaseUrl = 'http://localhost:5000') {
+  constructor(siemBaseUrl = process.env.SIEM_URL || 'http://localhost:5200') {
     this.siemBaseUrl = siemBaseUrl;
     this.token = null;
     this.tokenExpires = 0;
@@ -20,11 +20,20 @@ export class TelemetryForwarder {
   }
 
   async authenticate() {
+    const username = process.env.SIEM_USERNAME;
+    const password = process.env.SIEM_PASSWORD;
+
+    if (!username || !password) {
+      console.error('[TelemetryForwarder] Missing SIEM_USERNAME or SIEM_PASSWORD environment variables; cannot authenticate.');
+      this.stats.errors++;
+      return false;
+    }
+
     try {
       const res = await fetch(`${this.siemBaseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'admin', password: 'TumAdmin2026!#' }),
+        body: JSON.stringify({ username, password }),
       });
       if (!res.ok) throw new Error(`Auth failed: ${res.statusText}`);
       const data = await res.json();

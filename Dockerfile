@@ -60,9 +60,12 @@ COPY --chown=tumsiem:tumsiem rules ./rules
 
 USER tumsiem
 
-EXPOSE 5200 514/udp 514/tcp
+# Non-root container binds unprivileged Syslog port 5514 (map host/Service 514 -> 5514)
+EXPOSE 5200 5514/udp 5514/tcp
 ENV ASPNETCORE_URLS=http://+:5200
 ENV ASPNETCORE_ENVIRONMENT=Production
+ENV SIEM_SYSLOG_UDP_PORT=5514
+ENV SIEM_SYSLOG_TCP_PORT=5514
 ENV DOTNET_EnableDiagnostics=0
 ENV TZ=Asia/Bangkok
 

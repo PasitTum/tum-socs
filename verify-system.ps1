@@ -1,119 +1,141 @@
 # ==============================================================================
-# TUM-OpenSIEM End-to-End System Verification & Forensic Proof Script
-# Demonstrates 100% real backend processing, cryptography, WORM storage, and detection
+# TUM-OpenSIEM End-to-End System Verification Script
+# Verifies live backend status, auth, ingestion, PII masking, Sigma detection,
+# WORM ledger persistence, and forensic query counts (fails closed on errors).
 # ==============================================================================
 
+param(
+    [string]$BaseUrl = $(if ($env:SIEM_URL) { $env:SIEM_URL.TrimEnd('/') } else { "http://localhost:5200" }),
+    [string]$Username = $(if ($env:SIEM_USERNAME) { $env:SIEM_USERNAME } else { "admin" }),
+    [string]$Password = $env:SIEM_PASSWORD
+)
+
+$ErrorActionPreference = 'Stop'
+
 Write-Host "==============================================================================" -ForegroundColor Cyan
-Write-Host " TUM-OpenSIEM Core Sovereign Verification & Proof Suite" -ForegroundColor Cyan
+Write-Host " TUM-OpenSIEM System Verification Suite" -ForegroundColor Cyan
+Write-Host " Target Base URL: $BaseUrl" -ForegroundColor Cyan
 Write-Host "==============================================================================`n" -ForegroundColor Cyan
 
-$baseUrl = "http://localhost:5000"
+if ([string]::IsNullOrWhiteSpace($Password)) {
+    Write-Error "Credentials required: pass -Password or set `$env:SIEM_PASSWORD before running verify-system.ps1."
+    exit 1
+}
 
 # Step 1: Health & Engine Check
-Write-Host "[STEP 1] Checking Core Engine Status on $baseUrl/api/status..." -ForegroundColor Yellow
+Write-Host "[STEP 1] Checking Core Engine Status on $BaseUrl/api/status..." -ForegroundColor Yellow
 try {
-    $status = Invoke-RestMethod -Uri "$baseUrl/api/status" -TimeoutSec 3
-    $engineName = $status.engine
-    $engineVer = $status.version
-    $rulesCount = $status.activeSigmaRules
-    $chainOk = $status.chainIntact
-    $merkle = $status.globalMerkleRoot
+    $status = Invoke-RestMethod -Uri "$BaseUrl/api/status" -TimeoutSec 5
+    Write-Host "  [OK] Engine Name:          $($status.engine)" -ForegroundColor Green
+    Write-Host "  [OK] Engine Version:       $($status.version)" -ForegroundColor Green
+    Write-Host "  [OK] Active Sigma Rules:   $($status.activeSigmaRules) Rules" -ForegroundColor Green
+    Write-Host "  [OK] Cryptographic Chain:  Intact = $($status.chainIntact)" -ForegroundColor Green
+    Write-Host "  [OK] Current Merkle Root:  $($status.globalMerkleRoot)" -ForegroundColor Green
 
-    Write-Host "  [OK] Engine Name:          $engineName" -ForegroundColor Green
-    Write-Host "  [OK] Engine Version:       $engineVer" -ForegroundColor Green
-    Write-Host "  [OK] Active Sigma Rules:   $rulesCount Rules Compiled in Memory" -ForegroundColor Green
-    Write-Host "  [OK] Cryptographic Chain:  Intact = $chainOk" -ForegroundColor Green
-    Write-Host "  [OK] Current Merkle Root:  $merkle" -ForegroundColor Green
+    if (-not $status.chainIntact) {
+        Write-Error "Cryptographic WORM chain integrity check returned false."
+        exit 1
+    }
+    if ([int]$status.activeSigmaRules -lt 1) {
+        Write-Error "Expected at least 1 active Sigma rule, got $($status.activeSigmaRules)."
+        exit 1
+    }
 } catch {
-    Write-Host "  [ERROR] Failed to connect to $baseUrl. Ensure server is running." -ForegroundColor Red
+    Write-Error "Failed to verify $BaseUrl/api/status: $_"
     exit 1
 }
 
 # Step 2: Role-Based Authentication & Token Issue
-Write-Host "`n[STEP 2] Authenticating as SecOps Director (Admin)..." -ForegroundColor Yellow
-$authBody = @{ username = "admin"; password = "TumAdmin2026!#" } | ConvertTo-Json
-$auth = Invoke-RestMethod -Uri "$baseUrl/api/auth/login" -Method Post -Body $authBody -ContentType "application/json"
+Write-Host "`n[STEP 2] Authenticating as '$Username'..." -ForegroundColor Yellow
+$authBody = @{ username = $Username; password = $Password } | ConvertTo-Json
+$auth = Invoke-RestMethod -Uri "$BaseUrl/api/auth/login" -Method Post -Body $authBody -ContentType "application/json" -TimeoutSec 5
+if ([string]::IsNullOrWhiteSpace($auth.token)) {
+    Write-Error "Authentication succeeded without returning a bearer token."
+    exit 1
+}
 $token = $auth.token
-$fullName = $auth.user.fullName
-$role = $auth.user.role
-$tokenSnippet = $token.Substring(0, 32)
-Write-Host "  [OK] Authenticated User:   $fullName ($role)" -ForegroundColor Green
-Write-Host "  [OK] JWT Security Token:   $tokenSnippet...[HMAC-SHA256 SIGNED]" -ForegroundColor Green
+Write-Host "  [OK] Authenticated User:   $($auth.user.fullName) ($($auth.user.role))" -ForegroundColor Green
 
-# Step 3: Injecting Live Attack & Testing AI PII Masking
-Write-Host "`n[STEP 3] Injecting Live SQL Injection Attack with Sensitive Thai National ID..." -ForegroundColor Yellow
+# Step 3: Injecting Live Attack & Verifying PII Masking + Sigma Detection
+Write-Host "`n[STEP 3] Ingesting SQLi test event with sensitive Thai National ID..." -ForegroundColor Yellow
+$rawNationalId = "1100500123456"
+$marker = "verify-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
 $testEvent = @{
     eventName = "HTTP.EXPLOIT.SQLI"
     clientIp = "185.220.101.5"
     httpMethod = "POST"
     requestPath = "/api/v1/checkout"
-    payloadSanitized = "POST /api/v1/checkout user=admin UNION SELECT * FROM accounts-- citizen_id=1100500123456"
+    payloadSanitized = "POST /api/v1/checkout marker=$marker user=admin UNION SELECT * FROM accounts-- citizen_id=$rawNationalId"
 } | ConvertTo-Json
 
 $headers = @{ Authorization = "Bearer $token" }
-$ingestRes = Invoke-RestMethod -Uri "$baseUrl/api/logs/ingest" -Method Post -Body $testEvent -ContentType "application/json" -Headers $headers
-$logId = $ingestRes.logId
-$risk = $ingestRes.riskScore
-$band = $ingestRes.severityBand
-$sigmaMatches = $ingestRes.sigmaMatchesCount
-$hash = $ingestRes.tamperProofHash
-$newMerkle = $ingestRes.merkleRoot
+$ingestRes = Invoke-RestMethod -Uri "$BaseUrl/api/logs/ingest" -Method Post -Body $testEvent -ContentType "application/json" -Headers $headers -TimeoutSec 5
 
-Write-Host "  [OK] Event Ingested ID:    $logId" -ForegroundColor Green
-Write-Host "  [THREAT] Risk Score:       $risk / 100 ($band)" -ForegroundColor Red
-Write-Host "  [THREAT] Sigma Matches:    $sigmaMatches Matched Rule(s)" -ForegroundColor Red
-Write-Host "  [CRYPTO] Tamper Hash:      $hash" -ForegroundColor Green
-Write-Host "  [CRYPTO] Merkle Root:      $newMerkle" -ForegroundColor Green
+if ([string]::IsNullOrWhiteSpace($ingestRes.logId) -or [string]::IsNullOrWhiteSpace($ingestRes.tamperProofHash)) {
+    Write-Error "Ingestion response missing logId or tamperProofHash."
+    exit 1
+}
+if ([int]$ingestRes.piiRedacted -lt 1) {
+    Write-Error "PII masking assertion failed: expected piiRedacted >= 1, got $($ingestRes.piiRedacted)."
+    exit 1
+}
+if ([int]$ingestRes.sigmaMatchesCount -lt 1) {
+    Write-Error "Sigma detection assertion failed: expected sigmaMatchesCount >= 1 for SQLi payload, got $($ingestRes.sigmaMatchesCount)."
+    exit 1
+}
 
-# Step 4: Physical Disk Ledger Proof
-Write-Host "`n[STEP 4] Inspecting Physical WORM Disk Ledger File..." -ForegroundColor Yellow
-$logDir = "Tum.Siem.Server\bin\Debug\net8.0\tum_logs"
-if (Test-Path $logDir) {
-    $latestFile = Get-ChildItem -Path $logDir -Filter "*.jsonl" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($latestFile) {
-        $filePath = $latestFile.FullName
-        $fileBytes = $latestFile.Length
-        $lastLine = Get-Content -Path $filePath -Tail 1
-        $snippet = if ($lastLine.Length -gt 100) { $lastLine.Substring(0, 100) + "..." } else { $lastLine }
-        Write-Host "  [DISK] File Path:          $filePath ($fileBytes bytes)" -ForegroundColor Green
-        Write-Host "  [DISK] Record on Disk:     $snippet" -ForegroundColor Cyan
+Write-Host "  [OK] Event Ingested ID:    $($ingestRes.logId)" -ForegroundColor Green
+Write-Host "  [OK] PII Redacted Count:   $($ingestRes.piiRedacted)" -ForegroundColor Green
+Write-Host "  [OK] Risk Score:           $($ingestRes.riskScore) / 100 ($($ingestRes.severityBand))" -ForegroundColor Green
+Write-Host "  [OK] Sigma Matches:        $($ingestRes.sigmaMatchesCount)" -ForegroundColor Green
+Write-Host "  [OK] Tamper Hash:          $($ingestRes.tamperProofHash)" -ForegroundColor Green
+
+# Step 4: Physical Disk Ledger Inspection (if running locally)
+Write-Host "`n[STEP 4] Checking local WORM Disk Ledger files (if present)..." -ForegroundColor Yellow
+$repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$candidateLogDirs = @(
+    (Join-Path $repoRoot "Tum.Siem.Server\tum_logs"),
+    (Join-Path $repoRoot "Tum.Siem.Server\bin\Release\net8.0\tum_logs"),
+    (Join-Path $repoRoot "Tum.Siem.Server\bin\Debug\net8.0\tum_logs")
+)
+$inspectedDisk = $false
+foreach ($logDir in $candidateLogDirs) {
+    if (Test-Path $logDir) {
+        $latestFile = Get-ChildItem -Path $logDir -Filter "*.jsonl" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($latestFile) {
+            $inspectedDisk = $true
+            $lastLine = Get-Content -Path $latestFile.FullName -Tail 1
+            if ($lastLine -match [regex]::Escape($rawNationalId)) {
+                Write-Error "Unmasked Thai National ID found in local WORM ledger file '$($latestFile.FullName)'!"
+                exit 1
+            }
+            Write-Host "  [OK] Verified masked disk record in $($latestFile.FullName) ($($latestFile.Length) bytes)" -ForegroundColor Green
+            break
+        }
     }
 }
+if (-not $inspectedDisk) {
+    Write-Host "  [INFO] No local tum_logs/*.jsonl directory found (normal for remote or containerized targets)." -ForegroundColor Gray
+}
 
-# Step 5: Query Engine Verification (Lucene / SQL-like search)
-Write-Host "`n[STEP 5] Testing Forensic Event Query Explorer (q=UNION)..." -ForegroundColor Yellow
-$queryRes = Invoke-RestMethod -Uri "$baseUrl/api/logs/query?q=UNION" -Headers $headers
-$scanned = $queryRes.totalScanned
-$matched = $queryRes.totalMatched
-$duration = $queryRes.executionDurationMs
-Write-Host "  [OK] Scanned Items:        $scanned records" -ForegroundColor Green
-Write-Host "  [OK] Matched Exploits:     $matched records found" -ForegroundColor Green
-Write-Host "  [OK] Scan Latency:         $duration ms" -ForegroundColor Green
+# Step 5: Query Engine Verification & Redaction Check
+Write-Host "`n[STEP 5] Verifying Forensic Event Query (q=$marker)..." -ForegroundColor Yellow
+$queryRes = Invoke-RestMethod -Uri "$BaseUrl/api/logs/query?q=$marker" -Headers $headers -TimeoutSec 5
+if ([int]$queryRes.totalMatched -lt 1) {
+    Write-Error "Query engine assertion failed: expected totalMatched >= 1 for marker '$marker', got $($queryRes.totalMatched)."
+    exit 1
+}
 
-# Step 6: Verify Standalone Multi-Platform Binaries
-Write-Host "`n[STEP 6] Checking Standalone Executable Binaries on Disk..." -ForegroundColor Yellow
-$winExe = "dist\desktop\win-unpacked\TUM-OpenSIEM.exe"
-$winServer = "dist\win-x64\Tum.Siem.Server.exe"
-$linuxBin = "dist\linux-x64\Tum.Siem.Server"
-$macBin = "dist\osx-arm64\Tum.Siem.Server"
+$serializedResults = $queryRes | ConvertTo-Json -Depth 6
+if ($serializedResults -match [regex]::Escape($rawNationalId)) {
+    Write-Error "PII leakage detected: raw National ID '$rawNationalId' returned in query results!"
+    exit 1
+}
 
-if (Test-Path $winExe) {
-    $mb = [Math]::Round(((Get-Item $winExe).Length / 1MB), 1)
-    Write-Host "  [PLATFORM] Windows Desktop:  $winExe ($mb MB)" -ForegroundColor Green
-}
-if (Test-Path $winServer) {
-    $mb = [Math]::Round(((Get-Item $winServer).Length / 1MB), 1)
-    Write-Host "  [PLATFORM] Windows Server:   $winServer ($mb MB)" -ForegroundColor Green
-}
-if (Test-Path $linuxBin) {
-    $mb = [Math]::Round(((Get-Item $linuxBin).Length / 1MB), 1)
-    Write-Host "  [PLATFORM] Linux Binary:     $linuxBin ($mb MB)" -ForegroundColor Green
-}
-if (Test-Path $macBin) {
-    $mb = [Math]::Round(((Get-Item $macBin).Length / 1MB), 1)
-    Write-Host "  [PLATFORM] macOS Apple Silicon: $macBin ($mb MB)" -ForegroundColor Green
-}
+Write-Host "  [OK] Scanned Items:        $($queryRes.totalScanned)" -ForegroundColor Green
+Write-Host "  [OK] Matched Items:        $($queryRes.totalMatched) (raw PII absent)" -ForegroundColor Green
+Write-Host "  [OK] Scan Latency:         $($queryRes.executionDurationMs) ms" -ForegroundColor Green
 
 Write-Host "`n==============================================================================" -ForegroundColor Green
-Write-Host " PROOF VERIFIED: SYSTEM IS 100% OPERATIONAL & PRODUCTION FUNCTIONAL!" -ForegroundColor Green
+Write-Host " VERIFICATION PASSED: Status, Auth, PII Masking, Sigma, and Query checks OK." -ForegroundColor Green
 Write-Host "==============================================================================`n" -ForegroundColor Green
