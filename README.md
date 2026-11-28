@@ -32,6 +32,7 @@ flowchart LR
     subgraph Core["2. Tum.Log & Core Pipeline"]
         RB["RingBuffer Ingestor"]
         PII["TumPiiSanitizer & Leak Shield"]
+        GOV["SmartSamplingGovernor"]
         SIG["SigmaRuleEngine (20 Rules) + Risk"]
     end
 
@@ -49,10 +50,9 @@ flowchart LR
 
     HTTP --> DEC --> RB
     SYSLOG --> DEC
-    RB --> PII --> SIG --> WORM
-    WORM --> REP --> CH
-    SIG --> API
-    CH --> API
+    RB --> PII --> WORM
+    WORM --> GOV --> SIG --> API
+    WORM --> REP --> CH --> API
     PG --> API
     API <--> WEB
 ```
@@ -92,7 +92,13 @@ docker compose up -d
 
 - **Web Console & API:** `http://localhost:5200`
 - **Syslog Receiver:** Host port `514` (UDP/TCP) mapped to container non-root port `5514`
-- **Offline Maintenance CLI:** `dotnet run --project Tum.Siem.Server -- ledger scrub-raw-pii --storage <dir> --backup <dir>`
+- **Offline Maintenance CLI (Stop Server First):**
+  ```bash
+  # Stop the server / container before scrubbing so no concurrent writes occur during file replacement
+  docker compose stop tum-siem-appliance
+  docker compose run --rm --entrypoint dotnet tum-siem-appliance Tum.Siem.Server.dll ledger scrub-raw-pii --storage /app/tum_logs --backup /app/tum_logs_backup
+  docker compose start tum-siem-appliance
+  ```
 
 ### Option 2: Local Build & Verification
 
@@ -101,17 +107,17 @@ dotnet build Tum.Socs.sln
 dotnet test Tum.Socs.sln --configuration Release
 ```
 
-For full Windows/Linux setup and Frontend (`Tum.Siem.Web`) commands, see [Development Setup](docs/development/DEVELOPMENT_SETUP.md) and [Platform Guide](README-PLATFORMS.md).
+For full Windows/Linux setup and Frontend (`Tum.Siem.Web`) commands, see [`README-PLATFORMS.md`](README-PLATFORMS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 
 ## Documentation Navigation (`RFC-DOCS-001`)
 
-| Category | Scope | Key Documents |
+| Category | Scope | Current Anchors & Target Roadmap |
 | :--- | :--- | :--- |
 | **01 — Overview** | Vision, roadmap, calibrated feature status | [`PROJECT_VISION.md`](docs/PROJECT_VISION.md) · [`ROADMAP.md`](docs/ROADMAP.md) · [`FEATURES.md`](docs/FEATURES.md) · [`RFC-DOCS-001.md`](docs/RFC-DOCS-001.md) |
-| **02 — Architecture** | Clean Architecture layers, data flow, stack, ADRs | [`docs/architecture/`](docs/architecture/README.md) · [`SYSTEM_ARCHITECTURE.md`](docs/architecture/SYSTEM_ARCHITECTURE.md) · [`DATA_FLOW.md`](docs/architecture/DATA_FLOW.md) · [`TECH_STACK.md`](docs/architecture/TECH_STACK.md) |
-| **03 — Engineering** | Git Flow, setup, coding standards, testing | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`GIT_FLOW.md`](GIT_FLOW.md) · [`DEVELOPMENT_SETUP.md`](docs/development/DEVELOPMENT_SETUP.md) · [`CODING_STANDARDS.md`](docs/development/CODING_STANDARDS.md) · [`TESTING.md`](docs/development/TESTING.md) |
-| **04 — Security** | AuthN/OIDC, RBAC, tenant roadmap, WORM audit | [`SECURITY.md`](SECURITY.md) · [`SECURITY_ARCHITECTURE.md`](docs/security/SECURITY_ARCHITECTURE.md) · [`RBAC.md`](docs/security/RBAC.md) · [`THREAT_MODEL.md`](docs/security/THREAT_MODEL.md) · [`AUDIT_LOGGING.md`](docs/security/AUDIT_LOGGING.md) |
-| **05 — SIEM Features** | Ingestion, parsing, Sigma, detection, incidents, retention | [`LOG_INGESTION.md`](docs/features/LOG_INGESTION.md) · [`DETECTION_ENGINE.md`](docs/features/DETECTION_ENGINE.md) · [`INCIDENT_MANAGEMENT.md`](docs/features/INCIDENT_MANAGEMENT.md) · [`DATA_RETENTION.md`](docs/features/DATA_RETENTION.md) |
-| **06 — AI Platform** | Agent rules, BYOM AI hosting, security, approval matrix | [`AGENTS.md`](AGENTS.md) · [`GEMINI.md`](GEMINI.md) · [`AI_ARCHITECTURE.md`](docs/ai/AI_ARCHITECTURE.md) · [`AI_DEVELOPMENT_WORKFLOW.md`](docs/ai/AI_DEVELOPMENT_WORKFLOW.md) · [`AI_APPROVAL_POLICY.md`](docs/ai/AI_APPROVAL_POLICY.md) |
+| **02 — Architecture** | Clean Architecture layers, data flow, stack, ADRs | Defined in [`RFC-DOCS-001` Category 02](docs/RFC-DOCS-001.md) *(staged in PR #49)* |
+| **03 — Engineering** | Git Flow, setup, coding standards, testing | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`GIT_FLOW.md`](GIT_FLOW.md) · *(extended docs staged in PR #50)* |
+| **04 — Security** | AuthN/OIDC, RBAC, tenant roadmap, WORM audit | [`SECURITY.md`](SECURITY.md) · *(extended docs staged in PR #51)* |
+| **05 — SIEM Features** | Ingestion, parsing, Sigma, detection, incidents, retention | Defined in [`RFC-DOCS-001` Category 05](docs/RFC-DOCS-001.md) *(staged in PR #52)* |
+| **06 — AI Platform** | Agent rules, BYOM AI hosting, security, approval matrix | [`AGENTS.md`](AGENTS.md) · [`GEMINI.md`](GEMINI.md) · [`AI_CODE_REVIEW_STRATEGY.md`](docs/AI_CODE_REVIEW_STRATEGY.md) · [`approval-matrix.md`](.agents/policies/approval-matrix.md) |

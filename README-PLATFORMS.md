@@ -15,11 +15,11 @@
 
 ---
 
-## 🪟 2. Windows Standalone Server (.exe) — `PARTIAL`
+## 🪟 2. Windows Self-Contained Deployment (`win-x64`) — `PARTIAL`
 * **แนวทางการ Deploy จริงที่แนะนำในปัจจุบัน:** ใช้ Docker Appliance (`docker compose up -d`) บนพอร์ต `:5200` หรือรันผ่าน .NET 8 SDK (`dotnet run --project Tum.Siem.Server`)
-* **Single-File Binary Publish (Self-contained):** สามารถสั่ง publish สำหรับ Windows x64 ได้ผ่าน CLI (หมายเหตุ: DuckDB/Npgsql ยังไม่รองรับ `PublishAot=true` บน Server; `PublishSingleFile` ต้องทดสอบตาม target runtime):
+* **Self-Contained Binary Output (ไม่ใช้ `PublishAot`):** สามารถสั่ง publish สำหรับ Windows x64 ได้ผ่าน CLI (หมายเหตุ: หากไม่ใส่ `-p:PublishSingleFile=true` จะสร้างเป็นโฟลเดอร์ที่มี `.exe` พร้อมไฟล์ `.dll` และ DuckDB/Npgsql ยังไม่รองรับ Native AOT บน Server):
   ```powershell
-  dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r win-x64 --self-contained true
+  dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
   ```
 
 ---
@@ -30,7 +30,7 @@
   ```bash
   ./Tum.Siem.Server --urls "http://0.0.0.0:5200"
   ```
-* โปรดตรวจสอบผล Benchmark ภายใต้บริบท Disk-Flushed vs In-Memory ที่ calibrated แล้วใน [README.md](README.md) และ [docs/development/TESTING.md](docs/development/TESTING.md) (ไม่มีตัวเลข 8.8M EPS แบบ production continuous throughput ที่ยังไม่ผ่านการพิสูจน์)
+* โปรดตรวจสอบผล Benchmark ภายใต้บริบท Disk-Flushed vs In-Memory ที่ calibrated แล้วใน [README.md](README.md) (`TumSiemThroughputBenchmarkTests` / `TumStressTest24hSoakBenchmark`) (ไม่มีตัวเลข 8.8M EPS แบบ production continuous throughput ที่ยังไม่ผ่านการพิสูจน์)
 
 ---
 
