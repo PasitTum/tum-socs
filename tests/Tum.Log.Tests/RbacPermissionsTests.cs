@@ -808,12 +808,16 @@ public sealed class RbacPermissionsTests
             harness.FailSettingWrite = true;
             Assert.Throws<InvalidOperationException>(() => storeAuth.DeleteUser("analyst", "admin"));
             Assert.Contains(storeAuth.GetUsers(), u => u.Username == "analyst");
+            Assert.Contains("analyst", storeAuth.GetPermissionGroups().Single(g => g.GroupId == "ops-group").MemberUsernames);
 
             harness.FailSettingWrite = false;
             var (deleted, delErr) = storeAuth.DeleteUser("analyst", "admin");
             Assert.True(deleted);
             Assert.Null(delErr);
             Assert.Empty(storeAuth.GetPermissionGroups().Single(g => g.GroupId == "ops-group").MemberUsernames);
+            var persistedGroupsJson = harness.LoadSettingJson("rbac_permission_groups")?.SettingValueJson;
+            Assert.NotNull(persistedGroupsJson);
+            Assert.DoesNotContain("analyst", persistedGroupsJson!, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {

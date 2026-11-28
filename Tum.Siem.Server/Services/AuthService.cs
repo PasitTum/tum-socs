@@ -450,8 +450,9 @@ public sealed class AuthService : IAuthService, IDisposable
                 return;
             }
 
+            bool attachedNow = _groupsWatcher == null;
             EnsureGroupsWatcherLocked();
-            if (_groupsWatcher != null && Interlocked.Exchange(ref _groupsSnapshotDirty, 0) == 0)
+            if (!attachedNow && _groupsWatcher != null && Interlocked.Exchange(ref _groupsSnapshotDirty, 0) == 0)
             {
                 return;
             }
@@ -466,15 +467,21 @@ public sealed class AuthService : IAuthService, IDisposable
                 return;
             }
 
-            if (TryReadGroupsFileSnapshot(_groupsFilePath, out byte[] rawBytes, out string snapshotHash) &&
-                !string.Equals(snapshotHash, _lastGroupsFileSnapshotHash, StringComparison.Ordinal))
+            if (!TryReadGroupsFileSnapshot(_groupsFilePath, out byte[] rawBytes, out string snapshotHash))
+            {
+                Interlocked.Exchange(ref _groupsSnapshotDirty, 1);
+                return;
+            }
+
+            if (!string.Equals(snapshotHash, _lastGroupsFileSnapshotHash, StringComparison.Ordinal))
             {
                 ApplyPersistedGroupsBytesLocked(rawBytes, snapshotHash);
             }
         }
         catch
         {
-            // Ignore transient file lock or read error
+            // Retry on the next request if a transient lock prevented reading the updated groups snapshot.
+            Interlocked.Exchange(ref _groupsSnapshotDirty, 1);
         }
     }
 
@@ -731,12 +738,12 @@ public sealed class AuthService : IAuthService, IDisposable
             WriteTempFileDurably(usersTemp, usersBytes);
             WriteTempFileDurably(groupsTemp, groupsBytes);
 
+            Interlocked.Exchange(ref _groupsSnapshotDirty, 0);
             File.Move(usersTemp, _registryFilePath, overwrite: true);
             movedUsers = true;
             File.Move(groupsTemp, _groupsFilePath, overwrite: true);
 
             _lastGroupsFileSnapshotHash = writtenGroupsHash;
-            Interlocked.Exchange(ref _groupsSnapshotDirty, 0);
             EnsureGroupsWatcherLocked();
         }
         catch
@@ -1107,7 +1114,7 @@ public sealed class AuthService : IAuthService, IDisposable
                         }
                         catch (Exception rollbackEx)
                         {
-                            _logger.LogCritical(rollbackEx, "Failed rolling back user '{Username}' after group sync failure.", username);
+                            _logger.LogCritical(rollbackEx, "Failed rolling back user '{Username}' after group sync failure.", SanitizeForLog(created.Username));
                         }
                         throw;
                     }
@@ -2198,10 +2205,13 @@ public sealed class AuthService : IAuthService, IDisposable
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            _groups.Clear();
-            if (snapshotHash != null)
+            if (snapshotHash == null)
             {
-                _lastGroupsFileSnapshotHash = snapshotHash;
+                _groups.Clear();
+            }
+            else
+            {
+                _logger.LogWarning("Groups file '{Path}' was blank; retaining previous group snapshot.", _groupsFilePath);
             }
             return;
         }
@@ -2292,9 +2302,9 @@ public sealed class AuthService : IAuthService, IDisposable
             byte[] bytes = Encoding.UTF8.GetBytes(json);
             string writtenHash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
             WriteTempFileDurably(tempPath, bytes);
+            Interlocked.Exchange(ref _groupsSnapshotDirty, 0);
             File.Move(tempPath, _groupsFilePath, overwrite: true);
             _lastGroupsFileSnapshotHash = writtenHash;
-            Interlocked.Exchange(ref _groupsSnapshotDirty, 0);
             EnsureGroupsWatcherLocked();
         }
         finally
@@ -2386,6 +2396,9 @@ public sealed class AuthService : IAuthService, IDisposable
             hashAlgorithm: HashAlgorithmName.SHA256,
             outputLength: HashSizeBytes);
     }
+
+    private static string SanitizeForLog(string? value)
+        => string.IsNullOrEmpty(value) ? string.Empty : value.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
 
     public void Dispose()
     {
