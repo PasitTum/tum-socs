@@ -124,5 +124,32 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal(500, res.Items[0].StatusCode);
             Assert.Contains("status_code = 500", res.TranslatedSqlWhere);
         }
+
+        [Fact]
+        public void ExecuteQuery_RespectsAndOverOrPrecedenceAndParentheses()
+        {
+            // log-001: AuditTrail, Information, alice
+            // log-002: SecurityThreat, Critical, status=500
+            // log-003: PiiAccess, Warning, bob
+            // Query: category:AuditTrail OR category:SecurityThreat AND user:bob
+            // With AND > OR: AuditTrail OR (SecurityThreat AND bob) => matches log-001 ONLY.
+            // Without precedence (left-to-right): (AuditTrail OR SecurityThreat) AND bob => would match NOTHING.
+            var res = _engine.ExecuteQuery(_sampleEntries, new EventQueryRequest
+            {
+                Query = "category:AuditTrail OR category:SecurityThreat AND user:bob"
+            });
+
+            Assert.Equal(1, res.TotalMatched);
+            Assert.Equal("log-001", res.Items[0].LogId);
+
+            // With explicit parentheses: (category:AuditTrail OR category:PiiAccess) AND user:bob => log-003 ONLY.
+            var parenRes = _engine.ExecuteQuery(_sampleEntries, new EventQueryRequest
+            {
+                Query = "(category:AuditTrail OR category:PiiAccess) AND user:bob"
+            });
+
+            Assert.Equal(1, parenRes.TotalMatched);
+            Assert.Equal("log-003", parenRes.Items[0].LogId);
+        }
     }
 }

@@ -54,11 +54,13 @@ public static class ServiceCollectionExtensions
         services.AddHttpClient();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        services.AddSingleton<IAiThreatAnalyzerService, AiThreatAnalyzerService>();
         services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
             sp.GetRequiredService<TumLogOptions>(),
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ILogger<AlertChannelManagerService>>()));
         services.AddSingleton<IAgentFleetService, AgentFleetService>();
+        services.AddSingleton<IIncidentManagementService, IncidentManagementService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 

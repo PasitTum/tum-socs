@@ -1,0 +1,331 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Tum.Siem.Server.Configuration;
+using Tum.Siem.Server.Models;
+
+namespace Tum.Siem.Server.Services;
+
+/// <summary>
+/// Durable security incident case management service with atomic JSON persistence.
+/// </summary>
+public sealed class IncidentManagementService : IIncidentManagementService
+{
+    private const string IncidentsFileName = "incidents.json";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    private sealed class PersistedIncidentRecord
+    {
+        public string IncidentId { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        public string Severity { get; set; } = "Medium";
+        public string Status { get; set; } = "open";
+        public string Description { get; set; } = string.Empty;
+        public string? AssignedTo { get; set; }
+        public string CreatedBy { get; set; } = "system";
+        public string? SourceIp { get; set; }
+        public List<string> RelatedLogIds { get; set; } = new();
+        public List<string> MitreTechniques { get; set; } = new();
+        public List<IncidentNoteDto> Notes { get; set; } = new();
+        public DateTimeOffset CreatedAtUtc { get; set; }
+        public DateTimeOffset UpdatedAtUtc { get; set; }
+    }
+
+    private readonly string _incidentsFilePath;
+    private readonly ILogger<IncidentManagementService> _logger;
+    private readonly TimeProvider _timeProvider;
+    private readonly object _lock = new();
+    private readonly List<PersistedIncidentRecord> _incidents = new();
+
+    public IncidentManagementService(
+        IOptions<SiemServerOptions> options,
+        ILogger<IncidentManagementService> logger,
+        TimeProvider? timeProvider = null)
+    {
+        var opts = options?.Value ?? new SiemServerOptions();
+        string storageDir = Path.IsPathRooted(opts.StorageDirectory)
+            ? opts.StorageDirectory
+            : Path.Combine(AppContext.BaseDirectory, opts.StorageDirectory);
+
+        _incidentsFilePath = Path.Combine(storageDir, IncidentsFileName);
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _timeProvider = timeProvider ?? TimeProvider.System;
+
+        LoadFromDiskNoLock();
+    }
+
+    public IncidentListResponse ListIncidents(string? statusFilter = null)
+    {
+        string? normalizedFilter = null;
+        if (!string.IsNullOrWhiteSpace(statusFilter))
+        {
+            if (!IncidentTaxonomy.TryNormalizeStatus(statusFilter, out string normalized))
+            {
+                throw new ArgumentException(
+                    $"Unsupported incident status filter '{statusFilter}'. Allowed values: open, investigating, contained, resolved, false_positive.",
+                    nameof(statusFilter));
+            }
+            normalizedFilter = normalized;
+        }
+
+        lock (_lock)
+        {
+            int totalCount = _incidents.Count;
+            int openCount = _incidents.Count(i => string.Equals(i.Status, "open", StringComparison.OrdinalIgnoreCase));
+            int investigatingCount = _incidents.Count(i => string.Equals(i.Status, "investigating", StringComparison.OrdinalIgnoreCase));
+            int containedCount = _incidents.Count(i => string.Equals(i.Status, "contained", StringComparison.OrdinalIgnoreCase));
+            int resolvedCount = _incidents.Count(i => string.Equals(i.Status, "resolved", StringComparison.OrdinalIgnoreCase));
+
+            IEnumerable<PersistedIncidentRecord> query = _incidents;
+            if (normalizedFilter != null)
+            {
+                query = query.Where(i => string.Equals(i.Status, normalizedFilter, StringComparison.OrdinalIgnoreCase));
+            }
+
+            var items = query
+                .OrderByDescending(i => i.UpdatedAtUtc)
+                .Select(ToDto)
+                .ToList();
+
+            return new IncidentListResponse
+            {
+                TotalCount = totalCount,
+                OpenCount = openCount,
+                InvestigatingCount = investigatingCount,
+                ContainedCount = containedCount,
+                ResolvedCount = resolvedCount,
+                Items = items
+            };
+        }
+    }
+
+    public SecurityIncidentDto CreateIncident(CreateIncidentRequest request, string createdBy)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        string title = (request.Title ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            throw new ArgumentException("Incident title is required.", nameof(request));
+        }
+
+        if (!IncidentTaxonomy.TryNormalizeSeverity(request.Severity, out string severity))
+        {
+            throw new ArgumentException(
+                $"Unsupported incident severity '{request.Severity}'. Allowed values: Critical, High, Medium, Low.",
+                nameof(request));
+        }
+
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        string incidentId = $"INC-{now:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8].ToUpperInvariant()}";
+
+        var record = new PersistedIncidentRecord
+        {
+            IncidentId = incidentId,
+            Title = title,
+            Severity = severity,
+            Status = "open",
+            Description = (request.Description ?? string.Empty).Trim(),
+            AssignedTo = string.IsNullOrWhiteSpace(request.AssignedTo) ? null : request.AssignedTo.Trim(),
+            CreatedBy = string.IsNullOrWhiteSpace(createdBy) ? "system" : createdBy.Trim(),
+            SourceIp = string.IsNullOrWhiteSpace(request.SourceIp) ? null : request.SourceIp.Trim(),
+            RelatedLogIds = NormalizeList(request.RelatedLogIds),
+            MitreTechniques = NormalizeList(request.MitreTechniques),
+            Notes = new List<IncidentNoteDto>(),
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        };
+
+        lock (_lock)
+        {
+            _incidents.Add(record);
+            SaveToDiskAtomicNoLock();
+        }
+
+        _logger.LogInformation("Created security incident '{IncidentId}' ({Severity}): {Title}",
+            incidentId, severity, title);
+
+        return ToDto(record);
+    }
+
+    public SecurityIncidentDto? UpdateIncident(string incidentId, UpdateIncidentRequest request, string actor)
+    {
+        if (string.IsNullOrWhiteSpace(incidentId))
+        {
+            return null;
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+
+        string? normalizedStatus = null;
+        if (request.Status != null)
+        {
+            if (!IncidentTaxonomy.TryNormalizeStatus(request.Status, out string status))
+            {
+                throw new ArgumentException(
+                    $"Unsupported incident status '{request.Status}'. Allowed values: open, investigating, contained, resolved, false_positive.",
+                    nameof(request));
+            }
+            normalizedStatus = status;
+        }
+
+        string? normalizedSeverity = null;
+        if (request.Severity != null)
+        {
+            if (!IncidentTaxonomy.TryNormalizeSeverity(request.Severity, out string severity))
+            {
+                throw new ArgumentException(
+                    $"Unsupported incident severity '{request.Severity}'. Allowed values: Critical, High, Medium, Low.",
+                    nameof(request));
+            }
+            normalizedSeverity = severity;
+        }
+
+        lock (_lock)
+        {
+            var record = _incidents.FirstOrDefault(i =>
+                string.Equals(i.IncidentId, incidentId.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (record == null)
+            {
+                return null;
+            }
+
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            if (normalizedStatus != null)
+            {
+                record.Status = normalizedStatus;
+            }
+
+            if (normalizedSeverity != null)
+            {
+                record.Severity = normalizedSeverity;
+            }
+
+            if (request.AssignedTo != null)
+            {
+                record.AssignedTo = string.IsNullOrWhiteSpace(request.AssignedTo) ? null : request.AssignedTo.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.AppendNote))
+            {
+                record.Notes.Add(new IncidentNoteDto
+                {
+                    NoteId = $"note-{Guid.NewGuid().ToString("N")[..10]}",
+                    Author = string.IsNullOrWhiteSpace(actor) ? "system" : actor.Trim(),
+                    Content = request.AppendNote.Trim(),
+                    CreatedAtUtc = now
+                });
+            }
+
+            record.UpdatedAtUtc = now;
+            SaveToDiskAtomicNoLock();
+
+            _logger.LogInformation("Updated security incident '{IncidentId}' (status={Status}, severity={Severity}, assignee={Assignee})",
+                record.IncidentId, record.Status, record.Severity, record.AssignedTo ?? "(unassigned)");
+
+            return ToDto(record);
+        }
+    }
+
+    public bool DeleteIncident(string incidentId)
+    {
+        if (string.IsNullOrWhiteSpace(incidentId))
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            int removed = _incidents.RemoveAll(i =>
+                string.Equals(i.IncidentId, incidentId.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+            {
+                SaveToDiskAtomicNoLock();
+                _logger.LogInformation("Deleted security incident '{IncidentId}'.", incidentId.Trim());
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    private static List<string> NormalizeList(IReadOnlyList<string>? values)
+    {
+        if (values == null || values.Count == 0)
+        {
+            return new List<string>();
+        }
+
+        return values
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Select(v => v.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static SecurityIncidentDto ToDto(PersistedIncidentRecord record)
+    {
+        return new SecurityIncidentDto
+        {
+            IncidentId = record.IncidentId,
+            Title = record.Title,
+            Severity = record.Severity,
+            Status = record.Status,
+            Description = record.Description,
+            AssignedTo = record.AssignedTo,
+            CreatedBy = record.CreatedBy,
+            SourceIp = record.SourceIp,
+            RelatedLogIds = record.RelatedLogIds.ToList().AsReadOnly(),
+            MitreTechniques = record.MitreTechniques.ToList().AsReadOnly(),
+            Notes = record.Notes.ToList().AsReadOnly(),
+            CreatedAtUtc = record.CreatedAtUtc,
+            UpdatedAtUtc = record.UpdatedAtUtc
+        };
+    }
+
+    private void LoadFromDiskNoLock()
+    {
+        if (!File.Exists(_incidentsFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(_incidentsFilePath, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<List<PersistedIncidentRecord>>(json, JsonOptions);
+            if (loaded != null)
+            {
+                _incidents.Clear();
+                _incidents.AddRange(loaded.Where(i => !string.IsNullOrWhiteSpace(i.IncidentId)));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to load persisted security incidents from '{Path}'.", _incidentsFilePath);
+        }
+    }
+
+    private void SaveToDiskAtomicNoLock()
+    {
+        string? dir = Path.GetDirectoryName(_incidentsFilePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tempPath = $"{_incidentsFilePath}.{Guid.NewGuid():N}.tmp";
+        string json = JsonSerializer.Serialize(_incidents, JsonOptions);
+        File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tempPath, _incidentsFilePath, overwrite: true);
+    }
+}
