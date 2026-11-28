@@ -145,6 +145,20 @@ namespace Tum.Trust.Security.Tests
             }
         }
 
+        [Fact]
+        public void Checkpoint_Is_Keyed_On_The_Destination()
+        {
+            static string Name(string endpoint, string db = "tum_siem", string table = "tum_security_logs")
+                => new ClickHouseStorageOptions { Endpoint = endpoint, Database = db, Table = table }.CheckpointFileName;
+
+            string baseline = Name("http://clickhouse:8123");
+            Assert.Matches(@"^clickhouse-[0-9a-f]{12}\.checkpoint\.json$", baseline);
+            Assert.Equal(baseline, Name(" HTTP://ClickHouse:8123/ "));          // same destination, different spelling
+            Assert.NotEqual(baseline, Name("http://clickhouse-2:8123"));       // new endpoint -> full replay
+            Assert.NotEqual(baseline, Name("http://clickhouse:8123", db: "other"));
+            Assert.NotEqual(baseline, Name("http://clickhouse:8123", table: "events_v2"));
+        }
+
         [Theory]
         [InlineData("siem; DROP TABLE x", "events")]
         [InlineData("siem", "events FORMAT CSV")]
@@ -253,6 +267,36 @@ namespace Tum.Trust.Security.Tests
 
             var recreated = await reader.ReadAsync(new LedgerPosition("tumlog_20261103.jsonl", 1_000_000), 10);
             Assert.Equal(new[] { "c1" }, recreated.Entries.Select(e => e.LogId));
+        }
+
+        [Fact]
+        public async Task File_Recreated_Under_The_Same_Name_Is_Read_From_The_Start()
+        {
+            WriteLedger("20261101", "old1", "old2");
+            var reader = new LedgerFileReader(Dir);
+            var checkpoint = (await reader.ReadAsync(null, 10)).Next!;
+            Assert.NotNull(checkpoint.Fingerprint);
+
+            // Admin purge deletes the file; new entries recreate the same daily file, at least as long as before.
+            File.Delete(Path.Combine(Dir, "tumlog_20261101.jsonl"));
+            WriteLedger("20261101", "new1", "new2", "new3");
+            Assert.True(new FileInfo(Path.Combine(Dir, "tumlog_20261101.jsonl")).Length >= checkpoint.Offset);
+
+            var afterPurge = await reader.ReadAsync(checkpoint, 10);
+            Assert.Equal(new[] { "new1", "new2", "new3" }, afterPurge.Entries.Select(e => e.LogId));
+        }
+
+        [Fact]
+        public async Task File_That_Only_Grew_Resumes_At_The_Checkpoint()
+        {
+            WriteLedger("20261101", "a1", "a2");
+            var reader = new LedgerFileReader(Dir);
+            var checkpoint = (await reader.ReadAsync(null, 10)).Next!;
+
+            WriteLedger("20261101", "a3");
+            var grown = await reader.ReadAsync(checkpoint, 10);
+            Assert.Equal(new[] { "a3" }, grown.Entries.Select(e => e.LogId));
+            Assert.Equal(checkpoint.Fingerprint, grown.Next!.Fingerprint);
         }
 
         [Fact]

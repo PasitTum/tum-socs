@@ -6,6 +6,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,8 +15,12 @@ using Tum.Trust.Security.Infrastructure.Serialization;
 
 namespace Tum.Trust.Security.Infrastructure.Logging
 {
-    /// <summary>A byte position in the WORM ledger: just after the last fully consumed line of <see cref="FileName"/>.</summary>
-    public sealed record LedgerPosition(string FileName, long Offset);
+    /// <summary>
+    /// A byte position in the WORM ledger: just after the last fully consumed line of <see cref="FileName"/>.
+    /// <see cref="Fingerprint"/> identifies the file's content (hash of its first line) so a file deleted and
+    /// recreated under the same name (admin purge) is read from the start instead of from a stale offset.
+    /// </summary>
+    public sealed record LedgerPosition(string FileName, long Offset, string? Fingerprint = null);
 
     /// <summary>Entries read from the ledger and the position to resume from.</summary>
     /// <param name="Entries">Parsed entries in ledger order.</param>
@@ -32,6 +37,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     {
         public const string FilePattern = "tumlog_*.jsonl";
         private const int ChunkSize = 64 * 1024;
+        private const int MaxFingerprintLineBytes = 1024 * 1024;
 
         private readonly string _directory;
 
@@ -46,10 +52,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             var files = Directory.Exists(_directory)
                 ? Directory.GetFiles(_directory, FilePattern)
-                    .Select(Path.GetFileName)
+                    .Select(f => Path.GetFileName(f)!)
                     .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
                     .ToList()
-                : new List<string?>();
+                : new List<string>();
 
             var entries = new List<TumLogEntry>();
             int skipped = 0;
@@ -58,14 +64,21 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             int index = StartIndex(files, from, out long offset);
             for (; index < files.Count && entries.Count < maxEntries; index++, offset = 0)
             {
-                string name = files[index]!;
-                var file = await ReadFileAsync(Path.Combine(_directory, name), offset, maxEntries - entries.Count, entries, cancellationToken)
-                    .ConfigureAwait(false);
-                skipped += file.Skipped;
-                position = new LedgerPosition(name, file.NextOffset);
+                string name = files[index];
+                string path = Path.Combine(_directory, name);
+                var state = new ScanState(maxEntries - entries.Count, offset, entries);
+                bool reachedEnd = await ReadFileAsync(path, state, cancellationToken).ConfigureAwait(false);
+                skipped += state.Skipped;
+
+                // Keep the incoming position when nothing moved (avoids re-hashing on every idle poll).
+                bool unchanged = position != null && position.FileName == name &&
+                                 position.Offset == offset && state.Consumed == offset;
+                position = unchanged
+                    ? position
+                    : new LedgerPosition(name, state.Consumed, state.Consumed > 0 ? ComputeFingerprint(path) : null);
 
                 bool isLastFile = index == files.Count - 1;
-                if (!file.ReachedEnd || (file.HasPartialTail && isLastFile))
+                if (!reachedEnd || (state.HasPartialLine && isLastFile))
                 {
                     // Batch is full, or the newest file ends mid-write: resume here next time.
                     break;
@@ -78,7 +91,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             return new LedgerReadResult(entries, position, skipped);
         }
 
-        private int StartIndex(List<string?> files, LedgerPosition? from, out long offset)
+        private int StartIndex(List<string> files, LedgerPosition? from, out long offset)
         {
             offset = 0;
             if (from == null)
@@ -89,10 +102,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             int exact = files.FindIndex(f => string.Equals(f, from.FileName, StringComparison.OrdinalIgnoreCase));
             if (exact >= 0)
             {
-                long length = new FileInfo(Path.Combine(_directory, files[exact]!)).Length;
+                string path = Path.Combine(_directory, files[exact]);
+                long length = new FileInfo(path).Length;
 
-                // Shorter than the checkpoint: the file was recreated (e.g. after an admin purge), start it over.
-                offset = from.Offset <= length ? from.Offset : 0;
+                // Same name but different content (recreated, e.g. after an admin purge) or shorter than the
+                // checkpoint: the offset belongs to a file that no longer exists, so start this file over.
+                bool recreated = from.Fingerprint != null &&
+                                 !string.Equals(from.Fingerprint, ComputeFingerprint(path), StringComparison.Ordinal);
+                offset = !recreated && from.Offset <= length ? from.Offset : 0;
                 return exact;
             }
 
@@ -101,75 +118,107 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             return later >= 0 ? later : files.Count;
         }
 
-        private static async Task<(long NextOffset, bool ReachedEnd, bool HasPartialTail, int Skipped)> ReadFileAsync(
-            string path,
-            long offset,
-            int maxEntries,
-            List<TumLogEntry> sink,
-            CancellationToken cancellationToken)
+        /// <summary>Hash of the file's first complete line; null if there is none yet.</summary>
+        private static string? ComputeFingerprint(string path)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var buffer = new byte[Math.Min(MaxFingerprintLineBytes, (int)Math.Min(fs.Length, int.MaxValue))];
+            int read = 0, n;
+            while (read < buffer.Length && (n = fs.Read(buffer, read, buffer.Length - read)) > 0)
+            {
+                read += n;
+            }
+
+            int newline = Array.IndexOf(buffer, (byte)'\n', 0, read);
+            return newline < 0 ? null : Convert.ToHexString(SHA256.HashData(buffer.AsSpan(0, newline))).ToLowerInvariant();
+        }
+
+        /// <returns>True if the end of the file was reached (rather than the entry limit).</returns>
+        private static async Task<bool> ReadFileAsync(string path, ScanState state, CancellationToken cancellationToken)
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
                 ChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            fs.Seek(offset, SeekOrigin.Begin);
+            fs.Seek(state.Consumed, SeekOrigin.Begin);
 
             var buffer = new byte[ChunkSize];
-            var pending = new ArrayBufferWriter<byte>();
-            long consumed = offset;
-            int added = 0;
-            int skipped = 0;
-
-            while (added < maxEntries)
+            while (!state.IsFull)
             {
                 int read = await fs.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
                 if (read == 0)
                 {
-                    return (consumed, true, pending.WrittenCount > 0, skipped);
+                    return true;
                 }
 
-                int lineStart = 0;
-                for (int i = 0; i < read && added < maxEntries; i++)
-                {
-                    if (buffer[i] != (byte)'\n')
-                    {
-                        continue;
-                    }
-
-                    ReadOnlySpan<byte> line;
-                    if (pending.WrittenCount > 0)
-                    {
-                        pending.Write(buffer.AsSpan(lineStart, i - lineStart));
-                        line = pending.WrittenSpan;
-                    }
-                    else
-                    {
-                        line = buffer.AsSpan(lineStart, i - lineStart);
-                    }
-
-                    consumed += line.Length + 1;
-                    switch (TryParse(line, out var entry))
-                    {
-                        case ParseOutcome.Entry:
-                            sink.Add(entry!);
-                            added++;
-                            break;
-                        case ParseOutcome.Invalid:
-                            skipped++;
-                            break;
-                    }
-
-                    pending.Clear();
-                    lineStart = i + 1;
-                }
-
-                if (added >= maxEntries)
-                {
-                    break;
-                }
-
-                pending.Write(buffer.AsSpan(lineStart, read - lineStart));
+                // Span work lives in a synchronous method: ref-struct locals are not allowed in async methods
+                // before C# 13, and the container image builds with the .NET 8 SDK (C# 12).
+                ScanChunk(buffer, read, state);
             }
 
-            return (consumed, false, false, skipped);
+            return false;
+        }
+
+        /// <summary>Consumes the complete lines in <paramref name="buffer"/>[0..count) until the entry limit is reached.</summary>
+        private static void ScanChunk(byte[] buffer, int count, ScanState state)
+        {
+            int lineStart = 0;
+            for (int i = 0; i < count && !state.IsFull; i++)
+            {
+                if (buffer[i] != (byte)'\n')
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<byte> line;
+                if (state.Pending.WrittenCount > 0)
+                {
+                    state.Pending.Write(buffer.AsSpan(lineStart, i - lineStart));
+                    line = state.Pending.WrittenSpan;
+                }
+                else
+                {
+                    line = buffer.AsSpan(lineStart, i - lineStart);
+                }
+
+                state.Consumed += line.Length + 1;
+                switch (TryParse(line, out var entry))
+                {
+                    case ParseOutcome.Entry:
+                        state.Sink.Add(entry!);
+                        state.Added++;
+                        break;
+                    case ParseOutcome.Invalid:
+                        state.Skipped++;
+                        break;
+                }
+
+                state.Pending.Clear();
+                lineStart = i + 1;
+            }
+
+            if (!state.IsFull)
+            {
+                state.Pending.Write(buffer.AsSpan(lineStart, count - lineStart));
+            }
+        }
+
+        /// <summary>Mutable scan progress for one file (kept in a class so the async reader holds no spans or refs).</summary>
+        private sealed class ScanState
+        {
+            public ScanState(int maxEntries, long startOffset, List<TumLogEntry> sink)
+            {
+                MaxEntries = maxEntries;
+                Consumed = startOffset;
+                Sink = sink;
+            }
+
+            public int MaxEntries { get; }
+            public List<TumLogEntry> Sink { get; }
+            public ArrayBufferWriter<byte> Pending { get; } = new();
+            public long Consumed { get; set; }
+            public int Added { get; set; }
+            public int Skipped { get; set; }
+            public bool IsFull => Added >= MaxEntries;
+            public bool HasPartialLine => Pending.WrittenCount > 0;
         }
 
         private enum ParseOutcome { Blank, Entry, Invalid }

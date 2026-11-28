@@ -33,6 +33,21 @@ public sealed class ClickHouseStorageOptions
     public bool IsConfigured => !string.IsNullOrWhiteSpace(Endpoint);
 
     /// <summary>
+    /// Replication checkpoint file for this destination. It is keyed on endpoint, database and table, so
+    /// pointing the store somewhere else starts a fresh checkpoint and the new destination receives the
+    /// whole retained ledger (replay is idempotent), instead of silently inheriting the old position.
+    /// </summary>
+    public string CheckpointFileName
+    {
+        get
+        {
+            string identity = $"{Endpoint?.Trim().TrimEnd('/').ToLowerInvariant()}|{Database}|{Table}";
+            string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity)));
+            return $"clickhouse-{hash[..12].ToLowerInvariant()}.checkpoint.json";
+        }
+    }
+
+    /// <summary>
     /// Fails start-up if credentials would cross a network in cleartext without an explicit opt-in.
     /// </summary>
     /// <exception cref="InvalidOperationException">Insecure configuration.</exception>

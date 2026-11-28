@@ -96,6 +96,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         {
             if (!File.Exists(_checkpointPath))
             {
+                _logger.LogInformation("No replication checkpoint at {Path}; {Sink} will receive the retained ledger from the start.",
+                    _checkpointPath, _sink.SinkType);
                 return null;
             }
 

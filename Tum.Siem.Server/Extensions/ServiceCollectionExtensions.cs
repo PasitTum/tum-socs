@@ -62,7 +62,7 @@ public static class ServiceCollectionExtensions
             services.AddSingleton(sp => new ColumnarLedgerReplicator(
                 sp.GetRequiredService<ClickHouseSinkAdapter>(),
                 new LedgerFileReader(storageDirectory),
-                Path.Combine(storageDirectory, ".replication", "clickhouse.checkpoint.json"),
+                Path.Combine(storageDirectory, ".replication", clickHouseOptions.CheckpointFileName),
                 clickHouseOptions.BatchSize,
                 sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>()));
             services.AddHostedService<ColumnarReplicationService>();
