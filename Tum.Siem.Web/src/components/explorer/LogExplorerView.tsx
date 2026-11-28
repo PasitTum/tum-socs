@@ -180,7 +180,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           {result && (
             <div className="flex flex-wrap items-center gap-3 font-tabular text-[11px] text-[var(--ink-secondary)]">
               <span>Matched: <strong className="text-[var(--ink-primary)]">{result.totalMatched}</strong></span>
-              <span>Scanned: <strong className="text-[var(--ink-primary)]">{result.totalScanned}</strong></span>
+              <span>Scanned: <strong className="text-[var(--ink-primary)]">{result.totalScanned ?? '—'}</strong></span>
               <span>Duration: <strong className="text-[var(--state-verified)]">{result.executionDurationMs.toFixed(2)} ms</strong></span>
               <span
                 title={result.backend === 'ClickHouse'

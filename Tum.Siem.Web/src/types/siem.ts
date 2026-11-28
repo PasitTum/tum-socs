@@ -94,7 +94,8 @@ export interface TumLogEntry {
 
 export interface EventQueryResult {
   queryExecuted: string;
-  totalScanned: number;
+  /** null when the store did not report how many rows it read. */
+  totalScanned: number | null;
   totalMatched: number;
   executionDurationMs: number;
   items: TumLogEntry[];

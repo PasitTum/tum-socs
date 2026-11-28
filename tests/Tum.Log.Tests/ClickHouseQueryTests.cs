@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Query;
@@ -48,7 +49,18 @@ namespace Tum.Trust.Security.Tests
             var p = Assert.Single(filter.Parameters);
             Assert.Equal("String", p.Type);
             Assert.Equal(expectedPattern, p.Value);
-            Assert.StartsWith("ilike(", filter.Sql);
+            Assert.Contains("ilike(", filter.Sql);
+        }
+
+        [Fact]
+        public void Non_Empty_Wildcard_Pattern_Never_Matches_An_Empty_Value()
+        {
+            // In memory, user:* skips logs without a user; '%' alone would match ''.
+            Assert.Equal("(ifNull(user_id, '') != '' AND ilike(ifNull(user_id, ''), {q0:String}))",
+                ClickHouseQueryTranslator.Translate("user:*").Sql);
+
+            // user:"" still means "empty user", as in memory.
+            Assert.Equal("ilike(ifNull(user_id, ''), {q0:String})", ClickHouseQueryTranslator.Translate("user:\"\"").Sql);
         }
 
         [Fact]
@@ -60,11 +72,14 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
-        public void Status_Is_Bound_As_Int32_And_Non_Numeric_Matches_Nothing()
+        public void Status_Is_Bound_As_Int32_Null_Safe_And_Non_Numeric_Matches_Nothing()
         {
             var numeric = ClickHouseQueryTranslator.Translate("status:500");
-            Assert.Equal("status_code = {q0:Int32}", numeric.Sql);
+            Assert.Equal("ifNull(status_code = {q0:Int32}, 0)", numeric.Sql);
             Assert.Equal("500", Assert.Single(numeric.Parameters).Value);
+
+            // NOT keeps NULL rows out unless the comparison is coalesced to false.
+            Assert.Equal("NOT (ifNull(status_code = {q0:Int32}, 0))", ClickHouseQueryTranslator.Translate("NOT status:500").Sql);
 
             var junk = ClickHouseQueryTranslator.Translate("status:abc");
             Assert.Equal("0", junk.Sql);
@@ -76,12 +91,12 @@ namespace Tum.Trust.Security.Tests
         {
             var filter = ClickHouseQueryTranslator.Translate("category:AuditTrail OR category:SecurityThreat AND user:bob");
             Assert.Equal(
-                "(ilike(category, {q0:String}) OR (ilike(category, {q1:String}) AND ilike(ifNull(user_id, ''), {q2:String})))",
+                "(ilike(category, {q0:String}) OR (ilike(category, {q1:String}) AND (ifNull(user_id, '') != '' AND ilike(ifNull(user_id, ''), {q2:String}))))",
                 filter.Sql);
 
-            var grouped = ClickHouseQueryTranslator.Translate("(category:AuditTrail OR category:PiiAccess) AND NOT user:bob");
+            var grouped = ClickHouseQueryTranslator.Translate("(category:AuditTrail OR category:PiiAccess) AND NOT severity:Low");
             Assert.Equal(
-                "((ilike(category, {q0:String}) OR ilike(category, {q1:String})) AND NOT (ilike(ifNull(user_id, ''), {q2:String})))",
+                "((ilike(category, {q0:String}) OR ilike(category, {q1:String})) AND NOT (ilike(severity, {q2:String})))",
                 grouped.Sql);
         }
 
@@ -99,8 +114,8 @@ namespace Tum.Trust.Security.Tests
         [Fact]
         public void Display_String_Escapes_Literals()
         {
-            var filter = ClickHouseQueryTranslator.Translate("user:\"o'brien\\x\"");
-            Assert.Equal("ilike(ifNull(user_id, ''), 'o\\'brien\\\\\\\\x')", filter.ToDisplayString());
+            var filter = ClickHouseQueryTranslator.Translate("severity:\"o'brien\\x\"");
+            Assert.Equal("ilike(severity, 'o\\'brien\\\\\\\\x')", filter.ToDisplayString());
         }
     }
 
@@ -108,19 +123,20 @@ namespace Tum.Trust.Security.Tests
     {
         private const string RowsBody =
             "{\"log_id\":\"a1\",\"timestamp\":\"2026-11-28 10:15:30.123\",\"event_name\":\"AUTH.FAIL\",\"category\":\"SecurityThreat\",\"severity\":\"Critical\",\"application_name\":\"sshd\",\"environment\":\"Production\",\"user_id\":\"root\",\"client_ip\":\"203.0.113.9\",\"request_path\":null,\"http_method\":null,\"status_code\":null,\"execution_duration_ms\":0,\"payload_sanitized\":\"Failed password for root\",\"pii_redacted_count\":0,\"tamper_proof_hash\":\"h1\",\"previous_entry_hash\":\"h0\",\"merkle_root\":\"m1\",\"correlation_id\":\"c1\",\"standard_action\":\"AUTH.FAIL\",\"defense_mode\":\"AuditOnly\",\"compliance_flags\":0}\n" +
-            "{\"log_id\":\"a0\",\"timestamp\":\"2026-11-28 10:15:29.000\",\"event_name\":\"HTTP.REQUEST\",\"category\":\"AuditTrail\",\"severity\":\"Information\",\"application_name\":\"nginx\",\"environment\":\"Production\",\"user_id\":null,\"client_ip\":\"198.51.100.4\",\"request_path\":\"/login\",\"http_method\":\"POST\",\"status_code\":401,\"execution_duration_ms\":1.5,\"payload_sanitized\":\"POST /login 401\",\"pii_redacted_count\":0,\"tamper_proof_hash\":\"h0\",\"previous_entry_hash\":\"g\",\"merkle_root\":\"m0\",\"correlation_id\":\"c0\",\"standard_action\":\"HTTP.REQUEST\",\"defense_mode\":\"AuditOnly\",\"compliance_flags\":0}\n";
+            "{\"log_id\":\"a0\",\"timestamp\":\"2026-11-28 10:15:29.000\",\"event_name\":\"AUTH.FAIL\",\"category\":\"SecurityThreat\",\"severity\":\"Warning\",\"application_name\":\"nginx\",\"environment\":\"Production\",\"user_id\":null,\"client_ip\":\"198.51.100.4\",\"request_path\":\"/login\",\"http_method\":\"POST\",\"status_code\":401,\"execution_duration_ms\":1.5,\"payload_sanitized\":\"POST /login 401\",\"pii_redacted_count\":0,\"tamper_proof_hash\":\"h0\",\"previous_entry_hash\":\"g\",\"merkle_root\":\"m0\",\"correlation_id\":\"c0\",\"standard_action\":\"HTTP.REQUEST\",\"defense_mode\":\"AuditOnly\",\"compliance_flags\":0}\n";
 
-        private static ClickHouseSinkAdapter CreateAdapter(HttpMessageHandler handler, bool enabled = true) => new(new ClickHouseSinkOptions
-        {
-            EndpointUri = "http://clickhouse:8123/",
-            Database = "siem",
-            TableName = "events",
-            IsEnabled = enabled,
-            CustomHttpMessageHandler = handler
-        });
+        private static ClickHouseSinkAdapter CreateAdapter(HttpMessageHandler handler, bool enabled = true, ILogger<ClickHouseSinkAdapter>? logger = null)
+            => new(new ClickHouseSinkOptions
+            {
+                EndpointUri = "http://clickhouse:8123/",
+                Database = "siem",
+                TableName = "events",
+                IsEnabled = enabled,
+                CustomHttpMessageHandler = handler
+            }, logger: logger);
 
         [Fact]
-        public async Task QueryAsync_Sends_Parameterized_Count_And_Page_Queries_And_Maps_Rows()
+        public async Task QueryAsync_Sends_Parameterized_Count_And_Page_Queries_With_Identical_Filters()
         {
             var handler = new ScriptedHandler(
                 Respond("2\n", summary: "{\"read_rows\":\"1234\",\"read_bytes\":\"99\"}"),
@@ -131,31 +147,37 @@ namespace Tum.Trust.Security.Tests
             {
                 Query = "event:AUTH.* OR status:401",
                 FromUtc = new DateTimeOffset(2026, 11, 28, 17, 0, 0, TimeSpan.FromHours(7)),
+                ToUtc = new DateTimeOffset(2026, 11, 28, 18, 0, 0, TimeSpan.FromHours(7)),
                 Category = LogCategory.SecurityThreat,
-                Limit = 50,
-                Offset = 10
+                Limit = 2,
+                Offset = 0
             });
 
             Assert.Equal(2, handler.Requests.Count);
             var (countUrl, countSql) = handler.Requests[0];
             var (rowsUrl, rowsSql) = handler.Requests[1];
 
-            Assert.StartsWith("SELECT count() FROM siem.events WHERE (ilike(event_name, {q0:String}) OR status_code = {q1:Int32})", countSql);
-            Assert.Contains("AND timestamp >= {r_from:DateTime64(3)}", countSql);
-            Assert.Contains("AND category = {r_category:String}", countSql);
-            Assert.Contains("ORDER BY timestamp DESC LIMIT 50 OFFSET 10 FORMAT JSONEachRow", rowsSql);
+            const string expectedWhere =
+                "((event_name != '' AND ilike(event_name, {q0:String})) OR ifNull(status_code = {q1:Int32}, 0))" +
+                " AND timestamp >= {r_from:DateTime64(3, 'UTC')}" +
+                " AND timestamp <= {r_to:DateTime64(3, 'UTC')}" +
+                " AND category = {r_category:String}";
+            Assert.Equal($"SELECT count() FROM siem.events WHERE {expectedWhere} FORMAT TabSeparated", countSql);
+            Assert.StartsWith("SELECT log_id, timestamp,", rowsSql);
+            Assert.EndsWith($" FROM siem.events WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
 
             string decoded = Uri.UnescapeDataString(rowsUrl);
             Assert.StartsWith("http://clickhouse:8123/?readonly=1&", decoded);
             Assert.Contains("param_q0=AUTH.%", decoded);
             Assert.Contains("param_q1=401", decoded);
             Assert.Contains("param_r_from=2026-11-28 10:00:00.000", decoded);
+            Assert.Contains("param_r_to=2026-11-28 11:00:00.000", decoded);
             Assert.Contains("param_r_category=SecurityThreat", decoded);
             Assert.Equal(countUrl, rowsUrl);
 
             Assert.Equal(LogQueryBackends.ClickHouse, result.Backend);
             Assert.Equal(2, result.TotalMatched);
-            Assert.Equal(1234, result.TotalScanned);
+            Assert.Equal(1234L, result.TotalScanned);
             Assert.Equal(new[] { "a1", "a0" }, result.Items.Select(i => i.LogId));
 
             var first = result.Items[0];
@@ -164,7 +186,39 @@ namespace Tum.Trust.Security.Tests
             Assert.Null(first.StatusCode);
             Assert.Null(first.RequestPath);
             Assert.Equal(401, result.Items[1].StatusCode);
-            Assert.Equal("ilike(event_name, 'AUTH.%') OR status_code = 401", result.TranslatedSqlWhere.Trim('(', ')'));
+        }
+
+        [Fact]
+        public async Task Time_Bounds_Round_Inward_To_Stored_Millisecond_Precision()
+        {
+            var handler = new ScriptedHandler(Respond("0\n"), Respond(string.Empty));
+            var from = new DateTimeOffset(2026, 11, 28, 10, 0, 0, 123, TimeSpan.Zero).AddTicks(5000); // .1235
+            var to = new DateTimeOffset(2026, 11, 28, 11, 0, 0, 456, TimeSpan.Zero).AddTicks(9000);   // .4569
+
+            await CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "*", FromUtc = from, ToUtc = to });
+
+            string decoded = Uri.UnescapeDataString(handler.Requests[0].Url);
+            Assert.Contains("param_r_from=2026-11-28 10:00:00.124", decoded); // a row at .123 is excluded, as in memory
+            Assert.Contains("param_r_to=2026-11-28 11:00:00.456", decoded);
+        }
+
+        [Theory]
+        [InlineData("plain", "plain")]
+        [InlineData("tab\there", "tab\\there")]
+        [InlineData("back\\slash", "back\\\\slash")]
+        [InlineData("line\nbreak\r", "line\\nbreak\\r")]
+        public void Parameter_Values_Are_Encoded_For_ClickHouse_Escaped_Format(string raw, string wire)
+            => Assert.Equal(wire, ClickHouseSinkAdapter.EscapeParameterValue(raw));
+
+        [Fact]
+        public async Task Quoted_Tab_And_Backslash_Survive_Transport()
+        {
+            var handler = new ScriptedHandler(Respond("0\n"), Respond(string.Empty));
+            await CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "\"a\tb\\c\"" });
+
+            // LIKE escaping first (\ -> \\), then Escaped-format encoding (each \ -> \\, tab -> \t).
+            string decoded = Uri.UnescapeDataString(handler.Requests[0].Url);
+            Assert.Contains("param_q0=%a\\tb\\\\\\\\c%", decoded);
         }
 
         [Fact]
@@ -176,13 +230,44 @@ namespace Tum.Trust.Security.Tests
             Assert.Contains("LIMIT 10000 OFFSET 0", handler.Requests[1].Sql);
         }
 
-        [Fact]
-        public async Task QueryAsync_Throws_LogStoreUnavailable_On_Server_Error()
+        [Theory]
+        [InlineData(null)]
+        [InlineData("[]")]
+        [InlineData("\"text\"")]
+        [InlineData("{not json")]
+        public async Task Missing_Or_Unusable_Summary_Reports_Scan_Count_As_Unknown(string? summary)
         {
-            var handler = new ScriptedHandler(Respond("Code: 60. DB::Exception: Table siem.events does not exist", HttpStatusCode.NotFound));
-            var ex = await Assert.ThrowsAsync<LogStoreUnavailableException>(
+            var handler = new ScriptedHandler(Respond("7\n", summary: summary), Respond(string.Empty));
+            var result = await CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "*" });
+
+            Assert.Equal(7, result.TotalMatched);
+            Assert.Null(result.TotalScanned);
+        }
+
+        [Fact]
+        public async Task Error_Appended_To_A_200_Page_Is_A_Store_Error()
+        {
+            string firstRow = RowsBody.Split('\n')[0];
+            var handler = new ScriptedHandler(
+                Respond("1\n"),
+                Respond(firstRow + "\nCode: 241. DB::Exception: Memory limit exceeded\n"));
+
+            await Assert.ThrowsAsync<LogStoreUnavailableException>(
                 () => CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "*" }));
-            Assert.DoesNotContain("DB::Exception", ex.Message);
+        }
+
+        [Fact]
+        public async Task Server_Error_Body_Is_Neither_Leaked_Nor_Logged()
+        {
+            var logger = new CapturingLogger<ClickHouseSinkAdapter>();
+            var handler = new ScriptedHandler(Respond("Code: 27. Cannot parse input: SECRET_SEARCH_TERM", HttpStatusCode.BadRequest));
+
+            var ex = await Assert.ThrowsAsync<LogStoreUnavailableException>(
+                () => CreateAdapter(handler, logger: logger).QueryAsync(new EventQueryRequest { Query = "*" }));
+
+            Assert.DoesNotContain("SECRET_SEARCH_TERM", ex.Message);
+            Assert.NotEmpty(logger.Messages);
+            Assert.DoesNotContain(logger.Messages, m => m.Contains("SECRET_SEARCH_TERM"));
         }
 
         [Fact]
@@ -203,13 +288,18 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
-        public async Task QueryAsync_Propagates_Caller_Cancellation()
+        public async Task Caller_Cancellation_Aborts_A_Pending_Request()
         {
+            var handler = new HangingHandler();
             using var cts = new CancellationTokenSource();
+            var query = CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "*" }, cts.Token);
+
+            await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             cts.Cancel();
-            var handler = new ScriptedHandler(_ => throw new TaskCanceledException());
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "*" }, cts.Token));
+
+            var ex = await Record.ExceptionAsync(() => query.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsAssignableFrom<OperationCanceledException>(ex);
+            Assert.IsNotType<LogStoreUnavailableException>(ex);
         }
 
         private static Func<HttpRequestMessage, HttpResponseMessage> Respond(
@@ -240,6 +330,31 @@ namespace Tum.Trust.Security.Tests
                 Requests.Add((request.RequestUri!.AbsoluteUri, sql));
                 return _responses.Dequeue()(request);
             }
+        }
+
+        /// <summary>Never answers; completes only when the request's own token is cancelled.</summary>
+        private sealed class HangingHandler : HttpMessageHandler
+        {
+            public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Started.TrySetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+                throw new InvalidOperationException("unreachable");
+            }
+        }
+
+        private sealed class CapturingLogger<T> : ILogger<T>
+        {
+            public List<string> Messages { get; } = new();
+
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+                => Messages.Add(formatter(state, exception) + (exception?.ToString() ?? string.Empty));
         }
     }
 }

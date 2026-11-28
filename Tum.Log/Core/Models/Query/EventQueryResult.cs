@@ -18,9 +18,10 @@ namespace Tum.Trust.Security.Core.Models.Query
         public string QueryExecuted { get; set; } = string.Empty;
 
         /// <summary>
-        /// Gets or sets the total number of entries evaluated during search.
+        /// Gets or sets the total number of entries evaluated during search, or <c>null</c> when the store
+        /// did not report it. Not the same as <see cref="TotalMatched"/>.
         /// </summary>
-        public long TotalScanned { get; set; }
+        public long? TotalScanned { get; set; }
 
         /// <summary>
         /// Gets or sets the count of matching entries before pagination limits.

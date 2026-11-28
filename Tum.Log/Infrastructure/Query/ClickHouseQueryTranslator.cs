@@ -147,11 +147,15 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 switch (EventQueryParser.MatchKindOf(node.Field))
                 {
                     case MatchKind.Integer:
+                        // ifNull(..., 0): a missing status is "not equal" (false), not NULL, so NOT status:x
+                        // includes it exactly as the in-memory engine does.
                         return int.TryParse(node.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int code)
-                            ? $"{column} = {Bind("Int32", code.ToString(CultureInfo.InvariantCulture))}"
+                            ? $"ifNull({column} = {Bind("Int32", code.ToString(CultureInfo.InvariantCulture))}, 0)"
                             : "0";
                     case MatchKind.Wildcard:
-                        return $"ilike({column}, {Bind("String", WildcardToLikePattern(node.Value))})";
+                        // In memory, an empty value never matches a non-empty pattern (so user:* skips logs without a user).
+                        string wildcard = $"ilike({column}, {Bind("String", WildcardToLikePattern(node.Value))})";
+                        return node.Value.Length == 0 ? wildcard : $"({column} != '' AND {wildcard})";
                     case MatchKind.Contains:
                         return $"ilike({column}, {Bind("String", "%" + EscapeLike(node.Value) + "%")})";
                     default:
