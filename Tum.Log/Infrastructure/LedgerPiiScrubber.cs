@@ -88,15 +88,15 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     "Investigate the ledger first: a broken chain may be evidence of tampering.", files.Count);
             }
 
-            // Plan: rewritten content per affected file. Unaffected lines are kept byte-for-byte.
-            var plan = new List<(string Path, string Content, int Lines)>();
+            // Plan: capture baseline length BEFORE reading each file so appends during planning are detected.
+            var plan = new List<(string Path, long LengthBefore, string Content, int Lines)>();
             int totalLines = 0;
             foreach (string file in files)
             {
-                var (content, changed) = await RewriteFileAsync(file, cancellationToken).ConfigureAwait(false);
+                var (lengthBefore, content, changed) = await RewriteFileAsync(file, cancellationToken).ConfigureAwait(false);
                 if (changed > 0)
                 {
-                    plan.Add((file, content, changed));
+                    plan.Add((file, lengthBefore, content, changed));
                     totalLines += changed;
                 }
             }
@@ -112,53 +112,71 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             Directory.CreateDirectory(backup!);
             var replaced = new List<string>();
+            var removedCheckpoints = new List<string>();
             try
             {
-                foreach (var (path, content, _) in plan)
+                foreach (var (path, lengthBefore, content, _) in plan)
                 {
-                    long lengthBefore = new FileInfo(path).Length;
-                    File.Copy(path, Path.Combine(backup!, Path.GetFileName(path)), overwrite: false);
-
-                    string temp = path + ".scrub.tmp";
-                    await WriteDurablyAsync(temp, content, cancellationToken).ConfigureAwait(false);
-
-                    // A changed length means something appended while we worked: the server is running.
                     if (new FileInfo(path).Length != lengthBefore)
                     {
-                        File.Delete(temp);
                         throw new InvalidOperationException($"'{Path.GetFileName(path)}' changed during the scrub. Stop the server and retry.");
                     }
 
-                    File.Move(temp, path, overwrite: true);
-                    replaced.Add(path);
+                    File.Copy(path, Path.Combine(backup!, Path.GetFileName(path)), overwrite: false);
+
+                    string temp = path + ".scrub.tmp";
+                    try
+                    {
+                        await WriteDurablyAsync(temp, content, cancellationToken).ConfigureAwait(false);
+
+                        // A changed length means something appended while we worked: the server is running.
+                        if (new FileInfo(path).Length != lengthBefore)
+                        {
+                            throw new InvalidOperationException($"'{Path.GetFileName(path)}' changed during the scrub. Stop the server and retry.");
+                        }
+
+                        File.Move(temp, path, overwrite: true);
+                        replaced.Add(path);
+                    }
+                    finally
+                    {
+                        if (File.Exists(temp))
+                        {
+                            try { File.Delete(temp); } catch { }
+                        }
+                    }
                 }
 
                 if (!await _verifyChain(_storageDirectory, cancellationToken).ConfigureAwait(false))
                 {
                     throw new InvalidOperationException("Chain verification failed AFTER scrubbing.");
                 }
+
+                // Byte offsets shifted, so columnar replication checkpoints are no longer valid. Removing them makes
+                // replication restart from the beginning, which is safe (idempotent sinks). Run inside try so failures
+                // trigger rollback instead of leaving updated ledgers with stale offsets.
+                string replicationDir = Path.Combine(_storageDirectory, ".replication");
+                if (Directory.Exists(replicationDir))
+                {
+                    foreach (string checkpoint in Directory.GetFiles(replicationDir, "*.checkpoint.json"))
+                    {
+                        File.Delete(checkpoint);
+                        removedCheckpoints.Add(Path.GetFileName(checkpoint));
+                    }
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                foreach (string path in replaced)
-                {
-                    File.Copy(Path.Combine(backup!, Path.GetFileName(path)), path, overwrite: true);
-                }
-
-                return Fail(false, $"{ex.Message} All rewritten files were restored from '{backup}'.", files.Count);
+                var restoreFailures = RestoreAllFromBackup(replaced, backup!);
+                string recoveryNote = restoreFailures.Count == 0
+                    ? $"All rewritten files were restored from '{backup}'."
+                    : $"Restore failed for: {string.Join("; ", restoreFailures)}. Backups remain at '{backup}'.";
+                return Fail(false, $"{ex.Message} {recoveryNote}", files.Count);
             }
-
-            // Byte offsets shifted, so columnar replication checkpoints are no longer valid. Removing them makes
-            // replication restart from the beginning, which is safe (idempotent sinks).
-            var removedCheckpoints = new List<string>();
-            string replicationDir = Path.Combine(_storageDirectory, ".replication");
-            if (Directory.Exists(replicationDir))
+            catch (OperationCanceledException)
             {
-                foreach (string checkpoint in Directory.GetFiles(replicationDir, "*.checkpoint.json"))
-                {
-                    File.Delete(checkpoint);
-                    removedCheckpoints.Add(Path.GetFileName(checkpoint));
-                }
+                RestoreAllFromBackup(replaced, backup!);
+                throw;
             }
 
             return new LedgerScrubResult(true, false, files.Count, plan.Count, totalLines, removedCheckpoints,
@@ -166,12 +184,35 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 "The backup still contains the raw values: store it securely and delete it once no longer needed.");
         }
 
-        private static async Task<(string Content, int ChangedLines)> RewriteFileAsync(string path, CancellationToken cancellationToken)
+        private static List<string> RestoreAllFromBackup(List<string> replaced, string backup)
         {
+            var failures = new List<string>();
+            foreach (string path in replaced)
+            {
+                try
+                {
+                    File.Copy(Path.Combine(backup, Path.GetFileName(path)), path, overwrite: true);
+                }
+                catch (Exception restoreEx)
+                {
+                    failures.Add($"{Path.GetFileName(path)} ({restoreEx.Message})");
+                }
+            }
+            return failures;
+        }
+
+        private static async Task<(long LengthBefore, string Content, int ChangedLines)> RewriteFileAsync(string path, CancellationToken cancellationToken)
+        {
+            long lengthBefore = new FileInfo(path).Length;
             string original = await File.ReadAllTextAsync(path, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+            if (new FileInfo(path).Length != lengthBefore)
+            {
+                throw new InvalidOperationException($"'{Path.GetFileName(path)}' changed during the scrub. Stop the server and retry.");
+            }
+
             if (!original.Contains(LegacyProperty, StringComparison.Ordinal))
             {
-                return (original, 0);
+                return (lengthBefore, original, 0);
             }
 
             var output = new StringBuilder(original.Length);
@@ -202,13 +243,13 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 start = end;
             }
 
-            return (output.ToString(), changed);
+            return (lengthBefore, output.ToString(), changed);
         }
 
         private static async Task WriteDurablyAsync(string path, string content, CancellationToken cancellationToken)
         {
             byte[] bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content);
-            using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
+            using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
             await fs.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
             fs.Flush(flushToDisk: true);
         }
