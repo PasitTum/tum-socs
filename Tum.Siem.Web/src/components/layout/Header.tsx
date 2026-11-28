@@ -101,8 +101,10 @@ export const Header: React.FC<HeaderProps> = ({
     decoders: t.decodersTitle,
     posture: t.postureTitle,
     agents: t.agentsTitle,
+    fim: t.fimTitle,
     ai: t.aiTitle,
     compliance: t.complianceTitle,
+    audit: t.auditTitle,
     deployment: t.deploymentTitle,
     settings: t.settingsTitle,
   };

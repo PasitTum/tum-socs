@@ -14,6 +14,13 @@ import {
   Search,
   Terminal,
   X,
+  Layers,
+  Eye,
+  Bug,
+  Cpu,
+  Network,
+  Package,
+  FileCheck2,
 } from 'lucide-react';
 import {
   operationsApi,
@@ -22,6 +29,12 @@ import {
   type AgentsFleetSummary,
   type EnrollAgentResult,
 } from '../../api/operationsApi';
+import {
+  endpointDepthApi,
+  type AgentExploreDetailResponse,
+  type AgentGroupItem,
+  type DeployAgentWizardResponse,
+} from '../../api/endpointDepthApi';
 import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { hasPermission, PERMISSIONS } from '../../utils/permissions';
@@ -93,6 +106,24 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Wave A: Sub-tabs (Fleet, Deploy Wizard, Agent Groups) & Explore Agent Detail
+  const [subView, setSubView] = useState<'fleet' | 'wizard' | 'groups'>('fleet');
+  const [groups, setGroups] = useState<AgentGroupItem[]>([]);
+  const [wizardOs, setWizardOs] = useState<'linux' | 'windows' | 'macos'>('linux');
+  const [wizardGroup, setWizardGroup] = useState<string>('default');
+  const [wizardData, setWizardData] = useState<DeployAgentWizardResponse | null>(null);
+  const [newGroupName, setNewGroupName] = useState<string>('');
+  const [newGroupDesc, setNewGroupDesc] = useState<string>('');
+  const [newGroupPaths, setNewGroupPaths] = useState<string>('/etc/passwd, /etc/ssh/sshd_config');
+  const [groupNotice, setGroupNotice] = useState<string | null>(null);
+
+  const [exploreAgentId, setExploreAgentId] = useState<string | null>(null);
+  const [exploreDetail, setExploreDetail] = useState<AgentExploreDetailResponse | null>(null);
+  const [exploreLoading, setExploreLoading] = useState<boolean>(false);
+  const [exploreTab, setExploreTab] = useState<'packages' | 'ports' | 'processes' | 'nics' | 'fim' | 'logs'>('packages');
+  const [scanningCve, setScanningCve] = useState<boolean>(false);
+  const [cveNotice, setCveNotice] = useState<string | null>(null);
+
   const loadAgents = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -117,6 +148,103 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
     void navigator.clipboard.writeText(text);
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
+  };
+
+  const loadGroups = useCallback(async () => {
+    try {
+      const list = await endpointDepthApi.getAgentGroups();
+      setGroups(list);
+    } catch {
+      // Non-fatal fallback
+    }
+  }, []);
+
+  const loadWizard = useCallback(async (os: string, group: string) => {
+    if (!canManageAgents) return;
+    try {
+      const wiz = await endpointDepthApi.getDeployWizard(os, group);
+      setWizardData(wiz);
+    } catch {
+      // Non-fatal
+    }
+  }, [canManageAgents]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadGroups();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [loadGroups]);
+
+  useEffect(() => {
+    if (subView === 'wizard') {
+      const timer = setTimeout(() => {
+        void loadWizard(wizardOs, wizardGroup);
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [subView, wizardOs, wizardGroup, loadWizard]);
+
+  const handleOpenExplore = async (agentId: string) => {
+    setExploreAgentId(agentId);
+    setExploreLoading(true);
+    setCveNotice(null);
+    try {
+      const detail = await endpointDepthApi.getAgentDetail(agentId);
+      setExploreDetail(detail);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load agent detail');
+    } finally {
+      setExploreLoading(false);
+    }
+  };
+
+  const handleScanExploreAgentCves = async () => {
+    if (!exploreAgentId) return;
+    setScanningCve(true);
+    setCveNotice(null);
+    try {
+      const res = await endpointDepthApi.scanAgentVulnerabilities(exploreAgentId);
+      setCveNotice(`OSV.dev scan completed: ${res.findingsCount} vulnerability finding(s) across ${res.packagesEvaluated} package(s).`);
+      const detail = await endpointDepthApi.getAgentDetail(exploreAgentId);
+      setExploreDetail(detail);
+    } catch (err) {
+      setCveNotice(err instanceof Error ? err.message : 'CVE scan failed');
+    } finally {
+      setScanningCve(false);
+    }
+  };
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newGroupName.trim()) return;
+    setGroupNotice(null);
+    try {
+      await endpointDepthApi.createAgentGroup({
+        name: newGroupName.trim(),
+        description: newGroupDesc.trim(),
+        fimMonitoredPaths: newGroupPaths.split(',').map((s) => s.trim()).filter(Boolean),
+        collectInventory: true,
+        heartbeatIntervalSeconds: 30,
+      });
+      setNewGroupName('');
+      setNewGroupDesc('');
+      setGroupNotice('Agent group created.');
+      await loadGroups();
+    } catch (err) {
+      setGroupNotice(err instanceof Error ? err.message : 'Unable to create group');
+    }
+  };
+
+  const handleDeleteGroup = async (groupId: string) => {
+    setGroupNotice(null);
+    try {
+      await endpointDepthApi.deleteAgentGroup(groupId);
+      await loadGroups();
+    } catch (err) {
+      setGroupNotice(err instanceof Error ? err.message : 'Unable to delete group');
+    }
   };
 
   const handleEnroll = async (e: React.FormEvent) => {
@@ -262,6 +390,196 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
           <span>{error}</span>
         </div>
       )}
+
+      {/* Sub-view switcher (Fleet, 5-step Deploy Wizard, Agent Groups) */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] pb-3">
+        <button
+          type="button"
+          onClick={() => setSubView('fleet')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium cursor-pointer border ${
+            subView === 'fleet'
+              ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+              : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
+          }`}
+        >
+          <Server className="w-3.5 h-3.5" />
+          <span>{isTh ? `ฝูง Agent (${agents.length})` : `Fleet Inventory (${agents.length})`}</span>
+        </button>
+
+        {canManageAgents && (
+          <button
+            type="button"
+            onClick={() => setSubView('wizard')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium cursor-pointer border ${
+              subView === 'wizard'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+                : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
+            }`}
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            <span>{isTh ? 'ตัวช่วยติดตั้ง (5-Step Deploy Wizard)' : 'Deploy Agent Wizard'}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setSubView('groups')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium cursor-pointer border ${
+            subView === 'groups'
+              ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+              : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5" />
+          <span>{isTh ? `กลุ่มเครื่อง (${groups.length})` : `Agent Groups (${groups.length})`}</span>
+        </button>
+      </div>
+
+      {subView === 'wizard' && canManageAgents && (
+        <section className="dispatch-surface p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
+                {isTh ? 'ติดตั้ง TUM.Siem.Agent แบบ 5 ขั้นตอน (Wazuh-Style Wizard)' : '5-Step Endpoint Agent Deployment Wizard'}
+              </h2>
+              <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                {isTh ? 'เลือกระบบปฏิบัติการและกลุ่ม เพื่อรับชุดคำสั่งติดตั้งและรัน --once ตรวจสอบ' : 'Select target OS and group to generate authentic binary, config, and daemon setup commands.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {(['linux', 'windows', 'macos'] as const).map((os) => (
+                <button
+                  key={os}
+                  type="button"
+                  onClick={() => setWizardOs(os)}
+                  className={`px-3 py-1.5 rounded-[3px] font-tabular uppercase cursor-pointer border ${
+                    wizardOs === os
+                      ? 'bg-[var(--accent-dispatch)] text-[var(--accent-dispatch-ink)] border-transparent font-semibold'
+                      : 'bg-[var(--bg-well)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
+                  }`}
+                >
+                  {os}
+                </button>
+              ))}
+              <select
+                value={wizardGroup}
+                onChange={(e) => setWizardGroup(e.target.value)}
+                className="px-2.5 py-1.5 rounded-[3px] bg-[var(--bg-well)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)]"
+              >
+                {(groups.length > 0 ? groups.map((g) => g.name) : [...AGENT_GROUPS]).map((g) => (
+                  <option key={g} value={g}>{g}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {(wizardData?.steps ?? []).map((step) => (
+              <div key={step.stepNumber} className="dispatch-well p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-xs text-[var(--ink-primary)]">
+                    <span className="stamp stamp-info mr-2">STEP {step.stepNumber}</span>
+                    {step.title}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(`wiz-${step.stepNumber}`, step.commandSnippet)}
+                    className="text-[11px] font-tabular text-[var(--ink-secondary)] hover:text-[var(--accent-dispatch)] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedKey === `wiz-${step.stepNumber}` ? <Check className="w-3 h-3 text-[var(--state-verified)]" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedKey === `wiz-${step.stepNumber}` ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-[var(--ink-secondary)]">{step.description}</p>
+                <pre className="p-2.5 rounded-[2px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] font-tabular text-[11px] text-[var(--ink-primary)] overflow-x-auto whitespace-pre-wrap break-all">
+                  {step.commandSnippet}
+                </pre>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {subView === 'groups' && (
+        <section className="space-y-4">
+          {canManageAgents && (
+            <form onSubmit={(e) => void handleCreateGroup(e)} className="dispatch-surface p-4 grid grid-cols-1 md:grid-cols-4 gap-3 items-end text-xs">
+              <div>
+                <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">Group Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  placeholder="pci-cardholder"
+                  className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] font-tabular"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">Description</label>
+                <input
+                  type="text"
+                  value={newGroupDesc}
+                  onChange={(e) => setNewGroupDesc(e.target.value)}
+                  placeholder="Cardholder segment servers"
+                  className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">FIM Paths (comma separated)</label>
+                <input
+                  type="text"
+                  value={newGroupPaths}
+                  onChange={(e) => setNewGroupPaths(e.target.value)}
+                  className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] font-tabular"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] text-[var(--accent-dispatch-ink)] font-semibold cursor-pointer inline-flex items-center justify-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{isTh ? 'สร้างกลุ่ม' : 'Create Group'}</span>
+              </button>
+            </form>
+          )}
+          {groupNotice && (
+            <div className="px-3 py-2 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs font-tabular">
+              {groupNotice}
+            </div>
+          )}
+          <div className="dispatch-surface divide-y divide-[var(--border-hairline)]">
+            {groups.map((grp) => (
+              <div key={grp.groupId} className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="font-tabular font-semibold text-[var(--ink-primary)]">{grp.name}</span>
+                    {grp.isSystemDefault && <span className="stamp stamp-info">SYSTEM DEFAULT</span>}
+                    <span className="stamp stamp-verified">{grp.assignedAgentCount} agents</span>
+                  </div>
+                  <p className="text-[11px] text-[var(--ink-secondary)]">{grp.description || '—'}</p>
+                  <div className="text-[11px] font-tabular text-[var(--ink-muted)]">
+                    FIM Paths: {grp.fimMonitoredPaths.join(', ') || 'None'} · Heartbeat {grp.heartbeatIntervalSeconds}s
+                  </div>
+                </div>
+                {canManageAgents && !grp.isSystemDefault && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteGroup(grp.groupId)}
+                    className="px-2.5 py-1 rounded-[3px] bg-[var(--state-critical-tint)] text-[var(--state-critical)] border border-[var(--state-critical-border)] text-[11px] cursor-pointer inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {subView === 'fleet' && (
+        <>
 
       {/* Enroll Agent Panel (Requires agents:manage) */}
       {canManageAgents && (
@@ -679,42 +997,50 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
                           : 'Never'}
                       </td>
                       <td className="py-2.5 px-3.5 whitespace-nowrap text-right">
-                        {canManageAgents ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            {isConfirmDelete && (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenExplore(agent.agentId)}
+                            className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--ink-primary)] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3 text-[var(--accent-dispatch)]" />
+                            <span>{isTh ? 'สำรวจเครื่อง' : 'Explore'}</span>
+                          </button>
+                          {canManageAgents && (
+                            <>
+                              {isConfirmDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2 py-1 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-secondary)] cursor-pointer"
+                                >
+                                  {isTh ? 'ยกเลิก' : 'Cancel'}
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeleteId(null)}
-                                className="px-2 py-1 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-secondary)] cursor-pointer"
+                                onClick={() => void handleDeleteAgent(agent)}
+                                disabled={deletingId === agent.agentId}
+                                className={`px-2.5 py-1 rounded-[3px] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                  isConfirmDelete
+                                    ? 'bg-[var(--state-critical)] text-[var(--bg-ground)]'
+                                    : 'bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-[var(--bg-ground)] text-[var(--state-critical)] border border-[var(--state-critical-border)]'
+                                }`}
                               >
-                                {isTh ? 'ยกเลิก' : 'Cancel'}
+                                <Trash2 className="w-3 h-3" />
+                                <span>
+                                  {isConfirmDelete
+                                    ? isTh
+                                      ? 'ยืนยันเพิกถอน'
+                                      : 'Confirm'
+                                    : isTh
+                                    ? 'เพิกถอน'
+                                    : 'Revoke'}
+                                </span>
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteAgent(agent)}
-                              disabled={deletingId === agent.agentId}
-                              className={`px-2.5 py-1 rounded-[3px] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                                isConfirmDelete
-                                  ? 'bg-[var(--state-critical)] text-[var(--bg-ground)]'
-                                  : 'bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-[var(--bg-ground)] text-[var(--state-critical)] border border-[var(--state-critical-border)]'
-                              }`}
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              <span>
-                                {isConfirmDelete
-                                  ? isTh
-                                    ? 'ยืนยันเพิกถอน'
-                                    : 'Confirm'
-                                  : isTh
-                                  ? 'เพิกถอน'
-                                  : 'Revoke'}
-                              </span>
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-[11px] font-tabular text-[var(--ink-muted)]">—</span>
-                        )}
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -724,6 +1050,248 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
           </table>
         </div>
       </section>
+
+      {/* Explore Agent Deep Inspector (IT Hygiene + FIM + Logs) */}
+      {exploreAgentId && (
+        <section className="dispatch-surface overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Server className="w-4 h-4 text-[var(--accent-dispatch)]" />
+              <h3 className="text-sm font-semibold text-[var(--ink-primary)] truncate">
+                {isTh ? 'สำรวจเชิงลึก: ' : 'Explore Agent: '}
+                {exploreDetail?.agent.hostname ?? exploreAgentId}
+              </h3>
+              {exploreDetail?.inventory && (
+                <span className="stamp stamp-info">{exploreDetail.inventory.architecture}</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {hasPermission(user, PERMISSIONS.POSTURE_SCAN) && (
+                <button
+                  type="button"
+                  disabled={scanningCve || !exploreDetail?.inventory?.packages.length}
+                  onClick={() => void handleScanExploreAgentCves()}
+                  className="px-2.5 py-1 rounded-[3px] bg-[var(--accent-dispatch)] text-[var(--accent-dispatch-ink)] font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                >
+                  <Bug className="w-3 h-3" />
+                  <span>{scanningCve ? 'Scanning…' : 'Scan Agent CVEs'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setExploreAgentId(null);
+                  setExploreDetail(null);
+                }}
+                className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                aria-label="Close explore agent drawer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {cveNotice && (
+            <div className="px-4 py-2 bg-[var(--bg-well)] border-b border-[var(--border-hairline)] text-xs font-tabular text-[var(--accent-dispatch)]">
+              {cveNotice}
+            </div>
+          )}
+
+          {exploreLoading || !exploreDetail ? (
+            <div className="p-8 text-center text-xs text-[var(--ink-muted)]">
+              {isTh ? 'กำลังโหลดข้อมูลเชิงลึกของ Agent...' : 'Loading authentic OS inventory and telemetry...'}
+            </div>
+          ) : (
+            <div className="p-4 space-y-4">
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] pb-2.5 text-xs">
+                {[
+                  { id: 'packages', label: `Packages (${exploreDetail.inventory?.packages.length ?? 0})`, icon: Package },
+                  { id: 'ports', label: `Listening Ports (${exploreDetail.inventory?.listeningPorts.length ?? 0})`, icon: Network },
+                  { id: 'processes', label: `Processes (${exploreDetail.inventory?.processes.length ?? 0})`, icon: Cpu },
+                  { id: 'nics', label: `Interfaces (${exploreDetail.inventory?.networkInterfaces.length ?? 0})`, icon: Network },
+                  { id: 'fim', label: `FIM Files (${exploreDetail.fimSnapshot?.files.length ?? 0})`, icon: FileCheck2 },
+                  { id: 'logs', label: `Recent Logs (${exploreDetail.recentLogs.length})`, icon: Terminal },
+                ].map((t) => {
+                  const Icon = t.icon;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setExploreTab(t.id as typeof exploreTab)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[3px] font-tabular cursor-pointer border ${
+                        exploreTab === t.id
+                          ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)] font-semibold'
+                          : 'bg-[var(--bg-well)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
+                      }`}
+                    >
+                      <Icon className="w-3 h-3" />
+                      <span>{t.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {exploreTab === 'packages' && (
+                <div className="overflow-x-auto max-h-72">
+                  <table className="w-full text-left border-collapse text-xs font-tabular">
+                    <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                      <tr>
+                        <th className="py-2 px-3">Ecosystem</th>
+                        <th className="py-2 px-3">Package</th>
+                        <th className="py-2 px-3">Version</th>
+                        <th className="py-2 px-3">Arch</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {(exploreDetail.inventory?.packages ?? []).length === 0 ? (
+                        <tr><td colSpan={4} className="py-6 text-center text-[var(--ink-muted)]">No package inventory reported yet.</td></tr>
+                      ) : (
+                        exploreDetail.inventory!.packages.map((p, idx) => (
+                          <tr key={`${p.name}-${p.version}-${idx}`}>
+                            <td className="py-1.5 px-3"><span className="stamp stamp-info">{p.ecosystem}</span></td>
+                            <td className="py-1.5 px-3 font-semibold text-[var(--ink-primary)]">{p.name}</td>
+                            <td className="py-1.5 px-3 text-[var(--ink-secondary)]">{p.version}</td>
+                            <td className="py-1.5 px-3 text-[var(--ink-muted)]">{p.architecture || '—'}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {exploreTab === 'ports' && (
+                <div className="overflow-x-auto max-h-72">
+                  <table className="w-full text-left border-collapse text-xs font-tabular">
+                    <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                      <tr>
+                        <th className="py-2 px-3">Proto</th>
+                        <th className="py-2 px-3">Local Address</th>
+                        <th className="py-2 px-3">Port</th>
+                        <th className="py-2 px-3">State</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {(exploreDetail.inventory?.listeningPorts ?? []).length === 0 ? (
+                        <tr><td colSpan={4} className="py-6 text-center text-[var(--ink-muted)]">No socket inventory reported yet.</td></tr>
+                      ) : (
+                        exploreDetail.inventory!.listeningPorts.map((p, idx) => (
+                          <tr key={`${p.protocol}-${p.localPort}-${idx}`}>
+                            <td className="py-1.5 px-3"><span className="stamp stamp-info">{p.protocol}</span></td>
+                            <td className="py-1.5 px-3 text-[var(--ink-primary)]">{p.localAddress}</td>
+                            <td className="py-1.5 px-3 font-semibold text-[var(--accent-dispatch)]">{p.localPort}</td>
+                            <td className="py-1.5 px-3 text-[var(--ink-muted)]">{p.state}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {exploreTab === 'processes' && (
+                <div className="overflow-x-auto max-h-72">
+                  <table className="w-full text-left border-collapse text-xs font-tabular">
+                    <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                      <tr>
+                        <th className="py-2 px-3">PID</th>
+                        <th className="py-2 px-3">Process Name</th>
+                        <th className="py-2 px-3">Working Set (MB)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {(exploreDetail.inventory?.processes ?? []).length === 0 ? (
+                        <tr><td colSpan={3} className="py-6 text-center text-[var(--ink-muted)]">No process inventory reported yet.</td></tr>
+                      ) : (
+                        exploreDetail.inventory!.processes.map((pr) => (
+                          <tr key={pr.pid}>
+                            <td className="py-1.5 px-3 text-[var(--ink-muted)]">{pr.pid}</td>
+                            <td className="py-1.5 px-3 font-semibold text-[var(--ink-primary)]">{pr.name}</td>
+                            <td className="py-1.5 px-3 text-[var(--ink-secondary)]">{pr.workingSetMb.toFixed(1)} MB</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {exploreTab === 'nics' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-tabular">
+                  {(exploreDetail.inventory?.networkInterfaces ?? []).map((nic) => (
+                    <div key={nic.name} className="dispatch-well p-3 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-[var(--ink-primary)]">{nic.name}</span>
+                        <span className="stamp stamp-verified">{nic.status}</span>
+                      </div>
+                      <div className="text-[11px] text-[var(--ink-muted)]">{nic.interfaceType} · MAC {nic.macAddress || 'n/a'}</div>
+                      <div className="text-[11px] text-[var(--accent-dispatch)] break-all">{nic.ipAddresses.join(', ') || 'No IP'}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {exploreTab === 'fim' && (
+                <div className="overflow-x-auto max-h-72">
+                  <table className="w-full text-left border-collapse text-xs font-tabular">
+                    <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                      <tr>
+                        <th className="py-2 px-3">File Path</th>
+                        <th className="py-2 px-3">SHA-256</th>
+                        <th className="py-2 px-3">Bytes</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {(exploreDetail.fimSnapshot?.files ?? []).length === 0 ? (
+                        <tr><td colSpan={3} className="py-6 text-center text-[var(--ink-muted)]">No FIM baseline uploaded for this agent yet.</td></tr>
+                      ) : (
+                        exploreDetail.fimSnapshot!.files.map((f) => (
+                          <tr key={f.filePath}>
+                            <td className="py-1.5 px-3 text-[var(--ink-primary)] break-all">{f.filePath}</td>
+                            <td className="py-1.5 px-3 text-[var(--accent-dispatch)] break-all">{f.sha256Hex}</td>
+                            <td className="py-1.5 px-3 text-[var(--ink-muted)]">{f.sizeBytes}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {exploreTab === 'logs' && (
+                <div className="overflow-x-auto max-h-72">
+                  <table className="w-full text-left border-collapse text-xs font-tabular">
+                    <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                      <tr>
+                        <th className="py-2 px-3">Timestamp</th>
+                        <th className="py-2 px-3">Event</th>
+                        <th className="py-2 px-3">Payload</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {exploreDetail.recentLogs.length === 0 ? (
+                        <tr><td colSpan={3} className="py-6 text-center text-[var(--ink-muted)]">No ingested logs from this agent yet.</td></tr>
+                      ) : (
+                        exploreDetail.recentLogs.map((l) => (
+                          <tr key={l.logId}>
+                            <td className="py-1.5 px-3 whitespace-nowrap text-[var(--ink-muted)]">
+                              {new Date(l.timestampUtc).toISOString().replace('T', ' ').slice(0, 19)}
+                            </td>
+                            <td className="py-1.5 px-3 whitespace-nowrap font-semibold text-[var(--ink-primary)]">{l.eventName}</td>
+                            <td className="py-1.5 px-3 text-[var(--ink-secondary)] break-all">{l.payloadSanitized}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+        </>
+      )}
     </div>
   );
 };

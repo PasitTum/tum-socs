@@ -2,6 +2,8 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -9,6 +11,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Tum.Siem.Server.Authorization;
+using Tum.Siem.Server.Middleware;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -165,12 +168,14 @@ public sealed class OidcFederationController : ControllerBase
     }
 
     /// <summary>
-    /// Handles external OIDC IdP authorization callback, validates state/nonce/JWKS signature,
-    /// maps SIEM roles, and issues local TUM-OpenSIEM RS256 OAuth 2.0 tokens.
+    /// Handles external OIDC / OAuth 2.0 IdP authorization callback, validates state/nonce/JWKS signature or UserInfo,
+    /// maps SIEM roles, mints local TUM-OpenSIEM RS256 OAuth 2.0 tokens, and redirects browser sessions with URL fragment tokens
+    /// or returns JSON tokens for programmatic callers.
     /// </summary>
     [AllowAnonymous]
     [HttpGet("callback")]
     [ProducesResponseType(typeof(OAuth2TokenResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status302Found)]
     [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> Callback(
@@ -178,6 +183,7 @@ public sealed class OidcFederationController : ControllerBase
         [FromQuery] string? state = null,
         [FromQuery] string? error = null,
         [FromQuery(Name = "error_description")] string? errorDescription = null,
+        [FromQuery] string? format = null,
         CancellationToken cancellationToken = default)
     {
         if (Response != null)
@@ -186,14 +192,24 @@ public sealed class OidcFederationController : ControllerBase
             Response.Headers.Pragma = "no-cache";
         }
 
+        bool preferBrowserRedirect = ShouldRedirectBrowser(format);
+
         if (!string.IsNullOrWhiteSpace(error))
         {
+            string trimmedErr = error.Trim();
+            string trimmedDesc = string.IsNullOrWhiteSpace(errorDescription)
+                ? "External Identity Provider returned an authentication error."
+                : errorDescription.Trim();
+
+            if (preferBrowserRedirect)
+            {
+                return Redirect($"/?error={Uri.EscapeDataString(trimmedErr)}&error_description={Uri.EscapeDataString(trimmedDesc)}");
+            }
+
             return BadRequest(new OAuth2ErrorResponse
             {
-                Error = error.Trim(),
-                ErrorDescription = string.IsNullOrWhiteSpace(errorDescription)
-                    ? "External Identity Provider returned an authentication error."
-                    : errorDescription.Trim()
+                Error = trimmedErr,
+                ErrorDescription = trimmedDesc
             });
         }
 
@@ -202,16 +218,82 @@ public sealed class OidcFederationController : ControllerBase
             .HandleCallbackAsync(code, state, callbackUrl, cancellationToken)
             .ConfigureAwait(false);
 
-        if (!result.Succeeded)
+        if (!result.Succeeded || result.Tokens == null)
         {
+            string errCode = result.Error ?? "authentication_failed";
+            string errDesc = result.ErrorDescription ?? "External OIDC authentication failed.";
+            if (preferBrowserRedirect)
+            {
+                return Redirect($"/?error={Uri.EscapeDataString(errCode)}&error_description={Uri.EscapeDataString(errDesc)}");
+            }
+
             return StatusCode(result.StatusCode, new OAuth2ErrorResponse
             {
-                Error = result.Error ?? "authentication_failed",
-                ErrorDescription = result.ErrorDescription ?? "External OIDC authentication failed."
+                Error = errCode,
+                ErrorDescription = errDesc
             });
         }
 
+        if (HttpContext != null && result.User != null)
+        {
+            HttpContext.Items[WebAuditMiddleware.AuditActorUsernameKey] = result.User.Username;
+            HttpContext.Items[WebAuditMiddleware.AuditActorRoleKey] = result.User.Role;
+        }
+
+        if (preferBrowserRedirect)
+        {
+            string baseTarget = NormalizeSafeLocalPath(result.ReturnUrl);
+            var fragmentParts = new List<string>
+            {
+                $"access_token={Uri.EscapeDataString(result.Tokens.AccessToken)}",
+                $"token_type={Uri.EscapeDataString(result.Tokens.TokenType)}",
+                $"expires_in={result.Tokens.ExpiresIn}"
+            };
+
+            if (!string.IsNullOrWhiteSpace(result.Tokens.RefreshToken))
+            {
+                fragmentParts.Add($"refresh_token={Uri.EscapeDataString(result.Tokens.RefreshToken)}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(result.Tokens.IdToken))
+            {
+                fragmentParts.Add($"id_token={Uri.EscapeDataString(result.Tokens.IdToken)}");
+            }
+
+            return Redirect($"{baseTarget}#{string.Join("&", fragmentParts)}");
+        }
+
         return Ok(result.Tokens);
+    }
+
+    private bool ShouldRedirectBrowser(string? format)
+    {
+        if (string.Equals(format?.Trim(), "json", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string? accept = Request?.Headers.Accept.ToString();
+        return !string.IsNullOrWhiteSpace(accept) &&
+               accept.Contains("text/html", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeSafeLocalPath(string? returnUrl)
+    {
+        if (string.IsNullOrWhiteSpace(returnUrl))
+        {
+            return "/";
+        }
+
+        string trimmed = returnUrl.Trim();
+        if (trimmed.StartsWith('/') &&
+            !trimmed.StartsWith("//", StringComparison.Ordinal) &&
+            !trimmed.StartsWith("/\\", StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+
+        return "/";
     }
 
     private string ResolveCallbackUrl()
