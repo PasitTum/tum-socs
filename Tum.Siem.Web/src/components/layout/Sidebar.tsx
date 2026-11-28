@@ -4,8 +4,10 @@
 import React, { useEffect } from 'react';
 import {
   Shield,
+  Crosshair,
   Search,
   Network,
+  Grid3x3,
   Briefcase,
   FileCode,
   Workflow,
@@ -27,8 +29,10 @@ import { ALL_PERMISSION_CODES, canAccessTab, getEffectivePermissions } from '../
 
 export type ActiveTab =
   | 'radar'
+  | 'hunting'
   | 'explorer'
   | 'graph'
+  | 'mitre'
   | 'incidents'
   | 'rules'
   | 'decoders'
@@ -78,8 +82,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const allNavItems: { id: ActiveTab; label: string; icon: React.FC<{ className?: string }> }[] = [
     { id: 'radar', label: t.navRadar, icon: Shield },
+    { id: 'hunting', label: t.navHunting, icon: Crosshair },
     { id: 'explorer', label: t.navExplorer, icon: Search },
     { id: 'graph', label: t.navGraph, icon: Network },
+    { id: 'mitre', label: t.navMitre, icon: Grid3x3 },
     { id: 'incidents', label: t.navIncidents, icon: Briefcase },
     { id: 'rules', label: t.navRules, icon: FileCode },
     { id: 'decoders', label: t.navDecoders, icon: Workflow },
