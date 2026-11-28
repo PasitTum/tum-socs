@@ -15,22 +15,22 @@
 
 ---
 
-## 🪟 2. Windows Standalone Server (.exe)
-* **ไฟล์โปรแกรม:** `dist/win-x64/Tum.Siem.Server.exe`
-* **ลักษณะการทำงาน:** Self-contained Single-file Executable ขนาดกะทัดรัด
-* **ความสะดวก:** **ไม่ต้องติดตั้ง .NET Runtime หรือ Database เพิ่มเติมใดๆ ทั้งสิ้น** (Zero-Dependency) ดับเบิ้ลคลิกแล้วสตาร์ท Web API + Ingestion Engine + WORM Ledger บนพอร์ต 5000/5001 ทันที
+## 🪟 2. Windows Standalone Server (.exe) — `PARTIAL`
+* **แนวทางการ Deploy จริงที่แนะนำในปัจจุบัน:** ใช้ Docker Appliance (`docker compose up -d`) บนพอร์ต `:5200` หรือรันผ่าน .NET 8 SDK (`dotnet run --project Tum.Siem.Server`)
+* **Single-File Binary Publish (Self-contained):** สามารถสั่ง publish สำหรับ Windows x64 ได้ผ่าน CLI (หมายเหตุ: DuckDB/Npgsql ยังไม่รองรับ `PublishAot=true` บน Server; `PublishSingleFile` ต้องทดสอบตาม target runtime):
+  ```powershell
+  dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r win-x64 --self-contained true
+  ```
 
 ---
 
-## 🐧 3. Linux Application (Ubuntu / Debian / RHEL / CentOS)
-* **ไฟล์โปรแกรม:** `dist/linux-x64/Tum.Siem.Server`
-* **ลักษณะการทำงาน:** Self-contained ELF Binary ทำงานเป็น Standalone Daemon หรือ Systemd Service
-* **การติดตั้งและรัน:**
+## 🐧 3. Linux Deployment (Ubuntu / Debian / RHEL) — `IMPLEMENTED` (Container / .NET 8)
+* **ไฟล์ Container Production:** ใช้ `Dockerfile` (Debian `bookworm-slim` multi-stage build, non-root user `tumsiem`) รันบนพอร์ต `5200` และ Syslog `5514`
+* **การรันแบบ Binary / Service (.NET 8 Self-contained):**
   ```bash
-  chmod +x Tum.Siem.Server
-  ./Tum.Siem.Server --urls "http://0.0.0.0:5000;https://0.0.0.0:5001"
+  ./Tum.Siem.Server --urls "http://0.0.0.0:5200"
   ```
-* รองรับการรันเป็น Linux Background Daemon ตลอด 24x7 และรองรับ Ingestion สูงสุด 8.8M EPS
+* โปรดตรวจสอบผล Benchmark ภายใต้บริบท Disk-Flushed vs In-Memory ที่ calibrated แล้วใน [README.md](README.md) และ [docs/development/TESTING.md](docs/development/TESTING.md) (ไม่มีตัวเลข 8.8M EPS แบบ production continuous throughput ที่ยังไม่ผ่านการพิสูจน์)
 
 ---
 
