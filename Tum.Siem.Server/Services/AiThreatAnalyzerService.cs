@@ -24,6 +24,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Persistence;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 
@@ -120,10 +121,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private readonly ITamperProofLogStorage _storage;
     private readonly ITumPiiSanitizer _piiSanitizer;
     private readonly ILogger<AiThreatAnalyzerService> _logger;
+    private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly string _configFilePath;
+    private readonly PersistedAiConfig _bootstrapConfig;
     private readonly object _configLock = new();
 
     private PersistedAiConfig _currentConfig;
+    private bool _storeLoaded;
 
     public AiThreatAnalyzerService(
         IHttpClientFactory httpClientFactory,
@@ -131,29 +135,40 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         ITumPiiSanitizer piiSanitizer,
         IOptions<SiemServerOptions> options,
         IConfiguration configuration,
-        ILogger<AiThreatAnalyzerService>? logger = null)
+        ILogger<AiThreatAnalyzerService>? logger = null,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _piiSanitizer = piiSanitizer ?? throw new ArgumentNullException(nameof(piiSanitizer));
         ArgumentNullException.ThrowIfNull(configuration);
         _logger = logger ?? NullLogger<AiThreatAnalyzerService>.Instance;
+        _controlPlaneStore = controlPlaneStore;
 
         var siemOptions = options?.Value ?? new SiemServerOptions();
         string baseDir = Path.IsPathRooted(siemOptions.StorageDirectory)
             ? siemOptions.StorageDirectory
             : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
 
-        Directory.CreateDirectory(baseDir);
         _configFilePath = Path.Combine(baseDir, ConfigFileName);
+        _bootstrapConfig = BuildBootstrapConfig(configuration);
 
-        _currentConfig = LoadInitialConfig(configuration);
+        if (_controlPlaneStore == null)
+        {
+            Directory.CreateDirectory(baseDir);
+            _currentConfig = LoadInitialConfigFromDisk(_bootstrapConfig);
+        }
+        else
+        {
+            _currentConfig = _bootstrapConfig;
+        }
     }
 
     public AiProviderConfigResponse GetConfig()
     {
         lock (_configLock)
         {
+            EnsureStoreLoadedLocked();
             return ToResponse(_currentConfig);
         }
     }
@@ -167,8 +182,31 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         lock (_configLock)
         {
-            var next = BuildValidatedConfig(request, _currentConfig, DateTimeOffset.UtcNow);
-            PersistConfigAtomically(next);
+            EnsureStoreLoadedLocked();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var next = BuildValidatedConfig(request, _currentConfig, now);
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertAiConfig(new ControlPlaneAiConfigRecord
+                {
+                    ConfigId = "default",
+                    Enabled = next.Enabled,
+                    Provider = next.Provider,
+                    BaseUrl = next.BaseUrl,
+                    ModelName = next.Model,
+                    ApiKey = next.ApiKey,
+                    TimeoutSeconds = next.TimeoutSeconds,
+                    Temperature = next.Temperature,
+                    MaxTokens = next.MaxTokens,
+                    UpdatedBy = "admin",
+                    UpdatedAtUtc = now
+                });
+            }
+            else
+            {
+                PersistConfigAtomically(next);
+            }
+
             _currentConfig = next;
             _logger.LogInformation(
                 "AI provider configuration updated: provider={Provider}, model={Model}, enabled={Enabled}, local={IsLocal}",
@@ -188,6 +226,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         PersistedAiConfig effectiveConfig;
         lock (_configLock)
         {
+            EnsureStoreLoadedLocked();
             effectiveConfig = overrideRequest != null
                 ? BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc)
                 : _currentConfig;
@@ -281,6 +320,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         PersistedAiConfig config;
         lock (_configLock)
         {
+            EnsureStoreLoadedLocked();
             config = _currentConfig;
         }
 
@@ -329,11 +369,36 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             cancellationToken).ConfigureAwait(false);
         sw.Stop();
 
-        return ParseModelAnalysisOutput(
+        var analysis = ParseModelAnalysisOutput(
             rawModelOutput,
             config,
             sanitizedEvents.Count,
             sw.ElapsedMilliseconds);
+
+        if (_controlPlaneStore != null)
+        {
+            _controlPlaneStore.AppendAiHistory(new ControlPlaneAiHistoryRecord
+            {
+                AnalysisId = Guid.NewGuid(),
+                RequestedBy = "system",
+                Mode = mode,
+                TargetLogId = string.IsNullOrWhiteSpace(request.LogId) ? null : request.LogId.Trim(),
+                Provider = analysis.Provider,
+                ModelName = analysis.Model,
+                IsLocalEndpoint = analysis.IsLocalEndpoint,
+                AttackClassification = analysis.AttackClassification,
+                SeverityAssessment = analysis.SeverityAssessment,
+                Confidence = analysis.Confidence,
+                Summary = analysis.Summary,
+                MitreTechniques = analysis.MitreTechniques,
+                RecommendedActions = analysis.RecommendedActions,
+                SuggestedRuleYaml = analysis.SuggestedRuleYaml,
+                LatencyMs = analysis.LatencyMs,
+                AnalyzedAtUtc = analysis.AnalyzedAtUtc
+            });
+        }
+
+        return analysis;
     }
 
     private async Task<List<SanitizedTelemetryEvent>> CollectAndSanitizeEventsAsync(
@@ -1002,10 +1067,39 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         return singleLine.Length > 300 ? singleLine[..300] + "..." : singleLine;
     }
 
-    private PersistedAiConfig LoadInitialConfig(IConfiguration configuration)
+    private void EnsureStoreLoadedLocked()
     {
-        var bootstrap = BuildBootstrapConfig(configuration);
+        if (_controlPlaneStore == null || _storeLoaded)
+        {
+            return;
+        }
 
+        var persisted = _controlPlaneStore.LoadAiConfig("default");
+        if (persisted != null && AiProviders.Allowed.Contains(persisted.Provider))
+        {
+            _currentConfig = new PersistedAiConfig
+            {
+                Enabled = persisted.Enabled,
+                Provider = persisted.Provider.Trim().ToLowerInvariant(),
+                BaseUrl = (persisted.BaseUrl ?? string.Empty).Trim().TrimEnd('/'),
+                Model = (persisted.ModelName ?? string.Empty).Trim(),
+                ApiKey = persisted.ApiKey,
+                TimeoutSeconds = Math.Clamp(persisted.TimeoutSeconds, MinTimeoutSeconds, MaxTimeoutSeconds),
+                Temperature = Math.Clamp(persisted.Temperature, MinTemperature, MaxTemperature),
+                MaxTokens = Math.Clamp(persisted.MaxTokens, MinMaxTokens, MaxMaxTokens),
+                UpdatedAtUtc = persisted.UpdatedAtUtc
+            };
+        }
+        else
+        {
+            _currentConfig = _bootstrapConfig;
+        }
+
+        _storeLoaded = true;
+    }
+
+    private PersistedAiConfig LoadInitialConfigFromDisk(PersistedAiConfig bootstrap)
+    {
         if (!File.Exists(_configFilePath))
         {
             return bootstrap;

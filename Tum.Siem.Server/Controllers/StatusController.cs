@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Persistence;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 
@@ -20,21 +21,24 @@ public sealed class StatusController : ControllerBase
     private readonly ISigmaRuleEngine _sigmaEngine;
     private readonly TumLogOptions _tumLogOptions;
     private readonly SiemServerOptions _options;
+    private readonly IControlPlaneStore? _controlPlaneStore;
 
     public StatusController(
         ITamperProofLogStorage storage,
         ISigmaRuleEngine sigmaEngine,
         TumLogOptions tumLogOptions,
-        IOptions<SiemServerOptions> options)
+        IOptions<SiemServerOptions> options,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _sigmaEngine = sigmaEngine ?? throw new ArgumentNullException(nameof(sigmaEngine));
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _options = options?.Value ?? new SiemServerOptions();
+        _controlPlaneStore = controlPlaneStore;
     }
 
     /// <summary>
-    /// Checks the operational status, Merkle integrity seal, and active rule engine metrics.
+    /// Checks the operational status, Merkle integrity seal, control-plane backend health, and active rule engine metrics.
     /// </summary>
     [AllowAnonymous]
     [HttpGet]
@@ -46,12 +50,22 @@ public sealed class StatusController : ControllerBase
         string lastHash = recent.Count > 0 ? recent[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = recent.Count > 0 ? recent[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
 
+        string controlPlaneBackend = ControlPlanePersistenceOptions.LocalJsonBackendName;
+        bool controlPlaneHealthy = true;
+        if (_controlPlaneStore != null)
+        {
+            controlPlaneBackend = _controlPlaneStore.BackendName;
+            controlPlaneHealthy = await _controlPlaneStore.CheckHealthAsync(cancellationToken);
+        }
+
         var response = new SystemStatusResponse
         {
             Engine = "TUM-OpenSIEM Sovereign Edition",
             Version = "2.0.0-PROD",
-            Status = intact ? "Operational" : "Degraded",
+            Status = (intact && controlPlaneHealthy) ? "Operational" : "Degraded",
             ChainIntact = intact,
+            ControlPlaneBackend = controlPlaneBackend,
+            ControlPlaneHealthy = controlPlaneHealthy,
             LastTamperProofHash = lastHash,
             GlobalMerkleRoot = merkleRoot,
             ActiveSigmaRules = _sigmaEngine.ActiveRuleCount,
