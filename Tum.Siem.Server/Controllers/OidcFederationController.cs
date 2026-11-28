@@ -10,7 +10,9 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Microsoft.AspNetCore.RateLimiting;
 using Tum.Siem.Server.Authorization;
+using Tum.Siem.Server.Extensions;
 using Tum.Siem.Server.Middleware;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
@@ -124,6 +126,7 @@ public sealed class OidcFederationController : ControllerBase
     /// Initiates external OIDC Authorization Code + PKCE S256 login flow.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpGet("login")]
     [ProducesResponseType(StatusCodes.Status302Found)]
     [ProducesResponseType(typeof(OidcFederationAuthorizationRedirect), StatusCodes.Status200OK)]
@@ -173,6 +176,7 @@ public sealed class OidcFederationController : ControllerBase
     /// or returns JSON tokens for programmatic callers.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpGet("callback")]
     [ProducesResponseType(typeof(OAuth2TokenResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status302Found)]

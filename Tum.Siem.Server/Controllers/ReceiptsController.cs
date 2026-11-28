@@ -13,6 +13,10 @@ using Tum.Siem.Server.Services;
 
 namespace Tum.Siem.Server.Controllers;
 
+/// <summary>
+/// Digital receipt ledger API — requires authentication on all endpoints.
+/// Addresses Sourcery CR-01 finding: untrusted callers could submit forged receipt data.
+/// </summary>
 [Authorize]
 [ApiController]
 [Route("api/v1/receipts")]
@@ -79,16 +83,18 @@ public class ReceiptsController : ControllerBase
         return Ok(entry);
     }
 
+    /// <summary>
+    /// Returns merkle root and ledger count from a single atomic snapshot — no root/count race.
+    /// </summary>
     [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("root")]
     public IActionResult GetLedgerRoot()
     {
-        var root = _receiptService.GetCurrentMerkleRoot();
-        var count = _receiptService.GetLedgerCount();
+        var (merkleRoot, totalReceipts) = _receiptService.GetLedgerSnapshot();
         return Ok(new
         {
-            merkleRoot = root,
-            totalReceipts = count,
+            merkleRoot,
+            totalReceipts,
             signatureAlgorithm = DigitalReceiptService.SupportedSignatureAlgorithm,
             chainAlgorithm = "SHA-256"
         });

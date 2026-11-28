@@ -255,6 +255,7 @@ public sealed record OidcUserIdentity
     public string Department { get; init; } = string.Empty;
     public string? Email { get; init; }
     public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
+    public bool IsLocalAccount { get; init; }
     public string? ExternalSubject { get; init; }
     public string? ExternalProvider { get; init; }
 }

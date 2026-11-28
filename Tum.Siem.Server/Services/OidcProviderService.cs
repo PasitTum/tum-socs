@@ -299,7 +299,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             Department = loginResult.User.Department,
             Permissions = loginResult.User.Permissions is { Count: > 0 }
                 ? loginResult.User.Permissions
-                : ResolvePermissionsForRole(loginResult.User.Role)
+                : ResolvePermissionsForRole(loginResult.User.Role),
+            IsLocalAccount = true
         };
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -538,7 +539,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             Role = canonicalRole,
             Permissions = user.Permissions is { Count: > 0 }
                 ? user.Permissions
-                : ResolvePermissionsForRole(canonicalRole)
+                : ResolvePermissionsForRole(canonicalRole),
+            IsLocalAccount = false
         };
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -655,9 +657,16 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         }
 
         string tokenHash = ComputeSha256Hex(rawRefreshToken);
+        string requestedClientId = (request.ClientId ?? string.Empty).Trim();
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
-        RefreshTokenEntry entry;
+        OidcUserIdentity snapshotUser;
+        string entryClientId;
+        string entryScope;
+        DateTimeOffset entryAuthTimeUtc;
+        string entryFamilyId;
+
+        // 1. Validate refresh token under lock WITHOUT consuming yet so fallible local account lookup can retry cleanly
         lock (_refreshLock)
         {
             PruneExpiredRefreshTokensLocked(now);
@@ -669,8 +678,6 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     "Refresh token is invalid or unrecognized.");
             }
 
-            // Refresh Token Rotation Replay Detection (RFC 6749 / OAuth 2.0 Security BCP):
-            // Reusing an already-rotated or revoked refresh token immediately revokes the ENTIRE token family!
             if (found.IsConsumed || found.IsRevoked || _revokedFamilies.Contains(found.FamilyId))
             {
                 RevokeTokenFamilyLocked(
@@ -691,7 +698,6 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     "Refresh token has expired.");
             }
 
-            string requestedClientId = (request.ClientId ?? string.Empty).Trim();
             if (!string.IsNullOrEmpty(requestedClientId) &&
                 !string.Equals(requestedClientId, found.ClientId, StringComparison.Ordinal))
             {
@@ -700,21 +706,85 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     "client_id does not match the refresh token binding.");
             }
 
-            // Consume current refresh token (keep record in store so subsequent replay triggers family revocation)
-            found.IsConsumed = true;
-            entry = found;
+            snapshotUser = found.User;
+            entryClientId = found.ClientId;
+            entryScope = found.Scope;
+            entryAuthTimeUtc = found.AuthTimeUtc;
+            entryFamilyId = found.FamilyId;
         }
 
-        var rotatedTokens = MintTokenBundle(
-            user: entry.User,
-            clientId: entry.ClientId,
-            issuerBaseUrl: issuerBaseUrl,
-            scope: entry.Scope,
-            nonce: null,
-            authTimeUtc: entry.AuthTimeUtc,
-            familyId: entry.FamilyId);
+        // 2. Re-resolve local account permissions/status ONLY when the token is bound to a local account;
+        // federated sessions remain bound to their external provider/subject rather than colliding on username.
+        OidcUserIdentity freshUser = snapshotUser;
+        if (snapshotUser.IsLocalAccount)
+        {
+            var managedUsers = _authService.GetUsers();
+            var currentAccount = managedUsers.FirstOrDefault(u =>
+                string.Equals(u.Username, snapshotUser.Username, StringComparison.OrdinalIgnoreCase));
+            if (currentAccount == null || !currentAccount.IsActive)
+            {
+                return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
+                    "invalid_grant",
+                    "User account is disabled or no longer exists.");
+            }
 
-        return OAuth2OperationResult<OAuth2TokenResponse>.Ok(rotatedTokens);
+            freshUser = snapshotUser with
+            {
+                Username = currentAccount.Username,
+                FullName = currentAccount.FullName,
+                Role = currentAccount.Role,
+                Department = currentAccount.Department,
+                Permissions = currentAccount.Permissions,
+                IsLocalAccount = true
+            };
+        }
+
+        // 3. Revalidate, consume, verify family is not revoked, and register rotated tokens atomically under _refreshLock
+        lock (_refreshLock)
+        {
+            DateTimeOffset commitNow = _timeProvider.GetUtcNow();
+            PruneExpiredRefreshTokensLocked(commitNow);
+
+            if (!_refreshTokens.TryGetValue(tokenHash, out var found))
+            {
+                return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
+                    "invalid_grant",
+                    "Refresh token is invalid or unrecognized.");
+            }
+
+            if (found.IsConsumed || found.IsRevoked || _revokedFamilies.Contains(found.FamilyId))
+            {
+                RevokeTokenFamilyLocked(
+                    found.FamilyId,
+                    commitNow,
+                    $"Refresh token replay or family revocation detected for user '{found.User.Username}'");
+
+                return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
+                    "invalid_grant",
+                    "Refresh token reuse or revocation detected. The entire token family has been revoked.");
+            }
+
+            if (commitNow > found.ExpiresAtUtc)
+            {
+                found.IsRevoked = true;
+                return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
+                    "invalid_grant",
+                    "Refresh token has expired.");
+            }
+
+            found.IsConsumed = true;
+
+            var rotatedTokens = MintTokenBundleLocked(
+                user: freshUser,
+                clientId: entryClientId,
+                issuerBaseUrl: issuerBaseUrl,
+                scope: entryScope,
+                nonce: null,
+                authTimeUtc: entryAuthTimeUtc,
+                familyId: entryFamilyId);
+
+            return OAuth2OperationResult<OAuth2TokenResponse>.Ok(rotatedTokens);
+        }
     }
 
     private OAuth2TokenResponse MintTokenBundle(
@@ -726,6 +796,26 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         DateTimeOffset authTimeUtc,
         string familyId)
     {
+        lock (_refreshLock)
+        {
+            return MintTokenBundleLocked(user, clientId, issuerBaseUrl, scope, nonce, authTimeUtc, familyId);
+        }
+    }
+
+    private OAuth2TokenResponse MintTokenBundleLocked(
+        OidcUserIdentity user,
+        string clientId,
+        string issuerBaseUrl,
+        string scope,
+        string? nonce,
+        DateTimeOffset authTimeUtc,
+        string familyId)
+    {
+        if (_revokedFamilies.Contains(familyId))
+        {
+            throw new InvalidOperationException($"Token family '{familyId}' has been revoked.");
+        }
+
         DateTimeOffset now = _timeProvider.GetUtcNow();
         DateTimeOffset accessExp = now.AddSeconds(_accessTokenLifetimeSeconds);
         string issuer = NormalizeIssuer(issuerBaseUrl);
@@ -804,27 +894,24 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         string rawRefreshToken = GenerateSecureToken(32);
         string refreshHash = ComputeSha256Hex(rawRefreshToken);
 
-        lock (_refreshLock)
+        PruneExpiredRefreshTokensLocked(now);
+        _refreshTokens[refreshHash] = new RefreshTokenEntry
         {
-            PruneExpiredRefreshTokensLocked(now);
-            _refreshTokens[refreshHash] = new RefreshTokenEntry
-            {
-                TokenHash = refreshHash,
-                FamilyId = familyId,
-                ClientId = clientId,
-                Scope = scope,
-                User = user,
-                AuthTimeUtc = authTimeUtc,
-                ExpiresAtUtc = now.AddSeconds(_refreshTokenLifetimeSeconds)
-            };
+            TokenHash = refreshHash,
+            FamilyId = familyId,
+            ClientId = clientId,
+            Scope = scope,
+            User = user,
+            AuthTimeUtc = authTimeUtc,
+            ExpiresAtUtc = now.AddSeconds(_refreshTokenLifetimeSeconds)
+        };
 
-            if (!_familyAccessJtis.TryGetValue(familyId, out var jtiList))
-            {
-                jtiList = new List<(string, DateTimeOffset)>();
-                _familyAccessJtis[familyId] = jtiList;
-            }
-            jtiList.Add((accessJti, accessExp));
+        if (!_familyAccessJtis.TryGetValue(familyId, out var jtiList))
+        {
+            jtiList = new List<(string, DateTimeOffset)>();
+            _familyAccessJtis[familyId] = jtiList;
         }
+        jtiList.Add((accessJti, accessExp));
 
         return new OAuth2TokenResponse
         {
