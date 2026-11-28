@@ -49,9 +49,13 @@ public static class ServiceCollectionExtensions
         clickHouseOptions.Validate();
         if (clickHouseOptions.IsConfigured)
         {
+            string trimmedEndpoint = clickHouseOptions.Endpoint!.Trim();
+            bool hasCredentials = !string.IsNullOrEmpty(clickHouseOptions.Username) || !string.IsNullOrEmpty(clickHouseOptions.Password);
+            bool usesHttpWithCreds = hasCredentials && Uri.TryCreate(trimmedEndpoint, UriKind.Absolute, out var chUri) && chUri.Scheme == Uri.UriSchemeHttp;
+
             services.AddSingleton(new ClickHouseSinkOptions
             {
-                EndpointUri = clickHouseOptions.Endpoint!.Trim(),
+                EndpointUri = trimmedEndpoint,
                 Database = clickHouseOptions.Database,
                 TableName = clickHouseOptions.Table,
                 Username = clickHouseOptions.Username,
@@ -59,12 +63,23 @@ public static class ServiceCollectionExtensions
                 BatchSize = clickHouseOptions.BatchSize,
                 IsEnabled = true
             });
-            services.AddSingleton(sp => new ColumnarLedgerReplicator(
-                sp.GetRequiredService<ClickHouseSinkAdapter>(),
-                new LedgerFileReader(storageDirectory),
-                Path.Combine(storageDirectory, ".replication", clickHouseOptions.CheckpointFileName),
-                clickHouseOptions.BatchSize,
-                sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>()));
+            services.AddSingleton(sp =>
+            {
+                var logger = sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>();
+                if (usesHttpWithCreds)
+                {
+                    logger.LogWarning(
+                        "ClickHouse endpoint '{Endpoint}' uses unencrypted http:// with credentials; use https:// outside trusted private networks.",
+                        trimmedEndpoint);
+                }
+
+                return new ColumnarLedgerReplicator(
+                    sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                    new LedgerFileReader(storageDirectory),
+                    Path.Combine(storageDirectory, ".replication", clickHouseOptions.CheckpointFileName),
+                    clickHouseOptions.BatchSize,
+                    logger);
+            });
             services.AddHostedService<ColumnarReplicationService>();
         }
 

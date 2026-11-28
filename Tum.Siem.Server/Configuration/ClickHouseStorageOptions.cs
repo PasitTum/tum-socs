@@ -70,11 +70,58 @@ public sealed class ClickHouseStorageOptions
 
         bool sendsCredentials = !string.IsNullOrEmpty(Username) || !string.IsNullOrEmpty(Password);
         bool isLoopback = uri.IsLoopback || (IPAddress.TryParse(uri.Host, out var ip) && IPAddress.IsLoopback(ip));
-        if (sendsCredentials && uri.Scheme == Uri.UriSchemeHttp && !isLoopback && !AllowInsecureTransport)
+        if (sendsCredentials && uri.Scheme == Uri.UriSchemeHttp && !isLoopback)
         {
-            throw new InvalidOperationException(
-                $"{SectionName}: credentials would be sent in cleartext to {uri.Host}. Use an https:// endpoint, " +
-                $"or set {SectionName}:AllowInsecureTransport=true if the network path is private.");
+            if (!IsPrivateOrInClusterHost(uri.Host))
+            {
+                throw new InvalidOperationException(
+                    $"{SectionName}: credentials cannot be sent over http:// to external host '{uri.Host}'. Use an https:// endpoint.");
+            }
+
+            if (!AllowInsecureTransport)
+            {
+                throw new InvalidOperationException(
+                    $"{SectionName}: credentials would be sent in cleartext to {uri.Host}. Use an https:// endpoint, " +
+                    $"or set {SectionName}:AllowInsecureTransport=true if the network path is private.");
+            }
         }
+    }
+
+    internal static bool IsPrivateOrInClusterHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            if (IPAddress.IsLoopback(ip))
+            {
+                return true;
+            }
+
+            byte[] bytes = ip.GetAddressBytes();
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && bytes.Length == 4)
+            {
+                return bytes[0] == 10 ||
+                       (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+                       (bytes[0] == 192 && bytes[1] == 168) ||
+                       (bytes[0] == 169 && bytes[1] == 254);
+            }
+
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && bytes.Length == 16)
+            {
+                return (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80);
+            }
+
+            return false;
+        }
+
+        // Single-label Docker/K8s service names (e.g. "clickhouse") or internal cluster suffixes.
+        return !host.Contains('.', StringComparison.Ordinal) ||
+               host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".svc.cluster.local", StringComparison.OrdinalIgnoreCase);
     }
 }

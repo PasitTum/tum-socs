@@ -120,6 +120,7 @@ namespace Tum.Trust.Security.Tests
         [Theory]
         [InlineData("http://clickhouse:8123", "writer", "pw", null, false)]
         [InlineData("http://clickhouse:8123", "writer", "pw", "true", true)]
+        [InlineData("http://ch.example.com:8123", "writer", "pw", "true", false)]
         [InlineData("https://clickhouse:8443", "writer", "pw", null, true)]
         [InlineData("http://localhost:8123", "writer", "pw", null, true)]
         [InlineData("http://127.0.0.1:8123", "writer", "pw", null, true)]
