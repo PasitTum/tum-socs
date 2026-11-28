@@ -135,5 +135,36 @@ namespace Tum.Trust.Security.Tests
         {
             Assert.Throws<ArgumentOutOfRangeException>(() => CreateChain(capacity: 0));
         }
+
+        [Fact]
+        public async Task Very_Large_Capacity_Does_Not_Overflow_The_Trim_Check()
+        {
+            // capacity + capacity/4 would overflow int; appends must still succeed and stay readable.
+            var chain = CreateChain(capacity: int.MaxValue - 1);
+            await AppendAsync(chain, 0, 3);
+
+            Assert.Equal(3, (await chain.GetRecentEntriesAsync(10)).Count);
+            Assert.True(await chain.VerifyChainIntegrityAsync());
+        }
+
+        [Fact]
+        public async Task Export_Contains_Entries_As_Sealed_At_Append_Time()
+        {
+            // Contract (ITamperProofLogStorage.ExportComplianceAuditLogAsync): delivery status is set after
+            // sealing and is not evidence, so the export shows it in its append-time state.
+            var options = new TumLogOptions { StorageDirectory = _dir };
+            options.AddClickHouseSink(); // destination without an adapter -> delivery fails after the append
+            var chain = new TamperProofLogChain(options);
+            var dispatcher = new LogSinkDispatcher(options, chain);
+
+            var entry = new TumLogEntry { LogId = "dispatched", EventName = "AUTH.FAIL", TimestampUtc = Start };
+            await dispatcher.DispatchAsync(entry);
+            Assert.True(entry.FailedSinks.ContainsKey(StorageSinkType.ClickHouseColumnar)); // live object has the outcome
+
+            var exported = Assert.Single(ParseExport(await chain.ExportComplianceAuditLogAsync(Start, Start.AddMinutes(1))).Entries);
+            Assert.Equal("dispatched", exported.LogId);
+            Assert.Empty(exported.FailedSinks);                       // sealed record predates delivery
+            Assert.True(ParseExport(await chain.ExportComplianceAuditLogAsync(Start, Start.AddMinutes(1))).ChainIntegrityVerified);
+        }
     }
 }

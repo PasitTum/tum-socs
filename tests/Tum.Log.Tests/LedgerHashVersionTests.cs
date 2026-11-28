@@ -32,7 +32,28 @@ namespace Tum.Trust.Security.Tests
             }
         }
 
-        private string LedgerFile => Directory.GetFiles(_dir, "tumlog_*.jsonl").Single();
+        /// <summary>
+        /// Finds the file and line of the index-th entry across the ordered daily files, so tests keep working
+        /// when UTC midnight falls between two appends and the ledger rolls over to a new file.
+        /// </summary>
+        private (string File, string[] Lines, int Line) Locate(int index)
+        {
+            foreach (string file in Directory.GetFiles(_dir, "tumlog_*.jsonl").OrderBy(f => f, StringComparer.Ordinal))
+            {
+                var lines = File.ReadAllLines(file);
+                var nonEmpty = Enumerable.Range(0, lines.Length).Where(i => lines[i].Length > 0).ToList();
+                if (index < nonEmpty.Count)
+                {
+                    return (file, lines, nonEmpty[index]);
+                }
+
+                index -= nonEmpty.Count;
+            }
+
+            throw new InvalidOperationException("Entry not found in ledger.");
+        }
+
+        private string FirstLine => Locate(0).Lines[Locate(0).Line];
 
         private TamperProofLogChain Chain() => new(new TumLogOptions { StorageDirectory = _dir });
 
@@ -54,11 +75,11 @@ namespace Tum.Trust.Security.Tests
 
         private void RewriteLine(int index, Action<TumLogEntry> mutate)
         {
-            var lines = File.ReadAllLines(LedgerFile);
-            var entry = JsonSerializer.Deserialize(lines[index], TumLogJsonSerializerContext.Default.TumLogEntry)!;
+            var (file, lines, line) = Locate(index);
+            var entry = JsonSerializer.Deserialize(lines[line], TumLogJsonSerializerContext.Default.TumLogEntry)!;
             mutate(entry);
-            lines[index] = JsonSerializer.Serialize(entry, TumLogJsonSerializerContext.Default.TumLogEntry);
-            File.WriteAllLines(LedgerFile, lines);
+            lines[line] = JsonSerializer.Serialize(entry, TumLogJsonSerializerContext.Default.TumLogEntry);
+            File.WriteAllLines(file, lines);
         }
 
         [Fact]
@@ -67,7 +88,7 @@ namespace Tum.Trust.Security.Tests
             var chain = Chain();
             var receipt = await chain.AppendEntryAsync(RichEntry("e1"));
 
-            var stored = JsonSerializer.Deserialize(File.ReadAllLines(LedgerFile)[0], TumLogJsonSerializerContext.Default.TumLogEntry)!;
+            var stored = JsonSerializer.Deserialize(FirstLine, TumLogJsonSerializerContext.Default.TumLogEntry)!;
             Assert.Equal(TamperProofLogChain.CurrentHashVersion, stored.HashVersion);
             Assert.Equal(receipt.EntryHashSha256, stored.TamperProofHash);
             Assert.True(await chain.VerifyChainIntegrityAsync());
@@ -140,9 +161,11 @@ namespace Tum.Trust.Security.Tests
 
             RewriteLine(0, e =>
             {
+                // TryComputeEntryHash yields (false, "") for v99. Store exactly that, with a matching Merkle root and
+                // head, so the only thing that can fail verification is the scanner honouring the false result.
                 e.HashVersion = 99;
-                e.TamperProofHash = "unsupported-hash-version-99";
-                e.MerkleRoot = Sha($"{Genesis}:unsupported-hash-version-99");
+                e.TamperProofHash = string.Empty;
+                e.MerkleRoot = Sha($"{Genesis}:");
             });
 
             Assert.False(await Chain().VerifyChainIntegrityAsync());
@@ -153,7 +176,7 @@ namespace Tum.Trust.Security.Tests
         {
             await Chain().AppendEntryAsync(RichEntry("e1"));
 
-            string file = Directory.GetFiles(_dir, "tumlog_*.jsonl").Single();
+            string file = Locate(0).File;
             string raw = File.ReadAllText(file);
             string mutated = raw.Replace("\"RedactedDetails\":[{", "\"RedactedDetails\":[null,{", StringComparison.Ordinal);
             Assert.NotEqual(raw, mutated);
