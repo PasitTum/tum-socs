@@ -24,7 +24,7 @@ FROM mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim AS dotnet-builder
 WORKDIR /src
 
 # Copy solution and project files for layer caching
-COPY Tum.Socs.sln ./
+COPY global.json Tum.Socs.sln ./
 COPY Tum.Log/Tum.Log.csproj ./Tum.Log/
 COPY Tum.Siem.Agent/Tum.Siem.Agent.csproj ./Tum.Siem.Agent/
 COPY Tum.Siem.Server/Tum.Siem.Server.csproj ./Tum.Siem.Server/

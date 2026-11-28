@@ -61,10 +61,11 @@ services:
       - ASPNETCORE_URLS=http://+:5200
       - Siem__Syslog__UdpPort=5514
       - Siem__Syslog__TcpPort=5514
-      - CLICKHOUSE_ENDPOINT=http://clickhouse:8123
-      - CLICKHOUSE_DATABASE=tum_siem
-      - CLICKHOUSE_USER=${CLICKHOUSE_USER:-tum_admin}
-      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env or environment}
+      - Siem__Storage__ClickHouse__Endpoint=http://clickhouse:8123
+      - Siem__Storage__ClickHouse__Database=tum_siem
+      - Siem__Storage__ClickHouse__Username=${CLICKHOUSE_USER:-tum_admin}
+      - Siem__Storage__ClickHouse__Password=${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env or environment}
+      - Siem__Storage__ClickHouse__AllowInsecureTransport=true  # plain HTTP stays inside the private tum-mesh network
       - Siem__CorsOrigins__0=${SIEM_CORS_ORIGIN:-http://localhost:5200}
       - TUM_RISK_THRESHOLD=70.0
       - TUM_DEFENSE_MODE=ActiveMitigation

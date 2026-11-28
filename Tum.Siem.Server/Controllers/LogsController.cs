@@ -21,16 +21,16 @@ public sealed class LogsController : ControllerBase
 {
     private readonly IEventIngestionPipeline _pipeline;
     private readonly ITamperProofLogStorage _storage;
-    private readonly IEventQueryEngine _queryEngine;
+    private readonly ILogQueryStore _queryStore;
 
     public LogsController(
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
-        IEventQueryEngine queryEngine)
+        ILogQueryStore queryStore)
     {
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
-        _queryEngine = queryEngine ?? throw new ArgumentNullException(nameof(queryEngine));
+        _queryStore = queryStore ?? throw new ArgumentNullException(nameof(queryStore));
     }
 
     /// <summary>
@@ -57,15 +57,16 @@ public sealed class LogsController : ControllerBase
     }
 
     /// <summary>
-    /// Executes Lucene / SQL-style structured queries over tamper-proof log storage.
+    /// Executes a Lucene-style query. Runs in ClickHouse over the full history when the columnar store
+    /// is configured; otherwise over the recent in-memory ledger window. <c>backend</c> in the result says which.
     /// </summary>
     [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("query")]
     [ProducesResponseType(typeof(EventQueryResult), StatusCodes.Status200OK)]
-    public async Task<IActionResult> Query([FromQuery] QueryLogsRequest request)
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<IActionResult> Query([FromQuery] QueryLogsRequest request, CancellationToken cancellationToken = default)
     {
         request ??= new QueryLogsRequest();
-        var entries = await _storage.GetRecentEntriesAsync(500);
 
         var queryRequest = new EventQueryRequest
         {
@@ -74,7 +75,7 @@ public sealed class LogsController : ControllerBase
             Offset = Math.Max(0, request.Offset)
         };
 
-        var result = _queryEngine.ExecuteQuery(entries, queryRequest);
+        var result = await _queryStore.QueryAsync(queryRequest, cancellationToken);
         return Ok(result);
     }
 

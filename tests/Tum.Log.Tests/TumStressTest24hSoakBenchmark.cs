@@ -16,7 +16,10 @@ namespace Tum.Trust.Security.Tests
     /// [SYNTHETIC_BENCHMARK] Short-duration in-memory RingBuffer multi-cycle burst test.
     /// NOT a 24-hour soak test: executes 5 bursts of 100,000 events in RAM only with no persistent disk flush.
     /// Validates bounded managed heap growth across repeated RingBuffer drain cycles.
+    /// Runs in <see cref="HeapMeasurementCollection"/> because GC.GetTotalMemory is process-wide:
+    /// allocations from tests running in parallel would otherwise be counted as this test's growth.
     /// </summary>
+    [Collection(HeapMeasurementCollection.Name)]
     public class TumRingBufferBurstCycleTests
     {
         private readonly ITestOutputHelper _output;
@@ -117,5 +120,15 @@ namespace Tum.Trust.Security.Tests
             Assert.True(deltaMb < 8.0, $"Managed heap growth exceeded 8.0 MB threshold: observed {deltaMb:F2} MB");
             Assert.Equal(cycles * eventsPerCycle, totalProcessed);
         }
+    }
+
+    /// <summary>
+    /// Tests that measure process-wide memory. xUnit runs non-parallel collections on their own,
+    /// after all parallel collections have finished.
+    /// </summary>
+    [CollectionDefinition(Name, DisableParallelization = true)]
+    public sealed class HeapMeasurementCollection
+    {
+        public const string Name = "Heap measurement (non-parallel)";
     }
 }

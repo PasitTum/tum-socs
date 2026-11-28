@@ -17,7 +17,9 @@ using Tum.Siem.Server.Services;
 using Tum.Siem.Server.Services.Syslog;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 using Tum.Trust.Security.Infrastructure.Analytics;
+using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Query;
 
 namespace Tum.Siem.Server.Extensions;
@@ -34,6 +36,53 @@ public static class ServiceCollectionExtensions
         var siemSection = configuration.GetSection(SiemServerOptions.SectionName);
         services.Configure<SiemServerOptions>(siemSection);
         var siemOptions = siemSection.Get<SiemServerOptions>() ?? new SiemServerOptions();
+        string storageDirectory = Path.IsPathRooted(siemOptions.StorageDirectory)
+            ? siemOptions.StorageDirectory
+            : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
+
+        // 1.5 ClickHouse columnar log store (registered ONLY when Siem:Storage:ClickHouse:Endpoint is configured).
+        // ClickHouse is a projection of the WORM ledger: ColumnarReplicationService tails the ledger files and
+        // writes batches from a persisted checkpoint, so ingestion never waits on (or loses data to) ClickHouse.
+        // Registered before AddTumLog so its TryAdd registration of ClickHouseSinkAdapter picks up these options.
+        var clickHouseOptions = configuration.GetSection(ClickHouseStorageOptions.SectionName).Get<ClickHouseStorageOptions>()
+            ?? new ClickHouseStorageOptions();
+        clickHouseOptions.Validate();
+        if (clickHouseOptions.IsConfigured)
+        {
+            string trimmedEndpoint = clickHouseOptions.Endpoint!.Trim();
+            bool hasCredentials = !string.IsNullOrEmpty(clickHouseOptions.Username) || !string.IsNullOrEmpty(clickHouseOptions.Password);
+            bool usesHttpWithCreds = hasCredentials && Uri.TryCreate(trimmedEndpoint, UriKind.Absolute, out var chUri) && chUri.Scheme == Uri.UriSchemeHttp;
+
+            services.AddSingleton(new ClickHouseSinkOptions
+            {
+                EndpointUri = trimmedEndpoint,
+                Database = clickHouseOptions.Database,
+                TableName = clickHouseOptions.Table,
+                Username = clickHouseOptions.Username,
+                Password = clickHouseOptions.Password,
+                AllowInsecureTransport = clickHouseOptions.AllowInsecureTransport,
+                BatchSize = clickHouseOptions.BatchSize,
+                IsEnabled = true
+            });
+            services.AddSingleton(sp =>
+            {
+                var logger = sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>();
+                if (usesHttpWithCreds)
+                {
+                    logger.LogWarning(
+                        "ClickHouse endpoint '{Endpoint}' uses unencrypted http:// with credentials; use https:// outside trusted private networks.",
+                        trimmedEndpoint);
+                }
+
+                return new ColumnarLedgerReplicator(
+                    sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                    new LedgerFileReader(storageDirectory),
+                    Path.Combine(storageDirectory, ".replication", clickHouseOptions.CheckpointFileName),
+                    clickHouseOptions.BatchSize,
+                    logger);
+            });
+            services.AddHostedService<ColumnarReplicationService>();
+        }
 
         // 2. Add OpenSIEM / TumLog Core
         services.AddTumLog(opts =>
@@ -44,15 +93,23 @@ public static class ServiceCollectionExtensions
             opts.EnableThreatDetection = siemOptions.EnableThreatDetection;
             opts.EnableMerkleChaining = siemOptions.EnableMerkleChaining;
             opts.WormRetentionDays = siemOptions.WormRetentionDays;
-            opts.StorageDirectory = Path.IsPathRooted(siemOptions.StorageDirectory)
-                ? siemOptions.StorageDirectory
-                : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
+            opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
             opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
         });
 
         // 3. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
+
+        // Query store: full history in ClickHouse when configured, otherwise the recent in-memory ledger window.
+        if (clickHouseOptions.IsConfigured)
+        {
+            services.AddSingleton<ILogQueryStore>(sp => sp.GetRequiredService<ClickHouseSinkAdapter>());
+        }
+        else
+        {
+            services.AddSingleton<ILogQueryStore, InMemoryRecentLogQueryStore>();
+        }
         services.AddSingleton<IThreatAnalyticsEngine, ThreatAnalyticsEngine>();
 
         // 3.5 Durable PostgreSQL Control-Plane Store (registered ONLY when ConnectionStrings:AppDatabase is configured)
