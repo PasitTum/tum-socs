@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 Documentation quality gate for TUM-SOCS (RFC-DOCS-001):
-1. Validates UTF-8 encoding and rejects U+FFFD replacement chars and stray control characters (\r, \f, \b) in governed Markdown files.
+1. Validates UTF-8 encoding and rejects U+FFFD replacement chars, stray control chars (\r, \f, \b), and untranslated Thai prose in English-only governed Markdown files.
 2. Uses a single CommonMark-compatible fence scanner (` ``` ` and `~~~`, matching char and length) to verify balanced fences and ignore code blocks during link checking.
-3. Verifies inline and reference-style relative Markdown links resolve to existing files in the repository.
-4. Validates YAML files (.coderabbit.yaml and .github/workflows/*.yml) with PyYAML enabled and duplicate mapping keys rejected.
+3. Verifies inline Markdown links, reference-style Markdown links, and HTML <img src> relative paths resolve to existing files in the repository.
+4. Validates YAML files (.coderabbit.yaml and .github/workflows/*.yml) with PyYAML enabled, YAML 1.2 bool scalar resolution, and duplicate mapping key rejection.
 """
 
 from __future__ import annotations
@@ -27,10 +27,10 @@ GOVERNED_LINK_FILES = [
     REPO_ROOT / "AGENTS.md",
     REPO_ROOT / "docs" / "RFC-DOCS-001.md",
     REPO_ROOT / "docs" / "PROJECT_VISION.md",
-    REPO_ROOT / "docs" / "ROADMAP.md",
     REPO_ROOT / "docs" / "FEATURES.md",
     REPO_ROOT / "docs" / "RFC_TUM_OPEN_SIEM.md",
     REPO_ROOT / "docs" / "AI_CODE_REVIEW_STRATEGY.md",
+    REPO_ROOT / "docs" / "CENTRAL_DIRECTOR_CONSOLE_HANDOVER.md",
     REPO_ROOT / "docs" / "INSTALL.md",
     REPO_ROOT / "docs" / "INSTALL_AND_QUICKSTART_GUIDE.md",
     REPO_ROOT / ".github" / "copilot-instructions.md",
@@ -42,6 +42,7 @@ for sub in ("architecture", "development", "security", "features", "ai"):
         GOVERNED_LINK_FILES.extend(sorted(subdir.rglob("*.md")))
 
 INLINE_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+HTML_IMG_SRC_RE = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 REF_DEF_RE = re.compile(r"^ {0,3}\[(?!\^)([^\]]+)\]:\s*(<[^>\r\n]+>|\S+)")
 FULL_OR_COLLAPSED_REF_RE = re.compile(r"\[([^\]]*)\]\[([^\]]*)\]")
 SHORTCUT_REF_RE = re.compile(r"(?<![\\!])\[([^\[\]]+)\](?![\(\[:])")
@@ -49,6 +50,7 @@ SHORTCUT_IMG_REF_RE = re.compile(r"!\[([^\[\]]+)\](?![\(\[:])")
 OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 CLOSE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 STRAY_CR_RE = re.compile(r"\r(?!\n)")
+THAI_CHAR_RE = re.compile(r"[\u0E00-\u0E7F]")
 
 
 def scan_outside_fences(
@@ -114,6 +116,11 @@ def check_markdown_text(
         if ctrl_char in text:
             errors.append(f"{rel_label}: contains stray control character {ctrl_name}")
 
+    thai_match = THAI_CHAR_RE.search(text)
+    if thai_match:
+        line_no = text[: thai_match.start()].count("\n") + 1
+        errors.append(f"{rel_label}:{line_no}: contains non-English Thai text in English-only governed documentation")
+
     return scan_outside_fences(text, rel_label, errors)
 
 
@@ -128,7 +135,7 @@ def validate_link_target(
     if not target:
         return
     if target.startswith("<") and ">" in target:
-        target = target[1:target.index(">")]
+        target = target[1 : target.index(">")]
     elif " " in target:
         target = target.split(" ", 1)[0]
 
@@ -162,6 +169,9 @@ def check_links(
             continue
 
         for match in INLINE_LINK_RE.finditer(line):
+            validate_link_target(path.parent, rel_label, line_no, match.group(1), errors)
+
+        for match in HTML_IMG_SRC_RE.finditer(line):
             validate_link_target(path.parent, rel_label, line_no, match.group(1), errors)
 
         for match in FULL_OR_COLLAPSED_REF_RE.finditer(line):
@@ -269,6 +279,8 @@ def run_self_tests() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         (root / "exists.md").write_text("# Target\n", encoding="utf-8")
+        (root / "pic.png").write_bytes(b"PNG")
+        (root / "guide with spaces.md").write_text("# Spaced Target\n", encoding="utf-8")
 
         # Fence scanner controls
         expect_ok(
@@ -283,16 +295,18 @@ def run_self_tests() -> int:
             "unclosed '~~~' fenced code block",
         )
 
-        # Carriage return & control char controls
+        # Carriage return, control char, and English-only controls
         expect_ok("valid-crlf", "Line 1\r\nLine 2\r\n", root)
         expect_fail("stray-cr", "left\rright\n", root, "stray carriage return")
         expect_fail("stray-ff", "left\fright\n", root, "stray control character \\f")
+        expect_fail("thai-text", "English line\nภาษาไทย\n", root, "English-only governed documentation")
 
-        # Reference-style link controls
-        (root / "guide with spaces.md").write_text("# Spaced Target\n", encoding="utf-8")
+        # Reference-style and HTML img link controls
         expect_ok("valid-ref-link", "See [guide][ref].\n\n[ref]: exists.md\n", root)
         expect_ok("valid-angle-ref-link", "See [guide][ref].\n\n[ref]: <guide with spaces.md>\n", root)
+        expect_ok("valid-html-img", '<img src="pic.png" alt="ok" />\n', root)
         expect_fail("broken-ref-link", "See [guide][ref].\n\n[ref]: missing.md\n", root, "missing.md")
+        expect_fail("broken-html-img", '<img src="missing.png" alt="bad" />\n', root, "missing.png")
 
         # YAML duplicate-key & YAML 1.2 GitHub-compatible passing controls
         try:
