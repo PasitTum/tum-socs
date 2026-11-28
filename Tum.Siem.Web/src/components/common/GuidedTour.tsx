@@ -4,7 +4,9 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { ArrowLeft, ArrowRight, Compass, X, Check } from 'lucide-react';
 import type { ActiveTab } from '../layout/Sidebar';
+import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
+import { canAccessTab } from '../../utils/permissions';
 
 export const TOUR_STORAGE_KEY = 'tum_siem_tour_completed_v1';
 
@@ -114,6 +116,7 @@ interface GuidedTourProps {
   onClose: () => void;
   activeTab: ActiveTab;
   onNavigateTab: (tab: ActiveTab) => void;
+  user?: UserProfile | null;
   lang: Language;
 }
 
@@ -122,6 +125,7 @@ export const GuidedTour: React.FC<GuidedTourProps> = ({
   onClose,
   activeTab,
   onNavigateTab,
+  user = null,
   lang,
 }) => {
   const [stepIndex, setStepIndex] = useState<number>(0);
@@ -131,9 +135,12 @@ export const GuidedTour: React.FC<GuidedTourProps> = ({
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   });
 
-  const step = TOUR_STEPS[stepIndex] ?? TOUR_STEPS[0];
-  const isFirst = stepIndex === 0;
-  const isLast = stepIndex === TOUR_STEPS.length - 1;
+  const allowedSteps = TOUR_STEPS.filter((s) => canAccessTab(user, s.tab));
+  const effectiveSteps = allowedSteps.length > 0 ? allowedSteps : TOUR_STEPS.slice(0, 1);
+  const safeIndex = Math.min(stepIndex, effectiveSteps.length - 1);
+  const step = effectiveSteps[safeIndex] ?? effectiveSteps[0];
+  const isFirst = safeIndex === 0;
+  const isLast = safeIndex === effectiveSteps.length - 1;
 
   const finishTour = useCallback(() => {
     localStorage.setItem(TOUR_STORAGE_KEY, '1');
@@ -212,14 +219,14 @@ export const GuidedTour: React.FC<GuidedTourProps> = ({
         finishTour();
       } else if (e.key === 'ArrowRight') {
         if (isLast) finishTour();
-        else setStepIndex((prev) => Math.min(TOUR_STEPS.length - 1, prev + 1));
+        else setStepIndex((prev) => Math.min(effectiveSteps.length - 1, prev + 1));
       } else if (e.key === 'ArrowLeft') {
         setStepIndex((prev) => Math.max(0, prev - 1));
       }
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isLast, finishTour]);
+  }, [isOpen, isLast, finishTour, effectiveSteps.length]);
 
   if (!isOpen) return null;
 
@@ -301,7 +308,7 @@ export const GuidedTour: React.FC<GuidedTourProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <Compass className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
             <span className="font-tabular text-[11px] font-semibold text-[var(--accent-dispatch)] uppercase tracking-wider">
-              {lang === 'th' ? 'พาทัวร์การใช้งาน' : 'Guided Tour'} · {stepIndex + 1}/{TOUR_STEPS.length}
+              {lang === 'th' ? 'พาทัวร์การใช้งาน' : 'Guided Tour'} · {safeIndex + 1}/{effectiveSteps.length}
             </span>
           </div>
           <button
@@ -330,16 +337,16 @@ export const GuidedTour: React.FC<GuidedTourProps> = ({
 
           {/* Progress Dots */}
           <div className="flex items-center gap-1.5 pt-1">
-            {TOUR_STEPS.map((s, idx) => (
+            {effectiveSteps.map((s, idx) => (
               <button
                 key={s.id}
                 type="button"
                 onClick={() => setStepIndex(idx)}
                 aria-label={`Step ${idx + 1}`}
                 className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                  idx === stepIndex
+                  idx === safeIndex
                     ? 'w-5 bg-[var(--accent-dispatch)]'
-                    : idx < stepIndex
+                    : idx < safeIndex
                     ? 'w-2 bg-[var(--ink-secondary)]'
                     : 'w-2 bg-[var(--border-strong)]'
                 }`}
@@ -374,7 +381,7 @@ export const GuidedTour: React.FC<GuidedTourProps> = ({
               type="button"
               onClick={() => {
                 if (isLast) finishTour();
-                else setStepIndex((prev) => Math.min(TOUR_STEPS.length - 1, prev + 1));
+                else setStepIndex((prev) => Math.min(effectiveSteps.length - 1, prev + 1));
               }}
               className="px-3.5 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
             >

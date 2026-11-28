@@ -24,6 +24,8 @@ function getAuthHeader(): Record<string, string> {
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
     localStorage.removeItem('tum_siem_token');
+    localStorage.removeItem('tum_siem_refresh_token');
+    localStorage.removeItem('tum_siem_id_token');
     localStorage.removeItem('tum_siem_user');
   }
 
@@ -64,6 +66,7 @@ export interface UserAccountItem {
   role: UserRole;
   department: string;
   isActive: boolean;
+  permissions: string[];
   createdAtUtc?: string | null;
   updatedAtUtc?: string | null;
 }
@@ -75,6 +78,7 @@ export interface CreateUserRequest {
   department: string;
   password: string;
   isActive?: boolean;
+  permissions?: string[];
 }
 
 export interface UpdateUserRequest {
@@ -84,6 +88,7 @@ export interface UpdateUserRequest {
   isActive?: boolean;
   password?: string;
   newPassword?: string;
+  permissions?: string[];
 }
 
 // ============================================================================
@@ -331,12 +336,16 @@ export interface UpdateIncidentRequest {
 // ============================================================================
 
 function normalizeUser(raw: Record<string, unknown>): UserAccountItem {
+  const permissions = Array.isArray(raw.permissions)
+    ? raw.permissions.map((p) => String(p)).filter(Boolean)
+    : [];
   return {
     username: String(raw.username ?? ''),
     fullName: String(raw.fullName ?? raw.username ?? ''),
     role: String(raw.role ?? 'SOCAnalyst'),
     department: String(raw.department ?? ''),
     isActive: typeof raw.isActive === 'boolean' ? raw.isActive : true,
+    permissions,
     createdAtUtc: typeof raw.createdAtUtc === 'string' ? raw.createdAtUtc : null,
     updatedAtUtc: typeof raw.updatedAtUtc === 'string' ? raw.updatedAtUtc : null,
   };

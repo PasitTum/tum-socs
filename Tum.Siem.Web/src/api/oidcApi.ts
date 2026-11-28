@@ -1,0 +1,451 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+import type {
+  OAuth2AuthorizeResponse,
+  OAuth2TokenRequest,
+  OAuth2TokenResponse,
+  OidcConfig,
+  OidcDiscoveryTestResult,
+  OidcProvidersResponse,
+  PermissionCatalogResponse,
+  UpdateOidcConfigRequest,
+  UserProfile,
+} from '../types/auth';
+
+export const OAUTH2_CLIENT_ID = 'tum-siem-web';
+export const OAUTH2_DEFAULT_SCOPE = 'openid profile roles permissions offline_access';
+
+export const TOKEN_STORAGE_KEY = 'tum_siem_token';
+export const REFRESH_TOKEN_STORAGE_KEY = 'tum_siem_refresh_token';
+export const ID_TOKEN_STORAGE_KEY = 'tum_siem_id_token';
+export const USER_STORAGE_KEY = 'tum_siem_user';
+export const PKCE_VERIFIER_SESSION_KEY = 'tum_siem_pkce_verifier';
+export const PKCE_STATE_SESSION_KEY = 'tum_siem_pkce_state';
+
+export class OidcApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = 'OidcApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class WebCryptoUnavailableError extends Error {
+  constructor() {
+    super('WebCrypto SubtleCrypto SHA-256 is unavailable in this browser context');
+    this.name = 'WebCryptoUnavailableError';
+  }
+}
+
+export interface PkcePair {
+  codeVerifier: string;
+  codeChallenge: string;
+  codeChallengeMethod: 'S256';
+  state: string;
+  nonce: string;
+}
+
+function getAuthHeader(): Record<string, string> {
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function generateRandomBase64Url(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export function isWebCryptoPkceAvailable(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.crypto !== 'undefined' &&
+    typeof window.crypto.getRandomValues === 'function' &&
+    typeof window.crypto.subtle !== 'undefined' &&
+    typeof window.crypto.subtle.digest === 'function'
+  );
+}
+
+export async function generatePkcePair(): Promise<PkcePair> {
+  if (!isWebCryptoPkceAvailable()) {
+    throw new WebCryptoUnavailableError();
+  }
+
+  // 48 random bytes -> 64 base64url chars (RFC 7636 requires 43..128 chars)
+  const codeVerifier = generateRandomBase64Url(48);
+  const digest = await window.crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(codeVerifier)
+  );
+  const codeChallenge = base64UrlEncode(new Uint8Array(digest));
+  const state = generateRandomBase64Url(24);
+  const nonce = generateRandomBase64Url(24);
+
+  return {
+    codeVerifier,
+    codeChallenge,
+    codeChallengeMethod: 'S256',
+    state,
+    nonce,
+  };
+}
+
+async function parseJsonResponse<T>(res: Response): Promise<T> {
+  if (res.status === 401) {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(ID_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(USER_STORAGE_KEY);
+  }
+
+  if (!res.ok) {
+    let message = `HTTP Error ${res.status}: ${res.statusText}`;
+    let code: string | undefined;
+    try {
+      const data = (await res.json()) as Record<string, unknown>;
+      if (typeof data.error_description === 'string' && data.error_description) {
+        message = data.error_description;
+      } else if (typeof data.detail === 'string' && data.detail) {
+        message = data.detail;
+      } else if (typeof data.title === 'string' && data.title) {
+        message = data.title;
+      } else if (typeof data.message === 'string' && data.message) {
+        message = data.message;
+      } else if (typeof data.error === 'string' && data.error) {
+        message = data.error;
+      }
+      if (typeof data.error === 'string') {
+        code = data.error;
+      }
+    } catch {
+      // keep HTTP status fallback
+    }
+    throw new OidcApiError(res.status, message, code);
+  }
+
+  if (res.status === 204) {
+    return {} as T;
+  }
+
+  const text = await res.text();
+  return text ? (JSON.parse(text) as T) : ({} as T);
+}
+
+export function persistOAuth2Session(tokenResponse: OAuth2TokenResponse): void {
+  localStorage.setItem(TOKEN_STORAGE_KEY, tokenResponse.access_token);
+  if (tokenResponse.refresh_token) {
+    localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, tokenResponse.refresh_token);
+  } else {
+    localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+  }
+  if (tokenResponse.id_token) {
+    localStorage.setItem(ID_TOKEN_STORAGE_KEY, tokenResponse.id_token);
+  } else {
+    localStorage.removeItem(ID_TOKEN_STORAGE_KEY);
+  }
+  if (tokenResponse.user) {
+    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(tokenResponse.user));
+  }
+}
+
+export function clearAuthSessionStorage(): void {
+  localStorage.removeItem(TOKEN_STORAGE_KEY);
+  localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+  localStorage.removeItem(ID_TOKEN_STORAGE_KEY);
+  localStorage.removeItem(USER_STORAGE_KEY);
+}
+
+export async function loginWithOAuth2Pkce(
+  username: string,
+  password: string
+): Promise<OAuth2TokenResponse> {
+  const pkce = await generatePkcePair();
+  const redirectUri = `${window.location.origin}/auth/callback`;
+
+  const authPayload = {
+    username,
+    password,
+    client_id: OAUTH2_CLIENT_ID,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: OAUTH2_DEFAULT_SCOPE,
+    code_challenge: pkce.codeChallenge,
+    code_challenge_method: 'S256',
+    state: pkce.state,
+    nonce: pkce.nonce,
+  };
+
+  const authRes = await fetch('/oauth2/authorize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(authPayload),
+  });
+  const authData = await parseJsonResponse<OAuth2AuthorizeResponse & { redirect_uri?: string }>(authRes);
+
+  if (authData.state && authData.state !== pkce.state) {
+    throw new OidcApiError(400, 'OAuth 2.0 state mismatch detected (CSRF validation failed).', 'invalid_state');
+  }
+
+  const tokenReq: OAuth2TokenRequest = {
+    grant_type: 'authorization_code',
+    code: authData.code,
+    redirect_uri: authData.redirect_uri || authData.redirectUri || redirectUri,
+    client_id: OAUTH2_CLIENT_ID,
+    code_verifier: pkce.codeVerifier,
+  };
+
+  const tokenRes = await fetch('/oauth2/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(tokenReq),
+  });
+  const tokenData = await parseJsonResponse<OAuth2TokenResponse>(tokenRes);
+  persistOAuth2Session(tokenData);
+  return tokenData;
+}
+
+export async function exchangeAuthorizationCode(
+  code: string,
+  codeVerifier: string,
+  redirectUri: string
+): Promise<OAuth2TokenResponse> {
+  const tokenReq: OAuth2TokenRequest = {
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: redirectUri,
+    client_id: OAUTH2_CLIENT_ID,
+    code_verifier: codeVerifier,
+  };
+
+  const res = await fetch('/oauth2/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(tokenReq),
+  });
+  const tokenData = await parseJsonResponse<OAuth2TokenResponse>(res);
+  persistOAuth2Session(tokenData);
+  return tokenData;
+}
+
+export async function refreshOAuth2Token(refreshToken?: string): Promise<OAuth2TokenResponse> {
+  const effectiveRefresh = refreshToken ?? localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
+  if (!effectiveRefresh) {
+    throw new OidcApiError(401, 'No refresh token available.', 'missing_refresh_token');
+  }
+
+  const tokenReq: OAuth2TokenRequest = {
+    grant_type: 'refresh_token',
+    client_id: OAUTH2_CLIENT_ID,
+    refresh_token: effectiveRefresh,
+  };
+
+  const res = await fetch('/oauth2/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(tokenReq),
+  });
+  const tokenData = await parseJsonResponse<OAuth2TokenResponse>(res);
+  persistOAuth2Session(tokenData);
+  return tokenData;
+}
+
+export async function revokeOAuth2Token(token?: string): Promise<void> {
+  const target = token ?? localStorage.getItem(TOKEN_STORAGE_KEY);
+  if (!target) return;
+  try {
+    await fetch('/oauth2/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify({ token: target }),
+    });
+  } catch {
+    // Best-effort revocation during logout
+  }
+}
+
+interface BackendOidcProvidersDto {
+  localOAuth2Enabled?: boolean;
+  localLoginEnabled?: boolean;
+  externalOidcEnabled?: boolean;
+  oauth2DiscoveryUrl?: string;
+  jwksUrl?: string;
+  providers?: Array<{ id?: string; name: string; providerType?: string; loginUrl: string }>;
+  externalProvider?: { enabled: boolean; displayName: string; loginUrl: string } | null;
+}
+
+interface BackendExternalOidcConfigDto {
+  enabled: boolean;
+  providerName?: string;
+  displayName?: string;
+  providerType?: string;
+  authority: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  clientSecretMasked?: string | null;
+  scopes: string | string[];
+  roleClaimName: string;
+  adminRoleValues?: string[];
+  analystRoleValues?: string[];
+  auditorRoleValues?: string[];
+  roleMappings?: Record<string, string>;
+  defaultRole: string;
+  allowLocalLogin?: boolean;
+  callbackPath?: string;
+  updatedAtUtc?: string | null;
+}
+
+function mapBackendConfigToUi(raw: BackendExternalOidcConfigDto): OidcConfig {
+  const scopes = Array.isArray(raw.scopes)
+    ? raw.scopes
+    : (raw.scopes || 'openid profile email').split(/[\s,]+/).filter(Boolean);
+
+  const roleMappings: Record<string, string> = { ...(raw.roleMappings ?? {}) };
+  if (Object.keys(roleMappings).length === 0) {
+    for (const v of raw.adminRoleValues ?? []) roleMappings[v] = 'Administrator';
+    for (const v of raw.analystRoleValues ?? []) roleMappings[v] = 'SOCAnalyst';
+    for (const v of raw.auditorRoleValues ?? []) roleMappings[v] = 'ComplianceAuditor';
+  }
+
+  return {
+    enabled: Boolean(raw.enabled),
+    displayName: raw.providerName || raw.displayName || 'Enterprise SSO',
+    authority: raw.authority || '',
+    clientId: raw.clientId || '',
+    hasClientSecret: Boolean(raw.hasClientSecret),
+    clientSecretMasked: raw.clientSecretMasked ?? null,
+    scopes,
+    roleClaimName: raw.roleClaimName || 'groups',
+    roleMappings,
+    defaultRole: raw.defaultRole || 'SOCAnalyst',
+    allowLocalLogin: raw.allowLocalLogin ?? true,
+    callbackPath: raw.callbackPath || '/api/auth/oidc/callback',
+    updatedAtUtc: raw.updatedAtUtc ?? null,
+  };
+}
+
+function mapUiConfigToBackend(payload: Partial<UpdateOidcConfigRequest>): Record<string, unknown> {
+  const adminRoleValues: string[] = [];
+  const analystRoleValues: string[] = [];
+  const auditorRoleValues: string[] = [];
+  for (const [claimVal, siemRole] of Object.entries(payload.roleMappings ?? {})) {
+    const trimmed = claimVal.trim();
+    if (!trimmed) continue;
+    if (siemRole === 'Administrator') adminRoleValues.push(trimmed);
+    else if (siemRole === 'ComplianceAuditor') auditorRoleValues.push(trimmed);
+    else analystRoleValues.push(trimmed);
+  }
+
+  return {
+    enabled: payload.enabled ?? false,
+    providerName: payload.displayName,
+    authority: payload.authority,
+    clientId: payload.clientId,
+    clientSecret: payload.clientSecret,
+    clearClientSecret: payload.clearClientSecret ?? false,
+    scopes: Array.isArray(payload.scopes) ? payload.scopes.join(' ') : undefined,
+    roleClaimName: payload.roleClaimName,
+    adminRoleValues: adminRoleValues.length > 0 ? adminRoleValues : undefined,
+    analystRoleValues: analystRoleValues.length > 0 ? analystRoleValues : undefined,
+    auditorRoleValues: auditorRoleValues.length > 0 ? auditorRoleValues : undefined,
+    defaultRole: payload.defaultRole,
+  };
+}
+
+export async function getOidcProviders(): Promise<OidcProvidersResponse> {
+  const res = await fetch('/api/auth/oidc/providers');
+  const raw = await parseJsonResponse<BackendOidcProvidersDto>(res);
+  const firstExternal = raw.providers && raw.providers.length > 0 ? raw.providers[0] : null;
+  return {
+    localLoginEnabled: raw.localOAuth2Enabled ?? raw.localLoginEnabled ?? true,
+    oauth2DiscoveryUrl: raw.oauth2DiscoveryUrl || '/.well-known/openid-configuration',
+    jwksUrl: raw.jwksUrl || '/.well-known/jwks.json',
+    externalProvider:
+      raw.externalProvider ??
+      (raw.externalOidcEnabled && firstExternal
+        ? {
+            enabled: true,
+            displayName: firstExternal.name,
+            loginUrl: firstExternal.loginUrl || '/api/auth/oidc/login',
+          }
+        : null),
+  };
+}
+
+export async function getOidcConfig(): Promise<OidcConfig> {
+  const res = await fetch('/api/auth/oidc/config', {
+    headers: { ...getAuthHeader() },
+  });
+  const raw = await parseJsonResponse<BackendExternalOidcConfigDto>(res);
+  return mapBackendConfigToUi(raw);
+}
+
+export async function updateOidcConfig(payload: UpdateOidcConfigRequest): Promise<OidcConfig> {
+  const res = await fetch('/api/auth/oidc/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+    body: JSON.stringify(mapUiConfigToBackend(payload)),
+  });
+  const raw = await parseJsonResponse<BackendExternalOidcConfigDto>(res);
+  return mapBackendConfigToUi(raw);
+}
+
+export async function testOidcDiscovery(
+  payload?: Partial<UpdateOidcConfigRequest>
+): Promise<OidcDiscoveryTestResult> {
+  const headers: Record<string, string> = { ...getAuthHeader() };
+  let body: string | undefined;
+  if (payload) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(mapUiConfigToBackend(payload));
+  }
+  const res = await fetch('/api/auth/oidc/test', {
+    method: 'POST',
+    headers,
+    body,
+  });
+  return parseJsonResponse<OidcDiscoveryTestResult>(res);
+}
+
+export async function getPermissionCatalog(): Promise<PermissionCatalogResponse> {
+  const res = await fetch('/api/users/permissions', {
+    headers: { ...getAuthHeader() },
+  });
+  return parseJsonResponse<PermissionCatalogResponse>(res);
+}
+
+export function normalizeUserProfile(raw: UserProfile): UserProfile {
+  return {
+    username: raw.username,
+    fullName: raw.fullName,
+    role: raw.role,
+    department: raw.department,
+    permissions: Array.isArray(raw.permissions) ? raw.permissions.map(String) : undefined,
+  };
+}
+
+export const oidcApi = {
+  generatePkcePair,
+  isWebCryptoPkceAvailable,
+  loginWithOAuth2Pkce,
+  exchangeAuthorizationCode,
+  refreshOAuth2Token,
+  revokeOAuth2Token,
+  getOidcProviders,
+  getOidcConfig,
+  updateOidcConfig,
+  testOidcDiscovery,
+  getPermissionCatalog,
+};

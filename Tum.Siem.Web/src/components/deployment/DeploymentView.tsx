@@ -31,11 +31,14 @@ import type {
   HostCommandResult,
 } from '../../types/siem';
 import { siemApi } from '../../api/siemApi';
+import type { UserProfile } from '../../types/auth';
 import { translations, type Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface DeploymentViewProps {
   lang: Language;
+  user?: UserProfile | null;
 }
 
 type SubTab = 'generator' | 'host-orchestrator';
@@ -75,8 +78,9 @@ function getNodeStatusBadge(status: HostNodeMetrics['status']) {
   }
 }
 
-export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang }) => {
+export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = null }) => {
   const t = translations[lang];
+  const canOperateInfra = hasPermission(user, PERMISSIONS.INFRA_OPERATE);
 
   const [activeSubTab, setActiveSubTab] = useState<SubTab>(() =>
     getQueryParam('view') === 'host-orchestrator' ? 'host-orchestrator' : 'generator'
@@ -393,14 +397,16 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang }) => {
                     : t.surgeNormal}
                 </span>
 
-                <button
-                  type="button"
-                  onClick={handleToggleSurge}
-                  disabled={isTogglingSurge || !governorStats}
-                  className="px-3 py-1.5 text-xs font-mono font-medium rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] text-[var(--ink-primary)] border border-[var(--border-strong)] transition cursor-pointer disabled:opacity-50"
-                >
-                  {t.btnToggleSurge}: {governorStats ? (governorStats.forceSurgeMode ? 'ON' : 'OFF') : 'N/A'}
-                </button>
+                {canOperateInfra && (
+                  <button
+                    type="button"
+                    onClick={handleToggleSurge}
+                    disabled={isTogglingSurge || !governorStats}
+                    className="px-3 py-1.5 text-xs font-mono font-medium rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] text-[var(--ink-primary)] border border-[var(--border-strong)] transition cursor-pointer disabled:opacity-50"
+                  >
+                    {t.btnToggleSurge}: {governorStats ? (governorStats.forceSurgeMode ? 'ON' : 'OFF') : 'N/A'}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -831,7 +837,8 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang }) => {
             </div>
           </div>
 
-          {/* Cloud & Cluster Orchestration Controls */}
+          {/* Cloud & Cluster Orchestration Controls (Requires infra:operate) */}
+          {canOperateInfra && (
           <div className="bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] p-5 space-y-5">
             <div className="border-b border-[var(--border-hairline)] pb-3">
               <h2 className="text-sm font-bold text-[var(--ink-primary)] flex items-center gap-2">
@@ -1001,6 +1008,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang }) => {
               )}
             </div>
           </div>
+          )}
         </div>
       )}
     </div>
