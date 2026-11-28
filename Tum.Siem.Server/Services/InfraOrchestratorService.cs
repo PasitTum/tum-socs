@@ -2,6 +2,8 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 using System.Diagnostics;
+using System.Net.NetworkInformation;
+using System.Text;
 using Tum.Siem.Server.Models;
 
 namespace Tum.Siem.Server.Services;
@@ -14,21 +16,22 @@ public interface IInfraOrchestratorService
     Task<CloudScaleResult> ScaleAsync(CloudScaleRequest request, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Executes a safe administrative maintenance command on a target host node.
+    /// Executes an allowlisted safe diagnostic action on the local host node without invoking a shell.
     /// </summary>
     Task<HostCommandResult> ExecuteHostCommandAsync(HostCommandRequest request, CancellationToken cancellationToken = default);
 }
 
 public sealed class InfraOrchestratorService : IInfraOrchestratorService
 {
-    private static readonly HashSet<string> BlockedCommands = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly IReadOnlySet<string> AllowlistedDiagnostics = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        "rm -rf /", "mkfs", "dd if=", ":(){ :|:& };:", "shutdown", "reboot", "init 0"
+        "uptime",
+        "disk-usage",
+        "network-stats",
+        "process-info"
     };
 
-    private int _mockK8sReplicas = 4;
-
-    public async Task<CloudScaleResult> ScaleAsync(CloudScaleRequest request, CancellationToken cancellationToken = default)
+    public Task<CloudScaleResult> ScaleAsync(CloudScaleRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -36,164 +39,175 @@ public sealed class InfraOrchestratorService : IInfraOrchestratorService
         {
             case CloudProviderType.Kubernetes:
             {
-                // In production K8s, this invokes K8s REST API: /apis/apps/v1/namespaces/{ns}/deployments/{name}/scale
-                int prev = _mockK8sReplicas;
-                _mockK8sReplicas = request.DesiredReplicas;
-
-                await Task.Delay(100, cancellationToken); // Simulates network roundtrip
-
-                return new CloudScaleResult
+                string? kubeconfig = Environment.GetEnvironmentVariable("KUBECONFIG");
+                bool inCluster = File.Exists("/var/run/secrets/kubernetes.io/serviceaccount/token");
+                if (string.IsNullOrWhiteSpace(kubeconfig) && !inCluster)
                 {
-                    Success = true,
+                    return Task.FromResult(new CloudScaleResult
+                    {
+                        Success = false,
+                        Provider = CloudProviderType.Kubernetes,
+                        TargetName = $"{request.Namespace}/{request.TargetDeploymentName}",
+                        PreviousReplicas = 0,
+                        CurrentReplicas = 0,
+                        Message = "Kubernetes cluster connection unconfigured. Set KUBECONFIG or deploy with in-cluster service account to scale workloads.",
+                        ProviderAttribution = "[OFFLINE_UNCONFIGURED_KUBERNETES]"
+                    });
+                }
+
+                return Task.FromResult(new CloudScaleResult
+                {
+                    Success = false,
                     Provider = CloudProviderType.Kubernetes,
                     TargetName = $"{request.Namespace}/{request.TargetDeploymentName}",
-                    PreviousReplicas = prev,
-                    CurrentReplicas = request.DesiredReplicas,
-                    Message = $"Successfully adjusted Kubernetes deployment '{request.TargetDeploymentName}' replica count to {request.DesiredReplicas}.",
-                    ProviderAttribution = "[KUBERNETES_API_ORCHESTRATOR]"
-                };
+                    PreviousReplicas = 0,
+                    CurrentReplicas = 0,
+                    Message = "Kubernetes configuration detected, but Kubernetes API client integration is not implemented in this build. No workload scaling was executed.",
+                    ProviderAttribution = "[UNIMPLEMENTED_KUBERNETES_CLIENT]"
+                });
             }
 
             case CloudProviderType.AwsEc2:
             {
-                string? awsKey = Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID");
-                if (string.IsNullOrWhiteSpace(awsKey))
+                return Task.FromResult(new CloudScaleResult
                 {
-                    // Conforming strictly to EI-VS Rule 1: Never fake live AWS cloud mutations without authentic credentials
-                    return new CloudScaleResult
-                    {
-                        Success = false,
-                        Provider = CloudProviderType.AwsEc2,
-                        TargetName = request.TargetDeploymentName,
-                        PreviousReplicas = 0,
-                        CurrentReplicas = 0,
-                        Message = "AWS Credentials unconfigured. To provision live EC2 instances, configure AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in server environment.",
-                        ProviderAttribution = "[OFFLINE_UNCONFIGURED_CREDENTIALS]"
-                    };
-                }
-
-                return new CloudScaleResult
-                {
-                    Success = true,
+                    Success = false,
                     Provider = CloudProviderType.AwsEc2,
-                    TargetName = $"ec2-{request.InstanceType}",
-                    PreviousReplicas = 1,
-                    CurrentReplicas = request.DesiredReplicas,
-                    Message = $"Dispatched RunInstances command for {request.DesiredReplicas}x '{request.InstanceType}' instances.",
-                    ProviderAttribution = "[AWS_EC2_CLOUD_API]"
-                };
+                    TargetName = request.TargetDeploymentName,
+                    PreviousReplicas = 0,
+                    CurrentReplicas = 0,
+                    Message = "AWS EC2 SDK integration is not configured/implemented in this build. No cloud mutation was executed.",
+                    ProviderAttribution = "[UNIMPLEMENTED_AWS_EC2_SDK]"
+                });
             }
 
             default:
             {
-                return new CloudScaleResult
+                return Task.FromResult(new CloudScaleResult
                 {
-                    Success = true,
+                    Success = false,
                     Provider = request.Provider,
                     TargetName = request.TargetDeploymentName,
-                    PreviousReplicas = 1,
-                    CurrentReplicas = request.DesiredReplicas,
-                    Message = $"Local fleet scale request registered: {request.DesiredReplicas} nodes.",
-                    ProviderAttribution = "[LOCAL_EMULATED_DRIVER]"
-                };
+                    PreviousReplicas = 0,
+                    CurrentReplicas = 0,
+                    Message = $"Cloud scaling for provider '{request.Provider}' is unconfigured or unsupported.",
+                    ProviderAttribution = "[UNSUPPORTED_PROVIDER]"
+                });
             }
         }
     }
 
-    public async Task<HostCommandResult> ExecuteHostCommandAsync(HostCommandRequest request, CancellationToken cancellationToken = default)
+    public Task<HostCommandResult> ExecuteHostCommandAsync(HostCommandRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var sw = Stopwatch.StartNew();
 
         if (string.IsNullOrWhiteSpace(request.Command))
         {
-            return new HostCommandResult
+            sw.Stop();
+            return Task.FromResult(new HostCommandResult
             {
                 Success = false,
                 NodeId = request.NodeId,
                 ExitCode = -1,
-                StandardError = "Command cannot be null or empty."
-            };
+                StandardError = "COMMAND_NOT_ALLOWLISTED: Command cannot be null or empty.",
+                ExecutionDurationMs = sw.Elapsed.TotalMilliseconds
+            });
         }
 
-        // Sentinel security validation
-        foreach (var blocked in BlockedCommands)
+        string action = request.Command.Trim();
+        if (!AllowlistedDiagnostics.Contains(action))
         {
-            if (request.Command.Contains(blocked, StringComparison.OrdinalIgnoreCase))
+            sw.Stop();
+            return Task.FromResult(new HostCommandResult
             {
-                return new HostCommandResult
-                {
-                    Success = false,
-                    NodeId = request.NodeId,
-                    ExitCode = -1,
-                    StandardError = $"Execution BLOCKED by Sovereign Sentinel: Dangerous destructive pattern '{blocked}' detected."
-                };
-            }
+                Success = false,
+                NodeId = request.NodeId,
+                ExitCode = -1,
+                StandardError = $"COMMAND_NOT_ALLOWLISTED: Action '{action}' is not in the permitted diagnostic allowlist ({string.Join(", ", AllowlistedDiagnostics)}).",
+                ExecutionDurationMs = sw.Elapsed.TotalMilliseconds
+            });
         }
-
-        var sw = Stopwatch.StartNew();
 
         try
         {
-            // Execute safe diagnostic commands (e.g. uptime, docker ps, hostname, date)
-            string shell = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/bash";
-            string args = OperatingSystem.IsWindows() ? $"-NoProfile -Command \"{request.Command}\"" : $"-c \"{request.Command}\"";
-
-            using var process = new Process
+            string output = action.ToLowerInvariant() switch
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = shell,
-                    Arguments = args,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
+                "uptime" => FormatUptime(),
+                "disk-usage" => FormatDiskUsage(),
+                "network-stats" => FormatNetworkStats(),
+                "process-info" => FormatProcessInfo(),
+                _ => throw new InvalidOperationException("Unsupported allowlisted action.")
             };
 
-            process.Start();
-
-            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(request.TimeoutSeconds), cancellationToken);
-            var processTask = process.WaitForExitAsync(cancellationToken);
-
-            if (await Task.WhenAny(processTask, timeoutTask) == timeoutTask)
-            {
-                try { process.Kill(true); } catch { }
-                return new HostCommandResult
-                {
-                    Success = false,
-                    NodeId = request.NodeId,
-                    ExitCode = -1,
-                    StandardError = $"Command timed out after {request.TimeoutSeconds}s.",
-                    ExecutionDurationMs = sw.Elapsed.TotalMilliseconds
-                };
-            }
-
-            string stdout = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-            string stderr = await process.StandardError.ReadToEndAsync(cancellationToken);
             sw.Stop();
-
-            return new HostCommandResult
+            return Task.FromResult(new HostCommandResult
             {
-                Success = process.ExitCode == 0,
+                Success = true,
                 NodeId = request.NodeId,
-                ExitCode = process.ExitCode,
-                StandardOutput = stdout.Trim(),
-                StandardError = stderr.Trim(),
+                ExitCode = 0,
+                StandardOutput = output,
+                StandardError = string.Empty,
                 ExecutionDurationMs = sw.Elapsed.TotalMilliseconds
-            };
+            });
         }
         catch (Exception ex)
         {
             sw.Stop();
-            return new HostCommandResult
+            return Task.FromResult(new HostCommandResult
             {
                 Success = false,
                 NodeId = request.NodeId,
                 ExitCode = -1,
-                StandardError = $"Execution failed: {ex.Message}",
+                StandardError = $"Diagnostic execution failed: {ex.Message}",
                 ExecutionDurationMs = sw.Elapsed.TotalMilliseconds
-            };
+            });
         }
+    }
+
+    private static string FormatUptime()
+    {
+        var uptime = TimeSpan.FromMilliseconds(Environment.TickCount64);
+        return $"host={Environment.MachineName}; os={Environment.OSVersion}; uptime={uptime:c}; utc={DateTimeOffset.UtcNow:O}";
+    }
+
+    private static string FormatDiskUsage()
+    {
+        var sb = new StringBuilder();
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            if (drive.IsReady && (drive.DriveType == DriveType.Fixed || drive.DriveType == DriveType.Network))
+            {
+                sb.AppendLine($"{drive.Name} total={drive.TotalSize} free={drive.AvailableFreeSpace}");
+            }
+        }
+        return sb.Length > 0 ? sb.ToString().TrimEnd() : "No ready fixed/network drives detected.";
+    }
+
+    private static string FormatNetworkStats()
+    {
+        var sb = new StringBuilder();
+        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus == OperationalStatus.Up && ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+            {
+                var stats = ni.GetIPv4Statistics();
+                sb.AppendLine($"{ni.Name} ({ni.NetworkInterfaceType}) rxBytes={stats.BytesReceived} txBytes={stats.BytesSent}");
+            }
+        }
+
+        var ipProps = IPGlobalProperties.GetIPGlobalProperties();
+        int listeners = ipProps.GetActiveTcpListeners().Length;
+        int connections = ipProps.GetActiveTcpConnections().Length;
+        sb.Append($"tcpConnections={connections} tcpListeners={listeners}");
+        return sb.ToString();
+    }
+
+    private static string FormatProcessInfo()
+    {
+        using var proc = Process.GetCurrentProcess();
+        return $"pid={proc.Id}; process={proc.ProcessName}; cores={Environment.ProcessorCount}; workingSetBytes={proc.WorkingSet64}; threads={proc.Threads.Count}";
     }
 }

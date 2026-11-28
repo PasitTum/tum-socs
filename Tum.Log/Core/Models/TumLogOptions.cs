@@ -25,6 +25,27 @@ namespace Tum.Trust.Security.Core.Models.Logging
         /// </summary>
         public bool EnableAutoPiiMasking { get; set; } = true;
 
+        /// <summary>Gets or sets whether Thai National IDs (Modulo-11) are masked.</summary>
+        public bool MaskThaiNationalId { get; set; } = true;
+
+        /// <summary>Gets or sets whether Credit/Debit Card numbers (Luhn) are masked.</summary>
+        public bool MaskCreditCard { get; set; } = true;
+
+        /// <summary>Gets or sets whether Thai/international phone numbers are masked.</summary>
+        public bool MaskPhoneNumber { get; set; } = true;
+
+        /// <summary>Gets or sets whether email addresses are masked.</summary>
+        public bool MaskEmailAddress { get; set; } = true;
+
+        /// <summary>Gets or sets whether passport numbers are masked.</summary>
+        public bool MaskPassportNumber { get; set; } = true;
+
+        /// <summary>Gets or sets whether Bearer JWT tokens are masked.</summary>
+        public bool MaskBearerToken { get; set; } = true;
+
+        /// <summary>Gets or sets whether JSON secrets, passwords, and API keys are masked.</summary>
+        public bool MaskSecretsAndPasswords { get; set; } = true;
+
         /// <summary>
         /// Gets or sets a value indicating whether web application threat detection (SQLi, XSS, Path Traversal) is enabled.
         /// </summary>

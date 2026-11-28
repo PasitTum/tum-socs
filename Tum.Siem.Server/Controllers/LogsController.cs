@@ -1,6 +1,7 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
@@ -11,6 +12,7 @@ using Tum.Trust.Security.Core.Models.Query;
 
 namespace Tum.Siem.Server.Controllers;
 
+[Authorize]
 [ApiController]
 [Route("api/[controller]")]
 [Produces("application/json")]

@@ -15,13 +15,42 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     /// </summary>
     public class TumPiiSanitizer : ITumPiiSanitizer
     {
-        private static readonly Regex ThaiIdCandidateRegex = new(@"\b\d{13}\b|\b\d{1}-\d{4}-\d{5}-\d{2}-\d{1}\b", RegexOptions.Compiled);
-        private static readonly Regex CardCandidateRegex = new(@"\b(?:\d{4}[ -]?){3}\d{4}\b|\b\d{15,16}\b", RegexOptions.Compiled);
-        private static readonly Regex PassportRegex = new(@"\b[A-Z]{1,2}\d{7,8}\b", RegexOptions.Compiled);
-        private static readonly Regex ThaiPhoneRegex = new(@"\b(?:0[689]\d{1}[ -]?\d{3}[ -]?\d{4}|\+66[ -]?[689]\d{1}[ -]?\d{3}[ -]?\d{4})\b", RegexOptions.Compiled);
-        private static readonly Regex EmailRegex = new(@"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", RegexOptions.Compiled);
-        private static readonly Regex BearerJwtRegex = new(@"Bearer\s+(eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+)", RegexOptions.Compiled);
-        private static readonly Regex SecretJsonRegex = new(@"""(?i)(?:password|secret|apiKey|api_key|token|access_token|private_key|pin)""\s*:\s*""([^""]+)""", RegexOptions.Compiled);
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(100);
+        private static readonly Regex ThaiIdCandidateRegex = new(@"\b\d{13}\b|\b\d{1}-\d{4}-\d{5}-\d{2}-\d{1}\b", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex CardCandidateRegex = new(@"\b(?:\d{4}[ -]?){3}\d{4}\b|\b\d{15,16}\b", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex PassportRegex = new(@"\b[A-Z]{1,2}\d{7,8}\b", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex ThaiPhoneRegex = new(@"(?:\b0[689]\d{1}[ -]?\d{3}[ -]?\d{4}|(?<!\w)\+66[ -]?[689]\d{1}[ -]?\d{3}[ -]?\d{4})\b", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex EmailRegex = new(@"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex BearerJwtRegex = new(@"Bearer\s+(eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+)", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex SecretJsonRegex = new(@"(""(?i)(?:password|secret|apiKey|api_key|token|access_token|private_key|pin)""\s*:\s*"")([^""]+)("")", RegexOptions.Compiled, RegexTimeout);
+
+        private readonly TumLogOptions? _options;
+
+        /// <summary>
+        /// Initializes a new instance of <see cref="TumPiiSanitizer"/> with optional live PDPA policy options.
+        /// </summary>
+        public TumPiiSanitizer(TumLogOptions? options = null)
+        {
+            _options = options;
+        }
+
+        private bool IsCategoryEnabled(PiiType type)
+        {
+            if (_options == null) return true;
+            if (!_options.EnableAutoPiiMasking) return false;
+
+            return type switch
+            {
+                PiiType.ThaiNationalId => _options.MaskThaiNationalId,
+                PiiType.CreditCardNumber => _options.MaskCreditCard,
+                PiiType.PhoneNumber => _options.MaskPhoneNumber,
+                PiiType.EmailAddress => _options.MaskEmailAddress,
+                PiiType.PassportNumber => _options.MaskPassportNumber,
+                PiiType.BearerToken => _options.MaskBearerToken,
+                PiiType.SecretOrPassword => _options.MaskSecretsAndPasswords,
+                _ => true
+            };
+        }
 
         /// <inheritdoc />
         public (string SanitizedText, List<PiiDetectionResult> Detections) SanitizeText(string input)
@@ -31,10 +60,16 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return (string.Empty, new List<PiiDetectionResult>());
             }
 
+            if (_options != null && !_options.EnableAutoPiiMasking)
+            {
+                return (input, new List<PiiDetectionResult>());
+            }
+
             var detections = new List<PiiDetectionResult>();
             string sanitized = input;
 
             // 1. Bearer JWT Tokens
+            if (IsCategoryEnabled(PiiType.BearerToken))
             sanitized = BearerJwtRegex.Replace(sanitized, match =>
             {
                 string raw = match.Groups[1].Value;
@@ -50,10 +85,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return $"Bearer {masked}";
             });
 
-            // 2. Sensitive JSON / Key-Value Secrets & Passwords
+            // 2. Sensitive JSON / Key-Value Secrets & Passwords (preserve JSON key cleanly)
+            if (IsCategoryEnabled(PiiType.SecretOrPassword))
             sanitized = SecretJsonRegex.Replace(sanitized, match =>
             {
-                string raw = match.Groups[1].Value;
                 string masked = "[REDACTED_SECRET]";
                 detections.Add(new PiiDetectionResult
                 {
@@ -63,10 +98,11 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     ConfidenceScore = 1.0,
                     CharacterOffset = match.Index
                 });
-                return match.Value.Replace(raw, masked);
+                return $"{match.Groups[1].Value}{masked}{match.Groups[3].Value}";
             });
 
             // 3. Thai National ID (13 Digits with Modulo-11 Checksum Validation)
+            if (IsCategoryEnabled(PiiType.ThaiNationalId))
             sanitized = ThaiIdCandidateRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
@@ -88,6 +124,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 4. Credit / Debit Cards (with Luhn Validation)
+            if (IsCategoryEnabled(PiiType.CreditCardNumber))
             sanitized = CardCandidateRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
@@ -111,6 +148,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 5. Thai Mobile Phone Numbers
+            if (IsCategoryEnabled(PiiType.PhoneNumber))
             sanitized = ThaiPhoneRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
@@ -136,7 +174,25 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return masked;
             });
 
-            // 6. Emails
+            // 6. Passport Numbers
+            if (IsCategoryEnabled(PiiType.PassportNumber))
+            sanitized = PassportRegex.Replace(sanitized, match =>
+            {
+                string raw = match.Value;
+                string masked = raw.Length >= 4 ? $"{raw.Substring(0, 2)}***{raw.Substring(raw.Length - 2)}" : "[REDACTED_PASSPORT]";
+                detections.Add(new PiiDetectionResult
+                {
+                    Type = PiiType.PassportNumber,
+                    RawSnippet = raw,
+                    MaskedSnippet = masked,
+                    ConfidenceScore = 0.85,
+                    CharacterOffset = match.Index
+                });
+                return masked;
+            });
+
+            // 7. Emails
+            if (IsCategoryEnabled(PiiType.EmailAddress))
             sanitized = EmailRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;

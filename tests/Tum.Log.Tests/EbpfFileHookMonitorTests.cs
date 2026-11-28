@@ -240,4 +240,132 @@ public class EbpfFileHookMonitorTests
         var stats = monitor.GetStatistics();
         Assert.Equal(taskCount * eventsPerTask, stats.TotalFileEventsCaptured);
     }
+
+    [Theory]
+    [InlineData("0644")]
+    [InlineData("0755")]
+    [InlineData("644")]
+    [InlineData("755")]
+    public void IngestFileSyscall_StandardPermissions_DoNotTriggerSetUidAlert(string mode)
+    {
+        var monitor = new EbpfFileHookMonitor();
+
+        var ev = monitor.IngestFileSyscall(new EbpfFileTraceRaw
+        {
+            Pid = 1234,
+            Uid = 1000,
+            ProcessName = "chmod",
+            FilePath = "/tmp/readme.txt",
+            Syscall = EbpfFileSyscall.Chmod,
+            ModeOrPermissions = mode,
+            Timestamp = DateTime.UtcNow
+        });
+
+        Assert.NotNull(ev);
+        Assert.False(ev!.IsTampering);
+        Assert.Equal(0, monitor.GetStatistics().PermissionEscalations);
+    }
+
+    [Theory]
+    [InlineData("4755")]
+    [InlineData("6755")]
+    [InlineData("u+s")]
+    public void IngestFileSyscall_SetUidPermissions_TriggerEscalationAlert(string mode)
+    {
+        var monitor = new EbpfFileHookMonitor();
+
+        var ev = monitor.IngestFileSyscall(new EbpfFileTraceRaw
+        {
+            Pid = 1234,
+            Uid = 1000,
+            ProcessName = "chmod",
+            FilePath = "/tmp/suid_bin",
+            Syscall = EbpfFileSyscall.Chmod,
+            ModeOrPermissions = mode,
+            Timestamp = DateTime.UtcNow
+        });
+
+        Assert.NotNull(ev);
+        Assert.True(ev!.IsTampering);
+        Assert.Equal("T1548.001", ev.MitreTechniqueId);
+        Assert.Equal(1, monitor.GetStatistics().PermissionEscalations);
+    }
+
+    [Fact]
+    public void IngestFileSyscall_SlidingWindowRansomwareBurst_ExpiresOldWritesAndFlagsRapidBurst()
+    {
+        var monitor = new EbpfFileHookMonitor();
+        var t0 = new DateTime(2026, 11, 27, 10, 0, 0, DateTimeKind.Utc);
+
+        // 40 writes at t0
+        for (int i = 0; i < 40; i++)
+        {
+            var ev = monitor.IngestFileSyscall(new EbpfFileTraceRaw
+            {
+                Pid = 500,
+                ProcessName = "benign_writer",
+                FilePath = $"/tmp/doc_{i}.txt",
+                Syscall = EbpfFileSyscall.Write,
+                BufferContent = Encoding.UTF8.GetBytes("ok"),
+                Timestamp = t0
+            });
+            Assert.False(ev!.IsTampering);
+        }
+
+        // 40 more writes 15 seconds later -> previous 40 expired outside 10s sliding window
+        for (int i = 0; i < 40; i++)
+        {
+            var ev = monitor.IngestFileSyscall(new EbpfFileTraceRaw
+            {
+                Pid = 500,
+                ProcessName = "benign_writer",
+                FilePath = $"/tmp/doc_later_{i}.txt",
+                Syscall = EbpfFileSyscall.Write,
+                BufferContent = Encoding.UTF8.GetBytes("ok"),
+                Timestamp = t0.AddSeconds(15)
+            });
+            Assert.False(ev!.IsTampering);
+        }
+
+        Assert.Equal(0, monitor.GetStatistics().RansomwarePatternsDetected);
+
+        // Now 10 more within 1 second (total 50 in window) -> triggers burst
+        EbpfFileEvent? last = null;
+        for (int i = 0; i < 10; i++)
+        {
+            last = monitor.IngestFileSyscall(new EbpfFileTraceRaw
+            {
+                Pid = 500,
+                ProcessName = "benign_writer",
+                FilePath = $"/tmp/doc_burst_{i}.txt",
+                Syscall = EbpfFileSyscall.Write,
+                BufferContent = Encoding.UTF8.GetBytes("ok"),
+                Timestamp = t0.AddSeconds(16)
+            });
+        }
+
+        Assert.NotNull(last);
+        Assert.True(last!.IsTampering);
+        Assert.Equal("T1486", last.MitreTechniqueId);
+    }
+
+    [Fact]
+    public void IngestFileSyscall_ShortBaselineHash_DoesNotThrow()
+    {
+        var monitor = new EbpfFileHookMonitor();
+        monitor.RegisterBinaryBaseline("/opt/short.bin", "abcd");
+
+        var ev = monitor.IngestFileSyscall(new EbpfFileTraceRaw
+        {
+            Pid = 99,
+            ProcessName = "writer",
+            FilePath = "/opt/short.bin",
+            Syscall = EbpfFileSyscall.Write,
+            BufferContent = Encoding.UTF8.GetBytes("modified"),
+            Timestamp = DateTime.UtcNow
+        });
+
+        Assert.NotNull(ev);
+        Assert.True(ev!.IsTampering);
+    }
 }

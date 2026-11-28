@@ -27,14 +27,4 @@ public interface IEbpfFileTracingService
     /// Retrieves recent detected tampering alerts.
     /// </summary>
     IReadOnlyList<EbpfFileEvent> GetRecentAlerts(int limit = 50);
-
-    /// <summary>
-    /// Simulates an adversary modifying a critical system binary to demonstrate detection.
-    /// </summary>
-    EbpfFileEvent SimulateBinaryTampering(string? targetPath = null, string? attackerProcess = null);
-
-    /// <summary>
-    /// Simulates an adversary attempting to wipe/unlink forensic WORM logs.
-    /// </summary>
-    EbpfFileEvent SimulateLogWipeAttempt(string? logPath = null, string? attackerProcess = null);
 }

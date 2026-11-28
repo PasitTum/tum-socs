@@ -101,5 +101,28 @@ namespace Tum.Trust.Security.Tests
             Assert.True(dropped > 0, "Expected some items to be dropped when capacity is exceeded");
             Assert.Equal(dropped, stats.TotalDropped);
         }
+
+        [Fact]
+        public async Task RingBuffer_FlushAsync_CompletesWhenBatchHandlerThrows()
+        {
+            await using var ingestor = new TumRingBufferIngestor(
+                new TumRingBufferOptions
+                {
+                    Capacity = 100,
+                    BatchSize = 5,
+                    FlushIntervalMs = 10
+                },
+                (batch, ct) => throw new InvalidOperationException("Simulated sink failure"));
+
+            for (int i = 0; i < 10; i++)
+            {
+                Assert.True(ingestor.TryEnqueue(new TumLogEntry { LogId = $"fail-{i}" }));
+            }
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await ingestor.FlushAsync(cts.Token);
+            Assert.False(cts.IsCancellationRequested);
+            Assert.Equal(0, ingestor.CurrentQueueDepth);
+        }
     }
 }

@@ -44,14 +44,20 @@ public sealed class GlobalExceptionMiddleware
 
     private async Task HandleExceptionAsync(HttpContext context, Exception exception)
     {
-        context.Response.ContentType = "application/problem+json";
-        
-        var statusCode = exception switch
+        if (context.Response.HasStarted)
         {
-            ArgumentException => HttpStatusCode.BadRequest,
-            KeyNotFoundException => HttpStatusCode.NotFound,
-            UnauthorizedAccessException => HttpStatusCode.Unauthorized,
-            _ => HttpStatusCode.InternalServerError
+            _logger.LogWarning("Response has already started; unable to write RFC 7807 error payload for {Method} {Path}.", context.Request.Method, context.Request.Path);
+            return;
+        }
+
+        context.Response.ContentType = "application/problem+json";
+
+        var (statusCode, safeTitle, safeDetail) = exception switch
+        {
+            ArgumentException => (HttpStatusCode.BadRequest, "Bad Request", "The request contains invalid parameters."),
+            KeyNotFoundException => (HttpStatusCode.NotFound, "Not Found", "The requested resource was not found."),
+            UnauthorizedAccessException => (HttpStatusCode.Unauthorized, "Unauthorized", "Authentication or authorization failed."),
+            _ => (HttpStatusCode.InternalServerError, "Internal Server Error", "An unexpected internal error occurred. Reference traceId for support.")
         };
 
         context.Response.StatusCode = (int)statusCode;
@@ -59,8 +65,8 @@ public sealed class GlobalExceptionMiddleware
         var problem = new ProblemDetails
         {
             Status = (int)statusCode,
-            Title = exception.GetType().Name,
-            Detail = _environment.IsDevelopment() ? exception.ToString() : exception.Message,
+            Title = _environment.IsDevelopment() ? exception.GetType().Name : safeTitle,
+            Detail = _environment.IsDevelopment() ? exception.ToString() : safeDetail,
             Instance = context.Request.Path
         };
 

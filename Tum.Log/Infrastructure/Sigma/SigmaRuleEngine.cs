@@ -56,8 +56,69 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 lock (_lock)
                 {
-                    return _rules.Count;
+                    return _rules.Count(r => r.Rule.Enabled);
                 }
+            }
+        }
+
+        /// <inheritdoc />
+        public IReadOnlyList<SigmaRule> GetRules()
+        {
+            lock (_lock)
+            {
+                return _rules.Select(r => r.Rule).ToList().AsReadOnly();
+            }
+        }
+
+        /// <inheritdoc />
+        public bool RemoveRule(string ruleId)
+        {
+            if (string.IsNullOrWhiteSpace(ruleId))
+            {
+                return false;
+            }
+
+            lock (_lock)
+            {
+                int removed = _rules.RemoveAll(r =>
+                    string.Equals(r.Rule.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (removed > 0)
+                {
+                    RebuildIndicesUnderLock();
+                    _logger.LogInformation("Removed Sigma rule '{RuleId}' (remaining active: {Count})", ruleId, _rules.Count(r => r.Rule.Enabled));
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        /// <inheritdoc />
+        public bool SetRuleEnabled(string ruleId, bool enabled)
+        {
+            if (string.IsNullOrWhiteSpace(ruleId))
+            {
+                return false;
+            }
+
+            lock (_lock)
+            {
+                var target = _rules.FirstOrDefault(r =>
+                    string.Equals(r.Rule.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (target == null)
+                {
+                    return false;
+                }
+
+                target.Rule.Enabled = enabled;
+                RebuildIndicesUnderLock();
+                _logger.LogInformation(
+                    "Set Sigma rule '{RuleId}' enabled={Enabled} (active: {ActiveCount}/{TotalCount})",
+                    ruleId,
+                    enabled,
+                    _rules.Count(r => r.Rule.Enabled),
+                    _rules.Count);
+                return true;
             }
         }
 
@@ -78,9 +139,20 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             try
             {
                 var evaluator = CompileRuleExpression(rule);
+                if (evaluator == null)
+                {
+                    lock (_lock)
+                    {
+                        _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
+                        RebuildIndicesUnderLock();
+                    }
+                    _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}) because it contains unmapped fields or invalid condition.", rule.Title, rule.Id);
+                    return;
+                }
+
                 lock (_lock)
                 {
-                    _rules.RemoveAll(r => r.Rule.Id == rule.Id);
+                    _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
                     _rules.Add(new CompiledSigmaRule { Rule = rule, Evaluator = evaluator });
                     RebuildIndicesUnderLock();
                 }
@@ -111,11 +183,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             List<CompiledSigmaRule> candidates;
             lock (_lock)
             {
-                // In inverted index mode: if rule set is small (<= 25), test directly;
+                // In inverted index mode: if enabled rule set is small (<= 25), test enabled rules directly;
                 // otherwise partition by logsource/category to skip irrelevant rules.
-                if (_rules.Count <= 25)
+                var enabledRules = _rules.Where(r => r.Rule.Enabled).ToList();
+                if (enabledRules.Count <= 25)
                 {
-                    candidates = new List<CompiledSigmaRule>(_rules);
+                    candidates = enabledRules;
                 }
                 else
                 {
@@ -199,6 +272,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             foreach (var compiled in _rules)
             {
+                if (!compiled.Rule.Enabled)
+                {
+                    continue;
+                }
+
                 string? category = compiled.Rule.LogSource?.Category?.Trim().ToLowerInvariant();
                 if (!string.IsNullOrEmpty(category))
                 {
@@ -280,8 +358,13 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                    p.Contains("ignore all previous instructions", StringComparison.OrdinalIgnoreCase);
         }
 
-        private Func<TumLogEntry, bool> CompileRuleExpression(SigmaRule rule)
+        private Func<TumLogEntry, bool>? CompileRuleExpression(SigmaRule rule)
         {
+            if (rule.Selections == null || rule.Selections.Count == 0)
+            {
+                return null;
+            }
+
             var entryParam = Expression.Parameter(typeof(TumLogEntry), "entry");
             var selectorExpressions = new Dictionary<string, Expression>(StringComparer.OrdinalIgnoreCase);
 
@@ -289,13 +372,21 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 string selectorName = kvp.Key;
                 var fieldDict = kvp.Value;
+                if (fieldDict == null || fieldDict.Count == 0)
+                {
+                    return null;
+                }
+
                 var fieldExpressions = new List<Expression>();
 
                 foreach (var fieldKvp in fieldDict)
                 {
                     string fieldWithModifier = fieldKvp.Key;
                     var values = fieldKvp.Value;
-                    if (values == null || values.Count == 0) continue;
+                    if (values == null || values.Count == 0)
+                    {
+                        return null;
+                    }
 
                     string fieldName = fieldWithModifier;
                     string modifier = "exact";
@@ -308,7 +399,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     }
 
                     var propExpr = ResolvePropertyExpression(entryParam, fieldName);
-                    if (propExpr == null) continue;
+                    if (propExpr == null)
+                    {
+                        _logger.LogWarning("Unmapped Sigma field '{FieldName}' in rule '{Title}' ({Id}); failing closed.", fieldName, rule.Title, rule.Id);
+                        return null;
+                    }
 
                     // Build OR expressions across values
                     var valueDisjunctions = new List<Expression>();
@@ -321,105 +416,197 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         }
                     }
 
-                    if (valueDisjunctions.Count > 0)
+                    if (valueDisjunctions.Count == 0)
                     {
-                        Expression combinedValues = valueDisjunctions[0];
-                        for (int v = 1; v < valueDisjunctions.Count; v++)
-                        {
-                            combinedValues = Expression.OrElse(combinedValues, valueDisjunctions[v]);
-                        }
-                        fieldExpressions.Add(combinedValues);
+                        return null;
                     }
+
+                    Expression combinedValues = valueDisjunctions[0];
+                    for (int v = 1; v < valueDisjunctions.Count; v++)
+                    {
+                        combinedValues = Expression.OrElse(combinedValues, valueDisjunctions[v]);
+                    }
+                    fieldExpressions.Add(combinedValues);
                 }
 
-                if (fieldExpressions.Count > 0)
+                if (fieldExpressions.Count == 0)
                 {
-                    Expression combinedFields = fieldExpressions[0];
-                    for (int f = 1; f < fieldExpressions.Count; f++)
-                    {
-                        combinedFields = Expression.AndAlso(combinedFields, fieldExpressions[f]);
-                    }
-                    selectorExpressions[selectorName] = combinedFields;
+                    return null;
                 }
-                else
+
+                Expression combinedFields = fieldExpressions[0];
+                for (int f = 1; f < fieldExpressions.Count; f++)
                 {
-                    selectorExpressions[selectorName] = Expression.Constant(true);
+                    combinedFields = Expression.AndAlso(combinedFields, fieldExpressions[f]);
                 }
+                selectorExpressions[selectorName] = combinedFields;
             }
 
-            // Build condition expression tree
-            Expression conditionExpr = BuildConditionExpression(rule.Condition, selectorExpressions);
+            // Build condition expression tree with parentheses, NOT, AND, OR precedence
+            if (!TryBuildConditionExpression(rule.Condition, selectorExpressions, out var conditionExpr))
+            {
+                return null;
+            }
+
             var lambda = Expression.Lambda<Func<TumLogEntry, bool>>(conditionExpr, entryParam);
             return lambda.Compile();
         }
 
-        private static Expression BuildConditionExpression(string condition, Dictionary<string, Expression> selectors)
+        private static bool TryBuildConditionExpression(
+            string condition,
+            Dictionary<string, Expression> selectors,
+            out Expression result)
         {
-            if (string.IsNullOrWhiteSpace(condition))
+            string normalized = string.IsNullOrWhiteSpace(condition) ? "selection" : condition.Trim();
+            var tokens = TokenizeCondition(normalized);
+            if (tokens.Count == 0)
             {
-                condition = "selection";
+                result = Expression.Constant(false);
+                return false;
             }
 
-            string normalized = condition.Trim();
-
-            // Simple common pattern: "selection and not filter"
-            if (normalized.Contains(" and not ", StringComparison.OrdinalIgnoreCase))
+            int index = 0;
+            bool ok = TryParseOr(tokens, ref index, selectors, out result);
+            if (!ok || index != tokens.Count)
             {
-                var parts = RegexSplit(normalized, @"\s+and\s+not\s+");
-                if (parts.Length == 2 && selectors.TryGetValue(parts[0].Trim(), out var selExpr) && selectors.TryGetValue(parts[1].Trim(), out var filterExpr))
-                {
-                    return Expression.AndAlso(selExpr, Expression.Not(filterExpr));
-                }
+                result = Expression.Constant(false);
+                return false;
             }
 
-            // Pattern: "selection1 and selection2"
-            if (normalized.Contains(" and ", StringComparison.OrdinalIgnoreCase))
-            {
-                var parts = RegexSplit(normalized, @"\s+and\s+");
-                Expression? agg = null;
-                foreach (var p in parts)
-                {
-                    if (selectors.TryGetValue(p.Trim(), out var partExpr))
-                    {
-                        agg = agg == null ? partExpr : Expression.AndAlso(agg, partExpr);
-                    }
-                }
-                if (agg != null) return agg;
-            }
-
-            // Pattern: "selection1 or selection2"
-            if (normalized.Contains(" or ", StringComparison.OrdinalIgnoreCase))
-            {
-                var parts = RegexSplit(normalized, @"\s+or\s+");
-                Expression? agg = null;
-                foreach (var p in parts)
-                {
-                    if (selectors.TryGetValue(p.Trim(), out var partExpr))
-                    {
-                        agg = agg == null ? partExpr : Expression.OrElse(agg, partExpr);
-                    }
-                }
-                if (agg != null) return agg;
-            }
-
-            // Single selector pattern: "selection"
-            if (selectors.TryGetValue(normalized, out var singleExpr))
-            {
-                return singleExpr;
-            }
-
-            // Fallback: If only 1 selector exists, use it
-            if (selectors.Count > 0)
-            {
-                return selectors.Values.First();
-            }
-
-            return Expression.Constant(false);
+            return true;
         }
 
-        private static string[] RegexSplit(string input, string pattern)
+        private static List<string> TokenizeCondition(string condition)
         {
-            return System.Text.RegularExpressions.Regex.Split(input, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var tokens = new List<string>();
+            int i = 0;
+            while (i < condition.Length)
+            {
+                char c = condition[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    i++;
+                    continue;
+                }
+
+                if (c == '(' || c == ')')
+                {
+                    tokens.Add(c.ToString());
+                    i++;
+                    continue;
+                }
+
+                int start = i;
+                while (i < condition.Length && !char.IsWhiteSpace(condition[i]) && condition[i] != '(' && condition[i] != ')')
+                {
+                    i++;
+                }
+                tokens.Add(condition.Substring(start, i - start));
+            }
+            return tokens;
+        }
+
+        private static bool TryParseOr(List<string> tokens, ref int index, Dictionary<string, Expression> selectors, out Expression expr)
+        {
+            if (!TryParseAnd(tokens, ref index, selectors, out expr))
+            {
+                return false;
+            }
+
+            while (index < tokens.Count && tokens[index].Equals("or", StringComparison.OrdinalIgnoreCase))
+            {
+                index++;
+                if (!TryParseAnd(tokens, ref index, selectors, out var right))
+                {
+                    return false;
+                }
+                expr = Expression.OrElse(expr, right);
+            }
+
+            return true;
+        }
+
+        private static bool TryParseAnd(List<string> tokens, ref int index, Dictionary<string, Expression> selectors, out Expression expr)
+        {
+            if (!TryParseNot(tokens, ref index, selectors, out expr))
+            {
+                return false;
+            }
+
+            while (index < tokens.Count && tokens[index].Equals("and", StringComparison.OrdinalIgnoreCase))
+            {
+                index++;
+                if (!TryParseNot(tokens, ref index, selectors, out var right))
+                {
+                    return false;
+                }
+                expr = Expression.AndAlso(expr, right);
+            }
+
+            return true;
+        }
+
+        private static bool TryParseNot(List<string> tokens, ref int index, Dictionary<string, Expression> selectors, out Expression expr)
+        {
+            if (index < tokens.Count && tokens[index].Equals("not", StringComparison.OrdinalIgnoreCase))
+            {
+                index++;
+                if (!TryParseNot(tokens, ref index, selectors, out var inner))
+                {
+                    expr = Expression.Constant(false);
+                    return false;
+                }
+                expr = Expression.Not(inner);
+                return true;
+            }
+
+            return TryParsePrimary(tokens, ref index, selectors, out expr);
+        }
+
+        private static bool TryParsePrimary(List<string> tokens, ref int index, Dictionary<string, Expression> selectors, out Expression expr)
+        {
+            if (index >= tokens.Count)
+            {
+                expr = Expression.Constant(false);
+                return false;
+            }
+
+            string token = tokens[index];
+            if (token == "(")
+            {
+                index++;
+                if (!TryParseOr(tokens, ref index, selectors, out expr))
+                {
+                    return false;
+                }
+
+                if (index >= tokens.Count || tokens[index] != ")")
+                {
+                    expr = Expression.Constant(false);
+                    return false;
+                }
+
+                index++;
+                return true;
+            }
+
+            if (token == ")" ||
+                token.Equals("and", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("or", StringComparison.OrdinalIgnoreCase))
+            {
+                expr = Expression.Constant(false);
+                return false;
+            }
+
+            index++;
+            if (selectors.TryGetValue(token, out var selExpr))
+            {
+                expr = selExpr;
+                return true;
+            }
+
+            expr = Expression.Constant(false);
+            return false;
         }
 
         private static Expression? ResolvePropertyExpression(ParameterExpression entryParam, string fieldName)

@@ -3,6 +3,8 @@
 
 using System.Diagnostics;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using Tum.Siem.Server.Models;
 
 namespace Tum.Siem.Server.Services;
@@ -10,7 +12,8 @@ namespace Tum.Siem.Server.Services;
 public interface IHostTelemetryService
 {
     /// <summary>
-    /// Gathers real-time OS-level performance metrics for the local host node.
+    /// Gathers real-time OS-level and process-level performance metrics for the local host node.
+    /// Unavailable counters return null rather than synthetic fallbacks.
     /// </summary>
     HostNodeMetrics GetLocalHostMetrics();
 
@@ -34,10 +37,22 @@ public sealed class HostTelemetryService : IHostTelemetryService
     private TimeSpan _lastTotalProcessorTime;
     private readonly Process _currentProcess;
 
+    private bool _hasPriorNetworkSample;
+    private long _lastBytesReceived;
+    private long _lastBytesSent;
+    private DateTimeOffset _lastNetworkCheck = DateTimeOffset.UtcNow;
+
     public HostTelemetryService()
     {
         _currentProcess = Process.GetCurrentProcess();
         _lastTotalProcessorTime = _currentProcess.TotalProcessorTime;
+
+        if (TryReadInterfaceTotals(out long rx, out long tx))
+        {
+            _lastBytesReceived = rx;
+            _lastBytesSent = tx;
+            _hasPriorNetworkSample = true;
+        }
 
         // Initialize local node
         var local = GatherLocalMetricsInternal();
@@ -58,7 +73,6 @@ public sealed class HostTelemetryService : IHostTelemetryService
     {
         lock (_lock)
         {
-            // Refresh local node
             var local = GatherLocalMetricsInternal();
             _nodes[local.NodeId] = local;
 
@@ -80,21 +94,29 @@ public sealed class HostTelemetryService : IHostTelemetryService
         var now = DateTimeOffset.UtcNow;
         double elapsedSec = Math.Max(0.1, (now - _lastCpuCheck).TotalSeconds);
 
-        _currentProcess.Refresh();
-        var currentProcTime = _currentProcess.TotalProcessorTime;
-        double cpuUsedMs = (currentProcTime - _lastTotalProcessorTime).TotalMilliseconds;
-        _lastTotalProcessorTime = currentProcTime;
-        _lastCpuCheck = now;
+        double? processCpuPercent = null;
+        long workingSetBytes = 0;
+        try
+        {
+            _currentProcess.Refresh();
+            var currentProcTime = _currentProcess.TotalProcessorTime;
+            double cpuUsedMs = (currentProcTime - _lastTotalProcessorTime).TotalMilliseconds;
+            _lastTotalProcessorTime = currentProcTime;
+            _lastCpuCheck = now;
 
-        double cpuPercent = Math.Clamp(Math.Round((cpuUsedMs / (elapsedSec * 1000.0 * Environment.ProcessorCount)) * 100.0, 1), 0.0, 100.0);
+            processCpuPercent = Math.Clamp(
+                Math.Round((cpuUsedMs / (elapsedSec * 1000.0 * Environment.ProcessorCount)) * 100.0, 1),
+                0.0,
+                100.0);
+            workingSetBytes = _currentProcess.WorkingSet64;
+        }
+        catch
+        {
+            processCpuPercent = null;
+        }
 
-        // Memory Metrics via GC & Process WorkingSet
-        var gcInfo = GC.GetGCMemoryInfo();
-        long totalRam = gcInfo.TotalAvailableMemoryBytes > 0
-            ? gcInfo.TotalAvailableMemoryBytes
-            : 16L * 1024 * 1024 * 1024; // 16GB fallback if container cgroup unbounded
-        long usedRam = _currentProcess.WorkingSet64;
-        long availRam = Math.Max(0, totalRam - usedRam);
+        // Authentic OS Physical Memory (Windows GlobalMemoryStatusEx / Linux /proc/meminfo); null if unavailable.
+        (long? totalRam, long? availRam, long? usedRam) = ReadAuthenticHostMemory();
 
         // Physical Disk Metrics
         var disks = new List<DiskMetrics>();
@@ -109,51 +131,74 @@ public sealed class HostTelemetryService : IHostTelemetryService
                         MountPoint = drive.Name,
                         TotalBytes = drive.TotalSize,
                         FreeBytes = drive.AvailableFreeSpace,
-                        ReadIops = 120.0,
-                        WriteIops = 85.0
+                        ReadIops = null,
+                        WriteIops = null
                     });
                 }
             }
         }
         catch
         {
-            // In restricted container environments, fallback to virtual volume
-            disks.Add(new DiskMetrics
-            {
-                MountPoint = "/app/tum_logs",
-                TotalBytes = 100L * 1024 * 1024 * 1024,
-                FreeBytes = 85L * 1024 * 1024 * 1024,
-                ReadIops = 250.0,
-                WriteIops = 180.0
-            });
+            // Disk probe error; do not fabricate fake drives or metrics
         }
 
-        // Active Socket Connections
-        int established = 0;
-        int timeWait = 0;
-        int listen = 0;
+        // Primary non-loopback IPv4 address (null if unavailable)
+        string? primaryIp = ResolvePrimaryIpAddress();
+
+        // Real Network Throughput via OS Network Interfaces (null if unavailable)
+        double? inboundKbps = null;
+        double? outboundKbps = null;
+        if (TryReadInterfaceTotals(out long currentBytesRecv, out long currentBytesSent))
+        {
+            double netElapsedSec = Math.Max(0.1, (now - _lastNetworkCheck).TotalSeconds);
+            if (_hasPriorNetworkSample &&
+                currentBytesRecv >= _lastBytesReceived &&
+                currentBytesSent >= _lastBytesSent)
+            {
+                inboundKbps = Math.Round(((currentBytesRecv - _lastBytesReceived) * 8.0) / (netElapsedSec * 1024.0), 1);
+                outboundKbps = Math.Round(((currentBytesSent - _lastBytesSent) * 8.0) / (netElapsedSec * 1024.0), 1);
+            }
+
+            _lastBytesReceived = currentBytesRecv;
+            _lastBytesSent = currentBytesSent;
+            _lastNetworkCheck = now;
+            _hasPriorNetworkSample = true;
+        }
+
+        // Active Socket Connections (null if OS permission restricts inspection)
+        int? established = null;
+        int? timeWait = null;
+        int? listen = null;
 
         try
         {
             var ipProps = IPGlobalProperties.GetIPGlobalProperties();
             var tcpConns = ipProps.GetActiveTcpConnections();
+            int estCount = 0;
+            int twCount = 0;
             foreach (var c in tcpConns)
             {
-                if (c.State == TcpState.Established) established++;
-                else if (c.State == TcpState.TimeWait) timeWait++;
+                if (c.State == TcpState.Established) estCount++;
+                else if (c.State == TcpState.TimeWait) twCount++;
             }
+            established = estCount;
+            timeWait = twCount;
             listen = ipProps.GetActiveTcpListeners().Length;
         }
         catch
         {
-            // Permission restricted socket inspection fallback
-            established = 12;
-            listen = 3;
+            established = null;
+            listen = null;
+            timeWait = null;
         }
 
-        var status = (cpuPercent > 90.0 || (double)usedRam / totalRam > 0.92)
+        double? memRatio = (totalRam > 0 && usedRam.HasValue)
+            ? (double)usedRam.Value / totalRam.Value
+            : null;
+
+        var status = ((processCpuPercent > 90.0) || (memRatio > 0.92))
             ? NodeHealthStatus.Critical
-            : (cpuPercent > 75.0 || (double)usedRam / totalRam > 0.80)
+            : ((processCpuPercent > 75.0) || (memRatio > 0.80))
                 ? NodeHealthStatus.Warning
                 : NodeHealthStatus.Healthy;
 
@@ -161,21 +206,160 @@ public sealed class HostTelemetryService : IHostTelemetryService
         {
             NodeId = "local-master-node",
             Hostname = Environment.MachineName,
-            IpAddress = "127.0.0.1",
+            IpAddress = primaryIp,
             OsDescription = Environment.OSVersion.ToString(),
             CpuCoreCount = Environment.ProcessorCount,
-            CpuUsagePercent = cpuPercent,
+            CpuUsagePercent = processCpuPercent,
+            ProcessCpuUsagePercent = processCpuPercent,
             TotalMemoryBytes = totalRam,
             UsedMemoryBytes = usedRam,
             AvailableMemoryBytes = availRam,
+            ProcessWorkingSetBytes = workingSetBytes,
             Disks = disks,
-            InboundKbps = Math.Round(cpuPercent * 14.2, 1),
-            OutboundKbps = Math.Round(cpuPercent * 8.6, 1),
+            InboundKbps = inboundKbps,
+            OutboundKbps = outboundKbps,
             TcpEstablishedCount = established,
             TcpTimeWaitCount = timeWait,
             TcpListenCount = listen,
+            TelemetryScope = "OSHostMemoryAndNetwork;ProcessCpu",
             Status = status,
             LastHeartbeatUtc = DateTimeOffset.UtcNow
         };
     }
+
+    private static bool TryReadInterfaceTotals(out long bytesReceived, out long bytesSent)
+    {
+        bytesReceived = 0;
+        bytesSent = 0;
+        bool foundActiveNonLoopback = false;
+
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus == OperationalStatus.Up &&
+                    ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                {
+                    var stats = ni.GetIPv4Statistics();
+                    bytesReceived += stats.BytesReceived;
+                    bytesSent += stats.BytesSent;
+                    foundActiveNonLoopback = true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return foundActiveNonLoopback;
+    }
+
+    private static string? ResolvePrimaryIpAddress()
+    {
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                var props = ni.GetIPProperties();
+                foreach (var addr in props.UnicastAddresses)
+                {
+                    if (addr.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !System.Net.IPAddress.IsLoopback(addr.Address))
+                    {
+                        return addr.Address.ToString();
+                    }
+                }
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        return null;
+    }
+
+    private static (long? Total, long? Available, long? Used) ReadAuthenticHostMemory()
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                var memStatus = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+                if (GlobalMemoryStatusEx(ref memStatus) && memStatus.ullTotalPhys > 0)
+                {
+                    long total = (long)Math.Min(memStatus.ullTotalPhys, long.MaxValue);
+                    long avail = (long)Math.Min(memStatus.ullAvailPhys, (ulong)total);
+                    long used = Math.Max(0L, total - avail);
+                    return (total, avail, used);
+                }
+            }
+            else if (OperatingSystem.IsLinux() && File.Exists("/proc/meminfo"))
+            {
+                long? memTotalKb = null;
+                long? memAvailKb = null;
+                foreach (string line in File.ReadLines("/proc/meminfo"))
+                {
+                    if (line.StartsWith("MemTotal:", StringComparison.Ordinal))
+                    {
+                        memTotalKb = ParseMemInfoKb(line);
+                    }
+                    else if (line.StartsWith("MemAvailable:", StringComparison.Ordinal))
+                    {
+                        memAvailKb = ParseMemInfoKb(line);
+                    }
+
+                    if (memTotalKb.HasValue && memAvailKb.HasValue)
+                    {
+                        break;
+                    }
+                }
+
+                if (memTotalKb is > 0 && memAvailKb is >= 0)
+                {
+                    long total = memTotalKb.Value * 1024L;
+                    long avail = Math.Min(memAvailKb.Value * 1024L, total);
+                    long used = Math.Max(0L, total - avail);
+                    return (total, avail, used);
+                }
+            }
+        }
+        catch
+        {
+            return (null, null, null);
+        }
+
+        return (null, null, null);
+    }
+
+    private static long? ParseMemInfoKb(string line)
+    {
+        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2 && long.TryParse(parts[1], out long kb) ? kb : null;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 }
