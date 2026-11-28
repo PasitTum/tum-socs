@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using DuckDB.NET.Data;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Adapters.DuckDB;
 using Xunit;
@@ -22,7 +23,7 @@ namespace Tum.Trust.Security.Tests
                 TableName = "edge_security_logs"
             };
 
-            var adapter = new DuckDbSinkAdapter(options);
+            using var adapter = new DuckDbSinkAdapter(options);
             string ddl = adapter.GetSchemaDefinitionSql();
 
             Assert.Contains("CREATE TABLE IF NOT EXISTS edge_security_logs", ddl);
@@ -35,7 +36,7 @@ namespace Tum.Trust.Security.Tests
         public void FormatBatchInsertSql_EscapesQuotesAndGeneratesValidSyntax()
         {
             var options = new DuckDbSinkOptions { TableName = "audit_events" };
-            var adapter = new DuckDbSinkAdapter(options);
+            using var adapter = new DuckDbSinkAdapter(options);
 
             var batch = new List<TumLogEntry>
             {
@@ -71,7 +72,7 @@ namespace Tum.Trust.Security.Tests
                 }
             };
 
-            var adapter = new DuckDbSinkAdapter(options);
+            await using var adapter = new DuckDbSinkAdapter(options);
             var batch = new List<TumLogEntry>
             {
                 new TumLogEntry
@@ -91,42 +92,130 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
-        public async Task IngestBatchAsync_FailsClosedWhenNoExecutorConfigured()
+        public async Task NativeDuckDb_FailsClosedWhenDatabasePathIsEmptyAndNoExecutorConfigured()
         {
-            string testDir = Path.Combine(Path.GetTempPath(), "tum_duckdb_test_" + Guid.NewGuid().ToString("N"));
+            var options = new DuckDbSinkOptions
+            {
+                DatabasePath = "   ",
+                TableName = "journal_logs",
+                CustomCommandExecutor = null
+            };
+
+            await using var adapter = new DuckDbSinkAdapter(options);
+            var batch = new List<TumLogEntry>
+            {
+                new TumLogEntry
+                {
+                    LogId = "journal-01",
+                    EventName = "KERNEL.PROBE",
+                    Category = LogCategory.SystemDiagnostic
+                }
+            };
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.InitializeAsync());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.IngestBatchAsync(batch));
+        }
+
+        [Fact]
+        public async Task NativeDuckDb_RoundTrip_PersistsFiveEntriesAndExactTamperProofHashesToDisk()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "tum_duckdb_native_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(testDir);
+            string dbPath = Path.Combine(testDir, "tum_siem_edge.duckdb");
 
             try
             {
+                var expectedHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+                var batch = new List<TumLogEntry>();
+                var baseTime = new DateTimeOffset(2026, 11, 28, 7, 30, 0, TimeSpan.Zero);
+
+                for (int i = 1; i <= 5; i++)
+                {
+                    string logId = $"duck-log-00{i}";
+                    string hash = new string((char)('a' + i - 1), 64);
+                    expectedHashes[logId] = hash;
+
+                    batch.Add(new TumLogEntry
+                    {
+                        LogId = logId,
+                        TimestampUtc = baseTime.AddSeconds(i),
+                        EventName = $"AUTH.EVENT_{i}",
+                        Category = LogCategory.AuditTrail,
+                        Severity = i == 5 ? "Critical" : "Information",
+                        ApplicationName = "TUM-OpenSIEM-Edge",
+                        Environment = "Production",
+                        UserId = i % 2 == 0 ? null : $"analyst-{i}",
+                        ClientIp = $"10.20.0.{i}",
+                        RequestPath = $"/api/v1/resource/{i}",
+                        HttpMethod = "POST",
+                        StatusCode = i == 5 ? 403 : 200,
+                        ExecutionDurationMs = 1.25 * i,
+                        PayloadSanitized = $"Sanitized payload #{i} with 'quoted' text",
+                        PiiRedactedCount = i - 1,
+                        TamperProofHash = hash,
+                        PreviousEntryHash = new string('0', 64),
+                        MerkleRoot = new string('f', 64),
+                        CorrelationId = $"corr-00{i}",
+                        StandardAction = "AUTH.VERIFY",
+                        DefenseModeApplied = ThreatDefenseMode.AuditOnly,
+                        ComplianceFlags = ComplianceStandard.ThaiComputerCrimeAct2560Sec26 | ComplianceStandard.ThaiPdpa
+                    });
+                }
+
                 var options = new DuckDbSinkOptions
                 {
-                    DatabasePath = Path.Combine(testDir, "test.duckdb"),
-                    TableName = "journal_logs",
+                    DatabasePath = dbPath,
+                    TableName = "tum_security_logs",
+                    AutoCreateSchema = true,
+                    IsEnabled = true,
                     CustomCommandExecutor = null
                 };
 
-                var adapter = new DuckDbSinkAdapter(options);
-                var batch = new List<TumLogEntry>
+                await using (var adapter = new DuckDbSinkAdapter(options))
                 {
-                    new TumLogEntry
+                    await adapter.InitializeAsync();
+                    int inserted = await adapter.IngestBatchAsync(batch);
+                    Assert.Equal(5, inserted);
+                }
+
+                Assert.True(File.Exists(dbPath), $"Expected DuckDB database file on disk at '{dbPath}'.");
+
+                // Open a completely separate DuckDBConnection to verify durable on-disk persistence
+                using var verifyConn = new DuckDBConnection($"Data Source={dbPath}");
+                await verifyConn.OpenAsync();
+
+                using (var countCmd = verifyConn.CreateCommand())
+                {
+                    countCmd.CommandText = "SELECT COUNT(*) FROM tum_security_logs;";
+                    object? scalar = await countCmd.ExecuteScalarAsync();
+                    Assert.Equal(5L, Convert.ToInt64(scalar));
+                }
+
+                var observedHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+                using (var selectCmd = verifyConn.CreateCommand())
+                {
+                    selectCmd.CommandText = "SELECT log_id, tamper_proof_hash FROM tum_security_logs ORDER BY log_id;";
+                    using var reader = await selectCmd.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
                     {
-                        LogId = "journal-01",
-                        EventName = "KERNEL.PROBE",
-                        Category = LogCategory.SystemDiagnostic
+                        string id = reader.GetString(0);
+                        string hash = reader.GetString(1);
+                        observedHashes[id] = hash;
                     }
-                };
+                }
 
-                await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.InitializeAsync());
-                await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.IngestBatchAsync(batch));
-
-                var sqlFiles = Directory.GetFiles(testDir, "*.sql");
-                Assert.Empty(sqlFiles);
+                Assert.Equal(5, observedHashes.Count);
+                foreach (var kvp in expectedHashes)
+                {
+                    Assert.True(observedHashes.TryGetValue(kvp.Key, out string? actualHash), $"Missing log_id '{kvp.Key}' in DuckDB.");
+                    Assert.Equal(kvp.Value, actualHash);
+                }
             }
             finally
             {
                 if (Directory.Exists(testDir))
                 {
-                    Directory.Delete(testDir, true);
+                    try { Directory.Delete(testDir, true); } catch { }
                 }
             }
         }
