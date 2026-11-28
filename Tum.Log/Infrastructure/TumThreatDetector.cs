@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Net;
 using System.Text.RegularExpressions;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -15,46 +16,54 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     /// </summary>
     public class TumThreatDetector : ITumThreatDetector
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(100);
+        private readonly TumLogOptions _options;
+
+        public TumThreatDetector(TumLogOptions? options = null)
+        {
+            _options = options ?? new TumLogOptions();
+        }
+
         private static readonly (ThreatType Type, string Severity, Regex Pattern, string Description)[] ThreatRules =
         {
             // SQL Injection
             (ThreatType.SqlInjection, "Critical",
-             new Regex(@"(?i)\b(union\s+select|select\s+.+\s+from|insert\s+into|delete\s+from|drop\s+table|update\s+.+\s+set)\b", RegexOptions.Compiled),
+             new Regex(@"(?i)\b(union\s+select|select\s+.+\s+from|insert\s+into|delete\s+from|drop\s+table|update\s+.+\s+set)\b", RegexOptions.Compiled, RegexTimeout),
              "Classic SQL DDL/DML injection keywords detected"),
 
             (ThreatType.SqlInjection, "High",
-             new Regex(@"(?i)(?:'|\%27)\s*(?:or|and)\s*[\w\d]+(?:\s*=\s*[\w\d]+|--|#)", RegexOptions.Compiled),
+             new Regex(@"(?i)(?:'|\%27)\s*(?:or|and)\s*[\w\d]+(?:\s*=\s*[\w\d]+|--|#)", RegexOptions.Compiled, RegexTimeout),
              "SQL boolean condition bypass (' OR 1=1 / ' OR 'a'='a') detected"),
 
             (ThreatType.SqlInjection, "Critical",
-             new Regex(@"(?i)\bexec(?:\s+|\+)+(?:xp_cmdshell|sp_executesql)\b", RegexOptions.Compiled),
+             new Regex(@"(?i)\bexec(?:\s+|\+)+(?:xp_cmdshell|sp_executesql)\b", RegexOptions.Compiled, RegexTimeout),
              "Database stored procedure execution injection detected"),
 
             // Cross-Site Scripting (XSS)
             (ThreatType.CrossSiteScripting, "High",
-             new Regex(@"(?i)<\s*script[^>]*>[\s\S]*?<\s*/\s*script\s*>", RegexOptions.Compiled),
+             new Regex(@"(?i)<\s*script[^>]*>[\s\S]*?<\s*/\s*script\s*>", RegexOptions.Compiled, RegexTimeout),
              "Explicit HTML script tag injection detected"),
 
             (ThreatType.CrossSiteScripting, "High",
-             new Regex(@"(?i)(?:javascript\s*:|vbscript\s*:|data\s*:text/html)", RegexOptions.Compiled),
+             new Regex(@"(?i)(?:javascript\s*:|vbscript\s*:|data\s*:text/html)", RegexOptions.Compiled, RegexTimeout),
              "JavaScript URI pseudo-protocol execution attempt"),
 
             (ThreatType.CrossSiteScripting, "Medium",
-             new Regex(@"(?i)\bon(?:error|load|click|mouseover|focus|blur)\s*=", RegexOptions.Compiled),
+             new Regex(@"(?i)\bon(?:error|load|click|mouseover|focus|blur)\s*=", RegexOptions.Compiled, RegexTimeout),
              "Inline DOM event-handler injection detected"),
 
             // Path Traversal
             (ThreatType.PathTraversal, "High",
-             new Regex(@"(?:\.\./|\.\.\\|%2e%2e%2f|%2e%2e/|\.\.%2f)", RegexOptions.Compiled),
+             new Regex(@"(?:\.\./|\.\.\\|%2e%2e%2f|%2e%2e/|\.\.%2f)", RegexOptions.Compiled, RegexTimeout),
              "Directory traversal relative path escape sequence (../ or ..\\) detected"),
 
             (ThreatType.PathTraversal, "Critical",
-             new Regex(@"(?i)(?:/etc/(?:passwd|shadow|hosts)|(?:c:|d:)[\\/](?:windows|winnt)[\\/](?:system32|win\.ini))", RegexOptions.Compiled),
+             new Regex(@"(?i)(?:/etc/(?:passwd|shadow|hosts)|(?:c:|d:)[\\/](?:windows|winnt)[\\/](?:system32|win\.ini))", RegexOptions.Compiled, RegexTimeout),
              "Targeted access attempt against sensitive OS system files detected"),
 
             // Command Injection
             (ThreatType.CommandInjection, "Critical",
-             new Regex(@"(?i)(?:;|\||`|\$\()\s*(?:cat|ls|rm|chmod|whoami|curl|wget|powershell|cmd\.exe|nc|netcat)\b", RegexOptions.Compiled),
+             new Regex(@"(?i)(?:;|\||`|\$\()\s*(?:cat|ls|rm|chmod|whoami|curl|wget|powershell|cmd\.exe|nc|netcat)\b", RegexOptions.Compiled, RegexTimeout),
              "Operating system shell command chaining injection detected")
         };
 
@@ -67,25 +76,85 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return alerts;
             }
 
+            string mitigation = _options.DefenseMode == ThreatDefenseMode.ActiveBlock
+                ? "Blocked403"
+                : "SanitizedAndAudited";
+
+            var candidates = BuildNormalizedCandidates(payload);
+
             foreach (var (type, severity, regex, desc) in ThreatRules)
             {
-                var match = regex.Match(payload);
-                if (match.Success)
+                foreach (string candidate in candidates)
                 {
-                    alerts.Add(new SecurityThreatAlert
+                    try
                     {
-                        ThreatType = type,
-                        Severity = severity,
-                        MatchedPattern = desc,
-                        SuspiciousSnippet = match.Value.Length > 80 ? match.Value.Substring(0, 80) + "..." : match.Value,
-                        MitigationAction = "SanitizedAndAudited",
-                        SourceIp = sourceIp,
-                        TimestampUtc = DateTimeOffset.UtcNow
-                    });
+                        var match = regex.Match(candidate);
+                        if (match.Success)
+                        {
+                            alerts.Add(new SecurityThreatAlert
+                            {
+                                ThreatType = type,
+                                Severity = severity,
+                                MatchedPattern = desc,
+                                SuspiciousSnippet = match.Value.Length > 80 ? match.Value.Substring(0, 80) + "..." : match.Value,
+                                MitigationAction = mitigation,
+                                SourceIp = sourceIp,
+                                TimestampUtc = DateTimeOffset.UtcNow
+                            });
+                            break;
+                        }
+                    }
+                    catch (RegexMatchTimeoutException)
+                    {
+                        alerts.Add(new SecurityThreatAlert
+                        {
+                            ThreatType = type,
+                            Severity = "High",
+                            MatchedPattern = $"{desc} (Regex inspection timeout)",
+                            SuspiciousSnippet = "[INSPECTION_TIMEOUT]",
+                            MitigationAction = mitigation,
+                            SourceIp = sourceIp,
+                            TimestampUtc = DateTimeOffset.UtcNow
+                        });
+                        break;
+                    }
                 }
             }
 
             return alerts;
+        }
+
+        private static List<string> BuildNormalizedCandidates(string payload)
+        {
+            var candidates = new List<string>(3) { payload };
+            string decodedOnce = SafeUrlDecode(payload);
+            if (!string.Equals(decodedOnce, payload, StringComparison.Ordinal))
+            {
+                candidates.Add(decodedOnce);
+                string decodedTwice = SafeUrlDecode(decodedOnce);
+                if (!string.Equals(decodedTwice, decodedOnce, StringComparison.Ordinal))
+                {
+                    candidates.Add(decodedTwice);
+                }
+            }
+            return candidates;
+        }
+
+        private static string SafeUrlDecode(string input)
+        {
+            try
+            {
+                string unescaped = Uri.UnescapeDataString(input);
+                if (!string.Equals(unescaped, input, StringComparison.Ordinal))
+                {
+                    return unescaped;
+                }
+                return WebUtility.UrlDecode(input);
+            }
+            catch
+            {
+                return input;
+            }
         }
 
         /// <inheritdoc />

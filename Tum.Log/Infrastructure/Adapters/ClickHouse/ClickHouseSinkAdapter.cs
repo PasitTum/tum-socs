@@ -3,11 +3,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -18,6 +20,74 @@ using Tum.Trust.Security.Infrastructure.Serialization;
 
 namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
 {
+    public sealed class ClickHouseLogRow
+    {
+        [JsonPropertyName("log_id")]
+        public string LogId { get; set; } = string.Empty;
+
+        [JsonPropertyName("timestamp")]
+        public string Timestamp { get; set; } = string.Empty;
+
+        [JsonPropertyName("event_name")]
+        public string EventName { get; set; } = string.Empty;
+
+        [JsonPropertyName("category")]
+        public string Category { get; set; } = string.Empty;
+
+        [JsonPropertyName("severity")]
+        public string Severity { get; set; } = string.Empty;
+
+        [JsonPropertyName("application_name")]
+        public string ApplicationName { get; set; } = string.Empty;
+
+        [JsonPropertyName("environment")]
+        public string Environment { get; set; } = string.Empty;
+
+        [JsonPropertyName("user_id")]
+        public string? UserId { get; set; }
+
+        [JsonPropertyName("client_ip")]
+        public string ClientIp { get; set; } = string.Empty;
+
+        [JsonPropertyName("request_path")]
+        public string? RequestPath { get; set; }
+
+        [JsonPropertyName("http_method")]
+        public string? HttpMethod { get; set; }
+
+        [JsonPropertyName("status_code")]
+        public int? StatusCode { get; set; }
+
+        [JsonPropertyName("execution_duration_ms")]
+        public double ExecutionDurationMs { get; set; }
+
+        [JsonPropertyName("payload_sanitized")]
+        public string PayloadSanitized { get; set; } = string.Empty;
+
+        [JsonPropertyName("pii_redacted_count")]
+        public int PiiRedactedCount { get; set; }
+
+        [JsonPropertyName("tamper_proof_hash")]
+        public string TamperProofHash { get; set; } = string.Empty;
+
+        [JsonPropertyName("previous_entry_hash")]
+        public string PreviousEntryHash { get; set; } = string.Empty;
+
+        [JsonPropertyName("merkle_root")]
+        public string MerkleRoot { get; set; } = string.Empty;
+
+        [JsonPropertyName("correlation_id")]
+        public string CorrelationId { get; set; } = string.Empty;
+
+        [JsonPropertyName("standard_action")]
+        public string StandardAction { get; set; } = string.Empty;
+
+        [JsonPropertyName("defense_mode")]
+        public string DefenseMode { get; set; } = string.Empty;
+
+        [JsonPropertyName("compliance_flags")]
+        public uint ComplianceFlags { get; set; }
+    }
     /// <summary>
     /// High-throughput Columnar Storage Adapter streaming audit and threat logs to ClickHouse MergeTree tables.
     /// Engineered for .NET 8/10 AOT, zero-allocation buffering, and high-EPS ingestion.
@@ -77,7 +147,17 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         /// <inheritdoc />
         public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
-            if (_isInitialized || !_options.IsEnabled || !_options.AutoCreateSchema)
+            if (!_options.IsEnabled)
+            {
+                return;
+            }
+
+            if (_isInitialized)
+            {
+                return;
+            }
+
+            if (!_options.AutoCreateSchema)
             {
                 _isInitialized = true;
                 return;
@@ -105,8 +185,9 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to auto-create ClickHouse schema at {Endpoint}: {Message}",
+                _logger.LogError(ex, "Failed to auto-create ClickHouse schema at {Endpoint}: {Message}",
                     _options.EndpointUri, ex.Message);
+                throw;
             }
         }
 
@@ -141,7 +222,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         public string GetSchemaDefinitionSql()
         {
             return $@"CREATE TABLE IF NOT EXISTS {_options.Database}.{_options.TableName} (
-    log_id UUID,
+    log_id String,
     timestamp DateTime64(3, 'UTC'),
     event_name LowCardinality(String),
     category LowCardinality(String),
@@ -169,7 +250,8 @@ ORDER BY (timestamp, category, severity, application_name);";
         }
 
         /// <summary>
-        /// Formats a batch of log entries into newline-delimited ClickHouse JSONEachRow format.
+        /// Formats a batch of log entries into newline-delimited ClickHouse JSONEachRow format
+        /// with snake_case column names matching <see cref="GetSchemaDefinitionSql"/>.
         /// </summary>
         /// <param name="batch">The entries to format.</param>
         /// <returns>Newline-delimited JSON payload.</returns>
@@ -179,7 +261,32 @@ ORDER BY (timestamp, category, severity, application_name);";
             for (int i = 0; i < batch.Count; i++)
             {
                 var entry = batch[i];
-                string json = JsonSerializer.Serialize(entry, TumLogJsonSerializerContext.Default.TumLogEntry);
+                var row = new ClickHouseLogRow
+                {
+                    LogId = entry.LogId,
+                    Timestamp = entry.TimestampUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                    EventName = entry.EventName,
+                    Category = entry.Category.ToString(),
+                    Severity = entry.Severity,
+                    ApplicationName = entry.ApplicationName,
+                    Environment = entry.Environment,
+                    UserId = entry.UserId,
+                    ClientIp = entry.ClientIp,
+                    RequestPath = entry.RequestPath,
+                    HttpMethod = entry.HttpMethod,
+                    StatusCode = entry.StatusCode,
+                    ExecutionDurationMs = entry.ExecutionDurationMs,
+                    PayloadSanitized = entry.PayloadSanitized,
+                    PiiRedactedCount = entry.PiiRedactedCount,
+                    TamperProofHash = entry.TamperProofHash,
+                    PreviousEntryHash = entry.PreviousEntryHash,
+                    MerkleRoot = entry.MerkleRoot,
+                    CorrelationId = entry.CorrelationId,
+                    StandardAction = entry.StandardAction,
+                    DefenseMode = entry.DefenseModeApplied.ToString(),
+                    ComplianceFlags = (uint)entry.ComplianceFlags
+                };
+                string json = JsonSerializer.Serialize(row, TumLogJsonSerializerContext.Default.ClickHouseLogRow);
                 sb.Append(json).Append('\n');
             }
             return sb.ToString();

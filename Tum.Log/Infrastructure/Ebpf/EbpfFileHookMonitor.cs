@@ -11,19 +11,43 @@ using Tum.Trust.Security.Core.Models.Logging;
 namespace Tum.Log.Infrastructure.Ebpf;
 
 /// <summary>
-/// Production-grade eBPF Kernel File System Hook &amp; Binary Integrity Monitor.
-/// Intercepts kernel file tracepoints (sys_enter_write, sys_enter_unlinkat, chmod, etc.),
-/// detects unauthorized binary modifications, ransomware patterns, and anti-forensic log wipes,
+/// Host File Integrity Monitor (FIM) and Syscall Event Analyzer.
+/// Evaluates file syscall trace structures (sys_enter_write, sys_enter_unlinkat, chmod, etc.),
+/// detects unauthorized binary modifications against registered baselines, ransomware patterns, and anti-forensic log wipes,
 /// streaming correlated threats into the OpenSIEM RingBuffer.
 /// </summary>
 public class EbpfFileHookMonitor : IEbpfFileHookMonitor
 {
+    private sealed class SlidingWindowTracker
+    {
+        private readonly Queue<DateTime> _timestamps = new();
+        private readonly object _gate = new();
+
+        public int RecordAndCount(DateTime timestamp, TimeSpan window)
+        {
+            DateTime effectiveTs = timestamp == default ? DateTime.UtcNow : timestamp;
+            DateTime cutoff = effectiveTs - window;
+            lock (_gate)
+            {
+                while (_timestamps.Count > 0 && _timestamps.Peek() < cutoff)
+                {
+                    _timestamps.Dequeue();
+                }
+
+                _timestamps.Enqueue(effectiveTs);
+                return _timestamps.Count;
+            }
+        }
+    }
+
+    private static readonly TimeSpan RansomwareBurstWindow = TimeSpan.FromSeconds(10);
+
     private readonly EbpfFileHookOptions _options;
     private readonly ITumRingBufferIngestor? _ringBuffer;
     private readonly ConcurrentDictionary<string, string> _baselines = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<EbpfFileEvent> _recentAlerts = new();
     private readonly ConcurrentQueue<TumLogEntry> _deadLetterAlerts = new();
-    private readonly ConcurrentDictionary<string, int> _processRecentModifications = new();
+    private readonly ConcurrentDictionary<string, SlidingWindowTracker> _processRecentModifications = new(StringComparer.OrdinalIgnoreCase);
 
     private long _totalFileEventsCaptured;
     private long _binaryModificationsDetected;
@@ -41,17 +65,6 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     {
         _options = options ?? new EbpfFileHookOptions();
         _ringBuffer = ringBuffer;
-        InitializeDefaultBaselines();
-    }
-
-    private void InitializeDefaultBaselines()
-    {
-        // Pre-register well-known baseline hashes for sample core binaries
-        _baselines["/usr/bin/sudo"] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        _baselines["/usr/bin/sshd"] = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
-        _baselines["/bin/bash"] = "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce";
-        _baselines["C:\\Windows\\System32\\cmd.exe"] = "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069";
-        _baselines["OpenSIEM.dll"] = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     }
 
     /// <inheritdoc />
@@ -147,10 +160,12 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
                 fileEvent.PreviousSha256 = baselineHash;
                 if (!string.Equals(baselineHash, fileEvent.CurrentSha256, StringComparison.OrdinalIgnoreCase))
                 {
+                    string expectedPreview = baselineHash.Length >= 8 ? baselineHash[..8] : baselineHash;
+                    string actualPreview = fileEvent.CurrentSha256 is { Length: >= 8 } actual ? actual[..8] : (fileEvent.CurrentSha256 ?? "null");
                     fileEvent.IsTampering = true;
                     fileEvent.Severity = "Critical";
                     fileEvent.MitreTechniqueId = "T1565.001";
-                    fileEvent.ThreatDetails = $"Unauthorized modification of critical binary '{rawTrace.FilePath}' by PID {rawTrace.Pid} ({rawTrace.ProcessName}). Cryptographic hash mismatch (Expected: {baselineHash[..8]}..., Actual: {fileEvent.CurrentSha256?[..8]}...).";
+                    fileEvent.ThreatDetails = $"Unauthorized modification of critical binary '{rawTrace.FilePath}' by PID {rawTrace.Pid} ({rawTrace.ProcessName}). Cryptographic hash mismatch (Expected: {expectedPreview}..., Actual: {actualPreview}...).";
                     Interlocked.Increment(ref _tamperingAlertsGenerated);
                 }
             }
@@ -189,7 +204,7 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
         // Check 3: Permission Manipulation / SetUID Escalation (T1548.001)
         if (rawTrace.Syscall == EbpfFileSyscall.Chmod || rawTrace.Syscall == EbpfFileSyscall.Chown)
         {
-            if (rawTrace.ModeOrPermissions != null && (rawTrace.ModeOrPermissions.Contains("4") || rawTrace.ModeOrPermissions.Contains("777")))
+            if (IsSetUidOrWorldWritable(rawTrace.ModeOrPermissions))
             {
                 fileEvent.IsTampering = true;
                 fileEvent.Severity = "High";
@@ -215,10 +230,12 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
             }
         }
 
-        // Check 5: Fast Multi-File Modification Tracking (Ransomware Burst)
+        // Check 5: Fast Multi-File Modification Tracking (Ransomware Burst in Sliding Window)
         if (_options.DetectRansomwarePatterns && rawTrace.Syscall == EbpfFileSyscall.Write)
         {
-            int modCount = _processRecentModifications.AddOrUpdate(rawTrace.ProcessName, 1, (_, current) => current + 1);
+            string procKey = string.IsNullOrEmpty(rawTrace.ProcessName) ? $"pid:{rawTrace.Pid}" : rawTrace.ProcessName;
+            var tracker = _processRecentModifications.GetOrAdd(procKey, static _ => new SlidingWindowTracker());
+            int modCount = tracker.RecordAndCount(rawTrace.Timestamp, RansomwareBurstWindow);
             if (modCount >= 50 && !fileEvent.IsTampering)
             {
                 fileEvent.IsTampering = true;
@@ -305,6 +322,45 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
             if (path.Contains(ledgerMarker, StringComparison.OrdinalIgnoreCase))
                 return true;
         }
+        return false;
+    }
+
+    private static bool IsSetUidOrWorldWritable(string? modeOrPermissions)
+    {
+        if (string.IsNullOrWhiteSpace(modeOrPermissions))
+        {
+            return false;
+        }
+
+        string perm = modeOrPermissions.Trim();
+        if (perm.Contains("u+s", StringComparison.OrdinalIgnoreCase) ||
+            perm.Contains("a+s", StringComparison.OrdinalIgnoreCase) ||
+            perm.Contains("+s", StringComparison.OrdinalIgnoreCase) ||
+            perm.Contains("o+w", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < perm.Length; i++)
+        {
+            if (perm[i] < '0' || perm[i] > '7')
+            {
+                return false;
+            }
+        }
+
+        // S_ISUID bit is 04000 (4th octal digit from right has bit 4 set: 4, 5, 6, 7)
+        if (perm.Length >= 4 && perm[^4] is '4' or '5' or '6' or '7')
+        {
+            return true;
+        }
+
+        // World-writable 777 / 0777
+        if (perm.Length >= 3 && perm[^3..] == "777")
+        {
+            return true;
+        }
+
         return false;
     }
 

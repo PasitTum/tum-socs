@@ -91,7 +91,7 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
-        public async Task IngestBatchAsync_WritesStagingJournalFileWhenNoExecutor()
+        public async Task IngestBatchAsync_FailsClosedWhenNoExecutorConfigured()
         {
             string testDir = Path.Combine(Path.GetTempPath(), "tum_duckdb_test_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(testDir);
@@ -101,7 +101,8 @@ namespace Tum.Trust.Security.Tests
                 var options = new DuckDbSinkOptions
                 {
                     DatabasePath = Path.Combine(testDir, "test.duckdb"),
-                    TableName = "journal_logs"
+                    TableName = "journal_logs",
+                    CustomCommandExecutor = null
                 };
 
                 var adapter = new DuckDbSinkAdapter(options);
@@ -115,15 +116,11 @@ namespace Tum.Trust.Security.Tests
                     }
                 };
 
-                int count = await adapter.IngestBatchAsync(batch);
+                await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.InitializeAsync());
+                await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.IngestBatchAsync(batch));
 
-                Assert.Equal(1, count);
                 var sqlFiles = Directory.GetFiles(testDir, "*.sql");
-                Assert.NotEmpty(sqlFiles);
-
-                string content = await File.ReadAllTextAsync(sqlFiles[0]);
-                Assert.Contains("INSERT INTO journal_logs VALUES", content);
-                Assert.Contains("journal-01", content);
+                Assert.Empty(sqlFiles);
             }
             finally
             {

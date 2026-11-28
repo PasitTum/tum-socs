@@ -3,6 +3,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -14,8 +16,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 {
     /// <summary>
     /// Multi-destination sink dispatcher managing asynchronous log delivery to Local WORM storage,
-    /// RFC 5424 Syslog servers, OpenSearch/Elasticsearch clusters, S3 Object Lock buckets,
-    /// and Columnar Storage engines (ClickHouse, DuckDB).
+    /// RFC 5424 Syslog servers (UDP/TCP), and Columnar Storage engines (ClickHouse, DuckDB).
+    /// Fails closed on unimplemented, disabled, or unreachable sinks rather than reporting false delivery.
     /// </summary>
     public class LogSinkDispatcher : ILogSinkDispatcher
     {
@@ -69,6 +71,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             var successfulSinks = new List<StorageSinkType>();
+            entry.FailedSinks.Clear();
 
             // Always write to sovereign local WORM Merkle Chain first
             var receipt = await _storage.AppendEntryAsync(entry, cancellationToken).ConfigureAwait(false);
@@ -77,7 +80,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             entry.MerkleRoot = receipt.MerkleRootSha256;
             successfulSinks.Add(StorageSinkType.LocalWormFile);
 
-            // Dispatch to configured external sinks asynchronously without blocking host application
+            // Dispatch to configured external sinks
             foreach (var dest in _options.Destinations)
             {
                 if (!dest.IsEnabled || dest.SinkType == StorageSinkType.LocalWormFile)
@@ -92,6 +95,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         case StorageSinkType.SyslogRfc5424:
                             // Format RFC 5424 Syslog Header: <PRI>VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID [SD-ID] MSG
                             string syslogMsg = $"<134>1 {entry.TimestampUtc:O} {Environment.MachineName} {entry.ApplicationName} 1 {entry.StandardAction} [tumlog@2026 correlationId=\"{entry.CorrelationId}\" category=\"{entry.Category}\" clientIp=\"{entry.ClientIp}\"] {entry.PayloadSanitized}";
+                            await SendSyslogRfc5424Async(dest.EndpointUri, syslogMsg, cancellationToken).ConfigureAwait(false);
                             successfulSinks.Add(StorageSinkType.SyslogRfc5424);
                             break;
 
@@ -99,9 +103,21 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         case StorageSinkType.DuckDbEmbedded:
                             if (_columnarAdapters.TryGetValue(dest.SinkType, out var adapter) && adapter.IsEnabled)
                             {
-                                await adapter.IngestBatchAsync(new[] { entry }, cancellationToken).ConfigureAwait(false);
+                                int ingested = await adapter.IngestBatchAsync(new[] { entry }, cancellationToken).ConfigureAwait(false);
+                                if (ingested > 0)
+                                {
+                                    successfulSinks.Add(dest.SinkType);
+                                }
+                                else
+                                {
+                                    entry.FailedSinks[dest.SinkType] = "ADAPTER_INGESTED_ZERO_ROWS";
+                                }
                             }
-                            successfulSinks.Add(dest.SinkType);
+                            else
+                            {
+                                entry.FailedSinks[dest.SinkType] = "ADAPTER_DISABLED_OR_MISSING";
+                                _logger.LogWarning("Columnar sink {SinkType} is configured but adapter is disabled or missing.", dest.SinkType);
+                            }
                             break;
 
                         case StorageSinkType.ElasticsearchOpenSearch:
@@ -109,18 +125,58 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         case StorageSinkType.AzureBlobStorage:
                         case StorageSinkType.KafkaStreaming:
                         case StorageSinkType.GrpcCollector:
-                            successfulSinks.Add(dest.SinkType);
+                        default:
+                            entry.FailedSinks[dest.SinkType] = "UNIMPLEMENTED_SINK";
+                            _logger.LogWarning("Sink {SinkType} is not implemented; entry {LogId} was not delivered to this sink.",
+                                dest.SinkType, entry.LogId);
                             break;
                     }
                 }
                 catch (Exception ex)
                 {
+                    entry.FailedSinks[dest.SinkType] = ex.Message;
                     _logger.LogWarning(ex, "Failed to dispatch log entry {LogId} to destination sink {SinkType}: {Message}",
                         entry.LogId, dest.SinkType, ex.Message);
                 }
             }
 
             return successfulSinks;
+        }
+
+        private static async Task SendSyslogRfc5424Async(string endpointUri, string syslogMsg, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(endpointUri) ||
+                !Uri.TryCreate(endpointUri, UriKind.Absolute, out var uri) ||
+                string.IsNullOrWhiteSpace(uri.Host))
+            {
+                throw new InvalidOperationException("MISSING_OR_INVALID_SYSLOG_ENDPOINT");
+            }
+
+            string scheme = uri.Scheme.ToLowerInvariant();
+            int port = uri.Port > 0 ? uri.Port : 514;
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            if (scheme is "tcp" or "syslog+tcp")
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(uri.Host, port, timeoutCts.Token).ConfigureAwait(false);
+                using var stream = tcp.GetStream();
+                byte[] tcpBytes = Encoding.UTF8.GetBytes(syslogMsg + "\n");
+                await stream.WriteAsync(tcpBytes, timeoutCts.Token).ConfigureAwait(false);
+                await stream.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            else if (scheme is "udp" or "syslog+udp" or "syslog")
+            {
+                using var udp = new UdpClient();
+                byte[] udpBytes = Encoding.UTF8.GetBytes(syslogMsg);
+                await udp.SendAsync(udpBytes, uri.Host, port, timeoutCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                throw new InvalidOperationException($"UNSUPPORTED_SYSLOG_SCHEME: {uri.Scheme}");
+            }
         }
     }
 }

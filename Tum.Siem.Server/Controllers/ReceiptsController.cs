@@ -1,6 +1,8 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using System;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -34,8 +36,23 @@ public class ReceiptsController : ControllerBase
             return BadRequest(new { error = "ReceiptId is required." });
         }
 
-        var entry = await _receiptService.RecordReceiptAsync(request, ct);
-        return CreatedAtAction(nameof(GetReceipt), new { id = entry.ReceiptId }, entry);
+        try
+        {
+            var entry = await _receiptService.RecordReceiptAsync(request, ct);
+            return CreatedAtAction(nameof(GetReceipt), new { id = entry.ReceiptId }, entry);
+        }
+        catch (NotSupportedException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (CryptographicException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
     }
 
     [HttpPost("verify")]
@@ -69,6 +86,12 @@ public class ReceiptsController : ControllerBase
     public IActionResult GetLedgerRoot()
     {
         var (merkleRoot, totalReceipts) = _receiptService.GetLedgerSnapshot();
-        return Ok(new { merkleRoot, totalReceipts });
+        return Ok(new
+        {
+            merkleRoot,
+            totalReceipts,
+            signatureAlgorithm = DigitalReceiptService.SupportedSignatureAlgorithm,
+            chainAlgorithm = "SHA-256"
+        });
     }
 }

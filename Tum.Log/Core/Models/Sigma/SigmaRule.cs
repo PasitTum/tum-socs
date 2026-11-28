@@ -86,6 +86,17 @@ namespace Tum.Trust.Security.Core.Models.Sigma
         public List<string> FalsePositives { get; set; } = new List<string>();
 
         /// <summary>
+        /// Gets or sets whether this rule is enabled for evaluation.
+        /// Disabled rules remain visible in rule inventory but are excluded from matching.
+        /// </summary>
+        public bool Enabled { get; set; } = true;
+
+        /// <summary>
+        /// Gets or sets the rule origin source ('standard' for built-in rules, 'custom' for operator-created/uploaded rules).
+        /// </summary>
+        public string Source { get; set; } = "standard";
+
+        /// <summary>
         /// Extracts all MITRE ATT&amp;CK technique IDs tagged on this rule (e.g. 'T1059.001').
         /// </summary>
         public List<string> GetMitreTechniques()
