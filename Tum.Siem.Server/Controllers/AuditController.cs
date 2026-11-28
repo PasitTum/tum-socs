@@ -70,6 +70,7 @@ public sealed class AuditController : ControllerBase
     /// <summary>
     /// Exports matching web audit records as CSV or JSON with RFC 4180 CSV formula injection protection.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AuditExport)]
     [HttpGet("web/export")]
     public IActionResult ExportWebAudit(
         [FromQuery] string format = "csv",
