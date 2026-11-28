@@ -18,6 +18,7 @@ import {
   Scale,
   ClipboardList,
   Boxes,
+  CloudCog,
   Settings,
   X,
 } from 'lucide-react';
@@ -43,6 +44,7 @@ export type ActiveTab =
   | 'compliance'
   | 'audit'
   | 'deployment'
+  | 'integrations'
   | 'settings';
 
 interface SidebarProps {
@@ -96,6 +98,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'compliance', label: t.navCompliance, icon: Scale },
     { id: 'audit', label: t.navAudit, icon: ClipboardList },
     { id: 'deployment', label: t.navDeployment, icon: Boxes },
+    { id: 'integrations', label: t.navIntegrations, icon: CloudCog },
     { id: 'settings', label: t.navSettings, icon: Settings },
   ];
 

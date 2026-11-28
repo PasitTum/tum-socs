@@ -1,0 +1,130 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+import { TOKEN_STORAGE_KEY } from './oidcApi';
+
+export interface ComplianceControlCheck {
+  controlId: string;
+  requirement: string;
+  title: string;
+  status: 'Pass' | 'Warning' | 'Fail' | string;
+  evidence: string;
+}
+
+export interface ComplianceFrameworkEvent {
+  logId: string;
+  timestampUtc: string;
+  eventName: string;
+  severity: string;
+  clientIp: string;
+  summary: string;
+}
+
+export interface ComplianceFrameworkReport {
+  frameworkId: string;
+  name: string;
+  version: string;
+  description: string;
+  scorePercent: number;
+  overallStatus: string;
+  passedCount: number;
+  warningCount: number;
+  failedCount: number;
+  evaluatedAtUtc: string;
+  controls: ComplianceControlCheck[];
+  recentEvents: ComplianceFrameworkEvent[];
+}
+
+export interface MultiFrameworkComplianceResponse {
+  evaluatedAtUtc: string;
+  averageScorePercent: number;
+  frameworks: ComplianceFrameworkReport[];
+}
+
+export interface CloudConnectorItem {
+  connectorId: string;
+  displayName: string;
+  category: string;
+  description: string;
+  enabled: boolean;
+  endpointUrl: string;
+  targetScope: string;
+  hasAccessToken: boolean;
+  accessTokenMasked?: string | null;
+  status: string;
+  lastStatusMessage?: string | null;
+  lastSyncUtc?: string | null;
+  lastSyncedEventsCount: number;
+  updatedAtUtc?: string | null;
+}
+
+export interface UpdateCloudConnectorRequest {
+  enabled: boolean;
+  endpointUrl: string;
+  targetScope?: string;
+  accessToken?: string;
+  clearAccessToken?: boolean;
+}
+
+export interface CloudConnectorSyncResult {
+  success: boolean;
+  connectorId: string;
+  statusCode: number;
+  eventsIngested: number;
+  latencyMs: number;
+  message: string;
+  checkedAtUtc: string;
+  sampleItems: string[];
+}
+
+function getAuthHeader(): Record<string, string> {
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export const waveCApi = {
+  async getComplianceFrameworks(): Promise<MultiFrameworkComplianceResponse> {
+    const res = await fetch('/api/compliance/frameworks', {
+      headers: { ...getAuthHeader() },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+    return (await res.json()) as MultiFrameworkComplianceResponse;
+  },
+
+  async getConnectors(): Promise<CloudConnectorItem[]> {
+    const res = await fetch('/api/integrations/connectors', {
+      headers: { ...getAuthHeader() },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+    return (await res.json()) as CloudConnectorItem[];
+  },
+
+  async updateConnector(connectorId: string, payload: UpdateCloudConnectorRequest): Promise<CloudConnectorItem> {
+    const res = await fetch(`/api/integrations/connectors/${encodeURIComponent(connectorId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+      throw new Error((body.detail as string) || (body.title as string) || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as CloudConnectorItem;
+  },
+
+  async testConnector(connectorId: string): Promise<CloudConnectorSyncResult> {
+    const res = await fetch(`/api/integrations/connectors/${encodeURIComponent(connectorId)}/test`, {
+      method: 'POST',
+      headers: { ...getAuthHeader() },
+    });
+    return (await res.json()) as CloudConnectorSyncResult;
+  },
+
+  async syncConnector(connectorId: string): Promise<CloudConnectorSyncResult> {
+    const res = await fetch(`/api/integrations/connectors/${encodeURIComponent(connectorId)}/sync`, {
+      method: 'POST',
+      headers: { ...getAuthHeader() },
+    });
+    return (await res.json()) as CloudConnectorSyncResult;
+  },
+};
