@@ -1,0 +1,190 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Text.Json;
+using Tum.Siem.Agent.Models;
+
+namespace Tum.Siem.Agent.Configuration;
+
+/// <summary>
+/// Configuration options for the standalone TUM-OpenSIEM endpoint agent.
+/// Supports JSON configuration files and environment variable overrides.
+/// </summary>
+public sealed class AgentOptions
+{
+    public const int DefaultHeartbeatIntervalSeconds = 30;
+    public const int DefaultFlushIntervalSeconds = 5;
+    public const int DefaultMaxBatchSize = 50;
+    public const int MaxAllowedBatchSize = 100;
+    public const long DefaultMaxFimFileSizeBytes = 64L * 1024 * 1024; // 64 MB
+    public const int DefaultFimDebounceMilliseconds = 250;
+    public const int DefaultLogTailMaxLinesPerPoll = 200;
+    public const int DefaultHttpTimeoutSeconds = 15;
+    public const int DefaultMaxRetryAttempts = 3;
+
+    public string ServerUrl { get; set; } = "http://localhost:5000";
+    public string AgentId { get; set; } = string.Empty;
+    public string AgentToken { get; set; } = string.Empty;
+    public int HeartbeatIntervalSeconds { get; set; } = DefaultHeartbeatIntervalSeconds;
+    public int FlushIntervalSeconds { get; set; } = DefaultFlushIntervalSeconds;
+    public int MaxBatchSize { get; set; } = DefaultMaxBatchSize;
+    public long MaxFimFileSizeBytes { get; set; } = DefaultMaxFimFileSizeBytes;
+    public int FimDebounceMilliseconds { get; set; } = DefaultFimDebounceMilliseconds;
+    public bool FimIncludeSubdirectories { get; set; } = true;
+    public List<string> FimPaths { get; set; } = new();
+    public List<string> LogFiles { get; set; } = new();
+    public int LogTailMaxLinesPerPoll { get; set; } = DefaultLogTailMaxLinesPerPoll;
+    public int HttpTimeoutSeconds { get; set; } = DefaultHttpTimeoutSeconds;
+    public int MaxRetryAttempts { get; set; } = DefaultMaxRetryAttempts;
+
+    /// <summary>
+    /// Loads configuration from an optional JSON file and overlays standard TUM_* environment variables.
+    /// </summary>
+    public static AgentOptions Load(string? configFilePath = null)
+    {
+        AgentOptions options = new();
+
+        string? resolvedPath = configFilePath;
+        if (string.IsNullOrWhiteSpace(resolvedPath))
+        {
+            string localConfig = Path.Combine(Environment.CurrentDirectory, "appsettings.json");
+            if (File.Exists(localConfig))
+            {
+                resolvedPath = localConfig;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolvedPath))
+        {
+            if (!File.Exists(resolvedPath))
+            {
+                throw new FileNotFoundException($"Agent configuration file not found: '{resolvedPath}'.", resolvedPath);
+            }
+
+            string json = File.ReadAllText(resolvedPath);
+            AgentOptions? deserialized = JsonSerializer.Deserialize(json, AgentJsonContext.Default.AgentOptions);
+            if (deserialized != null)
+            {
+                options = deserialized;
+            }
+        }
+
+        ApplyEnvironmentOverrides(options);
+        Normalize(options);
+        return options;
+    }
+
+    /// <summary>
+    /// Applies standard environment variable overrides onto an existing <see cref="AgentOptions"/> instance.
+    /// </summary>
+    public static void ApplyEnvironmentOverrides(AgentOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        string? serverUrl = Environment.GetEnvironmentVariable("TUM_SERVER_URL");
+        if (!string.IsNullOrWhiteSpace(serverUrl))
+        {
+            options.ServerUrl = serverUrl.Trim();
+        }
+
+        string? agentId = Environment.GetEnvironmentVariable("TUM_AGENT_ID");
+        if (!string.IsNullOrWhiteSpace(agentId))
+        {
+            options.AgentId = agentId.Trim();
+        }
+
+        string? agentToken = Environment.GetEnvironmentVariable("TUM_AGENT_TOKEN");
+        if (!string.IsNullOrWhiteSpace(agentToken))
+        {
+            options.AgentToken = agentToken.Trim();
+        }
+
+        string? fimPaths = Environment.GetEnvironmentVariable("TUM_FIM_PATHS");
+        if (!string.IsNullOrWhiteSpace(fimPaths))
+        {
+            options.FimPaths = SplitPathList(fimPaths);
+        }
+
+        string? logFiles = Environment.GetEnvironmentVariable("TUM_LOG_FILES");
+        if (!string.IsNullOrWhiteSpace(logFiles))
+        {
+            options.LogFiles = SplitPathList(logFiles);
+        }
+
+        string? heartbeatSec = Environment.GetEnvironmentVariable("TUM_HEARTBEAT_INTERVAL_SEC");
+        if (!string.IsNullOrWhiteSpace(heartbeatSec) && int.TryParse(heartbeatSec.Trim(), out int parsedInterval) && parsedInterval > 0)
+        {
+            options.HeartbeatIntervalSeconds = parsedInterval;
+        }
+    }
+
+    public static List<string> SplitPathList(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new List<string>();
+        }
+
+        return raw
+            .Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+            .ToList();
+    }
+
+    public IReadOnlyList<string> Validate(bool requireServerCredentials)
+    {
+        var errors = new List<string>();
+
+        if (requireServerCredentials)
+        {
+            if (string.IsNullOrWhiteSpace(ServerUrl) ||
+                !Uri.TryCreate(ServerUrl, UriKind.Absolute, out Uri? uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                errors.Add("ServerUrl must be a valid absolute http:// or https:// URL (set TUM_SERVER_URL or config serverUrl).");
+            }
+
+            if (string.IsNullOrWhiteSpace(AgentId))
+            {
+                errors.Add("AgentId is required (set TUM_AGENT_ID or config agentId).");
+            }
+
+            if (string.IsNullOrWhiteSpace(AgentToken))
+            {
+                errors.Add("AgentToken is required (set TUM_AGENT_TOKEN or config agentToken).");
+            }
+        }
+
+        if (HeartbeatIntervalSeconds < 1)
+        {
+            errors.Add("HeartbeatIntervalSeconds must be >= 1.");
+        }
+
+        if (FlushIntervalSeconds < 1)
+        {
+            errors.Add("FlushIntervalSeconds must be >= 1.");
+        }
+
+        if (MaxFimFileSizeBytes <= 0)
+        {
+            errors.Add("MaxFimFileSizeBytes must be > 0.");
+        }
+
+        return errors;
+    }
+
+    private static void Normalize(AgentOptions options)
+    {
+        options.ServerUrl = (options.ServerUrl ?? string.Empty).Trim().TrimEnd('/');
+        options.AgentId = (options.AgentId ?? string.Empty).Trim();
+        options.AgentToken = (options.AgentToken ?? string.Empty).Trim();
+        options.MaxBatchSize = Math.Clamp(options.MaxBatchSize <= 0 ? DefaultMaxBatchSize : options.MaxBatchSize, 1, MaxAllowedBatchSize);
+        options.FimDebounceMilliseconds = Math.Clamp(options.FimDebounceMilliseconds, 0, 10_000);
+        options.LogTailMaxLinesPerPoll = Math.Clamp(options.LogTailMaxLinesPerPoll <= 0 ? DefaultLogTailMaxLinesPerPoll : options.LogTailMaxLinesPerPoll, 1, 2000);
+        options.HttpTimeoutSeconds = Math.Clamp(options.HttpTimeoutSeconds <= 0 ? DefaultHttpTimeoutSeconds : options.HttpTimeoutSeconds, 1, 120);
+        options.MaxRetryAttempts = Math.Clamp(options.MaxRetryAttempts, 0, 10);
+        options.FimPaths ??= new List<string>();
+        options.LogFiles ??= new List<string>();
+    }
+}

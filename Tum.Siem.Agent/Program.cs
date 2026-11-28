@@ -1,0 +1,287 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Text.Json;
+using Tum.Siem.Agent.Configuration;
+using Tum.Siem.Agent.Models;
+using Tum.Siem.Agent.Services;
+
+namespace Tum.Siem.Agent;
+
+public static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        bool runOnce = false;
+        string? configPath = null;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (arg is "--help" or "-h")
+            {
+                PrintUsage();
+                return 0;
+            }
+
+            if (arg == "--once")
+            {
+                runOnce = true;
+            }
+            else if (arg == "--config" && i + 1 < args.Length)
+            {
+                configPath = args[++i];
+            }
+            else
+            {
+                Console.Error.WriteLine($"Unknown argument: {arg}");
+                PrintUsage();
+                return 2;
+            }
+        }
+
+        AgentOptions options;
+        try
+        {
+            options = AgentOptions.Load(configPath);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[ERROR] Failed to load agent configuration: {ex.Message}");
+            return 2;
+        }
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try { cts.Cancel(); } catch { }
+        };
+
+        if (runOnce)
+        {
+            return await RunDiagnosticOnceAsync(options, cts.Token).ConfigureAwait(false);
+        }
+
+        IReadOnlyList<string> validationErrors = options.Validate(requireServerCredentials: true);
+        if (validationErrors.Count > 0)
+        {
+            foreach (string err in validationErrors)
+            {
+                Console.Error.WriteLine($"[CONFIG ERROR] {err}");
+            }
+
+            return 2;
+        }
+
+        return await RunDaemonAsync(options, cts.Token).ConfigureAwait(false);
+    }
+
+    private static async Task<int> RunDiagnosticOnceAsync(AgentOptions options, CancellationToken cancellationToken)
+    {
+        var telemetryCollector = new SystemTelemetryCollector();
+        AgentHeartbeatPayload telemetry = await telemetryCollector.CollectAsync(cancellationToken).ConfigureAwait(false);
+
+        using var fim = new FileIntegrityMonitor(
+            options.FimPaths,
+            options.MaxFimFileSizeBytes,
+            options.FimDebounceMilliseconds,
+            options.FimIncludeSubdirectories);
+
+        int baselinedFiles = fim.BuildBaseline();
+
+        var tailer = new LogFileTailer(options.LogFiles, startAtEndOnFirstSeen: false);
+        IReadOnlyList<TailedLogLine> initialLogLines = tailer.PollNewLines(options.LogTailMaxLinesPerPoll);
+
+        string telemetryJson = JsonSerializer.Serialize(telemetry, AgentJsonContext.Default.AgentHeartbeatPayload);
+        Console.WriteLine($"[TUM-AGENT --once] Host={Environment.MachineName} BaselinedFimFiles={baselinedFiles} TailedLogLines={initialLogLines.Count}");
+        Console.WriteLine($"[TUM-AGENT --once] Telemetry={telemetryJson}");
+
+        bool hasCredentials = !string.IsNullOrWhiteSpace(options.AgentId) && !string.IsNullOrWhiteSpace(options.AgentToken);
+        if (!hasCredentials)
+        {
+            Console.WriteLine("[TUM-AGENT --once] No TUM_AGENT_ID/TUM_AGENT_TOKEN configured; skipping server transmission.");
+            return 0;
+        }
+
+        IReadOnlyList<string> errors = options.Validate(requireServerCredentials: true);
+        if (errors.Count > 0)
+        {
+            foreach (string err in errors)
+            {
+                Console.Error.WriteLine($"[CONFIG ERROR] {err}");
+            }
+
+            return 2;
+        }
+
+        using var client = new SiemServerClient(options);
+        SiemPostResult hbResult = await client.SendHeartbeatAsync(telemetry, cancellationToken).ConfigureAwait(false);
+        if (!hbResult.Success)
+        {
+            Console.Error.WriteLine($"[TUM-AGENT --once] Heartbeat failed (HTTP {hbResult.StatusCode}): {hbResult.ErrorMessage}");
+            return 1;
+        }
+
+        Console.WriteLine($"[TUM-AGENT --once] Heartbeat accepted (HTTP {hbResult.StatusCode}).");
+
+        if (initialLogLines.Count > 0)
+        {
+            List<AgentEventDto> events = initialLogLines.Select(l => l.ToAgentEvent()).ToList();
+            bool sentOk = await SendInBatchesAsync(client, events, options.MaxBatchSize, cancellationToken).ConfigureAwait(false);
+            if (!sentOk)
+            {
+                return 1;
+            }
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> RunDaemonAsync(AgentOptions options, CancellationToken cancellationToken)
+    {
+        var telemetryCollector = new SystemTelemetryCollector();
+        using var fim = new FileIntegrityMonitor(
+            options.FimPaths,
+            options.MaxFimFileSizeBytes,
+            options.FimDebounceMilliseconds,
+            options.FimIncludeSubdirectories);
+
+        int baselined = fim.BuildBaseline();
+        fim.Start();
+
+        var tailer = new LogFileTailer(options.LogFiles, startAtEndOnFirstSeen: true);
+        // Seed initial offsets at end of existing log files so daemon tails new entries cleanly.
+        _ = tailer.PollNewLines(1);
+
+        using var client = new SiemServerClient(options);
+
+        Console.WriteLine(
+            $"[TUM-AGENT] Started agentId={options.AgentId} server={options.ServerUrl} " +
+            $"fimPaths={options.FimPaths.Count} (baselined={baselined}) logFiles={options.LogFiles.Count} " +
+            $"heartbeatSec={options.HeartbeatIntervalSeconds}");
+
+        DateTimeOffset nextHeartbeatUtc = DateTimeOffset.MinValue;
+        TimeSpan heartbeatInterval = TimeSpan.FromSeconds(options.HeartbeatIntervalSeconds);
+        TimeSpan flushInterval = TimeSpan.FromSeconds(options.FlushIntervalSeconds);
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+
+                if (now >= nextHeartbeatUtc)
+                {
+                    AgentHeartbeatPayload telemetry = await telemetryCollector.CollectAsync(cancellationToken).ConfigureAwait(false);
+                    SiemPostResult hbResult = await client.SendHeartbeatAsync(telemetry, cancellationToken).ConfigureAwait(false);
+                    if (hbResult.Success)
+                    {
+                        Console.WriteLine($"[TUM-AGENT] Heartbeat OK ({now:O})");
+                    }
+                    else
+                    {
+                        Console.Error.WriteLine($"[TUM-AGENT] Heartbeat failed (HTTP {hbResult.StatusCode}): {hbResult.ErrorMessage}");
+                    }
+
+                    nextHeartbeatUtc = DateTimeOffset.UtcNow.Add(heartbeatInterval);
+                }
+
+                await FlushPendingEventsAsync(fim, tailer, client, options, cancellationToken).ConfigureAwait(false);
+
+                await Task.Delay(flushInterval, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on graceful shutdown
+        }
+        finally
+        {
+            fim.Stop();
+            try
+            {
+                using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await FlushPendingEventsAsync(fim, tailer, client, options, shutdownCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort final flush on exit
+            }
+
+            Console.WriteLine("[TUM-AGENT] Stopped cleanly.");
+        }
+
+        return 0;
+    }
+
+    private static async Task FlushPendingEventsAsync(
+        FileIntegrityMonitor fim,
+        LogFileTailer tailer,
+        SiemServerClient client,
+        AgentOptions options,
+        CancellationToken cancellationToken)
+    {
+        var pending = new List<AgentEventDto>();
+
+        IReadOnlyList<FimChangeEvent> fimEvents = fim.DrainEvents(options.MaxBatchSize);
+        foreach (FimChangeEvent fimEvent in fimEvents)
+        {
+            pending.Add(fimEvent.ToAgentEvent());
+        }
+
+        IReadOnlyList<TailedLogLine> logLines = tailer.PollNewLines(options.LogTailMaxLinesPerPoll);
+        foreach (TailedLogLine line in logLines)
+        {
+            pending.Add(line.ToAgentEvent());
+        }
+
+        if (pending.Count > 0)
+        {
+            await SendInBatchesAsync(client, pending, options.MaxBatchSize, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> SendInBatchesAsync(
+        SiemServerClient client,
+        List<AgentEventDto> events,
+        int batchSize,
+        CancellationToken cancellationToken)
+    {
+        int cappedBatch = Math.Clamp(batchSize, 1, AgentOptions.MaxAllowedBatchSize);
+        bool allSucceeded = true;
+
+        for (int offset = 0; offset < events.Count; offset += cappedBatch)
+        {
+            int count = Math.Min(cappedBatch, events.Count - offset);
+            List<AgentEventDto> slice = events.GetRange(offset, count);
+
+            SiemPostResult result = await client.SendEventsAsync(slice, cancellationToken).ConfigureAwait(false);
+            if (!result.Success)
+            {
+                allSucceeded = false;
+                Console.Error.WriteLine($"[TUM-AGENT] Failed to send batch of {count} events (HTTP {result.StatusCode}): {result.ErrorMessage}");
+            }
+        }
+
+        return allSucceeded;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("TUM-OpenSIEM Standalone Endpoint Agent (.NET 8 Native AOT)");
+        Console.WriteLine("Usage: Tum.Siem.Agent [--config <path>] [--once] [--help]");
+        Console.WriteLine();
+        Console.WriteLine("Environment Variables:");
+        Console.WriteLine("  TUM_SERVER_URL              SIEM server base URL (e.g. https://siem.corp.local:5000)");
+        Console.WriteLine("  TUM_AGENT_ID                Enrolled agent ID (e.g. agt-1a2b3c4d5e6f)");
+        Console.WriteLine("  TUM_AGENT_TOKEN             Enrollment authentication token (sent via X-Agent-Token)");
+        Console.WriteLine("  TUM_FIM_PATHS               Semicolon- or comma-separated paths to monitor for SHA-256 FIM");
+        Console.WriteLine("  TUM_LOG_FILES               Semicolon- or comma-separated log files to tail");
+        Console.WriteLine("  TUM_HEARTBEAT_INTERVAL_SEC  Heartbeat interval in seconds (default: 30)");
+    }
+}
