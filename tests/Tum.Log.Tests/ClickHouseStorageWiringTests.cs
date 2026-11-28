@@ -369,6 +369,33 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Purge_Then_Same_Day_Writes_Replicate_The_New_Ledger_From_Its_Start()
+        {
+            // Real purge path: TamperProofLogChain.ResetGenesisForAdminPurgeAsync deletes the ledger files, and
+            // the next writes recreate the same UTC-dated file. The running replicator still holds its old
+            // position in memory; the new file grows past that offset before the next poll.
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "before1" });
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "before2" });
+
+            var sink = new FakeSink();
+            var replicator = Create(sink, batchSize: 100);
+            Assert.Equal(2, await replicator.ReplicateBatchAsync());
+            long oldOffset = replicator.Checkpoint!.Offset;
+
+            await chain.ResetGenesisForAdminPurgeAsync();
+            for (int i = 0; i < 4; i++)
+            {
+                await chain.AppendEntryAsync(new TumLogEntry { LogId = $"after{i}" });
+            }
+
+            Assert.True(new FileInfo(Path.Combine(Dir, replicator.Checkpoint.FileName)).Length > oldOffset);
+
+            Assert.Equal(4, await replicator.ReplicateBatchAsync());
+            Assert.Equal(new[] { "before1", "before2", "after0", "after1", "after2", "after3" }, sink.Written.Select(e => e.LogId));
+        }
+
+        [Fact]
         public async Task Unreadable_Checkpoint_Restarts_From_The_Beginning()
         {
             WriteLedger("20261101", "a1");
