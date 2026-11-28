@@ -20,7 +20,7 @@ import {
 } from '../../api/operationsApi';
 import type { PermissionDefinition } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
-import { ALL_PERMISSION_CODES, DEFAULT_ROLE_PRESETS } from '../../utils/permissions';
+import { ALL_PERMISSION_CODES, PERMISSIONS } from '../../utils/permissions';
 import { PermissionMatrixEditor } from './PermissionMatrixEditor';
 
 interface PermissionGroupsPanelProps {
@@ -48,7 +48,10 @@ export const PermissionGroupsPanel: React.FC<PermissionGroupsPanelProps> = ({
   // Create group form state
   const [newName, setNewName] = useState('');
   const [newDescription, setNewDescription] = useState('');
-  const [newPermissions, setNewPermissions] = useState<string[]>([...DEFAULT_ROLE_PRESETS.SOCAnalyst]);
+  const [newPermissions, setNewPermissions] = useState<string[]>([
+    PERMISSIONS.RADAR_READ,
+    PERMISSIONS.LOGS_READ,
+  ]);
   const [newMembers, setNewMembers] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
 
@@ -80,7 +83,7 @@ export const PermissionGroupsPanel: React.FC<PermissionGroupsPanelProps> = ({
       });
       setNewName('');
       setNewDescription('');
-      setNewPermissions([...DEFAULT_ROLE_PRESETS.SOCAnalyst]);
+      setNewPermissions([PERMISSIONS.RADAR_READ, PERMISSIONS.LOGS_READ]);
       setNewMembers([]);
       onNotice({
         type: 'success',
@@ -183,9 +186,9 @@ export const PermissionGroupsPanel: React.FC<PermissionGroupsPanelProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-      {/* Left: Existing Permission Groups Directory */}
-      <section className="xl:col-span-7 dispatch-surface overflow-hidden">
+    <div className="space-y-5">
+      {/* Existing Permission Groups Directory (Full Width) */}
+      <section className="dispatch-surface overflow-hidden">
         <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <FolderLock className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
@@ -352,44 +355,51 @@ export const PermissionGroupsPanel: React.FC<PermissionGroupsPanelProps> = ({
         )}
       </section>
 
-      {/* Right: Create New Permission Group */}
-      <section className="xl:col-span-5 dispatch-surface overflow-hidden">
-        <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center gap-2">
-          <Plus className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
-          <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
-            {isTh ? 'สร้างกลุ่มสิทธิ์ใหม่' : 'Create Permission Group'}
-          </h2>
+      {/* Create New Permission Group (Full Width so 4-column CRUD Matrix fits cleanly) */}
+      <section className="dispatch-surface overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Plus className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
+            <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
+              {isTh ? 'สร้างกลุ่มสิทธิ์ใหม่' : 'Create Permission Group'}
+            </h2>
+          </div>
+          <span className="text-[11px] text-[var(--ink-muted)]">
+            {isTh ? 'กำหนดสิทธิ์รายคอลัมน์ (ดู / เพิ่ม-แก้ไข / ลบ / ปฏิบัติการ)' : 'Toggle by cell, column header, or module row'}
+          </span>
         </div>
 
-        <form onSubmit={(e) => void handleCreateGroup(e)} className="p-4 space-y-3 text-xs">
-          <div>
-            <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
-              {isTh ? 'ชื่อกลุ่มสิทธิ์ *' : 'Group Name *'}
-            </label>
-            <input
-              type="text"
-              required
-              minLength={2}
-              maxLength={80}
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder={isTh ? 'เช่น SOC Tier-2 Responders หรือ Audit Export Team' : 'e.g. SOC Tier-2 Responders'}
-              className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-            />
-          </div>
+        <form onSubmit={(e) => void handleCreateGroup(e)} className="p-4 space-y-4 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                {isTh ? 'ชื่อกลุ่มสิทธิ์ *' : 'Group Name *'}
+              </label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                maxLength={80}
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder={isTh ? 'เช่น SOC Tier-2 Responders หรือ Audit Export Team' : 'e.g. SOC Tier-2 Responders'}
+                className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
+              />
+            </div>
 
-          <div>
-            <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
-              {isTh ? 'คำอธิบายหน้าที่' : 'Description'}
-            </label>
-            <input
-              type="text"
-              maxLength={256}
-              value={newDescription}
-              onChange={(e) => setNewDescription(e.target.value)}
-              placeholder={isTh ? 'ขอบเขตงานและเหตุผลในการรวมสิทธิ์' : 'Operational scope for this group'}
-              className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-            />
+            <div>
+              <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                {isTh ? 'คำอธิบายหน้าที่' : 'Description'}
+              </label>
+              <input
+                type="text"
+                maxLength={256}
+                value={newDescription}
+                onChange={(e) => setNewDescription(e.target.value)}
+                placeholder={isTh ? 'ขอบเขตงานและเหตุผลในการรวมสิทธิ์' : 'Operational scope for this group'}
+                className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
+              />
+            </div>
           </div>
 
           <div>
@@ -426,10 +436,9 @@ export const PermissionGroupsPanel: React.FC<PermissionGroupsPanelProps> = ({
               lang={lang}
               selectedPermissions={newPermissions}
               onChange={setNewPermissions}
-              role="SOCAnalyst"
               roleTemplates={roleTemplates}
               catalog={permissionCatalog}
-              compact
+              mode="group"
             />
           </div>
 
@@ -457,7 +466,7 @@ export const PermissionGroupsPanel: React.FC<PermissionGroupsPanelProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl max-h-[90vh] flex flex-col dispatch-surface border-[var(--border-strong)] overflow-hidden"
+            className="w-full max-w-5xl max-h-[90vh] flex flex-col dispatch-surface border-[var(--border-strong)] overflow-hidden"
           >
             <div className="px-5 py-3.5 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] flex items-center justify-between gap-3">
               <div>
@@ -545,9 +554,9 @@ export const PermissionGroupsPanel: React.FC<PermissionGroupsPanelProps> = ({
                 lang={lang}
                 selectedPermissions={editPermissions}
                 onChange={setEditPermissions}
-                role="SOCAnalyst"
                 roleTemplates={roleTemplates}
                 catalog={permissionCatalog}
+                mode="group"
               />
 
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-[var(--border-hairline)]">

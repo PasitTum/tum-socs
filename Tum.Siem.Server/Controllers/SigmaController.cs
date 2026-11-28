@@ -296,7 +296,7 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Removes an active Sigma detection rule from the engine and deletes persisted custom rule artifacts.
     /// </summary>
-    [Authorize(Policy = SiemPermissions.RulesWrite)]
+    [Authorize(Policy = SiemPermissions.RulesDelete)]
     [HttpDelete("rules/{ruleId}")]
     [ProducesResponseType(typeof(DeleteSigmaRuleResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
