@@ -94,8 +94,10 @@ export const Header: React.FC<HeaderProps> = ({
 
   const tabTitles: Record<ActiveTab, string> = {
     radar: t.radarTitle,
+    hunting: t.huntingTitle,
     explorer: t.explorerTitle,
     graph: t.graphTitle,
+    mitre: t.mitreTitle,
     incidents: t.incidentsTitle,
     rules: t.rulesTitle,
     decoders: t.decodersTitle,

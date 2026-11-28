@@ -1,0 +1,29 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Threading;
+using System.Threading.Tasks;
+using Tum.Siem.Server.Models;
+
+namespace Tum.Siem.Server.Services;
+
+/// <summary>
+/// Provides Wazuh-parity Wave B intelligence surfaces computed exclusively from authentic WORM ledger telemetry,
+/// loaded Sigma rules, passive sensor alerts, and agent OS process/port inventories.
+/// </summary>
+public interface IThreatHuntingService
+{
+    Task<ThreatHuntingSummaryResponse> GetThreatHuntingSummaryAsync(
+        string? query = null,
+        string? severity = null,
+        string? technique = null,
+        string? agent = null,
+        int limit = 100,
+        CancellationToken cancellationToken = default);
+
+    Task<MitreMatrixResponse> GetMitreMatrixAsync(CancellationToken cancellationToken = default);
+
+    Task<MalwareDetectionSummaryResponse> GetMalwareSummaryAsync(
+        int limit = 100,
+        CancellationToken cancellationToken = default);
+}

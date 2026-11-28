@@ -5,8 +5,10 @@ import type { ActiveTab } from '../components/layout/Sidebar';
 
 export const TAB_ROUTES: Record<ActiveTab, string> = {
   radar: '/radar',
+  hunting: '/hunting',
   explorer: '/explorer',
   graph: '/graph',
+  mitre: '/mitre',
   incidents: '/incidents',
   rules: '/rules',
   decoders: '/decoders',
@@ -23,8 +25,10 @@ export const TAB_ROUTES: Record<ActiveTab, string> = {
 const ROUTE_TO_TAB: Record<string, ActiveTab> = {
   '/': 'radar',
   '/radar': 'radar',
+  '/hunting': 'hunting',
   '/explorer': 'explorer',
   '/graph': 'graph',
+  '/mitre': 'mitre',
   '/incidents': 'incidents',
   '/rules': 'rules',
   '/decoders': 'decoders',
