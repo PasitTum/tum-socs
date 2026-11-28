@@ -3,14 +3,15 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.DTOs.Responses;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Risk;
+using Tum.Siem.Application.Contracts.Detection;
+using Tum.Siem.Application.Ports.Detection;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Siem.Server.Controllers;
 

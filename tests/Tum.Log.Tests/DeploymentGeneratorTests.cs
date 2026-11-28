@@ -4,10 +4,9 @@
 using System.IO.Compression;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Application.Contracts.Operations;
+using Tum.Siem.Infrastructure.Operations;
 
 namespace Tum.Trust.Security.Tests;
 

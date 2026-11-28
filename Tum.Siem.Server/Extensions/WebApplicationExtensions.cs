@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 using Tum.Siem.Server.Middleware;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Detection;
 
 namespace Tum.Siem.Server.Extensions;
 

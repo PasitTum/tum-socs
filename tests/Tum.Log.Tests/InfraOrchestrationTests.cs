@@ -6,9 +6,9 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Log.Tests.Harnesses;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Operations;
 
 namespace Tum.Trust.Security.Tests;
 

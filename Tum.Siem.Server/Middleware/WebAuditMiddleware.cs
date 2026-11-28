@@ -11,8 +11,8 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.Extensions.Logging;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Audit;
+using Tum.Siem.Domain.Entities.Audit;
 
 namespace Tum.Siem.Server.Middleware;
 
@@ -190,35 +190,7 @@ public sealed class WebAuditMiddleware
     }
 
     internal static string? StripControlChars(string? value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            return value;
-        }
-
-        bool hasControl = false;
-        foreach (char c in value)
-        {
-            if (char.IsControl(c))
-            {
-                hasControl = true;
-                break;
-            }
-        }
-
-        if (!hasControl)
-        {
-            return value;
-        }
-
-        return string.Create(value.Length, value, static (span, src) =>
-        {
-            for (int i = 0; i < src.Length; i++)
-            {
-                span[i] = char.IsControl(src[i]) ? ' ' : src[i];
-            }
-        }).Trim();
-    }
+        => AuditTextSanitizer.StripControlChars(value);
 
     private static (string Username, string? Role, string AuthScheme) ResolveActor(HttpContext context, string path)
     {

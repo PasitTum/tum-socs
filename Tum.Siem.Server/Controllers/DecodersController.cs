@@ -5,11 +5,11 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Log.Core.Interfaces;
 using Tum.Log.Infrastructure.Decoders;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.DTOs.Responses;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Domain.Authorization;
 
 namespace Tum.Siem.Server.Controllers;
 

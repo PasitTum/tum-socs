@@ -20,14 +20,13 @@ using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Audit;
+using Tum.Siem.Infrastructure.Audit;
 
 namespace Tum.Trust.Security.Tests;
 

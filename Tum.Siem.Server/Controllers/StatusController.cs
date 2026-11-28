@@ -4,11 +4,11 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
-using Tum.Siem.Server.Configuration;
-using Tum.Siem.Server.DTOs.Responses;
-using Tum.Siem.Server.Persistence;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Application.Ports.Persistence;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Siem.Server.Controllers;
 

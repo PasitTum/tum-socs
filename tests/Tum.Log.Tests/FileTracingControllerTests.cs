@@ -6,8 +6,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Tum.Log.Core.Models.Ebpf;
 using Tum.Log.Infrastructure.Ebpf;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Infrastructure.Endpoint;
 
 namespace Tum.Log.Tests;
 
