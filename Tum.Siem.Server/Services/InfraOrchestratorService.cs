@@ -115,7 +115,7 @@ public sealed class InfraOrchestratorService : IInfraOrchestratorService
             };
         }
 
-        // Sentinel security validation
+        // Sentinel security validation: Block destructive patterns
         foreach (var blocked in BlockedCommands)
         {
             if (request.Command.Contains(blocked, StringComparison.OrdinalIgnoreCase))
@@ -130,26 +130,82 @@ public sealed class InfraOrchestratorService : IInfraOrchestratorService
             }
         }
 
+        // Parse and validate against strict safe diagnostic command allowlist (Sourcery CR-02)
+        var trimmedCmd = request.Command.Trim();
+        var parts = trimmedCmd.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        var baseCmd = parts[0].ToLowerInvariant();
+        var cmdArg = parts.Length > 1 ? parts[1].Trim() : string.Empty;
+
+        string binary;
+        string[] arguments;
+
+        if (baseCmd == "uptime")
+        {
+            binary = OperatingSystem.IsWindows() ? "powershell.exe" : "/usr/bin/uptime";
+            arguments = OperatingSystem.IsWindows() ? new[] { "-NoProfile", "-Command", "Get-Uptime" } : Array.Empty<string>();
+        }
+        else if (baseCmd == "hostname")
+        {
+            binary = OperatingSystem.IsWindows() ? "hostname.exe" : "/bin/hostname";
+            arguments = Array.Empty<string>();
+        }
+        else if (baseCmd == "df")
+        {
+            binary = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/df";
+            arguments = OperatingSystem.IsWindows() ? new[] { "-NoProfile", "-Command", "Get-PSDrive" } : new[] { "-h" };
+        }
+        else if (baseCmd == "date")
+        {
+            binary = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/date";
+            arguments = OperatingSystem.IsWindows() ? new[] { "-NoProfile", "-Command", "Get-Date" } : Array.Empty<string>();
+        }
+        else if (baseCmd == "echo")
+        {
+            // Validate argument contains only safe alphanumeric/punctuation characters — no shell injection metacharacters
+            if (!System.Text.RegularExpressions.Regex.IsMatch(cmdArg, @"^[a-zA-Z0-9_\-\.\s]+$"))
+            {
+                return new HostCommandResult
+                {
+                    Success = false,
+                    NodeId = request.NodeId,
+                    ExitCode = -1,
+                    StandardError = "Execution BLOCKED by Sovereign Sentinel: Argument contains disallowed characters."
+                };
+            }
+
+            binary = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/echo";
+            arguments = OperatingSystem.IsWindows() ? new[] { "/c", $"echo {cmdArg}" } : new[] { cmdArg };
+        }
+        else
+        {
+            return new HostCommandResult
+            {
+                Success = false,
+                NodeId = request.NodeId,
+                ExitCode = -1,
+                StandardError = "Execution BLOCKED by Sovereign Sentinel: Command is not in the safe diagnostic allowlist (permitted: uptime, hostname, df, date, echo)."
+            };
+        }
+
         var sw = Stopwatch.StartNew();
 
         try
         {
-            // Execute safe diagnostic commands (e.g. uptime, docker ps, hostname, date)
-            string shell = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/bash";
-            string args = OperatingSystem.IsWindows() ? $"-NoProfile -Command \"{request.Command}\"" : $"-c \"{request.Command}\"";
-
-            using var process = new Process
+            var psi = new ProcessStartInfo
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = shell,
-                    Arguments = args,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
+                FileName = binary,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
             };
+
+            foreach (var arg in arguments)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            using var process = new Process { StartInfo = psi };
 
             process.Start();
 
