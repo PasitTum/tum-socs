@@ -88,6 +88,8 @@ export const Header: React.FC<HeaderProps> = ({
     graph: t.graphTitle,
     incidents: t.incidentsTitle,
     rules: t.rulesTitle,
+    decoders: t.decodersTitle,
+    posture: t.postureTitle,
     agents: t.agentsTitle,
     ai: t.aiTitle,
     compliance: t.complianceTitle,

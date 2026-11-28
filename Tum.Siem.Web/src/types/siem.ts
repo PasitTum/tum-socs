@@ -6,6 +6,8 @@ export interface SystemStatus {
   version: string;
   status: string;
   chainIntact: boolean;
+  controlPlaneBackend?: string;
+  controlPlaneHealthy?: boolean;
   lastTamperProofHash: string;
   globalMerkleRoot: string;
   activeSigmaRules: number;

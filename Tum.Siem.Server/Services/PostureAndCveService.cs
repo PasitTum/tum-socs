@@ -103,7 +103,7 @@ public sealed class PostureAndCveService : IPostureAndCveService
     /// <inheritdoc />
     public ScaBaselineReport EvaluateScaBaseline()
     {
-        var controls = new List<ScaControlResult>(8)
+        var controls = new List<ScaControlResult>(9)
         {
             EvaluateWormControl(),
             EvaluatePdpaPiiControl(),
@@ -112,7 +112,8 @@ public sealed class PostureAndCveService : IPostureAndCveService
             EvaluateCorsOriginControl(),
             EvaluateStorageDirectoryControl(),
             EvaluateNtpSyncControl(),
-            EvaluateSamplingAndRiskGuardControl()
+            EvaluateSamplingAndRiskGuardControl(),
+            EvaluateTlsTransportControl()
         };
 
         int passed = controls.Count(c => string.Equals(c.Status, ScaControlStatus.Pass, StringComparison.Ordinal));
@@ -622,6 +623,71 @@ public sealed class PostureAndCveService : IPostureAndCveService
             Status = ScaControlStatus.Pass,
             Evidence = $"AlertRiskThreshold={threshold.ToString("F1", CultureInfo.InvariantCulture)} within operational bounds [20.0, 95.0]{govSummary}.",
             Remediation = "None required."
+        };
+    }
+
+    private ScaControlResult EvaluateTlsTransportControl()
+    {
+        string urls = _configuration["ASPNETCORE_URLS"]
+            ?? _environmentReader("ASPNETCORE_URLS")
+            ?? string.Empty;
+        string? certPath = _configuration["Kestrel:Certificates:Default:Path"]
+            ?? _environmentReader("ASPNETCORE_Kestrel__Certificates__Default__Path");
+        string? pgConn = _configuration.GetConnectionString("AppDatabase")
+            ?? _environmentReader("ConnectionStrings__AppDatabase");
+
+        bool hasHttpsBinding = urls.Contains("https://", StringComparison.OrdinalIgnoreCase);
+        bool hasCertFile = !string.IsNullOrWhiteSpace(certPath) && File.Exists(certPath);
+        bool hasPg = !string.IsNullOrWhiteSpace(pgConn);
+        bool pgVerifyFull = !hasPg
+            || pgConn!.Contains("SSL Mode=VerifyFull", StringComparison.OrdinalIgnoreCase)
+            || pgConn.Contains("SslMode=VerifyFull", StringComparison.OrdinalIgnoreCase)
+            || pgConn.Contains("SSL Mode=VerifyCA", StringComparison.OrdinalIgnoreCase)
+            || pgConn.Contains("SSL Mode=Require", StringComparison.OrdinalIgnoreCase);
+
+        bool isProduction = string.Equals(
+            string.IsNullOrWhiteSpace(_tumLogOptions.Environment) ? _siemOptions.Environment : _tumLogOptions.Environment,
+            "Production",
+            StringComparison.OrdinalIgnoreCase);
+
+        if (hasHttpsBinding && hasCertFile && pgVerifyFull)
+        {
+            string dbEvidence = hasPg ? "; PostgreSQL TLS enforced" : "; ControlPlane=LocalJsonStorage";
+            return new ScaControlResult
+            {
+                ControlId = "TLS-TRANSPORT",
+                Title = "Mandatory End-to-End SSL/TLS Transport Security",
+                Category = "Transport",
+                StandardReference = "CIS Docker / ISO 27001 A.13.2 / NIST SP 800-52r2",
+                Status = ScaControlStatus.Pass,
+                Evidence = $"HTTPS listener active ({urls}) with X.509 certificate '{Path.GetFileName(certPath)}'{dbEvidence}.",
+                Remediation = "None required."
+            };
+        }
+
+        if (hasPg && !pgVerifyFull)
+        {
+            return new ScaControlResult
+            {
+                ControlId = "TLS-TRANSPORT",
+                Title = "Mandatory End-to-End SSL/TLS Transport Security",
+                Category = "Transport",
+                StandardReference = "CIS Docker / ISO 27001 A.13.2 / NIST SP 800-52r2",
+                Status = ScaControlStatus.Fail,
+                Evidence = "PostgreSQL AppDatabase connection string does not enforce SSL Mode=VerifyFull/VerifyCA/Require.",
+                Remediation = "Generate internal PKI certs (generate-certs.yml) and append 'SSL Mode=VerifyFull;Root Certificate=/app/certs/root-ca.pem' to ConnectionStrings:AppDatabase."
+            };
+        }
+
+        return new ScaControlResult
+        {
+            ControlId = "TLS-TRANSPORT",
+            Title = "Mandatory End-to-End SSL/TLS Transport Security",
+            Category = "Transport",
+            StandardReference = "CIS Docker / ISO 27001 A.13.2 / NIST SP 800-52r2",
+            Status = isProduction ? ScaControlStatus.Fail : ScaControlStatus.Warning,
+            Evidence = $"Plaintext or unverified HTTP binding detected (ASPNETCORE_URLS='{(string.IsNullOrWhiteSpace(urls) ? "(default)" : urls)}', CertConfigured={hasCertFile}).",
+            Remediation = "Run 'docker compose -f generate-certs.yml run --rm cert-generator', mount X.509 cert/key, set ASPNETCORE_URLS=https://+:5200 and TUM_REQUIRE_TLS=true."
         };
     }
 

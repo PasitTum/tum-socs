@@ -1,25 +1,24 @@
 # ==============================================================================
-# TUM-OpenSIEM Single-Node Sandbox Installer (Docker Compose)
+# TUM-OpenSIEM Single-Node Sandbox Installer (Docker Compose — Mandatory SSL/TLS)
 # Inspired by wazuh-docker packaging, tailored for TUM-OpenSIEM (.NET 8)
 #
-# Separation of Concerns:
-#   - Application Control-Plane DB : PostgreSQL 16 (tum-app-db) -> Users, RBAC,
-#     Settings, AI Providers, Alert Channels, Incidents, Agent Registry.
-#     (NOT used for high-volume log ingestion!)
-#   - Ephemeral Cache / Rate-Limit : Redis 7 (tum-app-cache)
-#   - Core SIEM Application        : tum-siem-server (Web Console + REST API)
-#   - Statutory WORM Log Storage   : Isolated volume (tum_worm_ledger) +
-#     optional ClickHouse profile (--profile log-store)
-#   - Optional Local AI Sandbox    : Ollama (--profile local-ai)
-#   - Optional Attack Sandbox      : Cyber Range (--profile cyber-range)
+# Mandatory Security & Transport Posture:
+#   - Internal OpenSSL PKI (Root CA RSA-4096 + X.509 v3 SAN certs per node)
+#   - SIEM Web Console & REST API : Kestrel HTTPS TLS 1.2/1.3 (TUM_REQUIRE_TLS=true)
+#   - PostgreSQL 16 Control Plane : ssl=on (TLSv1.2+) + Npgsql SSL Mode=VerifyFull
+#   - Redis 7 Cache Broker        : TLS-only (--tls-port 6379 --port 0)
+#   - Separation of Concerns      : PostgreSQL stores Application State ONLY;
+#     WORM SHA-256 Ledger & optional ClickHouse store high-volume security logs.
 #
 # Quick Start:
-#   Windows: .\setup-sandbox.ps1
-#   Linux  : ./setup-sandbox.sh
-#   Run    : docker compose up -d --build
-#   +AI    : docker compose --profile local-ai up -d --build
-#   +All   : docker compose --profile local-ai --profile log-store --profile cyber-range up -d --build
+#   Windows: .\setup-sandbox.ps1 -Up
+#   Linux  : ./setup-sandbox.sh --up
+#   Manual :
+#     1) docker compose -f generate-certs.yml run --rm cert-generator
+#     2) docker compose up -d --build
 # ==============================================================================
+
+name: tum-opensiem-sandbox
 
 networks:
   tum-sandbox-net:
@@ -28,7 +27,7 @@ networks:
 
 services:
   # ----------------------------------------------------------------------------
-  # 1. APPLICATION DATABASE (Control Plane ONLY — NOT Log Storage)
+  # 1. APPLICATION DATABASE (Control Plane ONLY — Mandatory TLSv1.2+)
   # ----------------------------------------------------------------------------
   tum-app-db:
     image: postgres:16-alpine
@@ -47,15 +46,18 @@ services:
     volumes:
       - tum_app_pg_data:/var/lib/postgresql/data
       - ./config/postgres/01-init-app-schema.sql:/docker-entrypoint-initdb.d/01-init-app-schema.sql:ro
+      - ./config/postgres/start-postgres-tls.sh:/usr/local/bin/start-postgres-tls.sh:ro
+      - ./config/tum_ssl_certs:/certs:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/start-postgres-tls.sh"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tum_app} -d ${POSTGRES_DB:-tum_siem_app}"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 12s
 
   # ----------------------------------------------------------------------------
-  # 2. APPLICATION CACHE & SESSION / RATE-LIMIT BROKER
+  # 2. APPLICATION CACHE & SESSION BROKER (Mandatory TLS-Only, Plaintext Disabled)
   # ----------------------------------------------------------------------------
   tum-app-cache:
     image: redis:7-alpine
@@ -72,17 +74,25 @@ services:
       --requirepass ${REDIS_PASSWORD:?Run setup-sandbox script or set REDIS_PASSWORD in .env}
       --maxmemory 256mb
       --maxmemory-policy allkeys-lru
+      --port 0
+      --tls-port 6379
+      --tls-cert-file /certs/tum-app-cache.pem
+      --tls-key-file /certs/tum-app-cache-key.pem
+      --tls-ca-cert-file /certs/root-ca.pem
+      --tls-auth-clients no
+      --tls-protocols "TLSv1.2 TLSv1.3"
     volumes:
       - tum_app_redis_data:/data
+      - ./config/tum_ssl_certs:/certs:ro
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD} ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /certs/root-ca.pem -a ${REDIS_PASSWORD} ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
       start_period: 5s
 
   # ----------------------------------------------------------------------------
-  # 3. TUM-OPENSIEM SERVER & WEB CONSOLE
+  # 3. TUM-OPENSIEM SERVER & WEB CONSOLE (Mandatory HTTPS TLS 1.2/1.3)
   # ----------------------------------------------------------------------------
   tum-siem-server:
     build:
@@ -100,17 +110,20 @@ services:
       tum-app-cache:
         condition: service_healthy
     ports:
-      - "${SIEM_HTTP_PORT:-5200}:5200"
+      - "${SIEM_HTTPS_PORT:-5200}:5200"
       - "${SIEM_SYSLOG_PORT:-5514}:5514/udp"
       - "${SIEM_SYSLOG_PORT:-5514}:5514/tcp"
     environment:
       ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
-      ASPNETCORE_URLS: http://+:5200
+      ASPNETCORE_URLS: https://+:5200
+      TUM_REQUIRE_TLS: "true"
+      ASPNETCORE_Kestrel__Certificates__Default__Path: /app/certs/tum-siem-server.pem
+      ASPNETCORE_Kestrel__Certificates__Default__KeyPath: /app/certs/tum-siem-server-key.pem
       TZ: ${TZ:-Asia/Bangkok}
 
-      # Application Control-Plane DB & Cache (separate from Log Storage)
-      ConnectionStrings__AppDatabase: "Host=tum-app-db;Port=5432;Database=${POSTGRES_DB:-tum_siem_app};Username=${POSTGRES_USER:-tum_app};Password=${POSTGRES_PASSWORD}"
-      ConnectionStrings__Redis: "tum-app-cache:6379,password=${REDIS_PASSWORD},abortConnect=false"
+      # Application Control-Plane DB & Cache (Enforced TLS VerifyFull against Root CA)
+      ConnectionStrings__AppDatabase: "Host=tum-app-db;Port=5432;Database=${POSTGRES_DB:-tum_siem_app};Username=${POSTGRES_USER:-tum_app};Password=${POSTGRES_PASSWORD};SSL Mode=VerifyFull;Root Certificate=/app/certs/root-ca.pem"
+      ConnectionStrings__Redis: "tum-app-cache:6379,password=${REDIS_PASSWORD},ssl=True,abortConnect=false"
 
       # Authentication & RBAC Bootstrap (generated by setup-sandbox)
       Auth__SigningKey: ${TUM_AUTH_SECRET:?Set TUM_AUTH_SECRET in .env}
@@ -124,7 +137,7 @@ services:
       Siem__WormRetentionDays: ${WORM_RETENTION_DAYS:-90}
       Siem__AlertRiskThreshold: ${ALERT_RISK_THRESHOLD:-70.0}
       Siem__NtpServerHost: ${NTP_SERVER_HOST:-time.navy.mi.th}
-      Siem__CorsOrigins__0: ${SIEM_CORS_ORIGIN:-http://localhost:5200}
+      Siem__CorsOrigins__0: ${SIEM_CORS_ORIGIN:-https://localhost:5200}
       SIEM_SYSLOG_UDP_PORT: 5514
       SIEM_SYSLOG_TCP_PORT: 5514
 
@@ -143,8 +156,9 @@ services:
     volumes:
       - tum_worm_ledger:/app/tum_logs
       - ../../../rules:/app/rules:ro
+      - ./config/tum_ssl_certs:/app/certs:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:5200/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS --cacert /app/certs/root-ca.pem https://localhost:5200/health >/dev/null || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -156,7 +170,6 @@ services:
 
   # ----------------------------------------------------------------------------
   # 4. OPTIONAL PROFILE: LOCAL AI ENGINE (Ollama — On-Premises Privacy)
-  #    Enable with: docker compose --profile local-ai up -d
   # ----------------------------------------------------------------------------
   tum-local-ai:
     profiles: ["local-ai"]
@@ -179,8 +192,6 @@ services:
 
   # ----------------------------------------------------------------------------
   # 5. OPTIONAL PROFILE: DEDICATED LOG ANALYTICS STORE (ClickHouse)
-  #    Completely separate from Application DB (tum-app-db).
-  #    Enable with: docker compose --profile log-store up -d
   # ----------------------------------------------------------------------------
   tum-log-clickhouse:
     profiles: ["log-store"]
@@ -209,8 +220,6 @@ services:
 
   # ----------------------------------------------------------------------------
   # 6. OPTIONAL PROFILE: MULTI-LAYER ATTACK SANDBOX (Cyber Range)
-  #    Simulates Edge Gateway -> Banking API -> DB Vault -> Adversary Bot.
-  #    Enable with: docker compose --profile cyber-range up -d
   # ----------------------------------------------------------------------------
   tum-cyber-range:
     profiles: ["cyber-range"]
@@ -230,11 +239,13 @@ services:
       - "127.0.0.1:5030:5030"
       - "127.0.0.1:5040:5040"
     environment:
-      SIEM_INGEST_URL: http://tum-siem-server:5200/api/logs/ingest
-      SIEM_AUTH_URL: http://tum-siem-server:5200/api/auth/login
+      NODE_EXTRA_CA_CERTS: /certs/root-ca.pem
+      SIEM_INGEST_URL: https://tum-siem-server:5200/api/logs/ingest
+      SIEM_AUTH_URL: https://tum-siem-server:5200/api/auth/login
       TUM_ADMIN_PASSWORD: ${TUM_ADMIN_PASSWORD}
     volumes:
       - ../../../cyber-range:/range:ro
+      - ./config/tum_ssl_certs/root-ca.pem:/certs/root-ca.pem:ro
     command: ["node", "range-orchestrator.mjs"]
 
 volumes:

@@ -32,6 +32,10 @@ tum_logs/
 !.env.example
 !**/.env.example
 
+# Generated local PKI / SSL private keys (never commit generated certs)
+**/tum_ssl_certs/
+!**/tum_ssl_certs/.gitkeep
+
 # Local search/index caches
 graft/
 .ignore
