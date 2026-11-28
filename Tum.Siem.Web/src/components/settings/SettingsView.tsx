@@ -14,10 +14,13 @@ import {
   Send,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Eye,
   EyeOff,
   Save,
   X,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import {
   operationsApi,
@@ -28,21 +31,33 @@ import {
   type SystemSettingsConfig,
   type DefenseMode,
 } from '../../api/operationsApi';
-import type { UserProfile } from '../../types/auth';
+import { oidcApi } from '../../api/oidcApi';
+import type { PermissionDefinition, UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
+import {
+  ALL_PERMISSION_CODES,
+  DEFAULT_ROLE_PRESETS,
+  hasPermission,
+  PERMISSIONS,
+} from '../../utils/permissions';
+import { PermissionMatrixEditor } from './PermissionMatrixEditor';
+import { OidcSsoSettingsTab } from './OidcSsoSettingsTab';
 
-type SettingsTab = 'users' | 'alerts' | 'system';
+type SettingsTab = 'users' | 'alerts' | 'system' | 'oidc';
 
 interface SettingsViewProps {
   lang: Language;
   user: UserProfile | null;
   onSystemSettingsUpdated?: () => void;
+  onCurrentUserUpdated?: () => void;
 }
 
 function parseInitialTab(): SettingsTab {
-  const param = getQueryParam('tab');
-  if (param === 'alerts' || param === 'system' || param === 'users') return param;
+  const param = getQueryParam('section') ?? getQueryParam('tab');
+  if (param === 'alerts' || param === 'system' || param === 'users' || param === 'oidc') {
+    return param;
+  }
   return 'users';
 }
 
@@ -61,23 +76,51 @@ function getSeverityStampClass(sev: string): string {
   return '';
 }
 
+function isCustomPermissionSet(
+  perms: readonly string[],
+  role: string,
+  roleTemplates: Record<string, string[]>
+): boolean {
+  const preset = roleTemplates[role] ?? DEFAULT_ROLE_PRESETS[role] ?? [];
+  if (perms.length !== preset.length) return true;
+  const setA = new Set(perms);
+  return !preset.every((p) => setA.has(p));
+}
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   lang,
   user,
   onSystemSettingsUpdated,
+  onCurrentUserUpdated,
 }) => {
   const isTh = lang === 'th';
-  const isAdmin = user?.role === 'Administrator' || user?.role === 'Admin';
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>(() => parseInitialTab());
+  const canManageUsers = hasPermission(user, PERMISSIONS.USERS_MANAGE);
+  const canManageAlerts = hasPermission(user, PERMISSIONS.ALERTS_MANAGE);
+  const canManageSettings = hasPermission(user, PERMISSIONS.SETTINGS_MANAGE);
+
+  const allowedTabs: SettingsTab[] = [];
+  if (canManageUsers) allowedTabs.push('users');
+  if (canManageAlerts) allowedTabs.push('alerts');
+  if (canManageSettings) {
+    allowedTabs.push('system');
+    allowedTabs.push('oidc');
+  }
+
+  const [requestedTab, setRequestedTab] = useState<SettingsTab>(() => parseInitialTab());
+  const activeTab: SettingsTab = allowedTabs.includes(requestedTab)
+    ? requestedTab
+    : allowedTabs[0] ?? 'users';
 
   const handleTabChange = (next: SettingsTab) => {
-    setActiveTab(next);
-    setQueryParam('tab', next);
+    if (!allowedTabs.includes(next)) return;
+    setRequestedTab(next);
+    setQueryParam('section', next);
+    setQueryParam('tab', null);
   };
 
   // ============================================================================
-  // Users & RBAC State
+  // Users & Granular RBAC Permission Matrix State
   // ============================================================================
   const [users, setUsers] = useState<UserAccountItem[]>([]);
   const [usersLoading, setUsersLoading] = useState<boolean>(false);
@@ -85,41 +128,88 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [usersForbidden, setUsersForbidden] = useState<boolean>(false);
   const [userNotice, setUserNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const [permissionCatalog, setPermissionCatalog] = useState<PermissionDefinition[]>([]);
+  const [roleTemplates, setRoleTemplates] = useState<Record<string, string[]>>(() => ({
+    Administrator: [...DEFAULT_ROLE_PRESETS.Administrator],
+    SOCAnalyst: [...DEFAULT_ROLE_PRESETS.SOCAnalyst],
+    ComplianceAuditor: [...DEFAULT_ROLE_PRESETS.ComplianceAuditor],
+  }));
+
+  // Create user state
   const [newUsername, setNewUsername] = useState<string>('');
   const [newFullName, setNewFullName] = useState<string>('');
   const [newRole, setNewRole] = useState<string>('SOCAnalyst');
   const [newDepartment, setNewDepartment] = useState<string>('Security Operations');
   const [newPassword, setNewPassword] = useState<string>('');
+  const [newPermissions, setNewPermissions] = useState<string[]>(() => [
+    ...DEFAULT_ROLE_PRESETS.SOCAnalyst,
+  ]);
+  const [showCreateMatrix, setShowCreateMatrix] = useState<boolean>(false);
   const [showNewPassword, setShowNewPassword] = useState<boolean>(false);
   const [creatingUser, setCreatingUser] = useState<boolean>(false);
 
-  const [editingUsername, setEditingUsername] = useState<string | null>(null);
+  // Edit user modal state (includes interactive 22-permission matrix)
+  const [editingUser, setEditingUser] = useState<UserAccountItem | null>(null);
   const [editFullName, setEditFullName] = useState<string>('');
   const [editRole, setEditRole] = useState<string>('SOCAnalyst');
   const [editDepartment, setEditDepartment] = useState<string>('');
+  const [editIsActive, setEditIsActive] = useState<boolean>(true);
   const [editResetPassword, setEditResetPassword] = useState<string>('');
+  const [editPermissions, setEditPermissions] = useState<string[]>([]);
   const [savingUser, setSavingUser] = useState<boolean>(false);
 
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<string | null>(null);
   const [deletingUser, setDeletingUser] = useState<string | null>(null);
 
-  const loadUsers = useCallback(async () => {
+  const getPresetForRole = useCallback(
+    (role: string): string[] => {
+      const template = roleTemplates[role] ?? DEFAULT_ROLE_PRESETS[role] ?? [];
+      return [...template];
+    },
+    [roleTemplates]
+  );
+
+  const loadUsersAndCatalog = useCallback(async () => {
     setUsersLoading(true);
     setUsersError(null);
     setUsersForbidden(false);
     try {
-      const list = await operationsApi.getUsers();
-      setUsers(list);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        setUsersForbidden(true);
+      const [listRes, catalogRes] = await Promise.allSettled([
+        operationsApi.getUsers(),
+        oidcApi.getPermissionCatalog(),
+      ]);
+
+      if (listRes.status === 'fulfilled') {
+        setUsers(listRes.value);
       } else {
-        setUsersError(err instanceof Error ? err.message : 'Unable to load users');
+        const err = listRes.reason;
+        if (err instanceof ApiError && err.status === 403) {
+          setUsersForbidden(true);
+        } else {
+          setUsersError(err instanceof Error ? err.message : 'Unable to load users');
+        }
+      }
+
+      if (catalogRes.status === 'fulfilled') {
+        setPermissionCatalog(catalogRes.value.permissions ?? []);
+        if (catalogRes.value.roleTemplates && Object.keys(catalogRes.value.roleTemplates).length > 0) {
+          setRoleTemplates(catalogRes.value.roleTemplates);
+        }
       }
     } finally {
       setUsersLoading(false);
     }
   }, []);
+
+  // Close edit user modal on Escape
+  useEffect(() => {
+    if (!editingUser) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEditingUser(null);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [editingUser]);
 
   // ============================================================================
   // Alert Channels State
@@ -200,20 +290,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      if (activeTab === 'users') {
-        void loadUsers();
-      } else if (activeTab === 'alerts') {
+      if (activeTab === 'users' && canManageUsers) {
+        void loadUsersAndCatalog();
+      } else if (activeTab === 'alerts' && canManageAlerts) {
         void loadChannels();
-      } else {
+      } else if (activeTab === 'system' && canManageSettings) {
         void loadSystemSettings();
       }
     }, 0);
     return () => clearTimeout(timer);
-  }, [activeTab, loadUsers, loadChannels, loadSystemSettings]);
+  }, [
+    activeTab,
+    canManageUsers,
+    canManageAlerts,
+    canManageSettings,
+    loadUsersAndCatalog,
+    loadChannels,
+    loadSystemSettings,
+  ]);
 
   // ============================================================================
   // Users Handlers
   // ============================================================================
+  const handleNewRoleChange = (nextRole: string) => {
+    setNewRole(nextRole);
+    setNewPermissions(getPresetForRole(nextRole));
+  };
+
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUsername.trim() || !newPassword.trim()) return;
@@ -227,21 +330,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         department: newDepartment.trim(),
         password: newPassword,
         isActive: true,
+        permissions: newPermissions,
       });
       setNewUsername('');
       setNewFullName('');
       setNewPassword('');
+      setNewPermissions(getPresetForRole(newRole));
+      setShowCreateMatrix(false);
       setUserNotice({
         type: 'success',
-        text: isTh ? 'สร้างบัญชีผู้ใช้สำเร็จและบันทึกลงคลังถาวรแล้ว' : 'User account created and persisted.',
+        text: isTh
+          ? 'สร้างบัญชีผู้ใช้พร้อมสิทธิ์ RBAC สำเร็จและบันทึกลงคลังถาวรแล้ว'
+          : 'User account and granular RBAC permissions persisted.',
       });
-      await loadUsers();
+      await loadUsersAndCatalog();
     } catch (err) {
       const msg =
         err instanceof ApiError && err.status === 403
           ? isTh
-            ? 'ต้องใช้สิทธิ์ผู้ดูแลระบบ (Administrator) เพื่อสร้างผู้ใช้'
-            : 'Administrator privileges required to create users.'
+            ? 'ต้องใช้สิทธิ์ users:manage เพื่อสร้างผู้ใช้'
+            : 'users:manage permission required to create users.'
           : err instanceof Error
           ? err.message
           : 'Failed to create user';
@@ -259,6 +367,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         role: target.role,
         department: target.department,
         isActive: !target.isActive,
+        permissions: target.permissions.length > 0 ? target.permissions : getPresetForRole(target.role),
       });
       setUserNotice({
         type: 'success',
@@ -266,7 +375,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           ? `อัปเดตสถานะผู้ใช้ "${target.username}" เป็น ${!target.isActive ? 'เปิดใช้งาน' : 'ระงับใช้งาน'} แล้ว`
           : `Updated "${target.username}" to ${!target.isActive ? 'Active' : 'Disabled'}.`,
       });
-      await loadUsers();
+      await loadUsersAndCatalog();
     } catch (err) {
       setUserNotice({
         type: 'error',
@@ -276,15 +385,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const beginEditUser = (target: UserAccountItem) => {
-    setEditingUsername(target.username);
+    setEditingUser(target);
     setEditFullName(target.fullName);
     setEditRole(target.role);
     setEditDepartment(target.department);
+    setEditIsActive(target.isActive);
     setEditResetPassword('');
+    setEditPermissions(
+      target.permissions && target.permissions.length > 0
+        ? [...target.permissions]
+        : getPresetForRole(target.role)
+    );
     setConfirmDeleteUser(null);
   };
 
-  const handleSaveUserEdit = async (target: UserAccountItem) => {
+  const handleEditRoleChange = (nextRole: string) => {
+    setEditRole(nextRole);
+    setEditPermissions(getPresetForRole(nextRole));
+  };
+
+  const handleSaveUserEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
     setSavingUser(true);
     setUserNotice(null);
     try {
@@ -293,28 +415,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         role: string;
         department: string;
         isActive: boolean;
+        permissions: string[];
         password?: string;
         newPassword?: string;
       } = {
-        fullName: editFullName.trim() || target.fullName,
+        fullName: editFullName.trim() || editingUser.fullName,
         role: editRole,
         department: editDepartment.trim(),
-        isActive: target.isActive,
+        isActive: editIsActive,
+        permissions: editPermissions,
       };
       if (editResetPassword.trim()) {
         payload.password = editResetPassword;
         payload.newPassword = editResetPassword;
       }
-      await operationsApi.updateUser(target.username, payload);
-      setEditingUsername(null);
+      await operationsApi.updateUser(editingUser.username, payload);
+      const isEditingSelf =
+        user?.username.toLowerCase() === editingUser.username.toLowerCase();
+      setEditingUser(null);
       setEditResetPassword('');
       setUserNotice({
         type: 'success',
         text: isTh
-          ? `บันทึกข้อมูลผู้ใช้ "${target.username}" เรียบร้อยแล้ว`
-          : `Saved changes for "${target.username}".`,
+          ? `บันทึกข้อมูลและเมทริกซ์สิทธิ์ของ "${editingUser.username}" เรียบร้อยแล้ว`
+          : `Saved profile and permission matrix for "${editingUser.username}".`,
       });
-      await loadUsers();
+      await loadUsersAndCatalog();
+      if (isEditingSelf) {
+        onCurrentUserUpdated?.();
+      }
     } catch (err) {
       setUserNotice({
         type: 'error',
@@ -335,12 +464,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       await operationsApi.deleteUser(username);
       setConfirmDeleteUser(null);
-      if (editingUsername === username) setEditingUsername(null);
+      if (editingUser?.username === username) setEditingUser(null);
       setUserNotice({
         type: 'success',
         text: isTh ? `ลบบัญชีผู้ใช้ "${username}" ออกจากระบบแล้ว` : `Deleted user "${username}".`,
       });
-      await loadUsers();
+      await loadUsersAndCatalog();
     } catch (err) {
       setUserNotice({
         type: 'error',
@@ -378,8 +507,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const msg =
         err instanceof ApiError && err.status === 403
           ? isTh
-            ? 'ต้องใช้สิทธิ์ผู้ดูแลระบบ (Administrator) เพื่อเพิ่มช่องทางแจ้งเตือน'
-            : 'Administrator privileges required to add alert channels.'
+            ? 'ต้องใช้สิทธิ์ alerts:manage เพื่อเพิ่มช่องทางแจ้งเตือน'
+            : 'alerts:manage permission required to add alert channels.'
           : err instanceof Error
           ? err.message
           : 'Failed to add alert channel';
@@ -496,8 +625,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const msg =
         err instanceof ApiError && err.status === 403
           ? isTh
-            ? 'ต้องใช้สิทธิ์ผู้ดูแลระบบ (Administrator) เพื่อแก้ไขการตั้งค่าระบบ'
-            : 'Administrator privileges required to modify system settings.'
+            ? 'ต้องใช้สิทธิ์ settings:manage เพื่อแก้ไขการตั้งค่าระบบ'
+            : 'settings:manage permission required to modify system settings.'
           : err instanceof Error
           ? err.message
           : 'Failed to save system settings';
@@ -508,8 +637,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const activeUsersCount = users.filter((u) => u.isActive).length;
-  const adminUsersCount = users.filter((u) => u.role.toLowerCase().includes('admin')).length;
+  const customPermUsersCount = users.filter((u) =>
+    isCustomPermissionSet(
+      u.permissions.length > 0 ? u.permissions : getPresetForRole(u.role),
+      u.role,
+      roleTemplates
+    )
+  ).length;
   const enabledChannelsCount = channels.filter((c) => c.enabled).length;
+  const totalPermSlots = permissionCatalog.length || ALL_PERMISSION_CODES.length;
 
   return (
     <div className="space-y-5">
@@ -520,63 +656,86 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           aria-label={isTh ? 'หมวดหมู่การตั้งค่าระบบ' : 'Settings sections'}
           className="flex flex-wrap items-center gap-1 bg-[var(--bg-well)] p-0.5 rounded-[3px] border border-[var(--border-hairline)] max-w-full"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'users'}
-            onClick={() => handleTabChange('users')}
-            className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-              activeTab === 'users'
-                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
-                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-            }`}
-          >
-            <Users className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
-            <span>{isTh ? 'ผู้ใช้งาน & สิทธิ์ (RBAC)' : 'Users & RBAC'}</span>
-          </button>
+          {canManageUsers && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'users'}
+              onClick={() => handleTabChange('users')}
+              className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                activeTab === 'users'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+              <span>{isTh ? 'ผู้ใช้งาน & สิทธิ์ (RBAC)' : 'Users & RBAC'}</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'alerts'}
-            onClick={() => handleTabChange('alerts')}
-            className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-              activeTab === 'alerts'
-                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
-                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-            }`}
-          >
-            <Bell className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
-            <span>{isTh ? 'ช่องทางแจ้งเตือน' : 'Alert Channels'}</span>
-          </button>
+          {canManageAlerts && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'alerts'}
+              onClick={() => handleTabChange('alerts')}
+              className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                activeTab === 'alerts'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+              <span>{isTh ? 'ช่องทางแจ้งเตือน' : 'Alert Channels'}</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'system'}
-            onClick={() => handleTabChange('system')}
-            className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-              activeTab === 'system'
-                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
-                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-            }`}
-          >
-            <Sliders className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
-            <span>{isTh ? 'ตั้งค่าระบบ & เอนจิน' : 'System Settings'}</span>
-          </button>
+          {canManageSettings && (
+            <>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'system'}
+                onClick={() => handleTabChange('system')}
+                className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  activeTab === 'system'
+                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+                <span>{isTh ? 'ตั้งค่าระบบ & เอนจิน' : 'System Settings'}</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'oidc'}
+                onClick={() => handleTabChange('oidc')}
+                className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  activeTab === 'oidc'
+                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+                <span>OAuth 2.0 / OIDC SSO</span>
+              </button>
+            </>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 text-xs font-tabular">
-          <span className={`stamp ${isAdmin ? 'stamp-verified' : 'stamp-warning'}`}>
-            {isAdmin ? 'ADMIN ACCESS' : 'READ-ONLY ROLE'}
-          </span>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs font-tabular">
+          {canManageUsers && <span className="stamp stamp-verified">users:manage</span>}
+          {canManageAlerts && <span className="stamp stamp-verified">alerts:manage</span>}
+          {canManageSettings && <span className="stamp stamp-verified">settings:manage</span>}
         </div>
       </section>
 
       {/* ==================================================================== */}
-      {/* TAB 1: USERS & RBAC                                                  */}
+      {/* TAB 1: USERS & GRANULAR RBAC PERMISSION MATRIX                       */}
       {/* ==================================================================== */}
-      {activeTab === 'users' && (
+      {activeTab === 'users' && canManageUsers && (
         <div className="space-y-5">
           {usersForbidden ? (
             <section className="dispatch-surface p-6 space-y-2">
@@ -584,14 +743,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <ShieldAlert className="w-5 h-5 shrink-0" />
                 <h2 className="text-sm font-semibold">
                   {isTh
-                    ? 'จำกัดสิทธิ์เฉพาะผู้ดูแลระบบ (Administrator Only)'
-                    : 'Administrator Privileges Required (HTTP 403)'}
+                    ? 'จำกัดสิทธิ์เฉพาะผู้ดูแลระบบ (users:manage Required)'
+                    : 'Permission Required: users:manage (HTTP 403)'}
                 </h2>
               </div>
               <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
                 {isTh
-                  ? 'บัญชีปัจจุบันของคุณไม่มีสิทธิ์เข้าถึงการจัดการผู้ใช้งานและ RBAC กรุณาเข้าสู่ระบบด้วยบัญชีที่มีบทบาท Administrator'
-                  : 'Your current account does not have permission to view or manage RBAC accounts. Sign in with an Administrator account.'}
+                  ? 'บัญชีปัจจุบันของคุณไม่มีสิทธิ์เข้าถึงการจัดการผู้ใช้งานและเมทริกซ์ RBAC'
+                  : 'Your current account does not hold the users:manage permission required to administer RBAC accounts.'}
               </p>
             </section>
           ) : (
@@ -616,10 +775,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
                 <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-3.5 min-w-0">
                   <span className="text-xs text-[var(--ink-secondary)]">
-                    {isTh ? 'ผู้ดูแลระบบ (Admins)' : 'Administrators'}
+                    {isTh ? 'บัญชีที่ปรับแต่งสิทธิ์รายโมดูล' : 'Custom Permission Overrides'}
                   </span>
                   <div className="text-2xl font-semibold text-[var(--accent-dispatch)] font-tabular mt-1">
-                    {adminUsersCount}
+                    {customPermUsersCount}
                   </div>
                 </div>
               </section>
@@ -653,11 +812,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <section className="xl:col-span-8 dispatch-surface overflow-hidden min-w-0">
                   <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
                     <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
-                      {isTh ? 'รายชื่อผู้ใช้งานในระบบ (RBAC Directory)' : 'RBAC User Directory'}
+                      {isTh ? 'รายชื่อผู้ใช้งานและเมทริกซ์สิทธิ์ (RBAC Directory)' : 'RBAC User Directory & Grants'}
                     </h2>
                     <button
                       type="button"
-                      onClick={() => void loadUsers()}
+                      onClick={() => void loadUsersAndCatalog()}
                       disabled={usersLoading}
                       className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
@@ -681,8 +840,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     ) : (
                       users.map((u) => {
                         const isSelf = user?.username.toLowerCase() === u.username.toLowerCase();
-                        const isEditing = editingUsername === u.username;
                         const isConfirmDelete = confirmDeleteUser === u.username;
+                        const effectivePerms =
+                          u.permissions.length > 0 ? u.permissions : getPresetForRole(u.role);
+                        const isCustom = isCustomPermissionSet(effectivePerms, u.role, roleTemplates);
 
                         return (
                           <div key={u.username} className="p-3.5 space-y-2.5">
@@ -707,6 +868,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </div>
                             </div>
 
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="stamp stamp-info">
+                                {effectivePerms.length}/{totalPermSlots} PERMS
+                              </span>
+                              {isCustom && <span className="stamp stamp-warning">CUSTOM</span>}
+                              {effectivePerms.slice(0, 3).map((code) => (
+                                <span
+                                  key={code}
+                                  className="px-1.5 py-0.5 rounded-[2px] bg-[var(--bg-well)] border border-[var(--border-hairline)] font-tabular text-[10px] text-[var(--ink-secondary)]"
+                                >
+                                  {code}
+                                </span>
+                              ))}
+                              {effectivePerms.length > 3 && (
+                                <span className="font-tabular text-[10px] text-[var(--ink-muted)]">
+                                  +{effectivePerms.length - 3}
+                                </span>
+                              )}
+                            </div>
+
                             <div className="flex flex-wrap items-center gap-1.5 pt-1">
                               <button
                                 type="button"
@@ -718,11 +899,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => (isEditing ? setEditingUsername(null) : beginEditUser(u))}
+                                onClick={() => beginEditUser(u)}
                                 className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-primary)] inline-flex items-center gap-1 cursor-pointer"
                               >
-                                <KeyRound className="w-3 h-3 text-[var(--accent-dispatch)]" />
-                                <span>{isTh ? 'แก้ไข / รีเซ็ตรหัส' : 'Edit / Reset'}</span>
+                                <ShieldCheck className="w-3 h-3 text-[var(--accent-dispatch)]" />
+                                <span>{isTh ? 'แก้ไข / สิทธิ์' : 'Edit / Perms'}</span>
                               </button>
                               {!isSelf && (
                                 <>
@@ -751,60 +932,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 </>
                               )}
                             </div>
-
-                            {isEditing && (
-                              <div className="p-3 rounded-[3px] bg-[var(--bg-well)] border border-[var(--border-hairline)] space-y-2.5">
-                                <div className="grid grid-cols-1 gap-2">
-                                  <input
-                                    type="text"
-                                    value={editFullName}
-                                    onChange={(e) => setEditFullName(e.target.value)}
-                                    placeholder={isTh ? 'ชื่อ-นามสกุล' : 'Full Name'}
-                                    className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                  />
-                                  <select
-                                    value={editRole}
-                                    onChange={(e) => setEditRole(e.target.value)}
-                                    className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                  >
-                                    <option value="Administrator">Administrator</option>
-                                    <option value="SOCAnalyst">SOCAnalyst</option>
-                                    <option value="ComplianceAuditor">ComplianceAuditor</option>
-                                  </select>
-                                  <input
-                                    type="text"
-                                    value={editDepartment}
-                                    onChange={(e) => setEditDepartment(e.target.value)}
-                                    placeholder={isTh ? 'แผนก' : 'Department'}
-                                    className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                  />
-                                  <input
-                                    type="password"
-                                    value={editResetPassword}
-                                    onChange={(e) => setEditResetPassword(e.target.value)}
-                                    placeholder={isTh ? 'รหัสผ่านใหม่ (เว้นว่างหากไม่เปลี่ยน)' : 'New password (optional)'}
-                                    className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                  />
-                                </div>
-                                <div className="flex justify-end gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingUsername(null)}
-                                    className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] cursor-pointer"
-                                  >
-                                    {isTh ? 'ยกเลิก' : 'Cancel'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleSaveUserEdit(u)}
-                                    disabled={savingUser}
-                                    className="px-3 py-1 rounded-[3px] bg-[var(--accent-dispatch)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer disabled:opacity-50"
-                                  >
-                                    {savingUser ? (isTh ? 'กำลังบันทึก...' : 'Saving...') : isTh ? 'บันทึก' : 'Save'}
-                                  </button>
-                                </div>
-                              </div>
-                            )}
                           </div>
                         );
                       })
@@ -816,10 +943,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <table className="w-full text-left border-collapse">
                       <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-muted)]">
                         <tr>
-                          <th className="py-2.5 px-3.5">{isTh ? 'ชื่อผู้ใช้' : 'Username'}</th>
-                          <th className="py-2.5 px-3.5">{isTh ? 'ชื่อ-นามสกุล' : 'Full Name'}</th>
+                          <th className="py-2.5 px-3.5">{isTh ? 'ผู้ใช้งาน' : 'Account'}</th>
                           <th className="py-2.5 px-3.5">{isTh ? 'บทบาท' : 'Role'}</th>
-                          <th className="py-2.5 px-3.5">{isTh ? 'แผนก' : 'Department'}</th>
+                          <th className="py-2.5 px-3.5">{isTh ? 'สิทธิ์ที่ได้รับ (Permissions)' : 'Granted Permissions'}</th>
                           <th className="py-2.5 px-3.5">{isTh ? 'สถานะ' : 'Status'}</th>
                           <th className="py-2.5 px-3.5 text-right">{isTh ? 'จัดการ' : 'Actions'}</th>
                         </tr>
@@ -827,7 +953,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <tbody className="divide-y divide-[var(--border-hairline)] text-xs">
                         {users.length === 0 ? (
                           <tr>
-                            <td colSpan={6} className="py-10 text-center text-[var(--ink-muted)]">
+                            <td colSpan={5} className="py-10 text-center text-[var(--ink-muted)]">
                               {usersLoading
                                 ? isTh
                                   ? 'กำลังโหลดรายชื่อผู้ใช้งาน...'
@@ -840,157 +966,101 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         ) : (
                           users.map((u) => {
                             const isSelf = user?.username.toLowerCase() === u.username.toLowerCase();
-                            const isEditing = editingUsername === u.username;
                             const isConfirmDelete = confirmDeleteUser === u.username;
+                            const effectivePerms =
+                              u.permissions.length > 0 ? u.permissions : getPresetForRole(u.role);
+                            const isCustom = isCustomPermissionSet(effectivePerms, u.role, roleTemplates);
 
                             return (
-                              <React.Fragment key={u.username}>
-                                <tr className={isEditing ? 'bg-[var(--bg-elevated)]' : 'hover:bg-[var(--bg-elevated)]/60'}>
-                                  <td className="py-2.5 px-3.5 font-tabular font-semibold text-[var(--ink-primary)] whitespace-nowrap">
+                              <tr key={u.username} className="hover:bg-[var(--bg-elevated)]/60">
+                                <td className="py-2.5 px-3.5">
+                                  <div className="font-tabular font-semibold text-[var(--ink-primary)] whitespace-nowrap">
                                     {u.username}
                                     {isSelf && (
                                       <span className="ml-1.5 text-[10px] text-[var(--accent-dispatch)]">(YOU)</span>
                                     )}
-                                  </td>
-                                  <td className="py-2.5 px-3.5 text-[var(--ink-primary)]">{u.fullName}</td>
-                                  <td className="py-2.5 px-3.5 whitespace-nowrap">
-                                    <span className={`stamp ${getRoleStampClass(u.role)}`}>{u.role}</span>
-                                  </td>
-                                  <td className="py-2.5 px-3.5 text-[var(--ink-secondary)]">
-                                    {u.department || '—'}
-                                  </td>
-                                  <td className="py-2.5 px-3.5 whitespace-nowrap">
-                                    <span className={`stamp ${u.isActive ? 'stamp-verified' : 'stamp-critical'}`}>
-                                      {u.isActive ? 'ACTIVE' : 'DISABLED'}
+                                  </div>
+                                  <div className="text-[11px] text-[var(--ink-secondary)]">
+                                    {u.fullName}
+                                    {u.department ? ` · ${u.department}` : ''}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3.5 whitespace-nowrap">
+                                  <span className={`stamp ${getRoleStampClass(u.role)}`}>{u.role}</span>
+                                </td>
+                                <td className="py-2.5 px-3.5">
+                                  <div className="flex flex-wrap items-center gap-1 max-w-[260px]">
+                                    <span className="stamp stamp-info">
+                                      {effectivePerms.length}/{totalPermSlots}
                                     </span>
-                                  </td>
-                                  <td className="py-2.5 px-3.5 whitespace-nowrap text-right">
-                                    <div className="inline-flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleToggleUserActive(u)}
-                                        disabled={isSelf}
-                                        className="px-2 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-primary)] cursor-pointer disabled:opacity-40"
+                                    {isCustom && <span className="stamp stamp-warning">CUSTOM</span>}
+                                    {effectivePerms.slice(0, 2).map((code) => (
+                                      <span
+                                        key={code}
+                                        className="px-1.5 py-0.5 rounded-[2px] bg-[var(--bg-well)] border border-[var(--border-hairline)] font-tabular text-[10px] text-[var(--ink-secondary)]"
                                       >
-                                        {u.isActive ? (isTh ? 'ระงับ' : 'Disable') : isTh ? 'เปิด' : 'Enable'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => (isEditing ? setEditingUsername(null) : beginEditUser(u))}
-                                        className="px-2 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-primary)] inline-flex items-center gap-1 cursor-pointer"
-                                      >
-                                        <KeyRound className="w-3 h-3 text-[var(--accent-dispatch)]" />
-                                        <span>{isTh ? 'แก้ไข' : 'Edit'}</span>
-                                      </button>
-                                      {!isSelf && (
-                                        <>
-                                          {isConfirmDelete && (
-                                            <button
-                                              type="button"
-                                              onClick={() => setConfirmDeleteUser(null)}
-                                              className="px-2 py-1 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-secondary)] cursor-pointer"
-                                            >
-                                              {isTh ? 'ยกเลิก' : 'Cancel'}
-                                            </button>
-                                          )}
+                                        {code}
+                                      </span>
+                                    ))}
+                                    {effectivePerms.length > 2 && (
+                                      <span className="font-tabular text-[10px] text-[var(--ink-muted)]">
+                                        +{effectivePerms.length - 2}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3.5 whitespace-nowrap">
+                                  <span className={`stamp ${u.isActive ? 'stamp-verified' : 'stamp-critical'}`}>
+                                    {u.isActive ? 'ACTIVE' : 'DISABLED'}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3.5 whitespace-nowrap text-right">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleToggleUserActive(u)}
+                                      disabled={isSelf}
+                                      className="px-2 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-primary)] cursor-pointer disabled:opacity-40"
+                                    >
+                                      {u.isActive ? (isTh ? 'ระงับ' : 'Disable') : isTh ? 'เปิด' : 'Enable'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => beginEditUser(u)}
+                                      className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-primary)] inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <ShieldCheck className="w-3 h-3 text-[var(--accent-dispatch)]" />
+                                      <span>{isTh ? 'สิทธิ์ & แก้ไข' : 'Edit & Matrix'}</span>
+                                    </button>
+                                    {!isSelf && (
+                                      <>
+                                        {isConfirmDelete && (
                                           <button
                                             type="button"
-                                            onClick={() => void handleDeleteUser(u.username)}
-                                            disabled={deletingUser === u.username}
-                                            className={`px-2 py-1 rounded-[3px] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                                              isConfirmDelete
-                                                ? 'bg-[var(--state-critical)] text-[var(--bg-ground)]'
-                                                : 'bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-[var(--bg-ground)] text-[var(--state-critical)] border border-[var(--state-critical-border)]'
-                                            }`}
+                                            onClick={() => setConfirmDeleteUser(null)}
+                                            className="px-2 py-1 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[11px] text-[var(--ink-secondary)] cursor-pointer"
                                           >
-                                            <Trash2 className="w-3 h-3" />
-                                            <span>{isConfirmDelete ? (isTh ? 'ยืนยัน' : 'Confirm') : isTh ? 'ลบ' : 'Delete'}</span>
+                                            {isTh ? 'ยกเลิก' : 'Cancel'}
                                           </button>
-                                        </>
-                                      )}
-                                    </div>
-                                  </td>
-                                </tr>
-                                {isEditing && (
-                                  <tr className="bg-[var(--bg-well)]">
-                                    <td colSpan={6} className="p-3.5 border-b border-[var(--border-hairline)]">
-                                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-                                        <div>
-                                          <label className="block text-[11px] text-[var(--ink-muted)] mb-1">
-                                            {isTh ? 'ชื่อ-นามสกุล' : 'Full Name'}
-                                          </label>
-                                          <input
-                                            type="text"
-                                            value={editFullName}
-                                            onChange={(e) => setEditFullName(e.target.value)}
-                                            className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                          />
-                                        </div>
-                                        <div>
-                                          <label className="block text-[11px] text-[var(--ink-muted)] mb-1">
-                                            {isTh ? 'บทบาท (Role)' : 'Role'}
-                                          </label>
-                                          <select
-                                            value={editRole}
-                                            onChange={(e) => setEditRole(e.target.value)}
-                                            className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                          >
-                                            <option value="Administrator">Administrator</option>
-                                            <option value="SOCAnalyst">SOCAnalyst</option>
-                                            <option value="ComplianceAuditor">ComplianceAuditor</option>
-                                          </select>
-                                        </div>
-                                        <div>
-                                          <label className="block text-[11px] text-[var(--ink-muted)] mb-1">
-                                            {isTh ? 'แผนก' : 'Department'}
-                                          </label>
-                                          <input
-                                            type="text"
-                                            value={editDepartment}
-                                            onChange={(e) => setEditDepartment(e.target.value)}
-                                            className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                          />
-                                        </div>
-                                        <div>
-                                          <label className="block text-[11px] text-[var(--ink-muted)] mb-1">
-                                            {isTh ? 'รีเซ็ตรหัสผ่าน (ไม่บังคับ)' : 'Reset Password (optional)'}
-                                          </label>
-                                          <input
-                                            type="password"
-                                            value={editResetPassword}
-                                            onChange={(e) => setEditResetPassword(e.target.value)}
-                                            placeholder="••••••••"
-                                            className="w-full px-2.5 py-1.5 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
-                                          />
-                                        </div>
-                                      </div>
-                                      <div className="flex justify-end gap-2 mt-3">
+                                        )}
                                         <button
                                           type="button"
-                                          onClick={() => setEditingUsername(null)}
-                                          className="px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] cursor-pointer"
+                                          onClick={() => void handleDeleteUser(u.username)}
+                                          disabled={deletingUser === u.username}
+                                          className={`px-2 py-1 rounded-[3px] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                            isConfirmDelete
+                                              ? 'bg-[var(--state-critical)] text-[var(--bg-ground)]'
+                                              : 'bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-[var(--bg-ground)] text-[var(--state-critical)] border border-[var(--state-critical-border)]'
+                                          }`}
                                         >
-                                          {isTh ? 'ยกเลิก' : 'Cancel'}
+                                          <Trash2 className="w-3 h-3" />
+                                          <span>{isConfirmDelete ? (isTh ? 'ยืนยัน' : 'Confirm') : isTh ? 'ลบ' : 'Delete'}</span>
                                         </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleSaveUserEdit(u)}
-                                          disabled={savingUser}
-                                          className="px-3.5 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer disabled:opacity-50"
-                                        >
-                                          {savingUser
-                                            ? isTh
-                                              ? 'กำลังบันทึก...'
-                                              : 'Saving...'
-                                            : isTh
-                                            ? 'บันทึกการเปลี่ยนแปลง'
-                                            : 'Save Changes'}
-                                        </button>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                )}
-                              </React.Fragment>
+                                      </>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
                             );
                           })
                         )}
@@ -999,7 +1069,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </section>
 
-                {/* Create User Form */}
+                {/* Create User Form (with Role Preset + Collapsible Permission Matrix) */}
                 <section className="xl:col-span-4 dispatch-surface overflow-hidden min-w-0">
                   <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center gap-2">
                     <Plus className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
@@ -1040,11 +1110,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
-                          {isTh ? 'บทบาท (RBAC Role)' : 'Role'}
+                          {isTh ? 'ชุดสิทธิ์เริ่มต้น (Role Preset)' : 'Role Preset'}
                         </label>
                         <select
                           value={newRole}
-                          onChange={(e) => setNewRole(e.target.value)}
+                          onChange={(e) => handleNewRoleChange(e.target.value)}
                           className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
                         >
                           <option value="SOCAnalyst">SOCAnalyst</option>
@@ -1091,9 +1161,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
 
+                    {/* Collapsible Granular Permission Matrix for New Account */}
+                    <div className="pt-2 border-t border-[var(--border-hairline)]">
+                      <button
+                        type="button"
+                        onClick={() => setShowCreateMatrix((prev) => !prev)}
+                        aria-expanded={showCreateMatrix}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-left cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--ink-primary)]">
+                          {showCreateMatrix ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+                          )}
+                          <span>
+                            {isTh ? 'กำหนดสิทธิ์รายโมดูล' : 'Customize Permissions'}
+                          </span>
+                        </span>
+                        <span className="stamp stamp-info">
+                          {newPermissions.length}/{totalPermSlots}
+                        </span>
+                      </button>
+
+                      {showCreateMatrix && (
+                        <div className="mt-3">
+                          <PermissionMatrixEditor
+                            lang={lang}
+                            selectedPermissions={newPermissions}
+                            onChange={setNewPermissions}
+                            role={newRole}
+                            roleTemplates={roleTemplates}
+                            catalog={permissionCatalog}
+                            compact
+                          />
+                        </div>
+                      )}
+                    </div>
+
                     <button
                       type="submit"
-                      disabled={creatingUser || !isAdmin}
+                      disabled={creatingUser}
                       className="w-full px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
                     >
                       {creatingUser
@@ -1101,8 +1209,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           ? 'กำลังสร้างบัญชี...'
                           : 'Creating Account...'
                         : isTh
-                        ? 'เพิ่มผู้ใช้งานใหม่'
-                        : 'Create User'}
+                        ? `เพิ่มผู้ใช้งานใหม่ (${newPermissions.length} สิทธิ์)`
+                        : `Create User (${newPermissions.length} perms)`}
                     </button>
                   </form>
                 </section>
@@ -1112,10 +1220,164 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
+      {/* Edit User & Interactive RBAC Permission Matrix Modal */}
+      {editingUser && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            isTh
+              ? `แก้ไขผู้ใช้งานและสิทธิ์ ${editingUser.username}`
+              : `Edit user and permissions for ${editingUser.username}`
+          }
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/75"
+          onClick={() => setEditingUser(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl max-h-[90vh] flex flex-col dispatch-surface border-[var(--border-strong)] overflow-hidden"
+          >
+            <div className="px-5 py-3.5 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-[var(--ink-primary)] truncate">
+                    {isTh ? 'จัดการบัญชีและเมทริกซ์สิทธิ์ RBAC: ' : 'Edit Account & RBAC Permission Matrix: '}
+                    <span className="font-tabular text-[var(--accent-dispatch)]">
+                      {editingUser.username}
+                    </span>
+                  </h3>
+                  <p className="text-[11px] text-[var(--ink-muted)]">
+                    {isTh
+                      ? 'เลือกบทบาทเริ่มต้น (Role Preset) แล้วปรับแต่งสิทธิ์เฉพาะจุดทั้ง 22 รายการได้ตามหลัก Least Privilege'
+                      : 'Choose a Role preset and fine-tune individual granular permissions across all 22 capabilities.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingUser(null)}
+                aria-label="Close modal"
+                className="p-1.5 rounded-[3px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSaveUserEdit(e)}
+              className="flex-1 overflow-y-auto p-5 space-y-5 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                    {isTh ? 'ชื่อ-นามสกุล' : 'Full Name'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editFullName}
+                    onChange={(e) => setEditFullName(e.target.value)}
+                    className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                    {isTh ? 'บทบาท (Role Preset)' : 'Role Preset'}
+                  </label>
+                  <select
+                    value={editRole}
+                    onChange={(e) => handleEditRoleChange(e.target.value)}
+                    className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
+                  >
+                    <option value="Administrator">Administrator</option>
+                    <option value="SOCAnalyst">SOCAnalyst</option>
+                    <option value="ComplianceAuditor">ComplianceAuditor</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                    {isTh ? 'แผนก' : 'Department'}
+                  </label>
+                  <input
+                    type="text"
+                    value={editDepartment}
+                    onChange={(e) => setEditDepartment(e.target.value)}
+                    className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                    {isTh ? 'รีเซ็ตรหัสผ่าน (ไม่บังคับ)' : 'Reset Password (optional)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={editResetPassword}
+                    onChange={(e) => setEditResetPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {user?.username.toLowerCase() !== editingUser.username.toLowerCase() && (
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--ink-primary)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editIsActive}
+                    onChange={(e) => setEditIsActive(e.target.checked)}
+                    className="accent-[var(--accent-dispatch)] w-4 h-4"
+                  />
+                  <span>{isTh ? 'เปิดใช้งานบัญชีนี้ (Account Active)' : 'Account Active'}</span>
+                </label>
+              )}
+
+              <PermissionMatrixEditor
+                lang={lang}
+                selectedPermissions={editPermissions}
+                onChange={setEditPermissions}
+                role={editRole}
+                roleTemplates={roleTemplates}
+                catalog={permissionCatalog}
+              />
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-4 border-t border-[var(--border-hairline)]">
+                <button
+                  type="button"
+                  onClick={() => setEditingUser(null)}
+                  className="px-3.5 py-2 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] cursor-pointer"
+                >
+                  {isTh ? 'ยกเลิก' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingUser}
+                  className="px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>
+                    {savingUser
+                      ? isTh
+                        ? 'กำลังบันทึก...'
+                        : 'Saving...'
+                      : isTh
+                      ? `บันทึกบัญชีและสิทธิ์ (${editPermissions.length})`
+                      : `Save User & Permissions (${editPermissions.length})`}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ==================================================================== */}
       {/* TAB 2: ALERT CHANNELS                                                */}
       {/* ==================================================================== */}
-      {activeTab === 'alerts' && (
+      {activeTab === 'alerts' && canManageAlerts && (
         <div className="space-y-5">
           <section className="dispatch-surface overflow-hidden grid grid-cols-1 sm:grid-cols-3 gap-px bg-[var(--border-hairline)]">
             <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-3.5 min-w-0">
@@ -1227,7 +1489,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleTestChannel(ch)}
-                              disabled={testingChannelId === ch.id || !isAdmin}
+                              disabled={testingChannelId === ch.id}
                               className="px-2.5 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                             >
                               <Send className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
@@ -1245,38 +1507,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleToggleChannel(ch)}
-                              disabled={togglingChannelId === ch.id || !isAdmin}
+                              disabled={togglingChannelId === ch.id}
                               className="px-2.5 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] cursor-pointer disabled:opacity-40"
                             >
                               {ch.enabled ? (isTh ? 'ปิดชั่วคราว' : 'Disable') : isTh ? 'เปิดใช้งาน' : 'Enable'}
                             </button>
 
-                            {isAdmin && (
-                              <>
-                                {isConfirmDelete && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteChannel(null)}
-                                    className="px-2 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] cursor-pointer"
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => void handleDeleteChannel(ch.id)}
-                                  disabled={deletingChannelId === ch.id}
-                                  className={`px-2.5 py-1.5 rounded-[3px] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                                    isConfirmDelete
-                                      ? 'bg-[var(--state-critical)] text-[var(--bg-ground)]'
-                                      : 'bg-[var(--state-critical-tint)] text-[var(--state-critical)] border border-[var(--state-critical-border)]'
-                                  }`}
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  <span>{isConfirmDelete ? (isTh ? 'ยืนยันลบ' : 'Confirm') : isTh ? 'ลบ' : 'Delete'}</span>
-                                </button>
-                              </>
+                            {isConfirmDelete && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteChannel(null)}
+                                className="px-2 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteChannel(ch.id)}
+                              disabled={deletingChannelId === ch.id}
+                              className={`px-2.5 py-1.5 rounded-[3px] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                isConfirmDelete
+                                  ? 'bg-[var(--state-critical)] text-[var(--bg-ground)]'
+                                  : 'bg-[var(--state-critical-tint)] text-[var(--state-critical)] border border-[var(--state-critical-border)]'
+                              }`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{isConfirmDelete ? (isTh ? 'ยืนยันลบ' : 'Confirm') : isTh ? 'ลบ' : 'Delete'}</span>
+                            </button>
                           </div>
                         </div>
 
@@ -1311,14 +1569,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               <form onSubmit={(e) => void handleAddChannel(e)} className="p-4 space-y-3 text-xs">
-                {!isAdmin && (
-                  <div className="px-3 py-2 rounded-[2px] bg-[var(--state-warning-tint)] border border-[var(--state-warning-border)] text-[var(--state-warning)] text-[11px]">
-                    {isTh
-                      ? 'เฉพาะผู้ดูแลระบบ (Administrator) เท่านั้นที่เพิ่มหรือทดสอบช่องทางแจ้งเตือนได้'
-                      : 'Administrator role required to add or test channels.'}
-                  </div>
-                )}
-
                 <div>
                   <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
                     {isTh ? 'ชื่อช่องทาง (Channel Name)' : 'Channel Name'} *
@@ -1391,7 +1641,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <button
                   type="submit"
-                  disabled={addingChannel || !isAdmin}
+                  disabled={addingChannel}
                   className="w-full px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
                 >
                   {addingChannel
@@ -1411,7 +1661,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ==================================================================== */}
       {/* TAB 3: SYSTEM SETTINGS                                               */}
       {/* ==================================================================== */}
-      {activeTab === 'system' && (
+      {activeTab === 'system' && canManageSettings && (
         <div className="space-y-5">
           {settingsError && (
             <div className="px-4 py-3 rounded-[3px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular flex items-center gap-2 break-words">
@@ -1461,14 +1711,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <form onSubmit={(e) => void handleSaveSystemSettings(e)} className="p-4 sm:p-5 space-y-5 text-xs">
-              {!isAdmin && (
-                <div className="px-3.5 py-2.5 rounded-[3px] bg-[var(--state-warning-tint)] border border-[var(--state-warning-border)] text-[var(--state-warning)] text-xs">
-                  {isTh
-                    ? 'โหมดอ่านอย่างเดียว: ต้องใช้สิทธิ์ Administrator เพื่อบันทึกการตั้งค่าระบบ'
-                    : 'Read-only mode: Administrator role is required to update system settings.'}
-                </div>
-              )}
-
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
@@ -1478,8 +1720,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="text"
                     value={appName}
                     onChange={(e) => setAppName(e.target.value)}
-                    disabled={!isAdmin}
-                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
+                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
                   />
                 </div>
 
@@ -1491,9 +1732,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="text"
                     value={environment}
                     onChange={(e) => setEnvironment(e.target.value)}
-                    disabled={!isAdmin}
                     placeholder="Production"
-                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
+                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
                   />
                 </div>
 
@@ -1504,8 +1744,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <select
                     value={defenseMode}
                     onChange={(e) => setDefenseMode(e.target.value as DefenseMode)}
-                    disabled={!isAdmin}
-                    className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
+                    className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
                   >
                     <option value="AuditOnly">AuditOnly (Log & Alert Only)</option>
                     <option value="ActiveBlock">ActiveBlock (Auto-Mitigate)</option>
@@ -1523,8 +1762,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     max={100}
                     value={alertRiskThreshold}
                     onChange={(e) => setAlertRiskThreshold(Number(e.target.value))}
-                    disabled={!isAdmin}
-                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
+                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
                   />
                 </div>
 
@@ -1537,8 +1775,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     min={90}
                     value={wormRetentionDays}
                     onChange={(e) => setWormRetentionDays(Number(e.target.value))}
-                    disabled={!isAdmin}
-                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
+                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
                   />
                   <span className="block text-[10px] text-[var(--ink-muted)] mt-1">
                     {isTh ? 'พ.ร.บ.คอมพิวเตอร์ฯ ม.26 กำหนดขั้นต่ำ 90 วัน' : 'Thai CCA Sec. 26 mandates >= 90 days'}
@@ -1553,9 +1790,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="text"
                     value={ntpServerHost}
                     onChange={(e) => setNtpServerHost(e.target.value)}
-                    disabled={!isAdmin}
                     placeholder="time.nist.gov"
-                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
+                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
                   />
                 </div>
               </div>
@@ -1577,9 +1813,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     role="switch"
                     aria-checked={enableThreatDetection}
-                    disabled={!isAdmin}
                     onClick={() => setEnableThreatDetection((v) => !v)}
-                    className={`stamp shrink-0 cursor-pointer disabled:opacity-50 ${
+                    className={`stamp shrink-0 cursor-pointer ${
                       enableThreatDetection ? 'stamp-verified' : ''
                     }`}
                   >
@@ -1602,9 +1837,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     role="switch"
                     aria-checked={enableMerkleChaining}
-                    disabled={!isAdmin}
                     onClick={() => setEnableMerkleChaining((v) => !v)}
-                    className={`stamp shrink-0 cursor-pointer disabled:opacity-50 ${
+                    className={`stamp shrink-0 cursor-pointer ${
                       enableMerkleChaining ? 'stamp-verified' : 'stamp-warning'
                     }`}
                   >
@@ -1616,7 +1850,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="flex justify-end pt-2 border-t border-[var(--border-hairline)]">
                 <button
                   type="submit"
-                  disabled={savingSettings || !isAdmin}
+                  disabled={savingSettings}
                   className="w-full sm:w-auto px-5 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
                 >
                   <Save className="w-3.5 h-3.5" />
@@ -1634,6 +1868,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </form>
           </section>
         </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB 4: OAUTH 2.0 / OIDC SSO (?section=oidc)                          */}
+      {/* ==================================================================== */}
+      {activeTab === 'oidc' && canManageSettings && (
+        <OidcSsoSettingsTab lang={lang} canManageSettings={canManageSettings} />
       )}
     </div>
   );

@@ -24,6 +24,7 @@ import {
 } from '../../api/operationsApi';
 import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface AgentsViewProps {
   lang: Language;
@@ -70,7 +71,7 @@ const ResourceGauge: React.FC<{ label: string; value?: number | null }> = ({ lab
 
 export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
   const isTh = lang === 'th';
-  const isAdmin = user?.role === 'Administrator' || user?.role === 'Admin';
+  const canManageAgents = hasPermission(user, PERMISSIONS.AGENTS_MANAGE);
 
   const [fleet, setFleet] = useState<AgentsFleetSummary | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -262,7 +263,8 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
         </div>
       )}
 
-      {/* Enroll Agent Panel */}
+      {/* Enroll Agent Panel (Requires agents:manage) */}
+      {canManageAgents && (
       <section className="dispatch-surface overflow-hidden">
         <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -292,14 +294,6 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
 
         {(showEnrollPanel || enrolledResult) && (
           <div className="p-4 space-y-4">
-            {!isAdmin && (
-              <div className="px-3.5 py-2.5 rounded-[3px] bg-[var(--state-warning-tint)] border border-[var(--state-warning-border)] text-[var(--state-warning)] text-xs">
-                {isTh
-                  ? 'ต้องใช้สิทธิ์ผู้ดูแลระบบ (Administrator) เพื่อออก Token ลงทะเบียน Agent'
-                  : 'Administrator privileges required to enroll new agents.'}
-              </div>
-            )}
-
             <form
               onSubmit={(e) => void handleEnroll(e)}
               className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end text-xs"
@@ -354,7 +348,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
 
               <button
                 type="submit"
-                disabled={enrolling || !isAdmin}
+                disabled={enrolling}
                 className="w-full px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
               >
                 {enrolling
@@ -469,6 +463,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
           </div>
         )}
       </section>
+      )}
 
       {/* Agent Fleet Inventory */}
       <section className="dispatch-surface overflow-hidden">
@@ -583,7 +578,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
                         : 'Never'}
                     </span>
 
-                    {isAdmin && (
+                    {canManageAgents && (
                       <div className="flex items-center gap-1.5 shrink-0">
                         {isConfirmDelete && (
                           <button
@@ -684,7 +679,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
                           : 'Never'}
                       </td>
                       <td className="py-2.5 px-3.5 whitespace-nowrap text-right">
-                        {isAdmin ? (
+                        {canManageAgents ? (
                           <div className="inline-flex items-center gap-1.5">
                             {isConfirmDelete && (
                               <button

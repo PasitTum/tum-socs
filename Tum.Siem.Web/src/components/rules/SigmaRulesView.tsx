@@ -22,7 +22,15 @@ import {
 import { siemApi } from '../../api/siemApi';
 import { operationsApi, type SigmaRuleTestResult } from '../../api/operationsApi';
 import type { SigmaRuleItem, SigmaRulesSummary, UploadSigmaRulesResult } from '../../types/siem';
+import type { UserProfile } from '../../types/auth';
+import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
+
+interface SigmaRulesViewProps {
+  user?: UserProfile | null;
+  lang?: Language;
+}
 
 type RightPanelMode = 'editor' | 'upload' | 'test';
 
@@ -161,7 +169,10 @@ function serializeRuleToYaml(rule: SigmaRuleItem): string {
   return lines.join('\n');
 }
 
-export const SigmaRulesView: React.FC = () => {
+export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lang = 'th' }) => {
+  const canWriteRules = hasPermission(user, PERMISSIONS.RULES_WRITE);
+  const isTh = lang === 'th';
+
   const [yamlInput, setYamlInput] = useState<string>(() => createNewRuleTemplate());
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [rulesSummary, setRulesSummary] = useState<SigmaRulesSummary | null>(null);
@@ -174,9 +185,14 @@ export const SigmaRulesView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [levelFilter, setLevelFilter] = useState<'all' | 'critical' | 'high' | 'medium' | 'low'>('all');
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [rightMode, setRightMode] = useState<RightPanelMode>(() => parseInitialRightMode());
+  const [rightMode, setRightMode] = useState<RightPanelMode>(() =>
+    canWriteRules ? parseInitialRightMode() : 'test'
+  );
+
+  const effectiveRightMode: RightPanelMode = canWriteRules ? rightMode : 'test';
 
   const handleRightModeChange = (mode: RightPanelMode) => {
+    if (!canWriteRules && mode !== 'test') return;
     setRightMode(mode);
     setQueryParam('panel', mode === 'editor' ? null : mode);
   };
@@ -635,18 +651,24 @@ export const SigmaRulesView: React.FC = () => {
                         >
                           {rule.level}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleRule(rule)}
-                          disabled={isToggling}
-                          title={isEnabled ? 'คลิกเพื่อปิดกฎนี้' : 'คลิกเพื่อเปิดใช้งานกฎนี้'}
-                          className={`stamp cursor-pointer transition-colors disabled:opacity-50 ${
-                            isEnabled ? 'stamp-verified' : ''
-                          }`}
-                        >
-                          <Power className="w-2.5 h-2.5" />
-                          <span>{isToggling ? '...' : isEnabled ? 'เปิด' : 'ปิด'}</span>
-                        </button>
+                        {canWriteRules ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleRule(rule)}
+                            disabled={isToggling}
+                            title={isEnabled ? 'คลิกเพื่อปิดกฎนี้' : 'คลิกเพื่อเปิดใช้งานกฎนี้'}
+                            className={`stamp cursor-pointer transition-colors disabled:opacity-50 ${
+                              isEnabled ? 'stamp-verified' : ''
+                            }`}
+                          >
+                            <Power className="w-2.5 h-2.5" />
+                            <span>{isToggling ? '...' : isEnabled ? 'เปิด' : 'ปิด'}</span>
+                          </button>
+                        ) : (
+                          <span className={`stamp ${isEnabled ? 'stamp-verified' : ''}`}>
+                            {isEnabled ? (isTh ? 'เปิด' : 'ON') : isTh ? 'ปิด' : 'OFF'}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -684,6 +706,7 @@ export const SigmaRulesView: React.FC = () => {
                           </pre>
                         </div>
 
+                        {canWriteRules && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
                           <div className="flex flex-wrap items-center gap-2">
                             <button
@@ -737,6 +760,7 @@ export const SigmaRulesView: React.FC = () => {
                             </button>
                           </div>
                         </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -750,34 +774,38 @@ export const SigmaRulesView: React.FC = () => {
         <section className="xl:col-span-5 dispatch-surface flex flex-col min-w-0 overflow-hidden">
           <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1 bg-[var(--bg-well)] p-0.5 rounded-[3px] border border-[var(--border-hairline)] max-w-full">
-              <button
-                type="button"
-                onClick={() => handleRightModeChange('editor')}
-                className={`px-2.5 py-1 rounded-[2px] text-xs font-medium cursor-pointer transition-colors ${
-                  rightMode === 'editor'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                YAML Editor
-              </button>
-              <button
-                type="button"
-                onClick={() => handleRightModeChange('upload')}
-                className={`px-2.5 py-1 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  rightMode === 'upload'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                <Upload className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-                <span>อัปโหลดไฟล์กฎ</span>
-              </button>
+              {canWriteRules && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleRightModeChange('editor')}
+                    className={`px-2.5 py-1 rounded-[2px] text-xs font-medium cursor-pointer transition-colors ${
+                      effectiveRightMode === 'editor'
+                        ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    YAML Editor
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRightModeChange('upload')}
+                    className={`px-2.5 py-1 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      effectiveRightMode === 'upload'
+                        ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                    <span>อัปโหลดไฟล์กฎ</span>
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => handleRightModeChange('test')}
                 className={`px-2.5 py-1 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  rightMode === 'test'
+                  effectiveRightMode === 'test'
                     ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
                     : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
                 }`}
@@ -788,7 +816,7 @@ export const SigmaRulesView: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {rightMode === 'editor' && (
+              {canWriteRules && effectiveRightMode === 'editor' && (
                 <>
                   <input
                     ref={editorFileInputRef}
@@ -819,7 +847,7 @@ export const SigmaRulesView: React.FC = () => {
                   </button>
                 </>
               )}
-              {rightMode === 'upload' && allRules.length > 0 && (
+              {(effectiveRightMode === 'upload' || !canWriteRules) && allRules.length > 0 && (
                 <button
                   type="button"
                   onClick={handleExportAllRulesJson}
@@ -832,7 +860,7 @@ export const SigmaRulesView: React.FC = () => {
             </div>
           </div>
 
-          {rightMode === 'editor' && (
+          {canWriteRules && effectiveRightMode === 'editor' && (
             <div className="p-4 flex-1 flex flex-col gap-3">
               {editingRuleId && (
                 <div className="text-[11px] font-tabular text-[var(--ink-muted)] break-all">
@@ -882,7 +910,7 @@ export const SigmaRulesView: React.FC = () => {
             </div>
           )}
 
-          {rightMode === 'upload' && (
+          {canWriteRules && effectiveRightMode === 'upload' && (
             <div className="p-4 flex-1 flex flex-col gap-3.5">
               <input
                 ref={fileInputRef}
@@ -1042,7 +1070,7 @@ export const SigmaRulesView: React.FC = () => {
             </div>
           )}
 
-          {rightMode === 'test' && (
+          {effectiveRightMode === 'test' && (
             <div className="p-4 flex-1 flex flex-col gap-3.5 text-xs">
               <div>
                 <span className="block text-[11px] text-[var(--ink-muted)] mb-1.5">

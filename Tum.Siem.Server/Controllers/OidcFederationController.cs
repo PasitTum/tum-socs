@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -43,7 +44,7 @@ public sealed class OidcFederationController : ControllerBase
     /// <summary>
     /// Returns the sanitized external OIDC federation configuration (client secret is always masked).
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.SettingsManage)]
     [HttpGet("config")]
     [ProducesResponseType(typeof(ExternalOidcConfigDto), StatusCodes.Status200OK)]
     public IActionResult GetConfig()
@@ -54,7 +55,7 @@ public sealed class OidcFederationController : ControllerBase
     /// <summary>
     /// Validates and atomically persists external OIDC federation settings.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.SettingsManage)]
     [HttpPut("config")]
     [ProducesResponseType(typeof(ExternalOidcConfigDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -91,7 +92,7 @@ public sealed class OidcFederationController : ControllerBase
     /// <summary>
     /// Performs a live OIDC discovery and JWKS verification probe against the configured (or overridden) Authority.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.SettingsManage)]
     [HttpPost("test")]
     [ProducesResponseType(typeof(OidcDiscoveryTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]

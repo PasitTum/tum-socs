@@ -21,6 +21,7 @@ import type { SystemStatus } from '../../types/siem';
 import type { UserProfile } from '../../types/auth';
 import { translations, type Language } from '../../i18n/translations';
 import { TAB_ROUTES } from '../../utils/router';
+import { ALL_PERMISSION_CODES, canAccessTab, getEffectivePermissions } from '../../utils/permissions';
 
 export type ActiveTab =
   | 'radar'
@@ -71,7 +72,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, [isMobileOpen, onCloseMobile]);
 
-  const navItems: { id: ActiveTab; label: string; icon: React.FC<{ className?: string }> }[] = [
+  const allNavItems: { id: ActiveTab; label: string; icon: React.FC<{ className?: string }> }[] = [
     { id: 'radar', label: t.navRadar, icon: Shield },
     { id: 'explorer', label: t.navExplorer, icon: Search },
     { id: 'graph', label: t.navGraph, icon: Network },
@@ -85,6 +86,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'deployment', label: t.navDeployment, icon: Boxes },
     { id: 'settings', label: t.navSettings, icon: Settings },
   ];
+
+  const navItems = allNavItems.filter((item) => canAccessTab(user, item.id));
+  const grantedPermCount = getEffectivePermissions(user).length;
+  const totalPermCount = ALL_PERMISSION_CODES.length;
 
   const chainLabel = status
     ? status.chainIntact
@@ -201,10 +206,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </dl>
 
         {user && (
-          <div className="pt-3 border-t border-[var(--border-hairline)]">
+          <div className="pt-3 border-t border-[var(--border-hairline)] space-y-1.5">
             <div className="text-xs font-medium text-[var(--ink-primary)] truncate">{user.fullName}</div>
-            <div className="text-[11px] text-[var(--ink-muted)] font-tabular truncate mt-0.5">
-              {user.role}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--ink-muted)] font-tabular truncate">
+                {user.role}
+              </span>
+              <span
+                className={`stamp shrink-0 ${
+                  grantedPermCount >= totalPermCount
+                    ? 'stamp-warning'
+                    : grantedPermCount > 0
+                    ? 'stamp-info'
+                    : 'stamp-critical'
+                }`}
+                title={
+                  lang === 'th'
+                    ? `สิทธิ์ที่ได้รับ ${grantedPermCount} จาก ${totalPermCount} รายการ`
+                    : `${grantedPermCount} of ${totalPermCount} granular permissions granted`
+                }
+              >
+                {grantedPermCount}/{totalPermCount} PERMS
+              </span>
             </div>
           </div>
         )}

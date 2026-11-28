@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
+using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Siem.Server.Models;
 
@@ -40,7 +41,7 @@ public sealed record OidcDiscoveryDocument
     public IReadOnlyList<string> IdTokenSigningAlgValuesSupported { get; init; } = ["RS256"];
 
     [JsonPropertyName("scopes_supported")]
-    public IReadOnlyList<string> ScopesSupported { get; init; } = ["openid", "profile", "email", "roles", "offline_access"];
+    public IReadOnlyList<string> ScopesSupported { get; init; } = ["openid", "profile", "email", "roles", "permissions", "offline_access"];
 
     [JsonPropertyName("token_endpoint_auth_methods_supported")]
     public IReadOnlyList<string> TokenEndpointAuthMethodsSupported { get; init; } = ["none", "client_secret_post"];
@@ -213,6 +214,10 @@ public sealed record OAuth2TokenResponse
 
     [JsonPropertyName("scope")]
     public string Scope { get; init; } = string.Empty;
+
+    [JsonPropertyName("user")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public UserProfileDto? User { get; init; }
 }
 
 /// <summary>

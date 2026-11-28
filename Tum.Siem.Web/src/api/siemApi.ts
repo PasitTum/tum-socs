@@ -23,11 +23,21 @@ import type {
   LoginResponse,
   UserProfile,
 } from '../types/auth';
+import {
+  clearAuthSessionStorage,
+  loginWithOAuth2Pkce,
+  OidcApiError,
+  REFRESH_TOKEN_STORAGE_KEY,
+  revokeOAuth2Token,
+  TOKEN_STORAGE_KEY,
+  USER_STORAGE_KEY,
+  WebCryptoUnavailableError,
+} from './oidcApi';
 
 const API_BASE = '/api';
 
 function getAuthHeader(): Record<string, string> {
-  const token = localStorage.getItem('tum_siem_token');
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
   if (token) {
     return { Authorization: `Bearer ${token}` };
   }
@@ -36,8 +46,7 @@ function getAuthHeader(): Record<string, string> {
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
-    localStorage.removeItem('tum_siem_token');
-    localStorage.removeItem('tum_siem_user');
+    clearAuthSessionStorage();
   }
 
   if (!res.ok) {
@@ -56,33 +65,66 @@ async function handleResponse<T>(res: Response): Promise<T> {
 }
 
 export const siemApi = {
-  // Authentication Endpoints
+  // Authentication Endpoints (OAuth 2.0 Authorization Code + PKCE S256 with controlled fallback)
   async login(username: string, password: string): Promise<LoginResponse> {
-    const res = await fetch(`${API_BASE}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    const data = await handleResponse<LoginResponse>(res);
-    localStorage.setItem('tum_siem_token', data.token);
-    localStorage.setItem('tum_siem_user', JSON.stringify(data.user));
-    return data;
+    try {
+      const tokenRes = await loginWithOAuth2Pkce(username, password);
+      return {
+        token: tokenRes.access_token,
+        tokenType: tokenRes.token_type || 'Bearer',
+        expiresInSeconds: tokenRes.expires_in,
+        user: tokenRes.user,
+        authFlow: 'oauth2_pkce',
+      };
+    } catch (err) {
+      const canFallback =
+        err instanceof WebCryptoUnavailableError ||
+        (err instanceof OidcApiError &&
+          (err.status === 404 || err.status === 405 || err.status === 501));
+
+      if (!canFallback) {
+        throw err;
+      }
+
+      const res = await fetch(`${API_BASE}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await handleResponse<LoginResponse>(res);
+      localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(data.user));
+      return { ...data, authFlow: 'legacy_password' };
+    }
   },
 
   async getCurrentUser(): Promise<UserProfile> {
     const res = await fetch(`${API_BASE}/auth/me`, {
       headers: { ...getAuthHeader() },
     });
-    return handleResponse<UserProfile>(res);
+    const profile = await handleResponse<UserProfile>(res);
+    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(profile));
+    return profile;
   },
 
   logout(): void {
+    const accessToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+    const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
+    const authHeaders = getAuthHeader();
+
+    if (accessToken) {
+      void revokeOAuth2Token(accessToken);
+    }
+    if (refreshToken) {
+      void revokeOAuth2Token(refreshToken);
+    }
+
     fetch(`${API_BASE}/auth/logout`, {
       method: 'POST',
-      headers: { ...getAuthHeader() },
+      headers: { ...authHeaders },
     }).catch(() => {});
-    localStorage.removeItem('tum_siem_token');
-    localStorage.removeItem('tum_siem_user');
+
+    clearAuthSessionStorage();
   },
 
   // Dataset Management & Production Clean Reset

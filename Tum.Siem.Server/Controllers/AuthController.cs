@@ -1,9 +1,11 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using System.Linq;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Services;
@@ -16,10 +18,12 @@ namespace Tum.Siem.Server.Controllers;
 public sealed class AuthController : ControllerBase
 {
     private readonly IAuthService _authService;
+    private readonly IOidcProviderService? _oidcProvider;
 
-    public AuthController(IAuthService authService)
+    public AuthController(IAuthService authService, IOidcProviderService? oidcProvider = null)
     {
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
+        _oidcProvider = oidcProvider;
     }
 
     /// <summary>
@@ -69,12 +73,20 @@ public sealed class AuthController : ControllerBase
 
         if (profile == null && User?.Identity?.IsAuthenticated == true)
         {
+            string resolvedRole = User.FindFirstValue(ClaimTypes.Role) ?? string.Empty;
+            var claimPerms = User.FindAll(SiemPermissions.ClaimType)
+                .Select(c => c.Value)
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
             profile = new UserProfileDto
             {
                 Username = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.Identity.Name ?? string.Empty,
                 FullName = User.FindFirstValue("full_name") ?? string.Empty,
-                Role = User.FindFirstValue(ClaimTypes.Role) ?? string.Empty,
-                Department = User.FindFirstValue("department") ?? string.Empty
+                Role = resolvedRole,
+                Department = User.FindFirstValue("department") ?? string.Empty,
+                Permissions = claimPerms.Length > 0 ? claimPerms : SiemPermissions.GetDefaultPermissionsForRole(resolvedRole)
             };
         }
 
@@ -102,6 +114,13 @@ public sealed class AuthController : ControllerBase
     {
         string? authHeader = Request.Headers["Authorization"];
         bool revoked = _authService.RevokeToken(authHeader);
+        if (!revoked && _oidcProvider != null && !string.IsNullOrWhiteSpace(authHeader))
+        {
+            string rawToken = authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                ? authHeader.Substring(7).Trim()
+                : authHeader.Trim();
+            revoked = _oidcProvider.RevokeToken(rawToken);
+        }
         return Ok(new { message = "Logged out successfully", revoked });
     }
 }
