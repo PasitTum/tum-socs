@@ -26,3 +26,12 @@ Tum.Log/[Oo]bj/
 Tum.Socs/[Bb]in/
 Tum.Socs/[Oo]bj/
 tum_logs/
+
+# Local environment secrets (never commit generated .env files)
+**/.env
+!.env.example
+!**/.env.example
+
+# Local search/index caches
+graft/
+.ignore

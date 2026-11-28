@@ -35,7 +35,10 @@ spec:
             - name: CLICKHOUSE_USER
               value: {{ .Values.clickhouse.user | quote }}
             - name: CLICKHOUSE_PASSWORD
-              value: {{ .Values.clickhouse.password | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.clickhouse.existingSecret | default (printf "%s-secrets" (include "tum-opensiem.fullname" .)) }}
+                  key: {{ .Values.clickhouse.existingSecretKey | default "clickhouse-password" }}
             - name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT
               value: "1"
           livenessProbe:
