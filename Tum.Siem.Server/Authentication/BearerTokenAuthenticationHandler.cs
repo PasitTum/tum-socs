@@ -26,15 +26,18 @@ public static class BearerAuthenticationDefaults
 public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<AuthenticationSchemeOptions>
 {
     private readonly IAuthService _authService;
+    private readonly IOidcProviderService? _oidcProvider;
 
     public BearerTokenAuthenticationHandler(
         IOptionsMonitor<AuthenticationSchemeOptions> options,
         ILoggerFactory logger,
         UrlEncoder encoder,
-        IAuthService authService)
+        IAuthService authService,
+        IOidcProviderService? oidcProvider = null)
         : base(options, logger, encoder)
     {
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
+        _oidcProvider = oidcProvider;
     }
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
@@ -57,38 +60,64 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
             return Task.FromResult(AuthenticateResult.Fail("Bearer token is empty."));
         }
 
-        var profile = _authService.ValidateToken(token);
-        if (profile == null)
+        string username;
+        string role;
+        string fullName;
+        string department;
+        IReadOnlyList<string> effectivePermissions;
+
+        // 1. Validate standards-compliant RS256 OAuth 2.0 / OIDC JWT access token first
+        var oidcPrincipal = _oidcProvider?.ValidateAccessToken(token);
+        if (oidcPrincipal != null)
         {
-            return Task.FromResult(AuthenticateResult.Fail("Invalid, expired, or revoked Bearer token."));
+            username = oidcPrincipal.Username;
+            role = oidcPrincipal.Role;
+            fullName = oidcPrincipal.FullName;
+            department = oidcPrincipal.Department;
+            effectivePermissions = oidcPrincipal.Permissions is { Count: > 0 }
+                ? oidcPrincipal.Permissions
+                : SiemPermissions.GetDefaultPermissionsForRole(role);
+        }
+        else
+        {
+            // 2. Fallback to legacy AuthService Bearer session token
+            var profile = _authService.ValidateToken(token);
+            if (profile == null)
+            {
+                return Task.FromResult(AuthenticateResult.Fail("Invalid, expired, or revoked Bearer token."));
+            }
+
+            username = profile.Username;
+            role = profile.Role;
+            fullName = profile.FullName;
+            department = profile.Department;
+            effectivePermissions = profile.Permissions is { Count: > 0 }
+                ? profile.Permissions
+                : SiemPermissions.GetDefaultPermissionsForRole(role);
         }
 
         var claims = new List<Claim>
         {
-            new(ClaimTypes.NameIdentifier, profile.Username),
-            new(ClaimTypes.Name, profile.Username),
-            new(ClaimTypes.Role, profile.Role)
+            new(ClaimTypes.NameIdentifier, username),
+            new(ClaimTypes.Name, username),
+            new(ClaimTypes.Role, role)
         };
 
         // Map Administrator profile role to "Admin" role claim so [Authorize(Roles = "Admin")] evaluates consistently.
-        if (string.Equals(profile.Role, "Administrator", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(role, "Administrator", StringComparison.OrdinalIgnoreCase))
         {
             claims.Add(new Claim(ClaimTypes.Role, "Admin"));
         }
 
-        if (!string.IsNullOrWhiteSpace(profile.FullName))
+        if (!string.IsNullOrWhiteSpace(fullName))
         {
-            claims.Add(new Claim("full_name", profile.FullName));
+            claims.Add(new Claim("full_name", fullName));
         }
 
-        if (!string.IsNullOrWhiteSpace(profile.Department))
+        if (!string.IsNullOrWhiteSpace(department))
         {
-            claims.Add(new Claim("department", profile.Department));
+            claims.Add(new Claim("department", department));
         }
-
-        var effectivePermissions = profile.Permissions is { Count: > 0 }
-            ? profile.Permissions
-            : SiemPermissions.GetDefaultPermissionsForRole(profile.Role);
 
         foreach (string permission in effectivePermissions)
         {

@@ -22,14 +22,24 @@ import {
   type UpdateCompliancePolicyPayload,
 } from '../../api/complianceApi';
 import type { ComplianceAuditSummary } from '../../types/siem';
+import type { UserProfile } from '../../types/auth';
+import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
+
+interface ComplianceViewProps {
+  user?: UserProfile | null;
+  lang?: Language;
+}
 
 type ComplianceTab = 'overview' | 'policy' | 'tester';
 
 const SAMPLE_PDPA_TEXT =
   'POST /api/kyc/submit customer="Somchai" national_id=1100500123451 card=4532-0150-1234-5671 phone=081-234-5678 email=somchai.k@example.co.th {"password": "MySecretPassword99"}';
 
-export const ComplianceView: React.FC = () => {
+export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lang = 'th' }) => {
+  const canWriteCompliance = hasPermission(user, PERMISSIONS.COMPLIANCE_WRITE);
+  const isTh = lang === 'th';
   const [activeTab, setActiveTab] = useState<ComplianceTab>(() => {
     const q = getQueryParam('section');
     if (q === 'policy' || q === 'tester') return q;
@@ -504,12 +514,21 @@ export const ComplianceView: React.FC = () => {
                 <input
                   type="checkbox"
                   checked={draft.enableAutoPiiMasking}
+                  disabled={!canWriteCompliance}
                   onChange={(e) => setDraft((p) => ({ ...p, enableAutoPiiMasking: e.target.checked }))}
-                  className="accent-[var(--accent-dispatch)] w-4 h-4 cursor-pointer"
+                  className="accent-[var(--accent-dispatch)] w-4 h-4 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 />
                 <span>เปิดระบบตัดกำบัง PII อัตโนมัติ (Master Switch)</span>
               </label>
             </div>
+
+            {!canWriteCompliance && (
+              <div className="px-4 sm:px-5 py-2.5 bg-[var(--state-warning-tint)] border-b border-[var(--state-warning-border)] text-[var(--state-warning)] text-xs font-tabular">
+                {isTh
+                  ? 'โหมดอ่านอย่างเดียว (compliance:read) — ต้องมีสิทธิ์ compliance:write เพื่อแก้ไขนโยบาย PDPA และ WORM Retention'
+                  : 'Read-only mode (compliance:read) — compliance:write permission required to modify PDPA or retention policies.'}
+              </div>
+            )}
 
             <div className="divide-y divide-[var(--border-hairline)]">
               {(policy?.pdpaRules ?? []).map((rule) => {
@@ -527,9 +546,9 @@ export const ComplianceView: React.FC = () => {
                       <input
                         type="checkbox"
                         checked={isChecked}
-                        disabled={!draft.enableAutoPiiMasking}
+                        disabled={!draft.enableAutoPiiMasking || !canWriteCompliance}
                         onChange={() => toggleDraftKey(rule.key)}
-                        className="accent-[var(--accent-dispatch)] w-4 h-4 mt-0.5 shrink-0 cursor-pointer"
+                        className="accent-[var(--accent-dispatch)] w-4 h-4 mt-0.5 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       />
                       <div className="min-w-0">
                         <div className="text-xs font-semibold text-[var(--ink-primary)]">
@@ -567,11 +586,12 @@ export const ComplianceView: React.FC = () => {
                   type="number"
                   min={90}
                   max={3650}
+                  disabled={!canWriteCompliance}
                   value={draft.wormRetentionDays}
                   onChange={(e) =>
                     setDraft((p) => ({ ...p, wormRetentionDays: Math.max(90, parseInt(e.target.value, 10) || 90) }))
                   }
-                  className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none"
+                  className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none disabled:opacity-60"
                 />
               </div>
 
@@ -581,9 +601,10 @@ export const ComplianceView: React.FC = () => {
                 </label>
                 <input
                   type="text"
+                  disabled={!canWriteCompliance}
                   value={draft.ntpServerHost}
                   onChange={(e) => setDraft((p) => ({ ...p, ntpServerHost: e.target.value }))}
-                  className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none"
+                  className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none disabled:opacity-60"
                 />
               </div>
             </div>
@@ -605,15 +626,17 @@ export const ComplianceView: React.FC = () => {
               </div>
             )}
 
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={savingPolicy}
-                className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
-              >
-                {savingPolicy ? 'กำลังบันทึก...' : 'บันทึกนโยบาย PDPA & ม.26 (Admin)'}
-              </button>
-            </div>
+            {canWriteCompliance && (
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingPolicy}
+                  className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  {savingPolicy ? 'กำลังบันทึก...' : 'บันทึกนโยบาย PDPA & ม.26'}
+                </button>
+              </div>
+            )}
           </section>
         </form>
       )}

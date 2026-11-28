@@ -21,12 +21,15 @@ import {
   type CveScanResponse,
 } from '../../api/phase3Api';
 import type { SystemStatus } from '../../types/siem';
+import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface PostureCveViewProps {
   lang: Language;
   status: SystemStatus | null;
+  user?: UserProfile | null;
 }
 
 type PosturePanel = 'sca' | 'cve';
@@ -59,7 +62,8 @@ function getSeverityStampClass(sev: string): string {
   return 'stamp-info';
 }
 
-export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status }) => {
+export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, user = null }) => {
+  const canScanPosture = hasPermission(user, PERMISSIONS.POSTURE_SCAN);
   const [panel, setPanel] = useState<PosturePanel>(() => getInitialPanel());
 
   // SCA state
@@ -364,16 +368,26 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status }) 
                     : 'Submit up to 100 package coordinates to correlate against api.osv.dev (fails closed with HTTP 503 if offline).'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleAddPackage}
-                disabled={packages.length >= 100}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{lang === 'th' ? 'เพิ่มแพ็กเกจ' : 'Add Package'}</span>
-              </button>
+              {canScanPosture && (
+                <button
+                  type="button"
+                  onClick={handleAddPackage}
+                  disabled={packages.length >= 100}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{lang === 'th' ? 'เพิ่มแพ็กเกจ' : 'Add Package'}</span>
+                </button>
+              )}
             </div>
+
+            {!canScanPosture && (
+              <div className="px-3.5 py-2.5 rounded-[3px] bg-[var(--state-warning-tint)] border border-[var(--state-warning-border)] text-[var(--state-warning)] text-xs font-tabular">
+                {lang === 'th'
+                  ? 'โหมดอ่านอย่างเดียว (posture:read) — ต้องมีสิทธิ์ posture:scan เพื่อสั่งสแกนช่องโหว่ CVE กับ OSV.dev'
+                  : 'Read-only mode (posture:read) — posture:scan permission is required to execute live OSV.dev CVE scans.'}
+              </div>
+            )}
 
             <div className="space-y-2">
               {packages.map((pkg, idx) => (
@@ -381,8 +395,9 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status }) 
                   <select
                     aria-label={`Ecosystem ${idx + 1}`}
                     value={pkg.ecosystem}
+                    disabled={!canScanPosture}
                     onChange={(e) => handleUpdatePackage(idx, 'ecosystem', e.target.value)}
-                    className="sm:col-span-3 px-2.5 py-2 rounded-[3px] text-xs font-tabular bg-[var(--bg-well)] border border-[var(--border-hairline)] text-[var(--ink-primary)]"
+                    className="sm:col-span-3 px-2.5 py-2 rounded-[3px] text-xs font-tabular bg-[var(--bg-well)] border border-[var(--border-hairline)] text-[var(--ink-primary)] disabled:opacity-60"
                   >
                     {ECOSYSTEMS.map((eco) => (
                       <option key={eco} value={eco}>
@@ -394,27 +409,31 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status }) 
                     type="text"
                     aria-label={`Package name ${idx + 1}`}
                     value={pkg.name}
+                    disabled={!canScanPosture}
                     onChange={(e) => handleUpdatePackage(idx, 'name', e.target.value)}
                     placeholder="Package name (e.g. Npgsql, lodash)"
-                    className="sm:col-span-5 px-3 py-2 rounded-[3px] text-xs font-tabular bg-[var(--bg-well)] border border-[var(--border-hairline)] text-[var(--ink-primary)]"
+                    className="sm:col-span-5 px-3 py-2 rounded-[3px] text-xs font-tabular bg-[var(--bg-well)] border border-[var(--border-hairline)] text-[var(--ink-primary)] disabled:opacity-60"
                   />
                   <input
                     type="text"
                     aria-label={`Package version ${idx + 1}`}
                     value={pkg.version}
+                    disabled={!canScanPosture}
                     onChange={(e) => handleUpdatePackage(idx, 'version', e.target.value)}
                     placeholder="Version (e.g. 8.0.6)"
-                    className="sm:col-span-3 px-3 py-2 rounded-[3px] text-xs font-tabular bg-[var(--bg-well)] border border-[var(--border-hairline)] text-[var(--ink-primary)]"
+                    className="sm:col-span-3 px-3 py-2 rounded-[3px] text-xs font-tabular bg-[var(--bg-well)] border border-[var(--border-hairline)] text-[var(--ink-primary)] disabled:opacity-60"
                   />
-                  <button
-                    type="button"
-                    onClick={() => handleRemovePackage(idx)}
-                    disabled={packages.length <= 1}
-                    aria-label="Remove package row"
-                    className="sm:col-span-1 inline-flex items-center justify-center p-2 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--state-critical-tint)] hover:text-[var(--state-critical)] border border-[var(--border-hairline)] text-[var(--ink-muted)] cursor-pointer disabled:opacity-40"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {canScanPosture && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemovePackage(idx)}
+                      disabled={packages.length <= 1}
+                      aria-label="Remove package row"
+                      className="sm:col-span-1 inline-flex items-center justify-center p-2 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--state-critical-tint)] hover:text-[var(--state-critical)] border border-[var(--border-hairline)] text-[var(--ink-muted)] cursor-pointer disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -423,22 +442,24 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status }) 
               <span className="text-[11px] text-[var(--ink-muted)] font-tabular">
                 Endpoint: POST /api/posture/cve/scan → https://api.osv.dev/v1/querybatch
               </span>
-              <button
-                type="submit"
-                disabled={scanningCve}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] cursor-pointer disabled:opacity-50"
-              >
-                <Search className="w-3.5 h-3.5" />
-                <span>
-                  {scanningCve
-                    ? lang === 'th'
-                      ? 'กำลังตรวจสอบกับ OSV.dev...'
-                      : 'Querying OSV.dev...'
-                    : lang === 'th'
-                      ? 'เริ่มสแกนช่องโหว่ (Scan CVEs)'
-                      : 'Run CVE Scan'}
-                </span>
-              </button>
+              {canScanPosture && (
+                <button
+                  type="submit"
+                  disabled={scanningCve}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] cursor-pointer disabled:opacity-50"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>
+                    {scanningCve
+                      ? lang === 'th'
+                        ? 'กำลังตรวจสอบกับ OSV.dev...'
+                        : 'Querying OSV.dev...'
+                      : lang === 'th'
+                        ? 'เริ่มสแกนช่องโหว่ (Scan CVEs)'
+                        : 'Run CVE Scan'}
+                  </span>
+                </button>
+              )}
             </div>
 
             {cveError && (

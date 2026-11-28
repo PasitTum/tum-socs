@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { ShieldAlert, ArrowLeft, LogOut } from 'lucide-react';
 import { Sidebar, type ActiveTab } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
 import { MobileBottomNav } from './components/layout/MobileBottomNav';
@@ -27,6 +28,13 @@ import { CyberNotificationModal, type NotificationState } from './components/com
 import { GuidedTour, TOUR_STORAGE_KEY } from './components/common/GuidedTour';
 import { LoginPage } from './components/auth/LoginPage';
 import { siemApi } from './api/siemApi';
+import {
+  clearAuthSessionStorage,
+  REFRESH_TOKEN_STORAGE_KEY,
+  refreshOAuth2Token,
+  TOKEN_STORAGE_KEY,
+  USER_STORAGE_KEY,
+} from './api/oidcApi';
 import type {
   SystemStatus,
   ThreatDashboardSummary,
@@ -37,7 +45,16 @@ import type {
 } from './types/siem';
 import type { UserProfile } from './types/auth';
 import { translations, type Language } from './i18n/translations';
-import { getInitialTab, navigateToTab, parseTabFromPath } from './utils/router';
+import { getInitialTab, navigateToTab, parseTabFromPath, TAB_ROUTES } from './utils/router';
+import {
+  ALL_PERMISSION_CODES,
+  canAccessTab,
+  formatRequiredPermissions,
+  getEffectivePermissions,
+  getFirstAllowedTab,
+  hasPermission,
+  PERMISSIONS,
+} from './utils/permissions';
 
 export interface ScanResultData {
   status: SystemStatus | null;
@@ -59,8 +76,13 @@ function computeObservedRiskIndex(summary: ThreatDashboardSummary): number {
 
 export const App: React.FC = () => {
   const [user, setUser] = useState<UserProfile | null>(() => {
-    const saved = localStorage.getItem('tum_siem_user');
-    return saved ? JSON.parse(saved) : null;
+    const saved = localStorage.getItem(USER_STORAGE_KEY);
+    if (!saved) return null;
+    try {
+      return JSON.parse(saved) as UserProfile;
+    } catch {
+      return null;
+    }
   });
 
   const [lang, setLang] = useState<Language>(() => {
@@ -73,10 +95,10 @@ export const App: React.FC = () => {
     localStorage.setItem('tum_siem_lang', newLang);
   };
 
-  const handleLogout = () => {
+  const handleLogout = useCallback(() => {
     siemApi.logout();
     setUser(null);
-  };
+  }, []);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => getInitialTab());
   const [selectedEventForAi, setSelectedEventForAi] = useState<TumLogEntry | null>(null);
@@ -87,17 +109,82 @@ export const App: React.FC = () => {
     navigateToTab(tab);
   }, []);
 
-  const handleAnalyzeEventWithAi = useCallback((event: TumLogEntry) => {
-    setSelectedEventForAi(event);
-    setActiveTab('ai');
-    navigateToTab('ai');
+  const handleLoginSuccess = useCallback(
+    (loggedInUser: UserProfile) => {
+      setUser(loggedInUser);
+      if (!canAccessTab(loggedInUser, activeTab)) {
+        const fallbackTab = getFirstAllowedTab(loggedInUser);
+        if (fallbackTab) {
+          setActiveTab(fallbackTab);
+          navigateToTab(fallbackTab, { replace: true });
+        }
+      }
+    },
+    [activeTab]
+  );
+
+  // Sync live user profile & permissions from /api/auth/me on boot (with OAuth2 refresh fallback)
+  const syncCurrentUser = useCallback(async () => {
+    const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (!token) return;
+    try {
+      const freshProfile = await siemApi.getCurrentUser();
+      setUser(freshProfile);
+    } catch {
+      const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
+      if (refreshToken) {
+        try {
+          const refreshed = await refreshOAuth2Token(refreshToken);
+          setUser(refreshed.user);
+          return;
+        } catch {
+          // fall through to sign out
+        }
+      }
+      if (!localStorage.getItem(TOKEN_STORAGE_KEY)) {
+        clearAuthSessionStorage();
+        setUser(null);
+      }
+    }
   }, []);
 
-  const handleCreateIncidentFromLog = useCallback((event: TumLogEntry) => {
-    setSelectedEventForIncident(event);
-    setActiveTab('incidents');
-    navigateToTab('incidents');
-  }, []);
+  useEffect(() => {
+    if (!user) return;
+    const syncTimer = setTimeout(() => {
+      void syncCurrentUser();
+    }, 0);
+    return () => clearTimeout(syncTimer);
+    // Sync once when transitioning into an authenticated session
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [Boolean(user), syncCurrentUser]);
+
+  const canReadRadar = hasPermission(user, PERMISSIONS.RADAR_READ);
+  const canReadLogs = hasPermission(user, PERMISSIONS.LOGS_READ);
+  const canIngestLogs = hasPermission(user, PERMISSIONS.LOGS_INGEST);
+  const canWriteIncidents = hasPermission(user, PERMISSIONS.INCIDENTS_WRITE);
+  const canAnalyzeAi = hasPermission(user, PERMISSIONS.AI_ANALYZE);
+  const canReadCompliance = hasPermission(user, PERMISSIONS.COMPLIANCE_READ);
+  const canOperateInfra = hasPermission(user, PERMISSIONS.INFRA_OPERATE);
+
+  const handleAnalyzeEventWithAi = useCallback(
+    (event: TumLogEntry) => {
+      if (!canAnalyzeAi) return;
+      setSelectedEventForAi(event);
+      setActiveTab('ai');
+      navigateToTab('ai');
+    },
+    [canAnalyzeAi]
+  );
+
+  const handleCreateIncidentFromLog = useCallback(
+    (event: TumLogEntry) => {
+      if (!canWriteIncidents) return;
+      setSelectedEventForIncident(event);
+      setActiveTab('incidents');
+      navigateToTab('incidents');
+    },
+    [canWriteIncidents]
+  );
 
   useEffect(() => {
     const handlePopState = () => {
@@ -110,6 +197,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!user) return;
     if (window.location.pathname === '/' || window.location.pathname === '') {
+      const initialAllowed = canAccessTab(user, activeTab)
+        ? activeTab
+        : getFirstAllowedTab(user) ?? activeTab;
+      if (initialAllowed !== activeTab) {
+        const redirectTimer = setTimeout(() => {
+          setActiveTab(initialAllowed);
+          navigateToTab(initialAllowed, { replace: true });
+        }, 0);
+        return () => clearTimeout(redirectTimer);
+      }
       navigateToTab(activeTab, { replace: true });
     }
   }, [user, activeTab]);
@@ -130,8 +227,14 @@ export const App: React.FC = () => {
       deployment: t.navDeployment,
       settings: t.navSettings,
     };
-    document.title = user ? `${titles[activeTab]} — TUM-OpenSIEM` : 'TUM-OpenSIEM — Operations Console';
+    const isAllowed = canAccessTab(user, activeTab);
+    document.title = user
+      ? isAllowed
+        ? `${titles[activeTab]} — TUM-OpenSIEM`
+        : `403 Access Denied — TUM-OpenSIEM`
+      : 'TUM-OpenSIEM — Operations Console';
   }, [activeTab, lang, user]);
+
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [summary, setSummary] = useState<ThreatDashboardSummary | null>(null);
   const [attackGraph, setAttackGraph] = useState<AttackGraphData | null>(null);
@@ -159,11 +262,16 @@ export const App: React.FC = () => {
 
   const fetchTelemetry = useCallback(async () => {
     if (!user) return;
+    const statusPromise = siemApi.getStatus();
+    const summaryPromise = canReadRadar ? siemApi.getDashboardSummary() : Promise.resolve(null);
+    const eventsPromise = canReadLogs ? siemApi.getLiveEvents(25) : Promise.resolve(null);
+    const graphPromise = canReadRadar ? siemApi.getAttackGraph(50) : Promise.resolve(null);
+
     const [statusRes, summaryRes, eventsRes, graphRes] = await Promise.allSettled([
-      siemApi.getStatus(),
-      siemApi.getDashboardSummary(),
-      siemApi.getLiveEvents(25),
-      siemApi.getAttackGraph(50),
+      statusPromise,
+      summaryPromise,
+      eventsPromise,
+      graphPromise,
     ]);
 
     const errors: string[] = [];
@@ -175,30 +283,36 @@ export const App: React.FC = () => {
       errors.push(`status: ${statusRes.reason instanceof Error ? statusRes.reason.message : 'failed'}`);
     }
 
-    if (summaryRes.status === 'fulfilled') {
-      setSummary(summaryRes.value);
-      const riskPoint = computeObservedRiskIndex(summaryRes.value);
-      setChartData((prev) => [...prev.slice(-29), riskPoint]);
-    } else {
-      setSummary(null);
-      errors.push(`summary: ${summaryRes.reason instanceof Error ? summaryRes.reason.message : 'failed'}`);
+    if (canReadRadar) {
+      if (summaryRes.status === 'fulfilled' && summaryRes.value) {
+        setSummary(summaryRes.value);
+        const riskPoint = computeObservedRiskIndex(summaryRes.value);
+        setChartData((prev) => [...prev.slice(-29), riskPoint]);
+      } else if (summaryRes.status === 'rejected') {
+        setSummary(null);
+        errors.push(`summary: ${summaryRes.reason instanceof Error ? summaryRes.reason.message : 'failed'}`);
+      }
     }
 
-    if (eventsRes.status === 'fulfilled') {
-      setLiveEvents(eventsRes.value);
-    } else {
-      errors.push(`events: ${eventsRes.reason instanceof Error ? eventsRes.reason.message : 'failed'}`);
+    if (canReadLogs) {
+      if (eventsRes.status === 'fulfilled' && eventsRes.value) {
+        setLiveEvents(eventsRes.value);
+      } else if (eventsRes.status === 'rejected') {
+        errors.push(`events: ${eventsRes.reason instanceof Error ? eventsRes.reason.message : 'failed'}`);
+      }
     }
 
-    if (graphRes.status === 'fulfilled') {
-      setAttackGraph(graphRes.value);
-    } else {
-      setAttackGraph(null);
-      errors.push(`attack-graph: ${graphRes.reason instanceof Error ? graphRes.reason.message : 'failed'}`);
+    if (canReadRadar) {
+      if (graphRes.status === 'fulfilled' && graphRes.value) {
+        setAttackGraph(graphRes.value);
+      } else if (graphRes.status === 'rejected') {
+        setAttackGraph(null);
+        errors.push(`attack-graph: ${graphRes.reason instanceof Error ? graphRes.reason.message : 'failed'}`);
+      }
     }
 
     setTelemetryError(errors.length > 0 ? errors.join(' | ') : null);
-  }, [user]);
+  }, [user, canReadRadar, canReadLogs]);
 
   useEffect(() => {
     if (!user) return;
@@ -224,6 +338,7 @@ export const App: React.FC = () => {
   };
 
   const handleExportAudit = async () => {
+    if (!canReadCompliance) return;
     try {
       const data = await siemApi.getComplianceReport();
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -251,8 +366,8 @@ export const App: React.FC = () => {
     try {
       const [statusRes, summaryRes, complianceRes] = await Promise.allSettled([
         siemApi.getStatus(),
-        siemApi.getDashboardSummary(),
-        siemApi.getComplianceReport(),
+        canReadRadar ? siemApi.getDashboardSummary() : Promise.resolve(null),
+        canReadCompliance ? siemApi.getComplianceReport() : Promise.resolve(null),
       ]);
 
       const errors: string[] = [];
@@ -288,12 +403,18 @@ export const App: React.FC = () => {
   if (!user) {
     return (
       <LoginPage
-        onLoginSuccess={(loggedInUser) => setUser(loggedInUser)}
+        onLoginSuccess={handleLoginSuccess}
         lang={lang}
         onLanguageChange={handleLanguageChange}
       />
     );
   }
+
+  const isAuthorizedForActiveTab = canAccessTab(user, activeTab);
+  const firstAllowedTab = getFirstAllowedTab(user);
+  const requiredPerms = formatRequiredPermissions(activeTab);
+  const grantedPermCount = getEffectivePermissions(user).length;
+  const isTh = lang === 'th';
 
   return (
     <div className="flex min-h-screen bg-[var(--bg-ground)] text-[var(--ink-primary)] antialiased">
@@ -311,10 +432,17 @@ export const App: React.FC = () => {
         <Header
           activeTab={activeTab}
           status={status}
+          user={user}
           telemetryError={telemetryError}
-          onOpenSimulator={() => setIsSimulatorOpen(true)}
-          onOpenDatasets={() => setIsDatasetOpen(true)}
-          onOpenCyberRange={() => setIsCyberRangeOpen(true)}
+          onOpenSimulator={() => {
+            if (canIngestLogs) setIsSimulatorOpen(true);
+          }}
+          onOpenDatasets={() => {
+            if (canIngestLogs) setIsDatasetOpen(true);
+          }}
+          onOpenCyberRange={() => {
+            if (canOperateInfra) setIsCyberRangeOpen(true);
+          }}
           onExportAudit={handleExportAudit}
           onStartTour={() => setIsTourOpen(true)}
           onTriggerScan={handleTriggerScan}
@@ -326,113 +454,202 @@ export const App: React.FC = () => {
         />
 
         <main className="flex-1 min-w-0 px-3 sm:px-6 py-4 sm:py-5 pb-24 lg:pb-8 max-w-[1680px] w-full mx-auto">
-          {telemetryError && (
+          {telemetryError && isAuthorizedForActiveTab && (
             <div className="mb-5 px-3.5 py-2.5 rounded-[3px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular">
-              {lang === 'th' ? 'การเชื่อมต่อข้อมูลขัดข้อง: ' : 'Telemetry polling degraded: '}
+              {isTh ? 'การเชื่อมต่อข้อมูลขัดข้อง: ' : 'Telemetry polling degraded: '}
               {telemetryError}
             </div>
           )}
 
-          {activeTab === 'radar' && (
-            <div className="space-y-5">
-              <MetricCards summary={summary} status={status} lang={lang} />
-
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-                <div className="xl:col-span-7 min-w-0">
-                  <LiveAttackFeed
-                    events={liveEvents}
-                    lang={lang}
-                    onAnalyzeEvent={handleAnalyzeEventWithAi}
-                    onCreateIncident={handleCreateIncidentFromLog}
-                  />
+          {!isAuthorizedForActiveTab ? (
+            <section
+              role="alert"
+              className="max-w-2xl mx-auto mt-8 dispatch-surface overflow-hidden"
+            >
+              <div className="px-5 py-4 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 text-[var(--state-critical)]">
+                  <ShieldAlert className="w-5 h-5 shrink-0" />
+                  <h2 className="text-sm font-semibold">
+                    {isTh ? 'ไม่มีสิทธิ์เข้าถึงหน้านี้ (403 Access Denied)' : '403 Access Denied'}
+                  </h2>
                 </div>
-                <div className="xl:col-span-5 min-w-0 space-y-5">
-                  <RealtimeChart dataPoints={chartData} lang={lang} />
-                  <AttackGraphView data={attackGraph} lang={lang} compact />
+                <span className="stamp stamp-critical">HTTP 403 · RBAC GUARD</span>
+              </div>
+
+              <div className="p-5 sm:p-6 space-y-5">
+                <p className="text-xs sm:text-sm text-[var(--ink-secondary)] leading-relaxed">
+                  {isTh
+                    ? `บัญชี "${user.username}" (${user.role}) ไม่ได้รับสิทธิ์ในการเข้าถึงเส้นทาง ${TAB_ROUTES[activeTab]} หากต้องการสิทธิ์เพิ่มเติม กรุณาติดต่อผู้ดูแลระบบ (Administrator)`
+                    : `Account "${user.username}" (${user.role}) does not hold the required permission to access ${TAB_ROUTES[activeTab]}. Contact an Administrator if access is required.`}
+                </p>
+
+                <dl className="dispatch-well p-4 space-y-2.5 text-xs font-tabular">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <dt className="text-[var(--ink-muted)]">
+                      {isTh ? 'เส้นทางที่ร้องขอ' : 'Requested Route'}
+                    </dt>
+                    <dd className="text-[var(--ink-primary)] font-semibold">{TAB_ROUTES[activeTab]}</dd>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <dt className="text-[var(--ink-muted)]">
+                      {isTh ? 'สิทธิ์ที่จำเป็นต้องมี' : 'Required Permission'}
+                    </dt>
+                    <dd className="flex flex-wrap items-center gap-1.5">
+                      {requiredPerms.map((perm) => (
+                        <span key={perm} className="stamp stamp-warning">
+                          {perm}
+                        </span>
+                      ))}
+                    </dd>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <dt className="text-[var(--ink-muted)]">
+                      {isTh ? 'สิทธิ์ปัจจุบันของบัญชี' : 'Current Session Grants'}
+                    </dt>
+                    <dd className="text-[var(--ink-secondary)]">
+                      {user.role} · {grantedPermCount}/{ALL_PERMISSION_CODES.length} permissions
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-[var(--border-hairline)]">
+                  {firstAllowedTab ? (
+                    <button
+                      type="button"
+                      onClick={() => handleTabChange(firstAllowedTab)}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>
+                        {isTh
+                          ? `กลับไปยังหน้าที่มีสิทธิ์ (${TAB_ROUTES[firstAllowedTab]})`
+                          : `Return to Permitted Page (${TAB_ROUTES[firstAllowedTab]})`}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-[3px] bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-[var(--bg-ground)] text-[var(--state-critical)] border border-[var(--state-critical-border)] font-semibold text-xs cursor-pointer transition-colors"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>{isTh ? 'ออกจากระบบ' : 'Sign Out'}</span>
+                    </button>
+                  )}
                 </div>
               </div>
-            </div>
-          )}
+            </section>
+          ) : (
+            <>
+              {activeTab === 'radar' && (
+                <div className="space-y-5">
+                  <MetricCards summary={summary} status={status} lang={lang} />
 
-          {activeTab === 'explorer' && (
-            <LogExplorerView
-              lang={lang}
-              onAnalyzeEvent={handleAnalyzeEventWithAi}
-              onCreateIncident={handleCreateIncidentFromLog}
-            />
-          )}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+                    <div className="xl:col-span-7 min-w-0">
+                      <LiveAttackFeed
+                        events={liveEvents}
+                        lang={lang}
+                        onAnalyzeEvent={canAnalyzeAi ? handleAnalyzeEventWithAi : undefined}
+                        onCreateIncident={canWriteIncidents ? handleCreateIncidentFromLog : undefined}
+                      />
+                    </div>
+                    <div className="xl:col-span-5 min-w-0 space-y-5">
+                      <RealtimeChart dataPoints={chartData} lang={lang} />
+                      <AttackGraphView data={attackGraph} lang={lang} compact />
+                    </div>
+                  </div>
+                </div>
+              )}
 
-          {activeTab === 'graph' && (
-            <AttackGraphView
-              data={attackGraph}
-              onRefresh={() => siemApi.getAttackGraph(50).then((g) => setAttackGraph(g))}
-              lang={lang}
-            />
-          )}
+              {activeTab === 'explorer' && (
+                <LogExplorerView
+                  lang={lang}
+                  onAnalyzeEvent={canAnalyzeAi ? handleAnalyzeEventWithAi : undefined}
+                  onCreateIncident={canWriteIncidents ? handleCreateIncidentFromLog : undefined}
+                />
+              )}
 
-          {activeTab === 'incidents' && (
-            <IncidentsView
-              lang={lang}
-              user={user}
-              prefillEvent={selectedEventForIncident}
-              onClearPrefillEvent={() => setSelectedEventForIncident(null)}
-              onAnalyzeEvent={handleAnalyzeEventWithAi}
-            />
-          )}
+              {activeTab === 'graph' && (
+                <AttackGraphView
+                  data={attackGraph}
+                  onRefresh={() => siemApi.getAttackGraph(50).then((g) => setAttackGraph(g))}
+                  lang={lang}
+                />
+              )}
 
-          {activeTab === 'rules' && <SigmaRulesView />}
+              {activeTab === 'incidents' && (
+                <IncidentsView
+                  lang={lang}
+                  user={user}
+                  prefillEvent={selectedEventForIncident}
+                  onClearPrefillEvent={() => setSelectedEventForIncident(null)}
+                  onAnalyzeEvent={canAnalyzeAi ? handleAnalyzeEventWithAi : undefined}
+                />
+              )}
 
-          {activeTab === 'decoders' && (
-            <DecodersView lang={lang} onIngested={() => void fetchTelemetry()} />
-          )}
+              {activeTab === 'rules' && <SigmaRulesView user={user} lang={lang} />}
 
-          {activeTab === 'posture' && <PostureCveView lang={lang} status={status} />}
+              {activeTab === 'decoders' && (
+                <DecodersView lang={lang} user={user} onIngested={() => void fetchTelemetry()} />
+              )}
 
-          {activeTab === 'agents' && <AgentsView lang={lang} user={user} />}
+              {activeTab === 'posture' && <PostureCveView lang={lang} status={status} user={user} />}
 
-          {activeTab === 'ai' && (
-            <AiThreatAnalyzerView
-              lang={lang}
-              user={user}
-              preselectedEvent={selectedEventForAi}
-              onClearPreselectedEvent={() => setSelectedEventForAi(null)}
-              liveEvents={liveEvents}
-              onRuleRegistered={() => void fetchTelemetry()}
-            />
-          )}
+              {activeTab === 'agents' && <AgentsView lang={lang} user={user} />}
 
-          {activeTab === 'compliance' && <ComplianceView />}
+              {activeTab === 'ai' && (
+                <AiThreatAnalyzerView
+                  lang={lang}
+                  user={user}
+                  preselectedEvent={selectedEventForAi}
+                  onClearPreselectedEvent={() => setSelectedEventForAi(null)}
+                  liveEvents={liveEvents}
+                  onRuleRegistered={() => void fetchTelemetry()}
+                />
+              )}
 
-          {activeTab === 'deployment' && <DeploymentView lang={lang} />}
+              {activeTab === 'compliance' && <ComplianceView user={user} lang={lang} />}
 
-          {activeTab === 'settings' && (
-            <SettingsView
-              lang={lang}
-              user={user}
-              onSystemSettingsUpdated={() => void fetchTelemetry()}
-            />
+              {activeTab === 'deployment' && <DeploymentView lang={lang} user={user} />}
+
+              {activeTab === 'settings' && (
+                <SettingsView
+                  lang={lang}
+                  user={user}
+                  onSystemSettingsUpdated={() => void fetchTelemetry()}
+                  onCurrentUserUpdated={() => void syncCurrentUser()}
+                />
+              )}
+            </>
           )}
         </main>
       </div>
 
-      <AttackSimulatorModal
-        isOpen={isSimulatorOpen}
-        onClose={() => setIsSimulatorOpen(false)}
-        onAttackInjected={handleAttackInjected}
-      />
+      {canIngestLogs && (
+        <AttackSimulatorModal
+          isOpen={isSimulatorOpen}
+          onClose={() => setIsSimulatorOpen(false)}
+          onAttackInjected={handleAttackInjected}
+        />
+      )}
 
-      <DatasetManagerModal
-        isOpen={isDatasetOpen}
-        onClose={() => setIsDatasetOpen(false)}
-        onDatasetChanged={handleDatasetChanged}
-        lang={lang}
-      />
+      {canIngestLogs && (
+        <DatasetManagerModal
+          isOpen={isDatasetOpen}
+          onClose={() => setIsDatasetOpen(false)}
+          onDatasetChanged={handleDatasetChanged}
+          lang={lang}
+        />
+      )}
 
-      <CyberRangeModal
-        isOpen={isCyberRangeOpen}
-        onClose={() => setIsCyberRangeOpen(false)}
-        lang={lang}
-      />
+      {canOperateInfra && (
+        <CyberRangeModal
+          isOpen={isCyberRangeOpen}
+          onClose={() => setIsCyberRangeOpen(false)}
+          lang={lang}
+        />
+      )}
 
       <ScanResultModal
         isOpen={isScanResultOpen}
@@ -451,13 +668,17 @@ export const App: React.FC = () => {
         onClose={() => setIsTourOpen(false)}
         activeTab={activeTab}
         onNavigateTab={handleTabChange}
+        user={user}
         lang={lang}
       />
 
       <MobileBottomNav
         activeTab={activeTab}
         onTabChange={handleTabChange}
-        onOpenSimulator={() => setIsSimulatorOpen(true)}
+        onOpenSimulator={() => {
+          if (canIngestLogs) setIsSimulatorOpen(true);
+        }}
+        user={user}
         lang={lang}
       />
     </div>

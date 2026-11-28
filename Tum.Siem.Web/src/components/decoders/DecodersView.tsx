@@ -19,11 +19,14 @@ import {
   type ParseRawLogResponse,
   type IngestRawLogsResponse,
 } from '../../api/phase3Api';
+import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface DecodersViewProps {
   lang: Language;
+  user?: UserProfile | null;
   onIngested?: () => void;
 }
 
@@ -66,8 +69,13 @@ function getInitialPanel(): DecoderPanel {
   return 'parse';
 }
 
-export const DecodersView: React.FC<DecodersViewProps> = ({ lang, onIngested }) => {
-  const [panel, setPanel] = useState<DecoderPanel>(() => getInitialPanel());
+export const DecodersView: React.FC<DecodersViewProps> = ({ lang, user = null, onIngested }) => {
+  const canIngestLogs = hasPermission(user, PERMISSIONS.LOGS_INGEST);
+  const [panel, setPanel] = useState<DecoderPanel>(() => {
+    const initial = getInitialPanel();
+    return initial === 'ingest' && !canIngestLogs ? 'parse' : initial;
+  });
+  const effectivePanel: DecoderPanel = panel === 'ingest' && !canIngestLogs ? 'parse' : panel;
   const [inventory, setInventory] = useState<DecoderInventoryResponse | null>(null);
   const [loadingInventory, setLoadingInventory] = useState<boolean>(true);
   const [inventoryError, setInventoryError] = useState<string | null>(null);
@@ -218,21 +226,24 @@ export const DecodersView: React.FC<DecodersViewProps> = ({ lang, onIngested }) 
                 id: 'parse' as DecoderPanel,
                 label: lang === 'th' ? 'ทดสอบถอดรหัส (Dry-Run Sandbox)' : 'Dry-Run Parser Sandbox',
                 icon: Terminal,
+                allowed: true,
               },
               {
                 id: 'ingest' as DecoderPanel,
                 label: lang === 'th' ? 'นำเข้า Raw Logs เป็นชุด (Batch Ingest)' : 'Batch Raw Ingest',
                 icon: UploadCloud,
+                allowed: canIngestLogs,
               },
               {
                 id: 'catalog' as DecoderPanel,
                 label: lang === 'th' ? 'คลัง Decoders ทั้งหมด' : 'Decoder Catalog',
                 icon: Layers,
+                allowed: true,
               },
-            ]
+            ].filter((item) => item.allowed)
           ).map((item) => {
             const Icon = item.icon;
-            const active = panel === item.id;
+            const active = effectivePanel === item.id;
             return (
               <button
                 key={item.id}
@@ -269,7 +280,7 @@ export const DecodersView: React.FC<DecodersViewProps> = ({ lang, onIngested }) 
       )}
 
       {/* PANEL 1: Dry-Run Raw Log Parser */}
-      {panel === 'parse' && (
+      {effectivePanel === 'parse' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
           <form
             onSubmit={handleParse}
@@ -465,8 +476,8 @@ export const DecodersView: React.FC<DecodersViewProps> = ({ lang, onIngested }) 
         </div>
       )}
 
-      {/* PANEL 2: Batch Raw Ingestion */}
-      {panel === 'ingest' && (
+      {/* PANEL 2: Batch Raw Ingestion (Requires logs:ingest) */}
+      {effectivePanel === 'ingest' && canIngestLogs && (
         <div className="space-y-4">
           <form
             onSubmit={handleBatchIngest}
@@ -575,7 +586,7 @@ export const DecodersView: React.FC<DecodersViewProps> = ({ lang, onIngested }) 
       )}
 
       {/* PANEL 3: Registered Decoder Catalog */}
-      {panel === 'catalog' && (
+      {effectivePanel === 'catalog' && (
         <div className="dispatch-surface border border-[var(--border-hairline)] rounded-[3px] overflow-hidden">
           <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[var(--ink-primary)]">

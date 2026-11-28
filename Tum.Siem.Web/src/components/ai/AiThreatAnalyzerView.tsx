@@ -37,6 +37,7 @@ import type {
 import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface AiThreatAnalyzerViewProps {
   lang: Language;
@@ -171,17 +172,24 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
   onRuleRegistered,
 }) => {
   const isTh = lang === 'th';
-  const isAdmin = user?.role === 'Administrator';
+  const canConfigureAi = hasPermission(user, PERMISSIONS.AI_CONFIGURE);
+  const canWriteRules = hasPermission(user, PERMISSIONS.RULES_WRITE);
 
   const [subMode, setSubMode] = useState<SubMode>(() => {
-    if (preselectedEvent) return 'analyze';
+    if (preselectedEvent || !canConfigureAi) return 'analyze';
     return getQueryParam('mode') === 'config' ? 'config' : 'analyze';
   });
 
-  const handleSubModeChange = useCallback((next: SubMode) => {
-    setSubMode(next);
-    setQueryParam('mode', next === 'config' ? 'config' : null);
-  }, []);
+  const effectiveSubMode: SubMode = canConfigureAi ? subMode : 'analyze';
+
+  const handleSubModeChange = useCallback(
+    (next: SubMode) => {
+      if (next === 'config' && !canConfigureAi) return;
+      setSubMode(next);
+      setQueryParam('mode', next === 'config' ? 'config' : null);
+    },
+    [canConfigureAi]
+  );
 
   // Provider config state
   const [config, setConfig] = useState<AiProviderConfig | null>(null);
@@ -331,7 +339,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
   };
 
   const handleTestConnection = async () => {
-    if (!isAdmin) return;
+    if (!canConfigureAi) return;
     setTestingConn(true);
     setTestError(null);
     setTestResult(null);
@@ -347,7 +355,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) return;
+    if (!canConfigureAi) return;
     setSavingConfig(true);
     setSaveMessage(null);
     try {
@@ -590,32 +598,34 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={subMode === 'analyze'}
+            aria-selected={effectiveSubMode === 'analyze'}
             onClick={() => handleSubModeChange('analyze')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[2px] text-xs font-medium transition-colors cursor-pointer ${
-              subMode === 'analyze'
+              effectiveSubMode === 'analyze'
                 ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
                 : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
             }`}
           >
-            <Cpu className={`w-3.5 h-3.5 ${subMode === 'analyze' ? 'text-[var(--accent-dispatch)]' : 'text-[var(--ink-muted)]'}`} />
+            <Cpu className={`w-3.5 h-3.5 ${effectiveSubMode === 'analyze' ? 'text-[var(--accent-dispatch)]' : 'text-[var(--ink-muted)]'}`} />
             <span>{isTh ? 'วิเคราะห์ภัยคุกคาม' : 'Threat Analyzer'}</span>
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subMode === 'config'}
-            onClick={() => handleSubModeChange('config')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[2px] text-xs font-medium transition-colors cursor-pointer ${
-              subMode === 'config'
-                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
-                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-            }`}
-          >
-            <Settings className={`w-3.5 h-3.5 ${subMode === 'config' ? 'text-[var(--accent-dispatch)]' : 'text-[var(--ink-muted)]'}`} />
-            <span>{isTh ? 'ตั้งค่า AI / Model Provider' : 'AI / Model Provider Settings'}</span>
-            <span className="stamp">Admin</span>
-          </button>
+          {canConfigureAi && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveSubMode === 'config'}
+              onClick={() => handleSubModeChange('config')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[2px] text-xs font-medium transition-colors cursor-pointer ${
+                effectiveSubMode === 'config'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
+                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              <Settings className={`w-3.5 h-3.5 ${effectiveSubMode === 'config' ? 'text-[var(--accent-dispatch)]' : 'text-[var(--ink-muted)]'}`} />
+              <span>{isTh ? 'ตั้งค่า AI / Model Provider' : 'AI / Model Provider Settings'}</span>
+              <span className="stamp">ai:configure</span>
+            </button>
+          )}
         </div>
 
         <button
@@ -638,7 +648,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
       )}
 
       {/* TAB 1: THREAT ANALYZER */}
-      {subMode === 'analyze' && (
+      {effectiveSubMode === 'analyze' && (
         <div className="space-y-5 min-w-0">
           {/* Fail-closed unconfigured guidance banner */}
           {!configLoading && !configError && (!config || !config.isConfigured) && (
@@ -662,14 +672,16 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleSubModeChange('config')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors cursor-pointer shrink-0"
-                >
-                  <Settings className="w-3.5 h-3.5" />
-                  <span>{isTh ? 'ไปหน้าตั้งค่า Model Provider' : 'Configure Model Provider'}</span>
-                </button>
+                {canConfigureAi && (
+                  <button
+                    type="button"
+                    onClick={() => handleSubModeChange('config')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors cursor-pointer shrink-0"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    <span>{isTh ? 'ไปหน้าตั้งค่า Model Provider' : 'Configure Model Provider'}</span>
+                  </button>
+                )}
               </div>
             </section>
           )}
@@ -1213,27 +1225,29 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                           </span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={() => void handleRegisterSuggestedRule()}
-                          disabled={registeringRule}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          {registeringRule ? (
-                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Plus className="w-3.5 h-3.5" />
-                          )}
-                          <span>
-                            {registeringRule
-                              ? isTh
-                                ? 'กำลังลงทะเบียน...'
-                                : 'Registering...'
-                              : isTh
-                              ? 'ลงทะเบียนกฎนี้ทันที'
-                              : 'Register Rule Now'}
-                          </span>
-                        </button>
+                        {canWriteRules && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRegisterSuggestedRule()}
+                            disabled={registeringRule}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {registeringRule ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Plus className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {registeringRule
+                                ? isTh
+                                  ? 'กำลังลงทะเบียน...'
+                                  : 'Registering...'
+                                : isTh
+                                ? 'ลงทะเบียนกฎนี้ทันที'
+                                : 'Register Rule Now'}
+                            </span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -1305,19 +1319,9 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
         </div>
       )}
 
-      {/* TAB 2: AI / MODEL PROVIDER CONFIGURATION (ADMIN) */}
-      {subMode === 'config' && (
+      {/* TAB 2: AI / MODEL PROVIDER CONFIGURATION (REQUIRES ai:configure) */}
+      {effectiveSubMode === 'config' && canConfigureAi && (
         <div className="space-y-5 min-w-0">
-          {!isAdmin && (
-            <div className="px-4 py-3 rounded-[3px] bg-[var(--state-warning-tint)] border border-[var(--state-warning-border)] text-[var(--state-warning)] text-xs flex items-center gap-2.5">
-              <Lock className="w-4 h-4 shrink-0" />
-              <span>
-                {isTh
-                  ? 'ต้องใช้สิทธิ์ผู้ดูแลระบบ (Administrator role required to update provider settings) ปัจจุบันแสดงผลแบบอ่านอย่างเดียว'
-                  : 'Administrator role required to update provider settings. Showing read-only configuration state.'}
-              </span>
-            </div>
-          )}
 
           {/* Quick Presets */}
           <section className="dispatch-surface p-4 sm:p-5 space-y-3">
@@ -1341,7 +1345,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                   <button
                     key={preset.id}
                     type="button"
-                    disabled={!isAdmin}
+                    disabled={!canConfigureAi}
                     onClick={() => handleApplyPreset(preset)}
                     className={`p-3 rounded-[3px] text-left border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                       isSelected
@@ -1388,7 +1392,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                 <input
                   type="checkbox"
                   checked={formEnabled}
-                  disabled={!isAdmin}
+                  disabled={!canConfigureAi}
                   onChange={(e) => setFormEnabled(e.target.checked)}
                   className="w-4 h-4 accent-[var(--accent-dispatch)] cursor-pointer disabled:cursor-not-allowed"
                 />
@@ -1410,7 +1414,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                 <select
                   id="ai-cfg-provider"
                   value={formProvider}
-                  disabled={!isAdmin}
+                  disabled={!canConfigureAi}
                   onChange={(e) => setFormProvider(e.target.value as AiProviderType)}
                   className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs font-tabular text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
                 >
@@ -1430,7 +1434,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                   id="ai-cfg-model"
                   type="text"
                   required={formEnabled}
-                  disabled={!isAdmin}
+                  disabled={!canConfigureAi}
                   value={formModel}
                   onChange={(e) => setFormModel(e.target.value)}
                   placeholder="llama3.1:8b"
@@ -1447,7 +1451,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                   id="ai-cfg-baseurl"
                   type="url"
                   required={formEnabled}
-                  disabled={!isAdmin}
+                  disabled={!canConfigureAi}
                   value={formBaseUrl}
                   onChange={(e) => setFormBaseUrl(e.target.value)}
                   placeholder="http://localhost:11434"
@@ -1472,7 +1476,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                   <input
                     id="ai-cfg-apikey"
                     type={showApiKey ? 'text' : 'password'}
-                    disabled={!isAdmin}
+                    disabled={!canConfigureAi}
                     value={formApiKey}
                     onChange={(e) => {
                       setFormApiKey(e.target.value);
@@ -1507,7 +1511,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                     <input
                       type="checkbox"
                       checked={clearApiKey}
-                      disabled={!isAdmin}
+                      disabled={!canConfigureAi}
                       onChange={(e) => {
                         setClearApiKey(e.target.checked);
                         if (e.target.checked) setFormApiKey('');
@@ -1530,7 +1534,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                     type="number"
                     min={5}
                     max={300}
-                    disabled={!isAdmin}
+                    disabled={!canConfigureAi}
                     value={formTimeout}
                     onChange={(e) => setFormTimeout(Number(e.target.value))}
                     className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs font-tabular text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
@@ -1546,7 +1550,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                     min={0}
                     max={2}
                     step={0.1}
-                    disabled={!isAdmin}
+                    disabled={!canConfigureAi}
                     value={formTemperature}
                     onChange={(e) => setFormTemperature(Number(e.target.value))}
                     className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs font-tabular text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
@@ -1562,7 +1566,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                     min={128}
                     max={16384}
                     step={128}
-                    disabled={!isAdmin}
+                    disabled={!canConfigureAi}
                     value={formMaxTokens}
                     onChange={(e) => setFormMaxTokens(Number(e.target.value))}
                     className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs font-tabular text-[var(--ink-primary)] focus:outline-none disabled:opacity-60"
@@ -1576,7 +1580,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
               <button
                 type="button"
                 onClick={() => void handleTestConnection()}
-                disabled={!isAdmin || testingConn || savingConfig}
+                disabled={!canConfigureAi || testingConn || savingConfig}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[3px] text-xs font-medium bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${testingConn ? 'animate-spin' : ''}`} />
@@ -1593,7 +1597,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
 
               <button
                 type="submit"
-                disabled={!isAdmin || savingConfig || testingConn}
+                disabled={!canConfigureAi || savingConfig || testingConn}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {savingConfig ? (
