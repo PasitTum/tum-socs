@@ -20,6 +20,11 @@ import {
   type PackageCoordinate,
   type CveScanResponse,
 } from '../../api/phase3Api';
+import {
+  endpointDepthApi,
+  type FleetVulnerabilitySummaryResponse,
+} from '../../api/endpointDepthApi';
+import { operationsApi, type AgentItem } from '../../api/operationsApi';
 import type { SystemStatus } from '../../types/siem';
 import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
@@ -32,7 +37,7 @@ interface PostureCveViewProps {
   user?: UserProfile | null;
 }
 
-type PosturePanel = 'sca' | 'cve';
+type PosturePanel = 'sca' | 'cve' | 'fleet-cve';
 type ScaFilter = 'All' | 'Pass' | 'Warning' | 'Fail';
 
 const ECOSYSTEMS = ['NuGet', 'npm', 'PyPI', 'Go', 'Maven', 'Debian', 'Alpine', 'Ubuntu', 'crates.io'];
@@ -44,7 +49,9 @@ const INITIAL_PACKAGES: PackageCoordinate[] = [
 ];
 
 function getInitialPanel(): PosturePanel {
-  return getQueryParam('panel') === 'cve' ? 'cve' : 'sca';
+  const p = getQueryParam('panel');
+  if (p === 'cve' || p === 'fleet-cve') return p;
+  return 'sca';
 }
 
 function getStatusStampClass(status: string): string {
@@ -78,6 +85,43 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
   const [cveError, setCveError] = useState<{ message: string; code?: string } | null>(null);
   const [cveResult, setCveResult] = useState<CveScanResponse | null>(null);
 
+  // Fleet CVE state
+  const [fleetCve, setFleetCve] = useState<FleetVulnerabilitySummaryResponse | null>(null);
+  const [fleetAgents, setFleetAgents] = useState<AgentItem[]>([]);
+  const [loadingFleet, setLoadingFleet] = useState<boolean>(false);
+  const [scanningAgentId, setScanningAgentId] = useState<string | null>(null);
+  const [fleetCveError, setFleetCveError] = useState<string | null>(null);
+
+  const loadFleetCve = useCallback(async () => {
+    setLoadingFleet(true);
+    setFleetCveError(null);
+    try {
+      const [vulnData, agentsData] = await Promise.all([
+        endpointDepthApi.getFleetVulnerabilities(),
+        operationsApi.getAgents().catch(() => ({ agents: [] as AgentItem[] })),
+      ]);
+      setFleetCve(vulnData);
+      setFleetAgents(agentsData.agents ?? []);
+    } catch (err) {
+      setFleetCveError(err instanceof Error ? err.message : 'Unable to load fleet vulnerabilities');
+    } finally {
+      setLoadingFleet(false);
+    }
+  }, []);
+
+  const handleScanSingleAgent = async (agentId: string) => {
+    setScanningAgentId(agentId);
+    setFleetCveError(null);
+    try {
+      await endpointDepthApi.scanAgentVulnerabilities(agentId);
+      await loadFleetCve();
+    } catch (err) {
+      setFleetCveError(err instanceof Error ? err.message : 'Agent CVE scan failed');
+    } finally {
+      setScanningAgentId(null);
+    }
+  };
+
   const loadSca = useCallback(async () => {
     setLoadingSca(true);
     setScaError(null);
@@ -101,7 +145,20 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
   const handlePanelChange = (next: PosturePanel) => {
     setPanel(next);
     setQueryParam('panel', next);
+    if (next === 'fleet-cve' && !fleetCve && !loadingFleet) {
+      void loadFleetCve();
+    }
   };
+
+  useEffect(() => {
+    if (panel === 'fleet-cve') {
+      const timer = setTimeout(() => {
+        void loadFleetCve();
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [panel, loadFleetCve]);
 
   const handleAddPackage = () => {
     setPackages((prev) => [...prev, { ecosystem: 'NuGet', name: '', version: '' }]);
@@ -248,6 +305,23 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
           >
             <Bug className="w-3.5 h-3.5" />
             <span>{lang === 'th' ? 'สแกนช่องโหว่ CVE (OSV.dev Live)' : 'CVE Vulnerability Scanner (OSV.dev)'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handlePanelChange('fleet-cve')}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-[3px] text-xs font-medium cursor-pointer border ${
+              panel === 'fleet-cve'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+                : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            <Database className="w-3.5 h-3.5" />
+            <span>
+              {lang === 'th'
+                ? `ช่องโหว่ระดับฝูงเครื่อง (${fleetCve?.totalFindings ?? 0})`
+                : `Fleet Vulnerability Inventory (${fleetCve?.totalFindings ?? 0})`}
+            </span>
           </button>
         </div>
 
@@ -548,6 +622,164 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
                   )}
                 </div>
               ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Fleet Vulnerability Inventory Panel */}
+      {panel === 'fleet-cve' && (
+        <div className="space-y-4">
+          <div className="dispatch-surface p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
+                {lang === 'th'
+                  ? 'สแกนและติดตามช่องโหว่ CVE จากแพ็กเกจจริงบน Endpoint Agents'
+                  : 'Automated Endpoint Agent Fleet Vulnerability Inventory'}
+              </h2>
+              <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                {lang === 'th'
+                  ? 'สแกนรายการแพ็กเกจ OS จริงที่ Agent ส่งมาเทียบกับฐานข้อมูลช่องโหว่ OSV.dev แบบ Fail-Closed'
+                  : 'Correlates authentic installed packages uploaded by enrolled agents against live OSV.dev feeds.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadFleetCve()}
+              disabled={loadingFleet}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingFleet ? 'animate-spin' : ''}`} />
+              <span>{lang === 'th' ? 'รีเฟรชผลสแกน' : 'Refresh Fleet CVEs'}</span>
+            </button>
+          </div>
+
+          {fleetCveError && (
+            <div className="px-4 py-3 rounded-[3px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{fleetCveError}</span>
+            </div>
+          )}
+
+          {/* Agent Scan Triggers */}
+          <div className="dispatch-surface overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-xs font-semibold text-[var(--ink-primary)]">
+              {lang === 'th' ? 'สถานะการสแกนรายเครื่อง (Enrolled Agents)' : 'Enrolled Endpoint CVE Coverage'}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                  <tr>
+                    <th className="py-2.5 px-3.5">Hostname / ID</th>
+                    <th className="py-2.5 px-3.5">Packages</th>
+                    <th className="py-2.5 px-3.5">Findings</th>
+                    <th className="py-2.5 px-3.5">Last Scanned (UTC)</th>
+                    <th className="py-2.5 px-3.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {fleetAgents.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-[var(--ink-muted)]">
+                        {lang === 'th'
+                          ? 'ยังไม่มี Endpoint Agent ที่ลงทะเบียนในระบบ'
+                          : 'No endpoint agents enrolled yet.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    fleetAgents.map((ag) => {
+                      const scan = fleetCve?.agentSummaries.find((s) => s.agentId === ag.agentId);
+                      return (
+                        <tr key={ag.agentId} className="hover:bg-[var(--bg-elevated)]/40">
+                          <td className="py-2.5 px-3.5 font-tabular">
+                            <div className="font-semibold text-[var(--ink-primary)]">{ag.hostname}</div>
+                            <div className="text-[10px] text-[var(--ink-muted)]">{ag.agentId}</div>
+                          </td>
+                          <td className="py-2.5 px-3.5 font-tabular text-[var(--ink-secondary)]">
+                            {scan ? `${scan.packagesEvaluated} scanned` : ag.installedPackagesCount != null ? `${ag.installedPackagesCount} reported` : 'No inventory yet'}
+                          </td>
+                          <td className="py-2.5 px-3.5 font-tabular">
+                            {scan ? (
+                              <span className={`stamp ${scan.findingsCount > 0 ? 'stamp-critical' : 'stamp-verified'}`}>
+                                {scan.findingsCount} CVEs (C:{scan.criticalCount} H:{scan.highCount})
+                              </span>
+                            ) : (
+                              <span className="stamp">UNSCANNED</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3.5 font-tabular text-[var(--ink-muted)]">
+                            {scan ? new Date(scan.scannedAtUtc).toISOString().replace('T', ' ').slice(0, 19) : '—'}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right">
+                            {canScanPosture && (
+                              <button
+                                type="button"
+                                disabled={scanningAgentId === ag.agentId}
+                                onClick={() => void handleScanSingleAgent(ag.agentId)}
+                                className="px-2.5 py-1 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <Search className="w-3 h-3" />
+                                <span>{scanningAgentId === ag.agentId ? 'Scanning…' : 'Scan Agent'}</span>
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* All Fleet CVE Findings */}
+          {fleetCve && fleetCve.findings.length > 0 && (
+            <div className="dispatch-surface overflow-hidden">
+              <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-xs font-semibold text-[var(--ink-primary)]">
+                {lang === 'th'
+                  ? `รายการช่องโหว่ที่พบทั้งหมดในฝูงเครื่อง (${fleetCve.findings.length})`
+                  : `All Fleet CVE Findings (${fleetCve.findings.length})`}
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                    <tr>
+                      <th className="py-2.5 px-3.5">Host</th>
+                      <th className="py-2.5 px-3.5">Vulnerability</th>
+                      <th className="py-2.5 px-3.5">Package</th>
+                      <th className="py-2.5 px-3.5">Summary</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {fleetCve.findings.map((f, idx) => (
+                      <tr key={`${f.agentId}-${f.vulnerabilityId}-${f.packageName}-${idx}`} className="hover:bg-[var(--bg-elevated)]/40">
+                        <td className="py-2.5 px-3.5 font-tabular font-semibold text-[var(--ink-primary)] whitespace-nowrap">
+                          {f.hostname}
+                        </td>
+                        <td className="py-2.5 px-3.5 font-tabular whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`stamp ${getSeverityStampClass(f.severity)}`}>{f.severity}</span>
+                            {f.referenceUrl ? (
+                              <a href={f.referenceUrl} target="_blank" rel="noopener noreferrer" className="text-[var(--accent-dispatch)] hover:underline font-semibold">
+                                {f.vulnerabilityId}
+                              </a>
+                            ) : (
+                              <span className="font-semibold text-[var(--ink-primary)]">{f.vulnerabilityId}</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3.5 font-tabular text-[var(--ink-secondary)] whitespace-nowrap">
+                          <span className="stamp stamp-info mr-1">{f.ecosystem}</span>
+                          {f.packageName}@{f.installedVersion}
+                        </td>
+                        <td className="py-2.5 px-3.5 text-[var(--ink-secondary)] max-w-[380px]">
+                          {f.summary}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

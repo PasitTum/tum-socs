@@ -60,6 +60,24 @@ public sealed class FileIntegrityMonitor : IDisposable
 
     public int BaselineFileCount => _baseline.Count;
 
+    public IReadOnlyList<string> ConfiguredPaths => _configuredPaths;
+
+    public IReadOnlyList<AgentFimBaselineItem> GetCurrentBaselineSnapshot(int maxFiles = 2000)
+    {
+        int cap = Math.Clamp(maxFiles, 1, 10_000);
+        return _baseline
+            .Select(kvp => new AgentFimBaselineItem
+            {
+                FilePath = kvp.Key,
+                Sha256Hex = kvp.Value.Sha256Hex,
+                SizeBytes = kvp.Value.SizeBytes,
+                LastWriteTimeUtc = kvp.Value.LastWriteTimeUtc
+            })
+            .OrderBy(f => f.FilePath, PathComparer)
+            .Take(cap)
+            .ToList();
+    }
+
     public bool TryGetBaseline(string filePath, out FileBaselineEntry? entry)
     {
         string normalized = Path.GetFullPath(filePath);

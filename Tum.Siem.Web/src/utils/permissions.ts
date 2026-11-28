@@ -22,6 +22,7 @@ export const PERMISSIONS = {
   AI_CONFIGURE: 'ai:configure',
   COMPLIANCE_READ: 'compliance:read',
   COMPLIANCE_WRITE: 'compliance:write',
+  AUDIT_READ: 'audit:read',
   DEPLOYMENT_READ: 'deployment:read',
   INFRA_OPERATE: 'infra:operate',
   USERS_MANAGE: 'users:manage',
@@ -49,6 +50,7 @@ export const ALL_PERMISSION_CODES: readonly PermissionCode[] = [
   PERMISSIONS.AI_CONFIGURE,
   PERMISSIONS.COMPLIANCE_READ,
   PERMISSIONS.COMPLIANCE_WRITE,
+  PERMISSIONS.AUDIT_READ,
   PERMISSIONS.DEPLOYMENT_READ,
   PERMISSIONS.INFRA_OPERATE,
   PERMISSIONS.USERS_MANAGE,
@@ -239,6 +241,16 @@ export const PERMISSION_CATALOG_META: readonly PermissionMeta[] = [
     descriptionEn: 'Update PII redaction rules, WORM retention thresholds, and NTP time source settings.',
   },
   {
+    code: PERMISSIONS.AUDIT_READ,
+    moduleKey: 'compliance',
+    moduleTh: 'พยานหลักฐานกฎหมาย ม.26 & PDPA',
+    moduleEn: 'Compliance & Legal Custody',
+    nameTh: 'ตรวจสอบบันทึกการใช้งานระบบเว็บและ API (Web Audit Log)',
+    nameEn: 'Inspect Web Usage & API Audit Trail',
+    descriptionTh: 'สืบค้นและส่งออกบันทึกการใช้งานเว็บ การเข้าสู่ระบบ และการปฏิเสธสิทธิ์ของเจ้าหน้าที่ทั้งหมด',
+    descriptionEn: 'Query and export hash-chained operator web actions, logins, and access denials.',
+  },
+  {
     code: PERMISSIONS.DEPLOYMENT_READ,
     moduleKey: 'infrastructure',
     moduleTh: 'ติดตั้งและปฏิบัติการโครงสร้างพื้นฐาน',
@@ -317,11 +329,9 @@ export const DEFAULT_ROLE_PRESETS: Record<string, PermissionCode[]> = {
     PERMISSIONS.LOGS_READ,
     PERMISSIONS.INCIDENTS_READ,
     PERMISSIONS.RULES_READ,
-    PERMISSIONS.DECODERS_READ,
     PERMISSIONS.POSTURE_READ,
-    PERMISSIONS.AGENTS_READ,
     PERMISSIONS.COMPLIANCE_READ,
-    PERMISSIONS.DEPLOYMENT_READ,
+    PERMISSIONS.AUDIT_READ,
   ],
 };
 
@@ -334,8 +344,10 @@ export const TAB_ORDER: readonly ActiveTab[] = [
   'decoders',
   'posture',
   'agents',
+  'fim',
   'ai',
   'compliance',
+  'audit',
   'deployment',
   'settings',
 ];
@@ -386,11 +398,14 @@ export function getRequiredPermissionForTab(tab: ActiveTab): PermissionCode | re
     case 'posture':
       return PERMISSIONS.POSTURE_READ;
     case 'agents':
+    case 'fim':
       return PERMISSIONS.AGENTS_READ;
     case 'ai':
       return PERMISSIONS.AI_ANALYZE;
     case 'compliance':
       return PERMISSIONS.COMPLIANCE_READ;
+    case 'audit':
+      return PERMISSIONS.AUDIT_READ;
     case 'deployment':
       return PERMISSIONS.DEPLOYMENT_READ;
     case 'settings':

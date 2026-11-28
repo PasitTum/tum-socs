@@ -1336,4 +1336,259 @@ public sealed class OAuth2OidcTests
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.Login))!.GetCustomAttribute<AllowAnonymousAttribute>());
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.Callback))!.GetCustomAttribute<AllowAnonymousAttribute>());
     }
+
+    // =========================================================================
+    // 14. GitHub OAuth 2.0 + Google/Microsoft UserInfo Enrichment & Browser Callback Redirect
+    // =========================================================================
+
+    [Fact]
+    public async Task ExternalOAuth2_GitHub_Provider_Should_Authenticate_Via_UserInfo_And_Emails_And_Redirect_Browser()
+    {
+        string dir = CreateTempDir("oauth2_github");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero));
+            var (_, provider) = CreateProvider(dir, clock);
+            using (provider)
+            {
+                var handler = new StubUpstreamIdpHandler((req, _, _) =>
+                {
+                    if (req.RequestUri!.AbsoluteUri == "https://github.com/login/oauth/access_token")
+                    {
+                        string tokenJson = JsonSerializer.Serialize(new
+                        {
+                            access_token = "gho_valid_upstream_token",
+                            token_type = "bearer",
+                            scope = "read:user user:email"
+                        });
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(tokenJson, Encoding.UTF8, "application/json")
+                        });
+                    }
+
+                    if (req.RequestUri.AbsoluteUri == "https://api.github.com/user")
+                    {
+                        Assert.Equal("gho_valid_upstream_token", req.Headers.Authorization?.Parameter);
+                        string userJson = JsonSerializer.Serialize(new
+                        {
+                            id = 994411,
+                            login = "dev.secops",
+                            name = "Dev SecOps",
+                            company = "TUM Cloud Team"
+                        });
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(userJson, Encoding.UTF8, "application/json")
+                        });
+                    }
+
+                    if (req.RequestUri.AbsoluteUri == "https://api.github.com/user/emails")
+                    {
+                        string emailsJson = JsonSerializer.Serialize(new[]
+                        {
+                            new { email = "dev.secops@tum.local", primary = true, verified = true }
+                        });
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(emailsJson, Encoding.UTF8, "application/json")
+                        });
+                    }
+
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                });
+
+                using var httpClient = new HttpClient(handler);
+                var config = new ConfigurationBuilder().Build();
+                var options = Options.Create(new SiemServerOptions { StorageDirectory = dir });
+                var federation = new OidcFederationService(
+                    httpClient,
+                    provider,
+                    options,
+                    config,
+                    NullLogger<OidcFederationService>.Instance,
+                    clock);
+
+                var updated = await federation.UpdateConfigAsync(new UpdateExternalOidcConfigRequest
+                {
+                    Enabled = true,
+                    ProviderName = "GitHub Enterprise",
+                    ProviderType = ExternalOidcProviderTypes.GitHub,
+                    ClientId = "gh-client-id-123",
+                    ClientSecret = "gh-secret-456",
+                    DefaultRole = AdminUserRoles.SocAnalyst
+                });
+
+                Assert.Equal("https://github.com", updated.Authority);
+                var testRes = await federation.TestDiscoveryAsync();
+                Assert.True(testRes.Success);
+                Assert.Equal(ExternalAuthProtocols.OAuth2, testRes.AuthProtocol);
+                Assert.Equal("https://github.com/login/oauth/authorize", testRes.AuthorizationEndpoint);
+                Assert.Equal("https://api.github.com/user", testRes.UserInfoEndpoint);
+
+                string callbackUrl = "https://siem.tum.local/api/auth/oidc/callback";
+                var redirect = await federation.CreateAuthorizationRedirectAsync(callbackUrl, "/radar");
+                Assert.StartsWith("https://github.com/login/oauth/authorize?", redirect.AuthorizationUrl, StringComparison.Ordinal);
+
+                // Exercise controller browser HTML Accept redirect (#access_token=... fragment)
+                var controller = new OidcFederationController(federation)
+                {
+                    ControllerContext = new ControllerContext
+                    {
+                        HttpContext = new DefaultHttpContext()
+                    }
+                };
+                controller.ControllerContext.HttpContext.Request.Scheme = "https";
+                controller.ControllerContext.HttpContext.Request.Host = new HostString("siem.tum.local");
+                controller.ControllerContext.HttpContext.Request.Headers.Accept = "text/html,application/xhtml+xml";
+
+                var actionResult = await controller.Callback(code: "gh-auth-code-001", state: redirect.State);
+                var redirectRes = Assert.IsType<RedirectResult>(actionResult);
+                Assert.StartsWith("/radar#access_token=", redirectRes.Url, StringComparison.Ordinal);
+                Assert.Contains("&token_type=Bearer&expires_in=", redirectRes.Url, StringComparison.Ordinal);
+
+                // Extract issued access_token and verify identity claims mapped from GitHub + /user/emails
+                string fragment = redirectRes.Url.Split('#')[1];
+                var parsed = HttpUtility.ParseQueryString(fragment);
+                string? localJwt = parsed["access_token"];
+                Assert.False(string.IsNullOrWhiteSpace(localJwt));
+
+                var principal = provider.ValidateAccessToken(localJwt!);
+                Assert.NotNull(principal);
+                Assert.Equal("dev.secops", principal!.Username);
+                Assert.Equal("Dev SecOps", principal.FullName);
+                Assert.Equal("TUM Cloud Team", principal.Department);
+                Assert.Equal(AdminUserRoles.SocAnalyst, principal.Role);
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task ExternalOidc_Microsoft_And_Google_Should_Enrich_Missing_UserInfo_Claims()
+    {
+        string dir = CreateTempDir("oidc_ms_google_enrich");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 12, 30, 0, TimeSpan.Zero));
+            var (_, provider) = CreateProvider(dir, clock);
+            using (provider)
+            {
+                var (idpRsa, idpKid, idpJwksJson) = CreateUpstreamRsaIdpKey();
+                using (idpRsa)
+                {
+                    const string authority = "https://login.microsoftonline.com/common/v2.0";
+                    const string clientId = "ms-entra-client-1";
+                    const string callbackUrl = "https://siem.tum.local/api/auth/oidc/callback";
+                    string? capturedNonce = null;
+
+                    var handler = new StubUpstreamIdpHandler((req, _, _) =>
+                    {
+                        if (req.RequestUri!.AbsoluteUri == $"{authority}/.well-known/openid-configuration")
+                        {
+                            string discoveryJson = JsonSerializer.Serialize(new
+                            {
+                                issuer = authority,
+                                authorization_endpoint = $"{authority}/oauth2/v2.0/authorize",
+                                token_endpoint = $"{authority}/oauth2/v2.0/token",
+                                jwks_uri = "https://login.microsoftonline.com/common/discovery/v2.0/keys"
+                            });
+                            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                            {
+                                Content = new StringContent(discoveryJson, Encoding.UTF8, "application/json")
+                            });
+                        }
+
+                        if (req.RequestUri.AbsoluteUri == "https://login.microsoftonline.com/common/discovery/v2.0/keys")
+                        {
+                            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                            {
+                                Content = new StringContent(idpJwksJson, Encoding.UTF8, "application/json")
+                            });
+                        }
+
+                        if (req.RequestUri.AbsoluteUri == $"{authority}/oauth2/v2.0/token")
+                        {
+                            // Sparse id_token without email/name -> must enrich from Microsoft Graph /v1.0/me
+                            string idToken = MintUpstreamIdToken(
+                                idpRsa,
+                                idpKid,
+                                authority,
+                                clientId,
+                                "ms-oid-777",
+                                capturedNonce!,
+                                clock.GetUtcNow(),
+                                TimeSpan.FromMinutes(10));
+
+                            string tokenJson = JsonSerializer.Serialize(new
+                            {
+                                access_token = "ms-graph-access-token",
+                                id_token = idToken
+                            });
+                            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                            {
+                                Content = new StringContent(tokenJson, Encoding.UTF8, "application/json")
+                            });
+                        }
+
+                        if (req.RequestUri.AbsoluteUri == "https://graph.microsoft.com/v1.0/me")
+                        {
+                            Assert.Equal("ms-graph-access-token", req.Headers.Authorization?.Parameter);
+                            string graphJson = JsonSerializer.Serialize(new
+                            {
+                                id = "ms-oid-777",
+                                displayName = "Niran Entra",
+                                mail = "niran@tum.ac.th",
+                                department = "Cyber Defense",
+                                userPrincipalName = "niran@tum.ac.th"
+                            });
+                            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                            {
+                                Content = new StringContent(graphJson, Encoding.UTF8, "application/json")
+                            });
+                        }
+
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                    });
+
+                    using var httpClient = new HttpClient(handler);
+                    var federation = new OidcFederationService(
+                        httpClient,
+                        provider,
+                        Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                        new ConfigurationBuilder().Build(),
+                        NullLogger<OidcFederationService>.Instance,
+                        clock);
+
+                    await federation.UpdateConfigAsync(new UpdateExternalOidcConfigRequest
+                    {
+                        Enabled = true,
+                        ProviderName = "Microsoft Entra ID",
+                        ProviderType = ExternalOidcProviderTypes.EntraId,
+                        Authority = authority,
+                        ClientId = clientId,
+                        DefaultRole = AdminUserRoles.ComplianceAuditor
+                    });
+
+                    var redirect = await federation.CreateAuthorizationRedirectAsync(callbackUrl);
+                    capturedNonce = HttpUtility.ParseQueryString(new Uri(redirect.AuthorizationUrl).Query)["nonce"];
+
+                    var callback = await federation.HandleCallbackAsync("ms-code-1", redirect.State, callbackUrl);
+                    Assert.True(callback.Succeeded);
+                    Assert.NotNull(callback.User);
+                    Assert.Equal("niran@tum.ac.th", callback.User!.Username);
+                    Assert.Equal("Niran Entra", callback.User.FullName);
+                    Assert.Equal("Cyber Defense", callback.User.Department);
+                    Assert.Equal(AdminUserRoles.ComplianceAuditor, callback.User.Role);
+                }
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }

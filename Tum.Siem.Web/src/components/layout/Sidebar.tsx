@@ -11,8 +11,10 @@ import {
   Workflow,
   ShieldCheck,
   Server,
+  FileCheck2,
   Cpu,
   Scale,
+  ClipboardList,
   Boxes,
   Settings,
   X,
@@ -32,8 +34,10 @@ export type ActiveTab =
   | 'decoders'
   | 'posture'
   | 'agents'
+  | 'fim'
   | 'ai'
   | 'compliance'
+  | 'audit'
   | 'deployment'
   | 'settings';
 
@@ -81,8 +85,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'decoders', label: t.navDecoders, icon: Workflow },
     { id: 'posture', label: t.navPosture, icon: ShieldCheck },
     { id: 'agents', label: t.navAgents, icon: Server },
+    { id: 'fim', label: t.navFim, icon: FileCheck2 },
     { id: 'ai', label: t.navAi, icon: Cpu },
     { id: 'compliance', label: t.navCompliance, icon: Scale },
+    { id: 'audit', label: t.navAudit, icon: ClipboardList },
     { id: 'deployment', label: t.navDeployment, icon: Boxes },
     { id: 'settings', label: t.navSettings, icon: Settings },
   ];

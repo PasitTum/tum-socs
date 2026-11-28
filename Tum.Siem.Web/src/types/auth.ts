@@ -84,7 +84,12 @@ export interface OAuth2TokenResponse {
 export interface OidcConfig {
   enabled: boolean;
   displayName: string;
+  providerType?: string;
+  authProtocol?: 'auto' | 'oidc' | 'oauth2' | string;
   authority: string;
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  userInfoEndpoint?: string;
   clientId: string;
   hasClientSecret: boolean;
   clientSecretMasked?: string | null;
@@ -100,7 +105,12 @@ export interface OidcConfig {
 export interface UpdateOidcConfigRequest {
   enabled: boolean;
   displayName: string;
+  providerType?: string;
+  authProtocol?: 'auto' | 'oidc' | 'oauth2' | string;
   authority: string;
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  userInfoEndpoint?: string;
   clientId: string;
   clientSecret?: string;
   clearClientSecret?: boolean;
@@ -114,9 +124,11 @@ export interface UpdateOidcConfigRequest {
 
 export interface OidcDiscoveryTestResult {
   success: boolean;
+  authProtocol?: string | null;
   issuer?: string | null;
   authorizationEndpoint?: string | null;
   tokenEndpoint?: string | null;
+  userInfoEndpoint?: string | null;
   jwksUri?: string | null;
   message: string;
   latencyMs: number;
