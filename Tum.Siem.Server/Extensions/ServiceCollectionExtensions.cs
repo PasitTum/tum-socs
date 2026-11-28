@@ -45,6 +45,8 @@ public static class ServiceCollectionExtensions
         // 4. Server-level Domain Services
         services.AddSingleton<IAuthService, AuthService>();
         services.AddSingleton<ISigmaRuleLoaderService, SigmaRuleLoaderService>();
+        services.AddSingleton<IDigitalReceiptService, DigitalReceiptService>();
+        services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 
