@@ -88,10 +88,16 @@ public sealed class PostureCveAndDuckDbTests
                 CorsOrigins = new[] { "https://siem.example.co.th" }
             };
 
+            string dummyCertPath = Path.Combine(tempDir, "tum-siem-server.pem");
+            File.WriteAllText(dummyCertPath, "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----");
+
             var config = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["Auth:SigningKey"] = "9f82b7e1c4a0d5f631829b4a7e1c2f3d4e5a6b7c8d9e0f1a"
+                    ["Auth:SigningKey"] = "9f82b7e1c4a0d5f631829b4a7e1c2f3d4e5a6b7c8d9e0f1a",
+                    ["ASPNETCORE_URLS"] = "https://+:5200",
+                    ["Kestrel:Certificates:Default:Path"] = dummyCertPath,
+                    ["ConnectionStrings:AppDatabase"] = "Host=tum-app-db;Port=5432;Database=tum_siem_app;Username=tum_app;Password=test;SSL Mode=VerifyFull;Root Certificate=/app/certs/root-ca.pem"
                 })
                 .Build();
 
@@ -109,8 +115,8 @@ public sealed class PostureCveAndDuckDbTests
 
             var report = service.EvaluateScaBaseline();
 
-            Assert.Equal(8, report.TotalControls);
-            Assert.Equal(8, report.PassedCount);
+            Assert.Equal(9, report.TotalControls);
+            Assert.Equal(9, report.PassedCount);
             Assert.Equal(0, report.WarningCount);
             Assert.Equal(0, report.FailedCount);
             Assert.Equal(100.0, report.ComplianceScorePercent);
@@ -125,6 +131,7 @@ public sealed class PostureCveAndDuckDbTests
             Assert.Contains("STORAGE-DIR", controlIds);
             Assert.Contains("NTP-SYNC", controlIds);
             Assert.Contains("SAMPLE-GUARD", controlIds);
+            Assert.Contains("TLS-TRANSPORT", controlIds);
         }
         finally
         {
@@ -169,10 +176,10 @@ public sealed class PostureCveAndDuckDbTests
 
         var report = service.EvaluateScaBaseline();
 
-        Assert.Equal(8, report.TotalControls);
+        Assert.Equal(9, report.TotalControls);
         Assert.Equal(0, report.PassedCount);
         Assert.Equal(1, report.WarningCount); // SAMPLE-GUARD at 99.0 -> Warning
-        Assert.Equal(7, report.FailedCount);
+        Assert.Equal(8, report.FailedCount);  // Includes TLS-TRANSPORT Fail in Production without HTTPS
         Assert.Equal(ScaControlStatus.Fail, report.OverallStatus);
 
         Assert.Equal(ScaControlStatus.Fail, report.Controls.Single(c => c.ControlId == "CCA-26-WORM").Status);
@@ -183,6 +190,7 @@ public sealed class PostureCveAndDuckDbTests
         Assert.Equal(ScaControlStatus.Fail, report.Controls.Single(c => c.ControlId == "STORAGE-DIR").Status);
         Assert.Equal(ScaControlStatus.Fail, report.Controls.Single(c => c.ControlId == "NTP-SYNC").Status);
         Assert.Equal(ScaControlStatus.Warning, report.Controls.Single(c => c.ControlId == "SAMPLE-GUARD").Status);
+        Assert.Equal(ScaControlStatus.Fail, report.Controls.Single(c => c.ControlId == "TLS-TRANSPORT").Status);
     }
 
     [Fact]
@@ -321,10 +329,10 @@ public sealed class PostureCveAndDuckDbTests
         Assert.True(problem.Extensions.TryGetValue("errorCode", out object? code));
         Assert.Equal("OSV_UNAVAILABLE", code?.ToString());
 
-        // Also verify GET /api/posture/sca returns 200 OK with ScaBaselineReport
+        // Also verify GET /api/posture/sca returns 200 OK with ScaBaselineReport (9 controls including TLS-TRANSPORT)
         var scaResult = Assert.IsType<OkObjectResult>(controller.GetScaBaseline());
         var scaReport = Assert.IsType<ScaBaselineReport>(scaResult.Value);
-        Assert.Equal(8, scaReport.TotalControls);
+        Assert.Equal(9, scaReport.TotalControls);
     }
 
     [Fact]
