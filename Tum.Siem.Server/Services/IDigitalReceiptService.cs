@@ -14,5 +14,7 @@ public interface IDigitalReceiptService
     Task<ReceiptLedgerEntry?> GetReceiptAsync(string receiptId, CancellationToken ct = default);
     string GetCurrentMerkleRoot();
     int GetLedgerCount();
+    /// <summary>Returns merkle root and ledger count in a single synchronized snapshot (no race).</summary>
+    (string merkleRoot, int count) GetLedgerSnapshot();
     string ComputeSignatureHex(ReceiptSubmissionRequest request);
 }

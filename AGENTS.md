@@ -1,34 +1,70 @@
-# AGENTS.md — TUM-OpenSIEM Agent Operating Mandate
+# AGENTS.md — TUM-OpenSIEM Agent Operating Mandate & AI Engineering Contract
+
 **Authority:** Office of the CTA & Resident Technical Auditor for Log Mesh & WORM Storage (RTA-03)  
-**Baseline Standard:** [EI-VS v2.0.0 (TUM-STD-ENG-001)](file:///D:/TUM/tum-socs/GEMINI.md)  
+**Baseline Standard:** [EI-VS v2.0.0 (TUM-STD-ENG-001)](GEMINI.md)  
 **Status:** STRICT ENFORCEMENT  
+
+> This file harmonizes the repository's existing CTA/RTA-03 mandate (`GEMINI.md`) with the TUM AI Development Workflow (`.agents/`). Markdown alone does not enforce permissions; technical enforcement requires CI, branch protection, least-privilege credentials, and human approval gates.
 
 ---
 
-## 1. Agent Attitude & Operational Calibration
+## 1. Agent Attitude & Operational Calibration (CTA / RTA-03 Mandate)
 
 Every AI coding agent operating within `tum-socs` must strictly adhere to the following principles:
 
 1. **Benchmark Integrity:**
    - Do NOT quote in-memory burst micro-benchmarks (such as 8.8M EPS over 11ms) as verified continuous production throughput.
    - Any throughput or latency assertion must specify whether persistent disk storage write-flush was enabled or bypassed.
-   - Numerical performance claims must specify the hardware testbed, sample size, and variance calculation.
+   - Numerical performance claims must specify the hardware testbed, sample size, and variance calculation (p50/p90/p99, 95% CI) per EI-VS Rule 5.
 
 2. **Compliance & Storage Semantics:**
    - Thai CCA Sec 26 compliance requires durable, append-only WORM ledger storage with SHA-256 Merkle chaining.
    - Do NOT store statutory audit logs solely in volatile RAM collections.
+   - Never claim statutory or ISO compliance from feature presence alone without third-party/legal audit evidence.
 
 3. **Zero-Persona & Direct Communication:**
    - Do not use performative filler or sycophancy. Output direct technical data, metrics, and actionable architectural trade-offs.
 
 4. **Strict Segregation of Test & Mock Artifacts (Zero-Mock in Production Folders):**
-   - Absolutely NO mock classes, fake data generators, simulated harnesses, or test functions are permitted inside production project directories (`Tum.Log`, `Tum.Siem.Server`, `Tum.Siem.Web`).
-   - If testing, mocking, or simulation is required, it MUST be created in a completely separate test project or directory (e.g. `tests/`). Never mix test/mock code into the same folder as production code.
+   - Absolutely NO mock classes, fake data generators, simulated harnesses, or test functions are permitted inside production project directories (`Tum.Log`, `Tum.Siem.Server`, `Tum.Siem.Web`, `Tum.Siem.Agent`).
+   - If testing, mocking, or simulation is required, it MUST be created in a completely separate test project or directory (e.g., `tests/`). Never mix test/mock code into the same folder as production code.
    - Any telemetry metrics that cannot be read from authentic OS/kernel interfaces must return `null` or an explicit unsupported state, never fabricated or calculated from unrelated metrics.
 
 5. **Verification Gate:**
-   - Before completing tasks, run:
+   - Before completing tasks, run the relevant checks and report actual commands and outputs:
      ```powershell
-     dotnet build
-     dotnet test --configuration Release
+     dotnet build Tum.Socs.sln
+     dotnet test Tum.Socs.sln --configuration Release
      ```
+   - For frontend changes (`Tum.Siem.Web/`), run from `Tum.Siem.Web`:
+     ```powershell
+     Push-Location Tum.Siem.Web
+     npm run lint
+     npx tsc -b --noEmit
+     npm run build
+     Pop-Location
+     ```
+
+---
+
+## 2. AI Engineering Workflow Contract
+
+1. Read `GEMINI.md` (EI-VS v2.0.0), this `AGENTS.md`, `GIT_FLOW.md`, and the task-specific `.agents/workflows/` file before acting.
+2. Inspect the actual repository, target ref/SHA, source, tests, configuration, and recent commits. Never assume an API, class, package, schema, command, or behavior exists.
+3. Label repository claims **Verified**, **Inferred**, or **Unknown** with exact file paths, symbols, or command output. Never fabricate test, benchmark, scan, or runtime results; unrun checks must be marked **NOT RUN**.
+4. Before non-trivial implementation, produce a task brief, impact analysis, implementation plan, affected-file list, risks, and test plan. Obtain human approval for design or scope changes per `.agents/policies/approval-matrix.md` and `GEMINI.md` DoA rules.
+5. Follow `GIT_FLOW.md`: branch from `develop` (`feature/*`, `bugfix/*`), or `main` (`hotfix/*`). Never commit directly to `main` or `develop`.
+6. Make the smallest coherent change within approved scope. Do not silently refactor, modify `GEMINI.md`, alter public contracts, or change migrations.
+7. If evidence conflicts, requirements are ambiguous, tests fail, or security concerns arise, stop and report factually.
+8. Never expose or commit secrets, tokens, private data, or customer telemetry. Treat committed credentials as compromised and recommend rotation.
+9. Never weaken/skip tests or security controls merely to obtain a green result.
+10. Implementers cannot approve their own work. Independent review (plus CodeRabbit/Sourcery per `docs/AI_CODE_REVIEW_STRATEGY.md`) and human merge approval are mandatory.
+11. Escalate changes touching authentication, authorization/RBAC, cryptography/keys, ingestion integrity, retention/WORM, detection semantics, tenant isolation, CI permissions, or deployment to **DoA Level 2 Authority** (`GEMINI.md` Rule 7).
+12. No agent may merge, publish, deploy to production, or access production credentials.
+
+## 3. SIEM Correctness Invariants
+
+- Document event loss, duplication, ordering, timestamp, backpressure, retry, and persistence semantics.
+- Detection rules (`rules/`) require positive, negative, boundary, and false-positive tests.
+- WORM/compliance claims require durability, tamper, clock, retention, and recovery evidence.
+- Enforce authorization server-side for every sensitive API (`SiemPermissions` policies) and fail closed on security boundaries.

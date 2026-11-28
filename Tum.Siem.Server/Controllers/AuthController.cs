@@ -5,9 +5,11 @@ using System.Linq;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Extensions;
 using Tum.Siem.Server.Middleware;
 using Tum.Siem.Server.Services;
 
@@ -31,6 +33,7 @@ public sealed class AuthController : ControllerBase
     /// Authenticates user credentials and issues a cryptographic session bearer token.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("login")]
     [ProducesResponseType(typeof(LoginResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
