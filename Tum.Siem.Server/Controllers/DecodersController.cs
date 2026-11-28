@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Log.Core.Interfaces;
 using Tum.Log.Infrastructure.Decoders;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
@@ -43,6 +44,7 @@ public sealed class DecodersController : ControllerBase
     /// <summary>
     /// Lists all registered raw log decoders, their priorities, and supported wire/file formats.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.DecodersRead)]
     [HttpGet]
     [ProducesResponseType(typeof(DecoderInventoryResponse), StatusCodes.Status200OK)]
     public IActionResult GetDecoders()
@@ -61,6 +63,7 @@ public sealed class DecodersController : ControllerBase
     /// Decodes a single raw log line and returns normalized fields plus a PII-sanitized preview
     /// without persisting to WORM storage.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.DecodersRead)]
     [HttpPost("parse")]
     [ProducesResponseType(typeof(ParseRawLogResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -164,6 +167,7 @@ public sealed class DecodersController : ControllerBase
     /// Decodes one or more raw logs (up to 100 per batch) and ingests them through the live
     /// SIEM pipeline (WORM Merkle chaining, PII redaction, Sigma evaluation, and Dynamic Risk scoring).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsIngest)]
     [HttpPost("ingest")]
     [ProducesResponseType(typeof(IngestRawLogsResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]

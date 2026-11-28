@@ -19,6 +19,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
 using Tum.Siem.Server.DTOs.Requests;
@@ -621,44 +622,48 @@ public sealed class AdminSettingsTests
     }
 
     // =========================================================================
-    // 4. RBAC [Authorize] / [Authorize(Roles = "Admin")] Attribute Verification
+    // 4. RBAC Granular Permission Policy Attribute Verification
     // =========================================================================
 
     [Fact]
     public void AdminControllers_Should_Enforce_Required_Authorize_And_Admin_Role_Attributes()
     {
-        // UsersController: class-level [Authorize(Roles = "Admin")]
+        // UsersController: class-level [Authorize(Policy = SiemPermissions.UsersManage)]
         var usersAuth = typeof(UsersController).GetCustomAttributes<AuthorizeAttribute>().ToList();
-        Assert.Contains(usersAuth, a => a.Roles == "Admin");
+        Assert.Contains(usersAuth, a => a.Policy == SiemPermissions.UsersManage);
 
-        // AlertsController: class-level [Authorize], mutating & test methods [Authorize(Roles = "Admin")]
+        // AlertsController: class-level and action-level [Authorize(Policy = SiemPermissions.AlertsManage)]
         Assert.NotNull(typeof(AlertsController).GetCustomAttribute<AuthorizeAttribute>());
-        Assert.NotNull(typeof(AlertsController).GetMethod(nameof(AlertsController.GetChannels))!
-            .GetCustomAttribute<AuthorizeAttribute>());
+        Assert.Contains(
+            typeof(AlertsController).GetMethod(nameof(AlertsController.GetChannels))!
+                .GetCustomAttributes<AuthorizeAttribute>(),
+            a => a.Policy == SiemPermissions.AlertsManage);
         Assert.Contains(
             typeof(AlertsController).GetMethod(nameof(AlertsController.CreateChannel))!
                 .GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == SiemPermissions.AlertsManage);
         Assert.Contains(
             typeof(AlertsController).GetMethod(nameof(AlertsController.UpdateChannel))!
                 .GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == SiemPermissions.AlertsManage);
         Assert.Contains(
             typeof(AlertsController).GetMethod(nameof(AlertsController.DeleteChannel))!
                 .GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == SiemPermissions.AlertsManage);
         Assert.Contains(
             typeof(AlertsController).GetMethod(nameof(AlertsController.TestChannel))!
                 .GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == SiemPermissions.AlertsManage);
 
-        // SettingsController: class-level [Authorize], PUT [Authorize(Roles = "Admin")]
+        // SettingsController: class-level and action-level [Authorize(Policy = SiemPermissions.SettingsManage)]
         Assert.NotNull(typeof(SettingsController).GetCustomAttribute<AuthorizeAttribute>());
-        Assert.NotNull(typeof(SettingsController).GetMethod(nameof(SettingsController.GetSystemSettings))!
-            .GetCustomAttribute<AuthorizeAttribute>());
+        Assert.Contains(
+            typeof(SettingsController).GetMethod(nameof(SettingsController.GetSystemSettings))!
+                .GetCustomAttributes<AuthorizeAttribute>(),
+            a => a.Policy == SiemPermissions.SettingsManage);
         Assert.Contains(
             typeof(SettingsController).GetMethod(nameof(SettingsController.UpdateSystemSettings))!
                 .GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == SiemPermissions.SettingsManage);
     }
 }
