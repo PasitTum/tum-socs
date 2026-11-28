@@ -2,7 +2,6 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 import React from 'react';
-import { ShieldAlert, Activity, EyeOff, Layers, Zap } from 'lucide-react';
 import type { ThreatDashboardSummary, SystemStatus } from '../../types/siem';
 import { translations, type Language } from '../../i18n/translations';
 
@@ -15,127 +14,115 @@ interface MetricCardsProps {
 export const MetricCards: React.FC<MetricCardsProps> = ({ summary, status, lang = 'th' }) => {
   const t = translations[lang];
 
-  const totalEvents = summary?.totalEventsIngested ?? 0;
-  const blockedThreats = (summary?.criticalAlertsCount ?? 0) + (summary?.highAlertsCount ?? 0);
-  const activeRules = status?.activeSigmaRules ?? summary?.activeSigmaRulesCount ?? 6;
-  const piiRedacted = summary?.totalPiiRedacted ?? 0;
-  const eps = summary?.currentEventsPerSecond ?? 0;
+  const totalEvents = summary ? summary.totalEventsIngested : null;
+  const blockedThreats = summary ? summary.criticalAlertsCount + summary.highAlertsCount : null;
+  const activeRules = status?.activeSigmaRules ?? summary?.activeSigmaRulesCount ?? null;
+  const piiRedacted = summary ? summary.totalPiiRedacted : null;
+  const eps = summary ? summary.currentEventsPerSecond : null;
 
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
-      {/* 1. Ingestion Traffic / Total Logs */}
-      <div className="bg-[#161b22] border border-[#21262d] rounded p-4 relative group">
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8b949e] font-mono">
-            {t.metricTotalLogs}
+    <section
+      data-tour="metric-strip"
+      aria-label={lang === 'th' ? 'แถบตัวชี้วัดหลักของระบบ' : 'System telemetry strip'}
+      className="dispatch-surface overflow-hidden grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px bg-[var(--border-hairline)]"
+    >
+      {/* 1. Ingestion Traffic */}
+      <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 flex flex-col justify-between gap-2 min-w-0">
+        <span className="text-xs text-[var(--ink-secondary)] font-medium">
+          {t.metricTotalLogs}
+        </span>
+        <div className="flex items-baseline gap-2 flex-wrap">
+          <span className="text-2xl font-semibold text-[var(--ink-primary)] font-tabular tracking-tight">
+            {totalEvents !== null ? totalEvents.toLocaleString() : 'N/A'}
           </span>
-          <div className="w-6 h-6 rounded bg-[#21262d] flex items-center justify-center text-[#58a6ff]">
-            <Activity className="w-3.5 h-3.5" />
-          </div>
+          {totalEvents !== null && (
+            <span className="text-xs text-[var(--ink-muted)]">
+              {lang === 'th' ? 'เหตุการณ์' : 'events'}
+            </span>
+          )}
         </div>
-
-        <div className="text-2xl font-bold text-[#f0f6fc] font-mono tracking-tight font-tabular mb-1 flex items-baseline gap-2">
-          <span>{totalEvents.toLocaleString()}</span>
-          <span className="text-xs font-normal text-[#8b949e] font-sans">
-            {lang === 'th' ? 'เหตุการณ์' : 'events'}
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between text-[11px] pt-2 border-t border-[#21262d] mt-2">
-          <span className="text-[#2ea043] font-medium font-mono flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#2ea043]" />
-            {eps > 0 ? `${eps.toFixed(1)} EPS` : '8.8M EPS Capable'}
-          </span>
-          <span className="text-[#6e7681] font-mono text-[10px]">
-            {t.zeroTax}
-          </span>
+        <div className="text-xs font-tabular text-[var(--ink-secondary)]">
+          {eps !== null ? `${eps.toFixed(1)} EPS` : 'EPS unavailable'}
         </div>
       </div>
 
-      {/* 2. Blocked Threats / Intercepted Exploits */}
-      <div className="bg-[#161b22] border border-[#21262d] rounded p-4 relative group">
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8b949e] font-mono">
-            {t.metricBlockedThreats}
+      {/* 2. Critical & High Alerts */}
+      <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 flex flex-col justify-between gap-2 min-w-0">
+        <span className="text-xs text-[var(--ink-secondary)] font-medium">
+          {t.metricBlockedThreats}
+        </span>
+        <div className="flex items-baseline gap-2 flex-wrap">
+          <span
+            className={`text-2xl font-semibold font-tabular tracking-tight ${
+              blockedThreats !== null && blockedThreats > 0
+                ? 'text-[var(--state-critical)]'
+                : 'text-[var(--ink-primary)]'
+            }`}
+          >
+            {blockedThreats !== null ? blockedThreats.toLocaleString() : 'N/A'}
           </span>
-          <div className="w-6 h-6 rounded bg-[#3c1e1e] flex items-center justify-center text-[#f85149]">
-            <ShieldAlert className="w-3.5 h-3.5" />
-          </div>
+          {blockedThreats !== null && (
+            <span className="text-xs text-[var(--ink-muted)]">
+              {lang === 'th' ? 'รายการ' : 'alerts'}
+            </span>
+          )}
         </div>
-
-        <div className="text-2xl font-bold text-[#f85149] font-mono tracking-tight font-tabular mb-1 flex items-baseline gap-2">
-          <span>{blockedThreats.toLocaleString()}</span>
-          <span className="text-xs font-normal text-[#f85149]/80 font-sans">
-            {lang === 'th' ? 'สกัดกั้นสำเร็จ' : 'mitigated'}
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between text-[11px] pt-2 border-t border-[#21262d] mt-2">
-          <span className="text-[#f85149] font-medium font-mono flex items-center gap-1">
-            <Zap className="w-3 h-3" />
-            0.12 ms
-          </span>
-          <span className="text-[#6e7681] font-mono text-[10px]">
-            {t.autoMitigated}
-          </span>
+        <div className="text-xs font-tabular text-[var(--ink-secondary)]">
+          {summary
+            ? `${summary.criticalAlertsCount} critical, ${summary.highAlertsCount} high`
+            : 'Breakdown unavailable'}
         </div>
       </div>
 
-      {/* 3. Active SigmaHQ Rules */}
-      <div className="bg-[#161b22] border border-[#21262d] rounded p-4 relative group">
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8b949e] font-mono">
-            {t.metricActiveRules}
+      {/* 3. Active Sigma Rules */}
+      <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 flex flex-col justify-between gap-2 min-w-0">
+        <span className="text-xs text-[var(--ink-secondary)] font-medium">
+          {t.metricActiveRules}
+        </span>
+        <div className="flex items-baseline gap-2 flex-wrap">
+          <span className="text-2xl font-semibold text-[var(--ink-primary)] font-tabular tracking-tight">
+            {activeRules !== null ? activeRules : 'N/A'}
           </span>
-          <div className="w-6 h-6 rounded bg-[#21262d] flex items-center justify-center text-[#58a6ff]">
-            <Layers className="w-3.5 h-3.5" />
-          </div>
+          {activeRules !== null && (
+            <span className="text-xs text-[var(--ink-muted)]">
+              {lang === 'th' ? 'กฎที่ใช้งาน' : 'active'}
+            </span>
+          )}
         </div>
-
-        <div className="text-2xl font-bold text-[#f0f6fc] font-mono tracking-tight font-tabular mb-1 flex items-baseline gap-2">
-          <span>{activeRules}</span>
-          <span className="text-xs font-normal text-[#8b949e] font-sans">
-            {lang === 'th' ? 'กฎที่ทำงานอยู่' : 'active rules'}
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between text-[11px] pt-2 border-t border-[#21262d] mt-2">
-          <span className="text-[#58a6ff] font-medium font-mono">
-            SIGMAHQ V2
-          </span>
-          <span className="text-[#6e7681] font-mono text-[10px]">
-            &lt; 0.15 μs eval
-          </span>
+        <div className="text-xs font-tabular text-[var(--ink-secondary)]">
+          {status ? `Engine ${status.status}` : 'Engine unavailable'}
         </div>
       </div>
 
       {/* 4. Masked PII (PDPA) */}
-      <div className="bg-[#161b22] border border-[#21262d] rounded p-4 relative group">
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8b949e] font-mono">
-            {t.metricPiiRedacted}
+      <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 flex flex-col justify-between gap-2 min-w-0">
+        <span className="text-xs text-[var(--ink-secondary)] font-medium">
+          {t.metricPiiRedacted}
+        </span>
+        <div className="flex items-baseline gap-2 flex-wrap">
+          <span
+            className={`text-2xl font-semibold font-tabular tracking-tight ${
+              piiRedacted !== null && piiRedacted > 0
+                ? 'text-[var(--state-verified)]'
+                : 'text-[var(--ink-primary)]'
+            }`}
+          >
+            {piiRedacted !== null ? piiRedacted.toLocaleString() : 'N/A'}
           </span>
-          <div className="w-6 h-6 rounded bg-[#132a1c] flex items-center justify-center text-[#2ea043]">
-            <EyeOff className="w-3.5 h-3.5" />
-          </div>
+          {piiRedacted !== null && (
+            <span className="text-xs text-[var(--ink-muted)]">
+              {lang === 'th' ? 'รายการที่ปิดบัง' : 'redacted'}
+            </span>
+          )}
         </div>
-
-        <div className="text-2xl font-bold text-[#2ea043] font-mono tracking-tight font-tabular mb-1 flex items-baseline gap-2">
-          <span>{piiRedacted.toLocaleString()}</span>
-          <span className="text-xs font-normal text-[#2ea043]/80 font-sans">
-            {lang === 'th' ? 'จุดข้อมูล' : 'tokens'}
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between text-[11px] pt-2 border-t border-[#21262d] mt-2">
-          <span className="text-[#2ea043] font-medium font-mono">
-            PDPA B.E. 2562
-          </span>
-          <span className="text-[#6e7681] font-mono text-[10px]">
-            Zero Leak
-          </span>
+        <div className="text-xs font-tabular text-[var(--ink-secondary)]">
+          {status?.chainIntact
+            ? 'WORM chain verified'
+            : status
+            ? 'WORM chain unverified'
+            : 'Custody unavailable'}
         </div>
       </div>
-    </div>
+    </section>
   );
 };

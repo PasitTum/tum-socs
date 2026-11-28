@@ -5,6 +5,7 @@ import React from 'react';
 import { Shield, Search, Network, Scale, Play } from 'lucide-react';
 import type { ActiveTab } from './Sidebar';
 import { translations, type Language } from '../../i18n/translations';
+import { TAB_ROUTES } from '../../utils/router';
 
 interface MobileBottomNavProps {
   activeTab: ActiveTab;
@@ -29,31 +30,41 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   ];
 
   return (
-    <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0d1117] border-t border-[#21262d] px-3 py-1.5 flex items-center justify-around">
+    <nav
+      aria-label={lang === 'th' ? 'เมนูนำทางมือถือ' : 'Mobile navigation'}
+      className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--bg-rail)] border-t border-[var(--border-hairline)] px-2 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] flex items-center justify-around"
+    >
       {items.slice(0, 2).map((item) => {
         const Icon = item.icon;
         const isActive = activeTab === item.id;
         return (
-          <button
+          <a
             key={item.id}
-            type="button"
-            onClick={() => onTabChange(item.id)}
-            className={`flex flex-col items-center justify-center min-w-[50px] min-h-[40px] rounded transition-colors ${
-              isActive ? 'text-[#58a6ff] font-semibold' : 'text-[#8b949e] hover:text-[#f0f6fc]'
+            href={TAB_ROUTES[item.id]}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onTabChange(item.id);
+            }}
+            aria-current={isActive ? 'page' : undefined}
+            className={`flex flex-col items-center justify-center min-w-[52px] min-h-[40px] rounded-[3px] transition-colors cursor-pointer ${
+              isActive
+                ? 'text-[var(--accent-dispatch)] font-semibold'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
             }`}
           >
             <Icon className="w-4 h-4" />
-            <span className="text-[10px] mt-0.5 font-mono">{item.label}</span>
-          </button>
+            <span className="text-[11px] mt-0.5">{item.label}</span>
+          </a>
         );
       })}
 
-      {/* Center Action: Red-Team Simulate Attack Button */}
       <button
         type="button"
         onClick={onOpenSimulator}
         title={t.btnSimulate}
-        className="flex flex-col items-center justify-center w-9 h-9 rounded bg-[#3c1e1e] hover:bg-[#4d2525] text-[#f85149] border border-[#f85149]/40 cursor-pointer transition-colors"
+        aria-label={t.btnSimulate}
+        className="flex flex-col items-center justify-center w-9 h-9 rounded-[3px] bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-white text-[var(--state-critical)] border border-[var(--state-critical-border)] cursor-pointer transition-colors"
       >
         <Play className="w-4 h-4 fill-current ml-0.5" />
       </button>
@@ -62,17 +73,24 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         const Icon = item.icon;
         const isActive = activeTab === item.id;
         return (
-          <button
+          <a
             key={item.id}
-            type="button"
-            onClick={() => onTabChange(item.id)}
-            className={`flex flex-col items-center justify-center min-w-[50px] min-h-[40px] rounded transition-colors ${
-              isActive ? 'text-[#58a6ff] font-semibold' : 'text-[#8b949e] hover:text-[#f0f6fc]'
+            href={TAB_ROUTES[item.id]}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onTabChange(item.id);
+            }}
+            aria-current={isActive ? 'page' : undefined}
+            className={`flex flex-col items-center justify-center min-w-[52px] min-h-[40px] rounded-[3px] transition-colors cursor-pointer ${
+              isActive
+                ? 'text-[var(--accent-dispatch)] font-semibold'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
             }`}
           >
             <Icon className="w-4 h-4" />
-            <span className="text-[10px] mt-0.5 font-mono">{item.label}</span>
-          </button>
+            <span className="text-[11px] mt-0.5">{item.label}</span>
+          </a>
         );
       })}
     </nav>

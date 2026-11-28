@@ -1,32 +1,32 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Play,
   Download,
   RefreshCw,
-  Clock,
   Database,
   LogOut,
   Menu,
-  Activity,
-  Search,
-  Network,
-  FileCode,
-  Scale,
   Layers,
-  Boxes,
+  ChevronDown,
+  Wrench,
+  Compass,
 } from 'lucide-react';
 import type { ActiveTab } from './Sidebar';
+import type { SystemStatus } from '../../types/siem';
 import { translations, type Language } from '../../i18n/translations';
 
 interface HeaderProps {
   activeTab: ActiveTab;
+  status: SystemStatus | null;
+  telemetryError?: string | null;
   onOpenSimulator: () => void;
   onOpenDatasets: () => void;
   onOpenCyberRange: () => void;
   onExportAudit: () => void;
+  onStartTour: () => void;
   onTriggerScan: () => void;
   onLogout: () => void;
   isScanning: boolean;
@@ -37,10 +37,13 @@ interface HeaderProps {
 
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
+  status,
+  telemetryError,
   onOpenSimulator,
   onOpenDatasets,
   onOpenCyberRange,
   onExportAudit,
+  onStartTour,
   onTriggerScan,
   onLogout,
   isScanning,
@@ -49,102 +52,196 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleMobileMenu,
 }) => {
   const [currentTime, setCurrentTime] = useState<string>('');
+  const [toolsOpen, setToolsOpen] = useState<boolean>(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const t = translations[lang];
 
   useEffect(() => {
     const update = () => {
-      const now = new Date();
-      setCurrentTime(now.toTimeString().split(' ')[0] + ' UTC+7');
+      setCurrentTime(new Date().toISOString().substring(11, 19) + ' UTC');
     };
     update();
     const interval = setInterval(update, 1000);
     return () => clearInterval(interval);
   }, []);
 
-  const tabMeta: Record<ActiveTab, { title: string; subtitle: string; icon: React.FC<{ className?: string }> }> = {
-    radar: {
-      title: t.radarTitle,
-      subtitle: t.radarSubtitle,
-      icon: Activity,
-    },
-    explorer: {
-      title: t.explorerTitle,
-      subtitle: t.explorerSubtitle,
-      icon: Search,
-    },
-    graph: {
-      title: t.graphTitle,
-      subtitle: t.graphSubtitle,
-      icon: Network,
-    },
-    rules: {
-      title: t.rulesTitle,
-      subtitle: t.rulesSubtitle,
-      icon: FileCode,
-    },
-    compliance: {
-      title: t.complianceTitle,
-      subtitle: t.complianceSubtitle,
-      icon: Scale,
-    },
-    deployment: {
-      title: t.deploymentTitle,
-      subtitle: t.deploymentSubtitle,
-      icon: Boxes,
-    },
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setToolsOpen(false);
+      }
+    };
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setToolsOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, []);
+
+  const tabTitles: Record<ActiveTab, string> = {
+    radar: t.radarTitle,
+    explorer: t.explorerTitle,
+    graph: t.graphTitle,
+    incidents: t.incidentsTitle,
+    rules: t.rulesTitle,
+    agents: t.agentsTitle,
+    ai: t.aiTitle,
+    compliance: t.complianceTitle,
+    deployment: t.deploymentTitle,
+    settings: t.settingsTitle,
   };
 
-  const currentMeta = tabMeta[activeTab];
-  const CurrentIcon = currentMeta.icon;
-
   return (
-    <header className="flex flex-wrap items-center justify-between gap-3 pb-4 mb-4 border-b border-[#21262d] select-none">
-      <div className="flex items-start gap-2.5">
+    <header className="h-14 px-3 sm:px-6 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-30 shrink-0">
+      {/* Left: Mobile drawer trigger + Page Title */}
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
         {onToggleMobileMenu && (
           <button
             type="button"
             onClick={onToggleMobileMenu}
-            className="lg:hidden p-1.5 rounded bg-[#161b22] border border-[#30363d] text-[#8b949e] hover:text-white cursor-pointer mt-0.5"
-            aria-label="Open Navigation Menu"
+            className="lg:hidden p-1.5 rounded-[3px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer shrink-0"
+            aria-label="Open navigation menu"
           >
             <Menu className="w-4 h-4" />
           </button>
         )}
-        <div>
-          <div className="flex items-center gap-2 mb-0.5">
-            <CurrentIcon className="w-4 h-4 text-[#58a6ff]" />
-            <h1 className="text-base lg:text-lg font-bold text-[#f0f6fc] tracking-tight">
-              {currentMeta.title}
-            </h1>
-          </div>
-          <p className="text-[11px] text-[#8b949e] font-sans max-w-2xl line-clamp-1 sm:line-clamp-none">
-            {currentMeta.subtitle}
-          </p>
-        </div>
+        <h1 className="text-sm sm:text-[15px] font-semibold tracking-tight text-[var(--ink-primary)] truncate">
+          {tabTitles[activeTab]}
+        </h1>
+        {status && !telemetryError ? null : (
+          <span className="hidden md:inline-flex stamp stamp-critical shrink-0">
+            {status ? 'DEGRADED' : 'OFFLINE'}
+          </span>
+        )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        {/* DEFCON Status Pill */}
-        <div className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded bg-[#161b22] border border-[#30363d] text-[11px] font-mono font-medium text-[#c9d1d9]">
-          <span className="w-2 h-2 rounded-full bg-[#2ea043]" />
-          <span>DEFCON 2 // MESH ACTIVE</span>
+      {/* Right: Calm Operator Controls */}
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <span className="hidden xl:inline-block text-xs font-tabular text-[var(--ink-muted)] mr-1">
+          {currentTime}
+        </span>
+
+        {/* Secondary Workflows Menu (Relocated out of Header clutter) */}
+        <div className="relative" ref={menuRef} data-tour="header-tools">
+          <button
+            type="button"
+            onClick={() => setToolsOpen((prev) => !prev)}
+            aria-expanded={toolsOpen}
+            aria-haspopup="menu"
+            aria-label={lang === 'th' ? 'เครื่องมือปฏิบัติการ' : 'Operations'}
+            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--ink-primary)] transition-colors duration-150 cursor-pointer"
+          >
+            <Wrench className="w-3.5 h-3.5 text-[var(--ink-secondary)] shrink-0" />
+            <span className="hidden md:inline">{lang === 'th' ? 'เครื่องมือปฏิบัติการ' : 'Operations'}</span>
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
+          </button>
+
+          {toolsOpen && (
+            <div
+              role="menu"
+              className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-auto sm:mt-1.5 w-60 max-w-[calc(100vw-1.5rem)] bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] shadow-xl py-1 z-50"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setToolsOpen(false);
+                  onOpenSimulator();
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 text-[var(--state-critical)]" />
+                <span>{t.btnSimulate}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setToolsOpen(false);
+                  onOpenDatasets();
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <Database className="w-3.5 h-3.5 text-[var(--ink-secondary)]" />
+                <span>{t.btnDatasets}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setToolsOpen(false);
+                  onOpenCyberRange();
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-[var(--state-info)]" />
+                <span>{t.btnCyberRange}</span>
+              </button>
+              <div className="my-1 border-t border-[var(--border-hairline)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setToolsOpen(false);
+                  onExportAudit();
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                <span>{t.btnExport}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setToolsOpen(false);
+                  onStartTour();
+                }}
+                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <Compass className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                <span>{lang === 'th' ? 'พาทัวร์แนะนำการใช้งาน' : 'Start Guided Tour'}</span>
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* Live NTP Clock */}
-        <div className="hidden 2xl:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161b22] border border-[#21262d] text-[11px] font-mono text-[#8b949e] font-tabular">
-          <Clock className="w-3 h-3 text-[#58a6ff]" />
-          <span>{currentTime}</span>
-        </div>
+        {/* Guided Tour Quick Trigger (desktop/tablet; also available in Operations menu on mobile) */}
+        <button
+          type="button"
+          onClick={onStartTour}
+          title={lang === 'th' ? 'พาทัวร์แนะนำการใช้งาน' : 'Start Guided Tour'}
+          aria-label={lang === 'th' ? 'พาทัวร์แนะนำการใช้งาน' : 'Start Guided Tour'}
+          className="hidden sm:inline-flex p-1.5 rounded-[3px] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:text-[var(--accent-dispatch)] transition-colors duration-150 cursor-pointer"
+        >
+          <Compass className="w-4 h-4" />
+        </button>
 
-        {/* Language Switcher */}
-        <div className="flex items-center bg-[#161b22] border border-[#30363d] rounded p-0.5">
+        {/* Primary Verification Action */}
+        <button
+          type="button"
+          onClick={onTriggerScan}
+          disabled={isScanning}
+          aria-label={isScanning ? t.btnScanning : t.btnScan}
+          className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors duration-150 cursor-pointer disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isScanning ? 'animate-spin' : ''}`} />
+          <span className="hidden sm:inline">{isScanning ? t.btnScanning : t.btnScan}</span>
+        </button>
+
+        {/* Language Toggle */}
+        <div className="flex items-center bg-[var(--bg-well)] border border-[var(--border-hairline)] rounded-[3px] p-0.5">
           <button
             type="button"
             onClick={() => onLanguageChange('th')}
-            className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+            className={`px-1.5 sm:px-2 py-1 rounded-[2px] text-[11px] font-tabular font-semibold transition-colors duration-150 cursor-pointer ${
               lang === 'th'
-                ? 'bg-[#1f6feb] text-white'
-                : 'text-[#8b949e] hover:text-[#f0f6fc]'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
             }`}
           >
             TH
@@ -152,73 +249,23 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             type="button"
             onClick={() => onLanguageChange('en')}
-            className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+            className={`px-1.5 sm:px-2 py-1 rounded-[2px] text-[11px] font-tabular font-semibold transition-colors duration-150 cursor-pointer ${
               lang === 'en'
-                ? 'bg-[#1f6feb] text-white'
-                : 'text-[#8b949e] hover:text-[#f0f6fc]'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
             }`}
           >
             EN
           </button>
         </div>
 
-        {/* Enterprise Cyber Range Button */}
-        <button
-          type="button"
-          onClick={onOpenCyberRange}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-[#c9d1d9] bg-[#161b22] hover:bg-[#21262d] border border-[#30363d] transition-colors cursor-pointer"
-        >
-          <Layers className="w-3.5 h-3.5 text-[#58a6ff]" />
-          <span>{t.btnCyberRange}</span>
-        </button>
-
-        {/* Real Datasets & Clean Prod Button */}
-        <button
-          type="button"
-          onClick={onOpenDatasets}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-[#c9d1d9] bg-[#161b22] hover:bg-[#21262d] border border-[#30363d] transition-colors cursor-pointer"
-        >
-          <Database className="w-3.5 h-3.5 text-[#8b949e]" />
-          <span>{t.btnDatasets}</span>
-        </button>
-
-        {/* Attack Simulator Button */}
-        <button
-          type="button"
-          onClick={onOpenSimulator}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-[#f85149] bg-[#3c1e1e] hover:bg-[#4d2525] border border-[#f85149]/40 transition-colors cursor-pointer"
-        >
-          <Play className="w-3 h-3 fill-current" />
-          <span>{t.btnSimulate}</span>
-        </button>
-
-        {/* Full Scan Button */}
-        <button
-          type="button"
-          onClick={onTriggerScan}
-          disabled={isScanning}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-[#c9d1d9] bg-[#161b22] hover:bg-[#21262d] border border-[#30363d] transition-colors cursor-pointer disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#58a6ff] ${isScanning ? 'animate-spin' : ''}`} />
-          <span>{isScanning ? t.btnScanning : t.btnScan}</span>
-        </button>
-
-        {/* Export Compliance Audit */}
-        <button
-          type="button"
-          onClick={onExportAudit}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium text-white bg-[#1f6feb] hover:bg-[#388bfd] transition-colors cursor-pointer"
-        >
-          <Download className="w-3.5 h-3.5 stroke-[2]" />
-          <span>{t.btnExport}</span>
-        </button>
-
-        {/* Logout Button */}
+        {/* Sign Out */}
         <button
           type="button"
           onClick={onLogout}
           title={t.btnLogout}
-          className="p-1.5 rounded bg-[#161b22] hover:bg-[#3c1e1e] hover:text-[#f85149] border border-[#30363d] text-[#8b949e] transition-colors cursor-pointer"
+          aria-label={t.btnLogout}
+          className="p-1.5 rounded-[3px] bg-[var(--bg-surface)] hover:bg-[var(--state-critical-tint)] hover:text-[var(--state-critical)] hover:border-[var(--state-critical-border)] border border-[var(--border-hairline)] text-[var(--ink-secondary)] transition-colors duration-150 cursor-pointer"
         >
           <LogOut className="w-4 h-4" />
         </button>

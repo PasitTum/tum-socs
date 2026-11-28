@@ -1,9 +1,8 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-const CACHE_NAME = 'tum-siem-cache-v1';
+const CACHE_NAME = 'tum-siem-cache-v2';
 const STATIC_ASSETS = [
-  '/',
   '/index.html',
   '/manifest.webmanifest',
   '/favicon.svg',
@@ -34,6 +33,11 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
+  // Only handle same-origin GET requests
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin) {
+    return;
+  }
+
   // For API endpoints, always do Network-First so telemetry is live
   if (url.pathname.startsWith('/api')) {
     event.respondWith(
@@ -47,12 +51,20 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // For static assets, try Cache-First with Network fallback
+  // For SPA page navigations (F5 refresh / deep links), always Network-First with /index.html offline fallback
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request).catch(() => caches.match('/index.html'))
+    );
+    return;
+  }
+
+  // For versioned static assets, use Cache-First with Network fallback
   event.respondWith(
     caches.match(event.request).then((cached) => {
       if (cached) return cached;
       return fetch(event.request).then((response) => {
-        if (response.status === 200) {
+        if (response.status === 200 && url.pathname.startsWith('/assets/')) {
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
         }
