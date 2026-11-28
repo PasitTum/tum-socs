@@ -12,6 +12,8 @@ public sealed record SystemStatusResponse
     public string Version { get; init; } = "2.0.0-PROD";
     public string Status { get; init; } = "Operational";
     public bool ChainIntact { get; init; }
+    public string ControlPlaneBackend { get; init; } = "LocalJsonStorage";
+    public bool ControlPlaneHealthy { get; init; } = true;
     public string LastTamperProofHash { get; init; } = string.Empty;
     public string GlobalMerkleRoot { get; init; } = string.Empty;
     public int ActiveSigmaRules { get; init; }
