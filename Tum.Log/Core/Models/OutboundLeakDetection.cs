@@ -21,11 +21,6 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public string MatchedPattern { get; set; } = string.Empty;
 
         /// <summary>
-        /// Gets or sets the original offending snippet before redaction.
-        /// </summary>
-        public string RawSnippet { get; set; } = string.Empty;
-
-        /// <summary>
         /// Gets or sets the safe replacement snippet delivered to the client.
         /// </summary>
         public string RedactedSnippet { get; set; } = string.Empty;
