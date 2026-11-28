@@ -25,6 +25,7 @@ namespace Tum.Trust.Security.Infrastructure.Serialization
     [JsonSerializable(typeof(List<TumLogEntry>))]
     [JsonSerializable(typeof(Dictionary<StorageSinkType, string>))]
     [JsonSerializable(typeof(ClickHouseLogRow))]
+    [JsonSerializable(typeof(Tum.Trust.Security.Infrastructure.Logging.LedgerPosition))]
     [JsonSerializable(typeof(TumAuditExportBundle))]
     [JsonSerializable(typeof(TamperProofReceipt))]
     [JsonSerializable(typeof(PiiDetectionResult))]

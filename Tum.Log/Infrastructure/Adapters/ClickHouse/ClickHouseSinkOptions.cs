@@ -56,6 +56,12 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         public bool IsEnabled { get; set; } = true;
 
         /// <summary>
+        /// Allow sending credentials over plain <c>http://</c> to a private/in-cluster host (or loopback).
+        /// External non-private hosts with credentials always require <c>https://</c>.
+        /// </summary>
+        public bool AllowInsecureTransport { get; set; }
+
+        /// <summary>
         /// Gets or sets an optional custom HttpMessageHandler for mock/in-memory testing or specialized connection pooling.
         /// </summary>
         public HttpMessageHandler? CustomHttpMessageHandler { get; set; }

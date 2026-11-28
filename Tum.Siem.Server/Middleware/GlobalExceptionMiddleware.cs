@@ -5,6 +5,7 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Trust.Security.Core.Interfaces.Logging;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -57,6 +58,7 @@ public sealed class GlobalExceptionMiddleware
             ArgumentException => (HttpStatusCode.BadRequest, "Bad Request", "The request contains invalid parameters."),
             KeyNotFoundException => (HttpStatusCode.NotFound, "Not Found", "The requested resource was not found."),
             UnauthorizedAccessException => (HttpStatusCode.Unauthorized, "Unauthorized", "Authentication or authorization failed."),
+            LogStoreUnavailableException => (HttpStatusCode.ServiceUnavailable, "Service Unavailable", "The log store is temporarily unavailable."),
             _ => (HttpStatusCode.InternalServerError, "Internal Server Error", "An unexpected internal error occurred. Reference traceId for support.")
         };
 

@@ -48,9 +48,9 @@ namespace Tum.Trust.Security.Tests
             string ddl = adapter.GetSchemaDefinitionSql();
 
             Assert.Contains("CREATE TABLE IF NOT EXISTS siem_test_db.siem_logs", ddl);
-            Assert.Contains("ENGINE = MergeTree()", ddl);
+            Assert.Contains("ENGINE = ReplacingMergeTree()", ddl);
             Assert.Contains("PARTITION BY toYYYYMM(timestamp)", ddl);
-            Assert.Contains("ORDER BY (timestamp, category, severity, application_name)", ddl);
+            Assert.Contains("ORDER BY (timestamp, log_id)", ddl);
             Assert.Contains("tamper_proof_hash FixedString(64)", ddl);
         }
 
@@ -120,7 +120,7 @@ namespace Tum.Trust.Security.Tests
             var mockHandler = new MockHttpMessageHandler();
             var options = new ClickHouseSinkOptions
             {
-                EndpointUri = "http://clickhouse.internal:8123",
+                EndpointUri = "https://clickhouse.internal:8443",
                 Database = "siem_vault",
                 TableName = "security_events",
                 Username = "siem_admin",

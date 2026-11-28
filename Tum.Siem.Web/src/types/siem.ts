@@ -94,11 +94,14 @@ export interface TumLogEntry {
 
 export interface EventQueryResult {
   queryExecuted: string;
-  totalScanned: number;
+  /** null when the store did not report how many rows it read. */
+  totalScanned: number | null;
   totalMatched: number;
   executionDurationMs: number;
   items: TumLogEntry[];
   translatedSqlWhere: string;
+  /** Which store answered: full history in ClickHouse, or only the recent in-memory window. */
+  backend: 'ClickHouse' | 'InMemoryRecent';
 }
 
 export interface IngestLogResponse {
