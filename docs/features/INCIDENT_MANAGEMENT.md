@@ -11,13 +11,15 @@ Operators create and triage security incident cases persisted atomically in `{St
 ```mermaid
 stateDiagram-v2
     [*] --> open
-    open --> investigating: Analyst Assigned / Triage Started
-    investigating --> contained: Threat Isolated
-    investigating --> false_positive: Dismissed as Benign
-    contained --> resolved: Remediation Verified
-    open --> resolved: Direct Resolution
-    open --> false_positive: False Positive Confirmed
+    open --> investigating: Status updated to investigating
+    investigating --> contained: Status updated to contained
+    investigating --> false_positive: Dismissed as benign
+    contained --> resolved: Remediation verified
+    open --> resolved: Direct resolution
+    open --> false_positive: False positive confirmed
 ```
+
+> **Note:** Updating `AssignedTo`, `Severity`, or triage `Notes` without supplying a new `Status` preserves the current incident status (an `open` incident stays `open` when assigned); any valid transition among `open`, `investigating`, `contained`, `resolved`, and `false_positive` is accepted.
 
 Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormalizeStatus`:
 - `open`, `investigating`, `contained`, `resolved`, `false_positive`
@@ -30,8 +32,8 @@ Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormaliz
 | :--- | :--- | :--- | :--- |
 | **List / Filter Incidents** | `GET /api/incidents?status=...` | `incidents:read` | Filters by status; invalid statuses return `400 Bad Request`. |
 | **Create Incident** | `POST /api/incidents` | `incidents:write` | Links severity, description, source IP, `RelatedLogIds`, and `MitreTechniques`. |
-| **Update / Assign / Append Note** | `PUT/POST` endpoints on `IncidentsController` | `incidents:write` | Tracks assignee, triage timeline notes (`IncidentNoteDto`), and timestamps via `TimeProvider`. |
-| **Delete Incident** | `DELETE /api/incidents/{id}` | `incidents:delete` | Administrator-only deletion. |
+| **Update / Assign / Append Note** | `PATCH /api/incidents/{incidentId}` | `incidents:write` | Updates status, assignee, severity, or appends triage notes (`IncidentNoteDto`) with `TimeProvider` timestamps. |
+| **Delete Incident** | `DELETE /api/incidents/{incidentId}` | `incidents:delete` | Administrator-only deletion. |
 
 ---
 

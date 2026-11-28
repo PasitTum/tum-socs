@@ -1,7 +1,7 @@
 > [!WARNING]
 > **Status: `DEPRECATED` (Partial / Outdated Package References — [`RFC-DOCS-001`](RFC-DOCS-001.md))**  
 > เอกสารนี้อ้างอิงไฟล์ Offline Bundle (`tum-opensiem-appliance-offline.tar.gz`) และสเปก v2.0.0 ยุคแรกที่ยังไม่ตรงกับสถานะปัจจุบันทั้งหมด  
-> กรุณาใช้เอกสารที่ตรวจสอบกับโค้ดล่าสุดแล้วแทนที่: [Development Setup](development/DEVELOPMENT_SETUP.md) · [README](../README.md) · [`docker-compose.yml`](../docker-compose.yml) · [Helm Chart](../deploy/helm/tum-opensiem/)
+> กรุณาใช้เอกสารที่ตรวจสอบกับโค้ดล่าสุดแล้วแทนที่: [README](../README.md) · [`RFC-DOCS-001`](RFC-DOCS-001.md) · [`docker-compose.yml`](../docker-compose.yml) · [Helm Chart](../deploy/helm/tum-opensiem/) *(extended setup guide staged in Category 03 / PR #50)*
 
 # TUM-OpenSIEM: Installation & Operations Guide (Historical)
 

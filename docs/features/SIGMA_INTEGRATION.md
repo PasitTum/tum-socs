@@ -24,4 +24,4 @@ The repository ships **20 baseline YAML rules** under `rules/`:
 | **Sandbox Dry-Run Test** | `POST /api/sigma/rules/test` | `rules:read` | Evaluates raw log or fields against compiled rules & computes risk **without persisting to WORM** |
 | **Create / Upload Custom Rule** | `POST` endpoints on `SigmaController` | `rules:write` | Persists validated YAML into `{StorageDirectory}/custom_rules/{id}.yml` and reloads engine |
 | **Enable / Disable Rule** | Toggle endpoints on `SigmaController` | `rules:write` | Persists toggle state in `{StorageDirectory}/rule_states.json` across restarts |
-| **Delete Custom Rule** | `DELETE` endpoint on `SigmaController` | `rules:delete` | Removes custom rule file cleanly |
+| **Delete Custom Rule** | `DELETE` endpoint on `SigmaController` | `rules:delete` | Removes rule from engine immediately; if deleting the `.yml` file fails, `DeleteRule` logs a warning and returns `true` (check warnings so leftover artifacts do not reload on restart). |

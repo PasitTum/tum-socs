@@ -12,7 +12,7 @@
 2. **Sigma Evaluation (`SigmaRuleEngine`):**
    - Compiles YAML rules from `rules/` and `{StorageDirectory}/custom_rules/` (`20` baseline rules + user-defined custom rules).
 3. **Dynamic Contextual Risk Scoring (`DynamicRiskEngine`):**
-   - Produces a continuous `0–100` risk score combining Sigma matches, threat severity, PII exposure, and endpoint criticality; dispatches webhooks/Slack/Discord via `IAlertDispatcher` when breaching configured `AlertRiskThreshold`.
+   - Produces a continuous `0–100` risk score combining Sigma match levels + high-impact MITRE bonus (`T1059`, `T1068`, `T1003`, `T1041`), inbound threat detections, outbound data leaks, PII redaction density (`PiiRedactedCount`), and configured `EnvironmentMultipliers` (e.g. `Production`); dispatches webhooks/Slack/Discord via `IAlertDispatcher` when breaching configured `AlertRiskThreshold`.
 
 ---
 

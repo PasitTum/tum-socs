@@ -1,7 +1,7 @@
 > [!WARNING]
 > **Status: `DEPRECATED` (Contains Unverified Target Paths & Performance Claims — [`RFC-DOCS-001`](RFC-DOCS-001.md))**  
 > เอกสารนี้อ้างอิงแพ็กเกจ `setup-product/tum-socs/`, `stress-test-report.json` และตัวเลข `50,000 – 100,000 EPS` ที่ยังไม่มีผลทดสอบ soak ระยะยาวรองรับตาม `EI-VS v2.0.0 Rule 5`  
-> กรุณาใช้ [Development Setup](development/DEVELOPMENT_SETUP.md), [Testing & Benchmarks](development/TESTING.md) และ [README](../README.md) เป็นแหล่งอ้างอิงหลักแทนครับ
+> กรุณาใช้ [README](../README.md), [`RFC-DOCS-001`](RFC-DOCS-001.md) และ [README-PLATFORMS](../README-PLATFORMS.md) เป็นแหล่งอ้างอิงหลักแทนครับ *(extended setup/testing guides staged in PR #50)*
 
 # TUM OpenSIEM — Turnkey SIEM & SOC Appliance Quickstart Guide (Historical)
 **Product**: TUM OpenSIEM Enterprise Suite v2.0.0  

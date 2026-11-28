@@ -20,7 +20,7 @@ Raw logs arriving via HTTP batch endpoints (`DecodersController`) or Syslog (`Sy
 
 ## 2. PII Redaction & Outbound Leak Shield (`TumPiiSanitizer`)
 
-Before events are sealed into `TamperProofLogChain` or forwarded to external AI providers, `TumPiiSanitizer` redacts regulated PII and secrets using validated patterns:
+When `TumLogOptions.EnableAutoPiiMasking` is `true` (default), `TumLogEngine.LogAsync` invokes `TumPiiSanitizer` across `PayloadSanitized`, `RequestPath` (path + query parameters), and `UserId` before sealing into `TamperProofLogChain` or forwarding to external AI providers *(if `EnableAutoPiiMasking` is disabled, `TumLogEngine.LogAsync` skips inbound sanitization and writes payloads unmasked)*:
 
 | Data Category | Option Toggle | Validation / Pattern |
 | :--- | :--- | :--- |
@@ -32,4 +32,4 @@ Before events are sealed into `TamperProofLogChain` or forwarded to external AI 
 | **JWT Bearer Tokens** | `MaskBearerToken` | `Bearer eyJ...` header patterns |
 | **Secrets & Passwords in JSON** | `MaskSecretsAndPasswords` | JSON keys (`password`, `secret`, `apiKey`, `token`, `private_key`, `pin`) |
 
-**Raw PII Protection Guarantee:** Raw matched snippets are never persisted in `RedactedDetails` or `OutboundLeaks` (enforced by tests & `LedgerPiiScrubber`).
+**Raw PII Protection Guarantee:** Newly written entries never persist `RawSnippet` values in `RedactedDetails` or `OutboundLeaks` (enforced by tests). Legacy ledgers written prior to that fix may still contain `RawSnippet` entries; operators can migrate them with the offline [Data Retention Scrubber](DATA_RETENTION.md#3-offline-raw-pii-scrubbing-ledger-scrub-raw-pii) (`ledger scrub-raw-pii`), and must restrict/purge the `--backup` directory afterwards because backup copies preserve pre-scrub files.

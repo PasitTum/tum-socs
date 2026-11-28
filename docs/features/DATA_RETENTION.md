@@ -9,7 +9,7 @@
 
 | Tier | Format & Path | Durability & Bounds | Status |
 | :--- | :--- | :--- | :--- |
-| **Tier 1: WORM Ledger (Source of Truth)** | Daily `tumlog_YYYYMMDD.jsonl` in `Siem:StorageDirectory` | Synchronous disk append with `HashVersion = 2` SHA-256 chain & Merkle root. Configured retention policy `WormRetentionDays >= 90`. Recent RAM window bounded by `RecentEntryCacheSize` (`10,000` default). | `IMPLEMENTED` |
+| **Tier 1: WORM Ledger (Source of Truth)** | Daily `tumlog_YYYYMMDD.jsonl` in `Siem:StorageDirectory` | Synchronous disk append with `HashVersion = 2` SHA-256 chain & Merkle root. Configured retention policy `WormRetentionDays >= 90`. Recent RAM read limit `RecentEntryCacheSize = 10,000` (batch trimming with 25% slack retains up to `12,500` entries in memory between trims). | `IMPLEMENTED` |
 | **Tier 2: ClickHouse Analytical Store** | `ReplacingMergeTree()` keyed on `(timestamp, log_id)` partitioned by `toYYYYMM(timestamp)` | Async file-tailing via `ColumnarLedgerReplicator`; per-destination checkpoint `clickhouse-{hash12}.checkpoint.json`; `LedgerFileReader` tracks SHA-256 first-line fingerprint to detect purges/recreation safely. | `IMPLEMENTED` *(multi-hour live disk soak: `PARTIAL`)* |
 | **Tier 3: DuckDB Embedded Adapter** | Local DuckDB file via `DuckDB.NET.Data.Full` `1.5.6.1` | Compiles and unit-tests in `Tum.Log`; opt-in adapter only (not default Server storage). | `PARTIAL` |
 
@@ -28,7 +28,11 @@
 
 Legacy ledgers created before `RawSnippet` removal can be migrated safely offline:
 
+> [!IMPORTANT]
+> **Stop `Tum.Siem.Server` before running this command.** `ledger scrub-raw-pii` executes in a separate process; concurrent appends between the file length check and atomic swap can be lost. Also protect or securely purge `--backup` after verification because the backup preserves pre-scrub raw PII files.
+
 ```bash
+# Stop the running server/container first, e.g.: docker compose stop tum-siem-appliance
 dotnet run --project Tum.Siem.Server -- ledger scrub-raw-pii --storage /path/to/tum_logs --backup /path/to/backup
 ```
 
