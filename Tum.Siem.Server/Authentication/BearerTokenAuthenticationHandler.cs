@@ -6,6 +6,7 @@ using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Services;
 
 namespace Tum.Siem.Server.Authentication;
@@ -83,6 +84,18 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         if (!string.IsNullOrWhiteSpace(profile.Department))
         {
             claims.Add(new Claim("department", profile.Department));
+        }
+
+        var effectivePermissions = profile.Permissions is { Count: > 0 }
+            ? profile.Permissions
+            : SiemPermissions.GetDefaultPermissionsForRole(profile.Role);
+
+        foreach (string permission in effectivePermissions)
+        {
+            if (!string.IsNullOrWhiteSpace(permission))
+            {
+                claims.Add(new Claim(SiemPermissions.ClaimType, permission));
+            }
         }
 
         var identity = new ClaimsIdentity(claims, Scheme.Name);

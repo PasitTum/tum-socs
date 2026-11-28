@@ -3,6 +3,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
@@ -39,6 +40,7 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Gets metrics and full inventory of currently loaded SigmaHQ detection rules (including disabled rules).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.RulesRead)]
     [HttpGet("rules")]
     [ProducesResponseType(typeof(SigmaRulesCountResponse), StatusCodes.Status200OK)]
     public IActionResult GetRulesSummary()
@@ -83,7 +85,7 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Compiles and hot-registers a community Sigma rule from raw YAML content.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.RulesWrite)]
     [HttpPost("rules")]
     [Consumes("text/plain", "application/x-yaml", "application/json")]
     [ProducesResponseType(typeof(RegisterSigmaRuleResponse), StatusCodes.Status200OK)]
@@ -127,7 +129,7 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Uploads and hot-compiles one or more Sigma rule configuration files (.yml, .yaml, .json, .zip).
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.RulesWrite)]
     [HttpPost("rules/upload")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(5 * 1024 * 1024)]
@@ -184,7 +186,7 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Enables or disables a Sigma detection rule without deleting it.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.RulesWrite)]
     [HttpPatch("rules/{ruleId}/toggle")]
     [ProducesResponseType(typeof(ToggleSigmaRuleResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -234,7 +236,7 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Evaluates an ephemeral log event against active compiled Sigma rules, PII sanitizer, and risk scoring without writing to WORM storage.
     /// </summary>
-    [Authorize]
+    [Authorize(Policy = SiemPermissions.RulesRead)]
     [HttpPost("rules/test")]
     [ProducesResponseType(typeof(TestSigmaRulesResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -294,7 +296,7 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Removes an active Sigma detection rule from the engine and deletes persisted custom rule artifacts.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.RulesWrite)]
     [HttpDelete("rules/{ruleId}")]
     [ProducesResponseType(typeof(DeleteSigmaRuleResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]

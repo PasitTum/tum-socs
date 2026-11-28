@@ -3,6 +3,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Dashboard;
 
@@ -24,6 +25,7 @@ public sealed class DashboardController : ControllerBase
     /// <summary>
     /// Retrieves real-time high-level threat metrics, alerts breakdown, and EPS rate.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.RadarRead)]
     [HttpGet("summary")]
     [ProducesResponseType(typeof(ThreatDashboardSummary), StatusCodes.Status200OK)]
     public IActionResult GetSummary()
@@ -36,6 +38,7 @@ public sealed class DashboardController : ControllerBase
     /// Generates correlated attack graph topology nodes and relationship edges.
     /// </summary>
     /// <param name="limit">Max correlated nodes to fetch.</param>
+    [Authorize(Policy = SiemPermissions.RadarRead)]
     [HttpGet("attack-graph")]
     [ProducesResponseType(typeof(AttackGraphData), StatusCodes.Status200OK)]
     public IActionResult GetAttackGraph([FromQuery] int? limit)
@@ -47,6 +50,7 @@ public sealed class DashboardController : ControllerBase
     /// <summary>
     /// Generates cryptographic compliance audit report conforming to Thai CCA Section 26 and ISO 27001.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.ComplianceRead)]
     [HttpGet("compliance")]
     [ProducesResponseType(typeof(ComplianceAuditSummary), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetComplianceReport()
