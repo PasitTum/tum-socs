@@ -61,7 +61,8 @@ reviews:
       instructions: |
         Review project configuration, dependency versions,
         build settings, security settings, Clean Architecture
-        project-reference direction (Domain -> Application -> Infrastructure -> Server),
+        project-reference direction (Server -> Infrastructure -> Application -> Domain;
+        Application may depend only on Tum.Siem.Domain and Tum.Log),
         and Native AOT compatibility where applicable.
 
     - path: ".github/workflows/**"
