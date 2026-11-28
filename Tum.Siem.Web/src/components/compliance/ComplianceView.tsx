@@ -11,6 +11,8 @@ import {
   RefreshCw,
   CheckCircle2,
   Lock,
+  Layers,
+  XCircle,
 } from 'lucide-react';
 import { siemApi } from '../../api/siemApi';
 import {
@@ -21,6 +23,10 @@ import {
   type RedactedEventSummary,
   type UpdateCompliancePolicyPayload,
 } from '../../api/complianceApi';
+import {
+  waveCApi,
+  type MultiFrameworkComplianceResponse,
+} from '../../api/waveCApi';
 import type { ComplianceAuditSummary } from '../../types/siem';
 import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
@@ -32,7 +38,7 @@ interface ComplianceViewProps {
   lang?: Language;
 }
 
-type ComplianceTab = 'overview' | 'policy' | 'tester';
+type ComplianceTab = 'overview' | 'policy' | 'tester' | 'frameworks';
 
 const SAMPLE_PDPA_TEXT =
   'POST /api/kyc/submit customer="Somchai" national_id=1100500123451 card=4532-0150-1234-5671 phone=081-234-5678 email=somchai.k@example.co.th {"password": "MySecretPassword99"}';
@@ -42,7 +48,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
   const isTh = lang === 'th';
   const [activeTab, setActiveTab] = useState<ComplianceTab>(() => {
     const q = getQueryParam('section');
-    if (q === 'policy' || q === 'tester') return q;
+    if (q === 'policy' || q === 'tester' || q === 'frameworks') return q;
     return 'overview';
   });
 
@@ -77,6 +83,38 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
   const [testingPdpa, setTestingPdpa] = useState<boolean>(false);
   const [testResult, setTestResult] = useState<PdpaTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+
+  // Frameworks state (PCI DSS, GDPR, HIPAA, NIST SP 800-53, SOC 2 TSC)
+  const [frameworksReport, setFrameworksReport] = useState<MultiFrameworkComplianceResponse | null>(null);
+  const [frameworksLoading, setFrameworksLoading] = useState(false);
+  const [frameworksError, setFrameworksError] = useState<string | null>(null);
+  const [selectedFrameworkId, setSelectedFrameworkId] = useState<string | null>(null);
+
+  const loadFrameworks = useCallback(async () => {
+    setFrameworksLoading(true);
+    setFrameworksError(null);
+    try {
+      const data = await waveCApi.getComplianceFrameworks();
+      setFrameworksReport(data);
+      setSelectedFrameworkId((prev) =>
+        prev && data.frameworks.some((f) => f.frameworkId === prev)
+          ? prev
+          : data.frameworks[0]?.frameworkId ?? null
+      );
+    } catch (err) {
+      setFrameworksError(err instanceof Error ? err.message : 'ไม่สามารถโหลดรายงานมาตรฐานสากลได้');
+    } finally {
+      setFrameworksLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'frameworks') return;
+    const timer = window.setTimeout(() => {
+      void loadFrameworks();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [activeTab, loadFrameworks]);
 
   const handleTabChange = (tab: ComplianceTab) => {
     setActiveTab(tab);
@@ -340,6 +378,19 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
           >
             <FlaskConical className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
             <span>ทดสอบตัดกำบัง PDPA &amp; ประวัติที่ปิดบัง</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleTabChange('frameworks')}
+            className={`px-3 py-1.5 rounded-[3px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              activeTab === 'frameworks'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold border border-[var(--border-strong)]'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+            <span>มาตรฐานสากล (PCI DSS · GDPR · HIPAA · NIST · TSC)</span>
           </button>
         </div>
 
@@ -762,6 +813,204 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                   </div>
                 ))}
               </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 4: MULTI-FRAMEWORK COMPLIANCE (PCI DSS v4.0, GDPR, HIPAA, NIST SP 800-53, SOC 2 TSC) */}
+      {activeTab === 'frameworks' && (
+        <div className="space-y-4">
+          <section className="dispatch-surface p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                  การประเมินมาตรฐานสากลแบบเรียลไทม์ (WORM Telemetry &amp; Control Evidence)
+                </h3>
+                <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                  คำนวณคะแนนจากสายโซ่ WORM SHA-256, กฎ PDPA Sanitizer, สถานะ Agent Baseline/FIM และ Audit Trail จริงในระบบ
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                {frameworksReport && (
+                  <span className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--ink-primary)]">
+                    Avg Score: {frameworksReport.averageScorePercent.toFixed(1)}%
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void loadFrameworks()}
+                  disabled={frameworksLoading}
+                  className="px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs font-medium text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent-dispatch)] ${frameworksLoading ? 'animate-spin' : ''}`} />
+                  <span>{frameworksLoading ? 'กำลังประเมิน...' : 'ประเมินใหม่'}</span>
+                </button>
+              </div>
+            </div>
+
+            {frameworksError && (
+              <div className="p-3 rounded-[3px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-xs text-[var(--state-critical)] mb-4">
+                {frameworksError}
+              </div>
+            )}
+
+            {frameworksReport && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 mb-5">
+                  {frameworksReport.frameworks.map((fw) => {
+                    const isSelected = (selectedFrameworkId ?? frameworksReport.frameworks[0]?.frameworkId) === fw.frameworkId;
+                    return (
+                      <button
+                        key={fw.frameworkId}
+                        type="button"
+                        onClick={() => setSelectedFrameworkId(fw.frameworkId)}
+                        className={`text-left p-3.5 rounded-[3px] border transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-[var(--bg-elevated)] border-[var(--accent-dispatch)]'
+                            : 'bg-[var(--bg-rail)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                            {fw.name}
+                          </span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--ink-secondary)]">
+                            {fw.version}
+                          </span>
+                        </div>
+                        <div className="mt-2 flex items-baseline justify-between">
+                          <span className="text-xl font-bold font-mono text-[var(--ink-primary)]">
+                            {fw.scorePercent}%
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded ${
+                              fw.overallStatus === 'Pass' || fw.overallStatus === 'Compliant'
+                                ? 'bg-[var(--state-ok-tint)] text-[var(--state-ok)]'
+                                : fw.overallStatus === 'Warning' || fw.overallStatus === 'Partial'
+                                ? 'bg-[var(--state-warning-tint)] text-[var(--state-warning)]'
+                                : 'bg-[var(--state-critical-tint)] text-[var(--state-critical)]'
+                            }`}
+                          >
+                            {fw.overallStatus}
+                          </span>
+                        </div>
+                        <div className="mt-2 flex items-center gap-2 text-[11px] font-mono text-[var(--ink-secondary)]">
+                          <span className="text-[var(--state-ok)]">P:{fw.passedCount}</span>
+                          <span className="text-[var(--state-warning)]">W:{fw.warningCount}</span>
+                          <span className="text-[var(--state-critical)]">F:{fw.failedCount}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(() => {
+                  const activeFw =
+                    frameworksReport.frameworks.find((f) => f.frameworkId === selectedFrameworkId) ??
+                    frameworksReport.frameworks[0];
+                  if (!activeFw) return null;
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="p-3.5 rounded-[3px] bg-[var(--bg-rail)] border border-[var(--border-hairline)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-[var(--ink-primary)]">
+                            {activeFw.name} ({activeFw.version})
+                          </div>
+                          <div className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                            {activeFw.description}
+                          </div>
+                        </div>
+                        <div className="text-[11px] font-mono text-[var(--ink-muted)]">
+                          Evaluated: {new Date(activeFw.evaluatedAtUtc).toLocaleString()}
+                        </div>
+                      </div>
+
+                      <div className="overflow-x-auto border border-[var(--border-hairline)] rounded-[3px]">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[var(--ink-secondary)] font-medium">
+                              <th className="py-2 px-3">Requirement</th>
+                              <th className="py-2 px-3">Control</th>
+                              <th className="py-2 px-3">Status</th>
+                              <th className="py-2 px-3">Live Telemetry Evidence</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[var(--border-hairline)]">
+                            {activeFw.controls.map((ctrl) => (
+                              <tr key={ctrl.controlId} className="hover:bg-[var(--bg-rail)]">
+                                <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--ink-primary)] whitespace-nowrap">
+                                  {ctrl.requirement}
+                                </td>
+                                <td className="py-2.5 px-3 font-medium text-[var(--ink-primary)]">
+                                  {ctrl.title}
+                                </td>
+                                <td className="py-2.5 px-3 whitespace-nowrap">
+                                  {ctrl.status === 'Pass' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--state-ok-tint)] text-[var(--state-ok)] font-mono text-[11px]">
+                                      <CheckCircle2 className="w-3 h-3" />
+                                      Pass
+                                    </span>
+                                  ) : ctrl.status === 'Warning' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--state-warning-tint)] text-[var(--state-warning)] font-mono text-[11px]">
+                                      <AlertTriangle className="w-3 h-3" />
+                                      Warning
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--state-critical-tint)] text-[var(--state-critical)] font-mono text-[11px]">
+                                      <XCircle className="w-3 h-3" />
+                                      Fail
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 text-[var(--ink-secondary)] leading-relaxed">
+                                  {ctrl.evidence}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div>
+                        <h4 className="text-xs font-semibold text-[var(--ink-primary)] mb-2">
+                          เหตุการณ์ WORM ล่าสุดที่เกี่ยวข้องกับ {activeFw.name} ({activeFw.recentEvents.length})
+                        </h4>
+                        {activeFw.recentEvents.length === 0 ? (
+                          <div className="p-3 rounded-[3px] bg-[var(--bg-rail)] border border-[var(--border-hairline)] text-xs text-[var(--ink-muted)]">
+                            ยังไม่มีเหตุการณ์ WORM ที่จับคู่กับมาตรฐานนี้ในช่วงล่าสุด
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {activeFw.recentEvents.slice(0, 6).map((evt) => (
+                              <div
+                                key={evt.logId}
+                                className="px-3 py-2 rounded-[3px] bg-[var(--bg-rail)] border border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] text-[var(--accent-dispatch)]">
+                                    {evt.severity}
+                                  </span>
+                                  <span className="font-medium text-[var(--ink-primary)] truncate">
+                                    {evt.eventName}
+                                  </span>
+                                  <span className="text-[var(--ink-secondary)] truncate">
+                                    {evt.summary}
+                                  </span>
+                                </div>
+                                <span className="font-mono text-[11px] text-[var(--ink-muted)] shrink-0">
+                                  {evt.clientIp} · {new Date(evt.timestampUtc).toLocaleTimeString()}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </>
             )}
           </section>
         </div>

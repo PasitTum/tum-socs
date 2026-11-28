@@ -1,0 +1,539 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Tum.Siem.Server.Configuration;
+using Tum.Siem.Server.Models;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Logging;
+
+namespace Tum.Siem.Server.Services;
+
+/// <summary>
+/// Persists and executes SSRF-guarded external Docker &amp; Cloud Audit Log connectors.
+/// Fails closed when disabled, unconfigured, or unreachable; never fabricates mock telemetry.
+/// </summary>
+public sealed class CloudConnectorsService : ICloudConnectorsService
+{
+    private const string StoreFileName = "cloud_connectors_config.json";
+    public const string HttpClientName = "CloudConnectors";
+
+    private sealed class PersistedConnectorConfig
+    {
+        public string ConnectorId { get; set; } = string.Empty;
+        public string DisplayName { get; set; } = string.Empty;
+        public string Category { get; set; } = "Cloud";
+        public string Description { get; set; } = string.Empty;
+        public bool Enabled { get; set; }
+        public string EndpointUrl { get; set; } = string.Empty;
+        public string TargetScope { get; set; } = string.Empty;
+        public string? AccessToken { get; set; }
+        public string Status { get; set; } = "NotConfigured";
+        public string? LastStatusMessage { get; set; }
+        public DateTimeOffset? LastSyncUtc { get; set; }
+        public int LastSyncedEventsCount { get; set; }
+        public DateTimeOffset? UpdatedAtUtc { get; set; }
+    }
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true
+    };
+
+    private readonly IHttpClientFactory? _httpClientFactory;
+    private readonly HttpClient? _directHttpClient;
+    private readonly ITamperProofLogStorage _wormStorage;
+    private readonly ITumPiiSanitizer? _piiSanitizer;
+    private readonly ILogger<CloudConnectorsService> _logger;
+    private readonly TimeProvider _timeProvider;
+    private readonly string _storePath;
+    private readonly object _lock = new();
+    private readonly Dictionary<string, PersistedConnectorConfig> _configs = new(StringComparer.OrdinalIgnoreCase);
+
+    public CloudConnectorsService(
+        IHttpClientFactory httpClientFactory,
+        ITamperProofLogStorage wormStorage,
+        IOptions<SiemServerOptions> options,
+        ILogger<CloudConnectorsService> logger,
+        ITumPiiSanitizer? piiSanitizer = null,
+        TimeProvider? timeProvider = null)
+        : this(options, wormStorage, logger, piiSanitizer, timeProvider)
+    {
+        _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
+    }
+
+    public CloudConnectorsService(
+        HttpClient httpClient,
+        ITamperProofLogStorage wormStorage,
+        IOptions<SiemServerOptions> options,
+        ILogger<CloudConnectorsService> logger,
+        ITumPiiSanitizer? piiSanitizer = null,
+        TimeProvider? timeProvider = null)
+        : this(options, wormStorage, logger, piiSanitizer, timeProvider)
+    {
+        _directHttpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+    }
+
+    private CloudConnectorsService(
+        IOptions<SiemServerOptions> options,
+        ITamperProofLogStorage wormStorage,
+        ILogger<CloudConnectorsService> logger,
+        ITumPiiSanitizer? piiSanitizer,
+        TimeProvider? timeProvider)
+    {
+        var opts = options?.Value ?? new SiemServerOptions();
+        string storageDir = Path.IsPathRooted(opts.StorageDirectory)
+            ? opts.StorageDirectory
+            : Path.Combine(AppContext.BaseDirectory, opts.StorageDirectory);
+        Directory.CreateDirectory(storageDir);
+        _storePath = Path.Combine(storageDir, StoreFileName);
+
+        _wormStorage = wormStorage ?? throw new ArgumentNullException(nameof(wormStorage));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _piiSanitizer = piiSanitizer;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+
+        LoadFromDisk();
+        SeedDefaults();
+    }
+
+    public IReadOnlyList<CloudConnectorDto> GetConnectors()
+    {
+        lock (_lock)
+        {
+            return _configs.Values
+                .OrderBy(c => c.Category, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(c => c.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .Select(ToDto)
+                .ToList();
+        }
+    }
+
+    public CloudConnectorDto UpdateConnector(string connectorId, UpdateCloudConnectorRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(connectorId) || !CloudConnectorIds.Allowed.Contains(connectorId.Trim()))
+        {
+            throw new ArgumentException($"Unsupported connector '{connectorId}'.");
+        }
+
+        string key = connectorId.Trim().ToLowerInvariant();
+        string endpoint = (request.EndpointUrl ?? string.Empty).Trim().TrimEnd('/');
+        if (!string.IsNullOrWhiteSpace(endpoint))
+        {
+            OidcFederationService.ValidateEndpointUrl(endpoint, "EndpointUrl");
+        }
+        else if (request.Enabled)
+        {
+            throw new ArgumentException("EndpointUrl is required when enabling a connector.");
+        }
+
+        lock (_lock)
+        {
+            var cfg = _configs[key];
+            cfg.Enabled = request.Enabled;
+            cfg.EndpointUrl = endpoint;
+            cfg.TargetScope = (request.TargetScope ?? string.Empty).Trim();
+            if (request.ClearAccessToken)
+            {
+                cfg.AccessToken = null;
+            }
+            else if (!string.IsNullOrWhiteSpace(request.AccessToken))
+            {
+                cfg.AccessToken = request.AccessToken.Trim();
+            }
+
+            cfg.UpdatedAtUtc = _timeProvider.GetUtcNow();
+            if (!cfg.Enabled)
+            {
+                cfg.Status = string.IsNullOrWhiteSpace(cfg.EndpointUrl) ? "NotConfigured" : "Disabled";
+            }
+            else
+            {
+                cfg.Status = "Configured";
+            }
+
+            PersistAtomically();
+            return ToDto(cfg);
+        }
+    }
+
+    public Task<CloudConnectorSyncResult> TestConnectorAsync(string connectorId, CancellationToken cancellationToken = default)
+        => ExecuteProbeOrSyncAsync(connectorId, ingestEvents: false, cancellationToken);
+
+    public Task<CloudConnectorSyncResult> SyncConnectorAsync(string connectorId, CancellationToken cancellationToken = default)
+        => ExecuteProbeOrSyncAsync(connectorId, ingestEvents: true, cancellationToken);
+
+    private async Task<CloudConnectorSyncResult> ExecuteProbeOrSyncAsync(
+        string connectorId,
+        bool ingestEvents,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(connectorId) || !CloudConnectorIds.Allowed.Contains(connectorId.Trim()))
+        {
+            throw new ArgumentException($"Unsupported connector '{connectorId}'.");
+        }
+
+        PersistedConnectorConfig snapshot;
+        lock (_lock)
+        {
+            var src = _configs[connectorId.Trim().ToLowerInvariant()];
+            snapshot = new PersistedConnectorConfig
+            {
+                ConnectorId = src.ConnectorId,
+                DisplayName = src.DisplayName,
+                EndpointUrl = src.EndpointUrl,
+                TargetScope = src.TargetScope,
+                AccessToken = src.AccessToken,
+                Enabled = src.Enabled
+            };
+        }
+
+        if (string.IsNullOrWhiteSpace(snapshot.EndpointUrl))
+        {
+            return new CloudConnectorSyncResult
+            {
+                Success = false,
+                ConnectorId = snapshot.ConnectorId,
+                StatusCode = 400,
+                Message = $"Connector '{snapshot.DisplayName}' has no EndpointUrl configured.",
+                CheckedAtUtc = _timeProvider.GetUtcNow()
+            };
+        }
+
+        OidcFederationService.ValidateEndpointUrl(snapshot.EndpointUrl, "EndpointUrl");
+        string probeUrl = ResolveProbeUrl(snapshot);
+        OidcFederationService.ValidateEndpointUrl(probeUrl, "ProbeUrl");
+
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            HttpClient client = _directHttpClient ?? _httpClientFactory!.CreateClient(HttpClientName);
+            using var req = new HttpRequestMessage(HttpMethod.Get, probeUrl);
+            req.Headers.UserAgent.ParseAdd("TUM-OpenSIEM/2.0");
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            if (!string.IsNullOrWhiteSpace(snapshot.AccessToken))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", snapshot.AccessToken);
+            }
+
+            using var resp = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+            string body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            sw.Stop();
+
+            int code = (int)resp.StatusCode;
+            if (!resp.IsSuccessStatusCode)
+            {
+                string errMsg = $"Upstream {snapshot.DisplayName} endpoint returned HTTP {code}.";
+                UpdateConnectorStatus(snapshot.ConnectorId, "Unavailable", errMsg, null, 0);
+                return new CloudConnectorSyncResult
+                {
+                    Success = false,
+                    ConnectorId = snapshot.ConnectorId,
+                    StatusCode = code,
+                    LatencyMs = sw.ElapsedMilliseconds,
+                    Message = errMsg,
+                    CheckedAtUtc = _timeProvider.GetUtcNow()
+                };
+            }
+
+            var samples = ExtractSummarySamples(snapshot.ConnectorId, body);
+            int ingested = 0;
+
+            if (ingestEvents)
+            {
+                foreach (string sample in samples.Take(50))
+                {
+                    string safeText = _piiSanitizer != null ? _piiSanitizer.SanitizeText(sample).SanitizedText : sample;
+                    await _wormStorage.AppendEntryAsync(new TumLogEntry
+                    {
+                        ApplicationName = $"connector:{snapshot.ConnectorId}",
+                        Environment = "Production",
+                        EventName = $"CLOUD.{snapshot.ConnectorId.ToUpperInvariant().Replace('-', '_')}.EVENT",
+                        Category = LogCategory.AuditTrail,
+                        Severity = "Information",
+                        ClientIp = "127.0.0.1",
+                        TimestampUtc = _timeProvider.GetUtcNow(),
+                        StandardAction = "CLOUD.CONNECTOR.SYNC",
+                        PayloadSanitized = safeText
+                    }, cancellationToken).ConfigureAwait(false);
+                    ingested++;
+                }
+            }
+
+            string okMsg = ingestEvents
+                ? $"Synced {ingested} authentic record(s) from {snapshot.DisplayName} ({sw.ElapsedMilliseconds} ms)."
+                : $"Verified connectivity to {snapshot.DisplayName} (HTTP {code}, {samples.Count} sample item(s)).";
+
+            UpdateConnectorStatus(snapshot.ConnectorId, "Connected", okMsg, ingestEvents ? _timeProvider.GetUtcNow() : null, ingested);
+
+            return new CloudConnectorSyncResult
+            {
+                Success = true,
+                ConnectorId = snapshot.ConnectorId,
+                StatusCode = code,
+                EventsIngested = ingested,
+                LatencyMs = sw.ElapsedMilliseconds,
+                Message = okMsg,
+                CheckedAtUtc = _timeProvider.GetUtcNow(),
+                SampleItems = samples.Take(10).ToList()
+            };
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or OidcFederationValidationException)
+        {
+            sw.Stop();
+            string errMsg = $"Connector probe failed closed: {ex.Message}";
+            UpdateConnectorStatus(snapshot.ConnectorId, "Unavailable", errMsg, null, 0);
+            return new CloudConnectorSyncResult
+            {
+                Success = false,
+                ConnectorId = snapshot.ConnectorId,
+                StatusCode = 503,
+                LatencyMs = sw.ElapsedMilliseconds,
+                Message = errMsg,
+                CheckedAtUtc = _timeProvider.GetUtcNow()
+            };
+        }
+    }
+
+    private void UpdateConnectorStatus(
+        string connectorId,
+        string status,
+        string message,
+        DateTimeOffset? syncTime,
+        int syncedCount)
+    {
+        lock (_lock)
+        {
+            if (_configs.TryGetValue(connectorId, out var cfg))
+            {
+                cfg.Status = status;
+                cfg.LastStatusMessage = message;
+                if (syncTime.HasValue)
+                {
+                    cfg.LastSyncUtc = syncTime.Value;
+                    cfg.LastSyncedEventsCount = syncedCount;
+                }
+                PersistAtomically();
+            }
+        }
+    }
+
+    private static string ResolveProbeUrl(PersistedConnectorConfig cfg)
+    {
+        if (cfg.ConnectorId == CloudConnectorIds.Docker)
+        {
+            return cfg.EndpointUrl.EndsWith("/containers/json", StringComparison.OrdinalIgnoreCase)
+                ? cfg.EndpointUrl
+                : $"{cfg.EndpointUrl}/containers/json?all=true";
+        }
+
+        if (cfg.ConnectorId == CloudConnectorIds.GitHubAudit &&
+            !string.IsNullOrWhiteSpace(cfg.TargetScope) &&
+            !cfg.EndpointUrl.Contains(cfg.TargetScope, StringComparison.OrdinalIgnoreCase) &&
+            cfg.EndpointUrl.StartsWith("https://api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            string scope = cfg.TargetScope.Trim('/');
+            return scope.Contains('/')
+                ? $"{cfg.EndpointUrl}/repos/{scope}/events"
+                : $"{cfg.EndpointUrl}/orgs/{scope}/audit-log?per_page=25";
+        }
+
+        return cfg.EndpointUrl;
+    }
+
+    private static List<string> ExtractSummarySamples(string connectorId, string body)
+    {
+        var items = new List<string>();
+        if (string.IsNullOrWhiteSpace(body)) return items;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            JsonElement root = doc.RootElement;
+
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in root.EnumerateArray().Take(50))
+                {
+                    if (connectorId == CloudConnectorIds.Docker && el.ValueKind == JsonValueKind.Object)
+                    {
+                        string image = TryProp(el, "Image") ?? "unknown";
+                        string state = TryProp(el, "State") ?? TryProp(el, "Status") ?? "unknown";
+                        string id = (TryProp(el, "Id") ?? string.Empty);
+                        if (id.Length > 12) id = id[..12];
+                        items.Add($"docker container={id} image={image} state={state}");
+                    }
+                    else
+                    {
+                        string raw = el.GetRawText();
+                        items.Add(raw.Length > 300 ? raw[..300] : raw);
+                    }
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("value", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray().Take(50))
+                    {
+                        string raw = el.GetRawText();
+                        items.Add(raw.Length > 300 ? raw[..300] : raw);
+                    }
+                }
+                else
+                {
+                    string raw = root.GetRawText();
+                    items.Add(raw.Length > 300 ? raw[..300] : raw);
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            items.Add(body.Length > 240 ? body[..240] : body);
+        }
+
+        return items;
+    }
+
+    private static string? TryProp(JsonElement obj, string name) =>
+        obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+
+    private void SeedDefaults()
+    {
+        var seeds = new[]
+        {
+            new PersistedConnectorConfig
+            {
+                ConnectorId = CloudConnectorIds.Docker,
+                DisplayName = "Docker Engine Containers & Events",
+                Category = "Container",
+                Description = "Collects live container inventory and lifecycle state via Docker Engine HTTP API.",
+                EndpointUrl = "http://localhost:2375",
+                TargetScope = "containers"
+            },
+            new PersistedConnectorConfig
+            {
+                ConnectorId = CloudConnectorIds.GitHubAudit,
+                DisplayName = "GitHub Enterprise / Org Audit Log",
+                Category = "DevSecOps",
+                Description = "Pulls organization audit events or repository activity feed via GitHub REST API.",
+                EndpointUrl = "https://api.github.com",
+                TargetScope = "your-org"
+            },
+            new PersistedConnectorConfig
+            {
+                ConnectorId = CloudConnectorIds.MicrosoftGraph,
+                DisplayName = "Microsoft Graph Security & M365",
+                Category = "Cloud Identity",
+                Description = "Queries Microsoft Graph /security/alerts_v2 and Defender incidents.",
+                EndpointUrl = "https://graph.microsoft.com/v1.0/security/alerts_v2",
+                TargetScope = "alerts_v2"
+            },
+            new PersistedConnectorConfig
+            {
+                ConnectorId = CloudConnectorIds.AwsCloudTrail,
+                DisplayName = "AWS CloudTrail Log Relay",
+                Category = "Public Cloud",
+                Description = "Collects AWS CloudTrail JSON batches from configured signed gateway/S3 relay.",
+                EndpointUrl = string.Empty,
+                TargetScope = "us-east-1"
+            },
+            new PersistedConnectorConfig
+            {
+                ConnectorId = CloudConnectorIds.GcpLogging,
+                DisplayName = "Google Cloud Logging / SCC",
+                Category = "Public Cloud",
+                Description = "Ingests GCP Cloud Audit logs from https://logging.googleapis.com/v2/entries.",
+                EndpointUrl = string.Empty,
+                TargetScope = "projects/your-project"
+            }
+        };
+
+        lock (_lock)
+        {
+            bool changed = false;
+            foreach (var s in seeds)
+            {
+                if (!_configs.ContainsKey(s.ConnectorId))
+                {
+                    _configs[s.ConnectorId] = s;
+                    changed = true;
+                }
+            }
+
+            if (changed) PersistAtomically();
+        }
+    }
+
+    private void LoadFromDisk()
+    {
+        if (!File.Exists(_storePath)) return;
+        try
+        {
+            string json = File.ReadAllText(_storePath, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, PersistedConnectorConfig>>(json, JsonOptions);
+            if (loaded == null) return;
+            foreach (var kvp in loaded)
+            {
+                _configs[kvp.Key] = kvp.Value;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed loading cloud connectors config at '{Path}'.", _storePath);
+        }
+    }
+
+    private void PersistAtomically()
+    {
+        string tmp = $"{_storePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(_configs, JsonOptions));
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, _storePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) { try { File.Delete(tmp); } catch { } }
+        }
+    }
+
+    private static CloudConnectorDto ToDto(PersistedConnectorConfig cfg) => new()
+    {
+        ConnectorId = cfg.ConnectorId,
+        DisplayName = cfg.DisplayName,
+        Category = cfg.Category,
+        Description = cfg.Description,
+        Enabled = cfg.Enabled,
+        EndpointUrl = cfg.EndpointUrl,
+        TargetScope = cfg.TargetScope,
+        HasAccessToken = !string.IsNullOrWhiteSpace(cfg.AccessToken),
+        AccessTokenMasked = OidcFederationService.MaskSecret(cfg.AccessToken),
+        Status = cfg.Status,
+        LastStatusMessage = cfg.LastStatusMessage,
+        LastSyncUtc = cfg.LastSyncUtc,
+        LastSyncedEventsCount = cfg.LastSyncedEventsCount,
+        UpdatedAtUtc = cfg.UpdatedAtUtc
+    };
+}

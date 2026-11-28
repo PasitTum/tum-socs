@@ -1,0 +1,139 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+import { TOKEN_STORAGE_KEY } from './oidcApi';
+
+export interface ThreatTimelineBucket {
+  bucketLabel: string;
+  bucketStartUtc: string;
+  totalCount: number;
+  criticalCount: number;
+  highCount: number;
+  mediumLowCount: number;
+}
+
+export interface ThreatBucketStat {
+  key: string;
+  count: number;
+  highestSeverity?: string | null;
+}
+
+export interface ThreatHuntingAlertItem {
+  logId: string;
+  timestampUtc: string;
+  applicationName: string;
+  clientIp: string;
+  eventName: string;
+  severity: string;
+  category: string;
+  requestPath: string;
+  payloadSanitized: string;
+  matchedRuleIds: string[];
+  matchedRuleTitles: string[];
+  mitreTechniques: string[];
+  securityThreats: string[];
+}
+
+export interface ThreatHuntingSummaryResponse {
+  totalEventsAnalyzed: number;
+  totalMatchedAlerts: number;
+  criticalCount: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  timeline: ThreatTimelineBucket[];
+  topRules: ThreatBucketStat[];
+  topAgents: ThreatBucketStat[];
+  topMitreTechniques: ThreatBucketStat[];
+  alerts: ThreatHuntingAlertItem[];
+}
+
+export interface MitreRuleMapping {
+  ruleId: string;
+  title: string;
+  level: string;
+  enabled: boolean;
+}
+
+export interface MitreTechniqueCell {
+  techniqueId: string;
+  techniqueName: string;
+  tacticId: string;
+  tacticName: string;
+  ruleCount: number;
+  enabledRuleCount: number;
+  alertHitCount: number;
+  rules: MitreRuleMapping[];
+}
+
+export interface MitreTacticColumn {
+  tacticId: string;
+  tacticKey: string;
+  tacticName: string;
+  totalRules: number;
+  totalAlertHits: number;
+  techniques: MitreTechniqueCell[];
+}
+
+export interface MitreMatrixResponse {
+  totalRulesMapped: number;
+  distinctTechniquesCovered: number;
+  tacticsCovered: number;
+  totalObservedHits: number;
+  tactics: MitreTacticColumn[];
+}
+
+export interface MalwareDetectionFinding {
+  findingId: string;
+  timestampUtc: string;
+  hostname: string;
+  source: 'SigmaMalware' | 'ProcessAnomaly' | 'PassiveEbpfSensor' | string;
+  indicator: string;
+  severity: string;
+  description: string;
+  mitreTechniques: string[];
+}
+
+export interface MalwareDetectionSummaryResponse {
+  totalDetections: number;
+  sigmaMalwareHits: number;
+  processAnomalyHits: number;
+  ebpfTamperHits: number;
+  agentsEvaluated: number;
+  evaluatedProcessCount: number;
+  topTriggeredIndicators: ThreatBucketStat[];
+  findings: MalwareDetectionFinding[];
+}
+
+function getAuthHeader(): Record<string, string> {
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function fetchJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, {
+    headers: { ...getAuthHeader() },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const waveBApi = {
+  getThreatHuntingSummary: (params: { q?: string; severity?: string; technique?: string; agent?: string; limit?: number } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.q?.trim()) sp.set('q', params.q.trim());
+    if (params.severity?.trim()) sp.set('severity', params.severity.trim());
+    if (params.technique?.trim()) sp.set('technique', params.technique.trim());
+    if (params.agent?.trim()) sp.set('agent', params.agent.trim());
+    if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return fetchJson<ThreatHuntingSummaryResponse>(`/api/threat-hunting/summary${qs ? `?${qs}` : ''}`);
+  },
+
+  getMitreMatrix: () => fetchJson<MitreMatrixResponse>('/api/mitre/matrix'),
+
+  getMalwareSummary: (limit = 100) =>
+    fetchJson<MalwareDetectionSummaryResponse>(`/api/malware/summary?limit=${limit}`),
+};

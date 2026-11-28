@@ -10,6 +10,8 @@ import { MetricCards } from './components/dashboard/MetricCards';
 import { RealtimeChart } from './components/dashboard/RealtimeChart';
 import { LiveAttackFeed } from './components/dashboard/LiveAttackFeed';
 import { AttackGraphView } from './components/dashboard/AttackGraphView';
+import { ThreatHuntingView } from './components/hunting/ThreatHuntingView';
+import { MitreMatrixView } from './components/mitre/MitreMatrixView';
 import { LogExplorerView } from './components/explorer/LogExplorerView';
 import { SigmaRulesView } from './components/rules/SigmaRulesView';
 import { DecodersView } from './components/decoders/DecodersView';
@@ -17,6 +19,7 @@ import { PostureCveView } from './components/posture/PostureCveView';
 import { AiThreatAnalyzerView } from './components/ai/AiThreatAnalyzerView';
 import { ComplianceView } from './components/compliance/ComplianceView';
 import { DeploymentView } from './components/deployment/DeploymentView';
+import { CloudIntegrationsView } from './components/integrations/CloudIntegrationsView';
 import { IncidentsView } from './components/incidents/IncidentsView';
 import { AgentsView } from './components/agents/AgentsView';
 import { FimView } from './components/fim/FimView';
@@ -217,8 +220,10 @@ export const App: React.FC = () => {
     const t = translations[lang];
     const titles: Record<ActiveTab, string> = {
       radar: t.navRadar,
+      hunting: t.navHunting,
       explorer: t.navExplorer,
       graph: t.navGraph,
+      mitre: t.navMitre,
       incidents: t.navIncidents,
       rules: t.navRules,
       decoders: t.navDecoders,
@@ -229,6 +234,7 @@ export const App: React.FC = () => {
       compliance: t.navCompliance,
       audit: t.navAudit,
       deployment: t.navDeployment,
+      integrations: t.navIntegrations,
       settings: t.navSettings,
     };
     const isAllowed = canAccessTab(user, activeTab);
@@ -582,6 +588,10 @@ export const App: React.FC = () => {
                 />
               )}
 
+              {activeTab === 'hunting' && <ThreatHuntingView lang={lang} user={user} />}
+
+              {activeTab === 'mitre' && <MitreMatrixView lang={lang} user={user} />}
+
               {activeTab === 'incidents' && (
                 <IncidentsView
                   lang={lang}
@@ -622,6 +632,8 @@ export const App: React.FC = () => {
               {activeTab === 'compliance' && <ComplianceView user={user} lang={lang} />}
 
               {activeTab === 'deployment' && <DeploymentView lang={lang} user={user} />}
+
+              {activeTab === 'integrations' && <CloudIntegrationsView lang={lang} user={user} />}
 
               {activeTab === 'settings' && (
                 <SettingsView
