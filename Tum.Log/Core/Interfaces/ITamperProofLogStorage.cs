@@ -32,7 +32,10 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         Task<bool> VerifyChainIntegrityAsync(CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Retrieves the most recent log entries up to the specified limit.
+        /// Retrieves the most recent log entries up to the specified limit, newest first.
+        /// Served from a bounded in-memory window (<see cref="TumLogOptions.RecentEntryCacheSize"/>),
+        /// so at most that many entries are returned regardless of <paramref name="count"/>.
+        /// Full-history access goes through the ledger files (verification, compliance export) or a query store.
         /// </summary>
         /// <param name="count">Maximum entries to fetch.</param>
         /// <param name="cancellationToken">A cancellation token.</param>
