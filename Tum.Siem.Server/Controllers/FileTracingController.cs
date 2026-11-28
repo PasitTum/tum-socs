@@ -10,8 +10,9 @@ using Tum.Siem.Server.Services;
 namespace Tum.Siem.Server.Controllers;
 
 /// <summary>
-/// REST API controller for passive filesystem trace ingestion,
-/// binary integrity baseline verification, and tampering alert management (PassiveTraceAnalyzer).
+/// REST API controller for kernel eBPF filesystem hook tracing,
+/// binary integrity baseline verification, and tampering alert management.
+/// All endpoints require authentication (Sourcery CR-01).
 /// </summary>
 [Authorize]
 [ApiController]

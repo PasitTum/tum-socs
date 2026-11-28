@@ -13,6 +13,26 @@ public sealed class DeploymentGeneratorService : IDeploymentGeneratorService
     public DeploymentBundleResponse GenerateBundle(DeploymentConfigDto config)
     {
         ArgumentNullException.ThrowIfNull(config);
+
+        // Sanitize and validate domain name against regex to prevent YAML injection
+        if (!string.IsNullOrWhiteSpace(config.DomainName))
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(config.DomainName, @"^[a-zA-Z0-9][a-zA-Z0-9\.\-]{0,253}[a-zA-Z0-9]$"))
+            {
+                throw new ArgumentException($"Invalid domain name: '{config.DomainName}'. Domain must contain only alphanumeric characters, dots, and hyphens.");
+            }
+        }
+        else
+        {
+            config.DomainName = "siem.tum-enterprise.internal";
+        }
+
+        // If ClickHousePassword is null or empty, generate a cryptographically strong random password
+        if (string.IsNullOrWhiteSpace(config.ClickHousePassword))
+        {
+            config.ClickHousePassword = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
+        }
+
         ValidateConfig(config);
 
         return config.Tier switch
@@ -249,9 +269,18 @@ docker compose pull
 echo ""[+] Launching TUM-OpenSIEM Appliance...""
 docker compose up -d
 
-echo ""[+] Waiting for SIEM Health Check...""
+echo ""[+] Waiting for SIEM Health Check (timeout 120s)...""
+HEALTH_TIMEOUT=120
+ELAPSED=0
 until docker compose ps | grep -q ""healthy""; do
+    if [ ""$ELAPSED"" -ge ""$HEALTH_TIMEOUT"" ]; then
+        echo """"
+        echo ""[-] ERROR: SIEM Health Check timed out after ${HEALTH_TIMEOUT}s.""
+        docker compose logs --tail 50
+        exit 1
+    fi
     sleep 2
+    ELAPSED=$((ELAPSED + 2))
     echo -n "".""
 done
 

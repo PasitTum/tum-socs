@@ -7,6 +7,7 @@ metadata:
     {{- include "tum-opensiem.labels" . | nindent 4 }}
 spec:
   accessModes:
+    # ReadWriteOnce by default; for multi-replica HA deployments, use ReadWriteMany with an appropriate StorageClass (NFS/Ceph/EFS)
     - {{ .Values.persistence.accessMode | quote }}
   resources:
     requests:

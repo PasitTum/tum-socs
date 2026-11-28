@@ -18,7 +18,10 @@ public sealed class DeploymentConfigDto
     public int SyslogUdpPort { get; set; } = 514;
     public int SyslogTcpPort { get; set; } = 514;
     public int WormRetentionDays { get; set; } = 90;
-    public string ClickHousePassword { get; set; } = "tum_sovereign_2026";
+    /// <summary>
+    /// Optional ClickHouse password; when omitted or blank, <see cref="Services.DeploymentGeneratorService"/> generates a CSPRNG password.
+    /// </summary>
+    public string ClickHousePassword { get; set; } = string.Empty;
     public string ClickHouseMemoryLimit { get; set; } = "16Gi";
     public bool EnableRedpandaQueue { get; set; } = true;
     public bool EnableSmartSamplingSurge { get; set; } = true;

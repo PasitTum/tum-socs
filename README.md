@@ -37,7 +37,7 @@ flowchart TD
     subgraph StorageSinks["3. Storage & Telemetry Sinks"]
         WORM["SHA-256 Merkle Ledger (CCA Sec 26 Design Target)"]
         CH["ClickHouse HTTP Sink (MergeTree)"]
-        DUCK["DuckDB Sink Adapter (IN-PROGRESS - Placeholder / No Native Driver)"]
+        DUCK["DuckDB Sink Adapter (DuckDB.NET.Data.Full 1.5.6.1)"]
     end
 
     subgraph Dispatch["4. Dispatch & Console"]
@@ -60,7 +60,7 @@ flowchart TD
 4. **Sigma Detection Engine:** โหลดและประเมินกฎ Sigma จากไฟล์ YAML ในโฟลเดอร์ `rules/` (**20 Baseline Sigma Rules**)
 5. **Dynamic Risk Scoring (0–100):** คำนวณคะแนนความเสี่ยงต่อเนื่องตามบริบท (Sigma matches, PII Exposure, Asset weights)
 6. **Cryptographic WORM Ledger Architecture:** บันทึกหลักฐานพยานทางกฎหมายด้วย SHA-256 Hash Chaining และ Merkle Root ตามแนวทาง พ.ร.บ.คอมพิวเตอร์ฯ ม.26 (อยู่ระหว่างการทดสอบเสถียรภาพระยะยาว ยังไม่มีใบรับรองจากหน่วยงานภายนอก)
-7. **Storage Adapters:** รองรับ Local JSONL WORM Ledger และ ClickHouse HTTP Sink; สำหรับ **DuckDB Embedded Driver** ยังอยู่ในสถานะ **[IN-PROGRESS / PLACEHOLDER]** (ยังไม่ได้เชื่อม native DuckDB driver)
+7. **Storage Adapters:** รองรับ Local JSONL WORM Ledger, ClickHouse HTTP Sink และ **DuckDB Embedded Driver** (`DuckDB.NET.Data.Full` 1.5.6.1 ผ่าน `DuckDbSinkAdapter` — opt-in และยังอยู่ระหว่างการทดสอบ soak ระยะยาว)
 8. **Alert Dispatchers:** ฟอร์แมตแจ้งเตือนไปยัง Discord, Slack และ Generic Webhooks
 9. **Web Console (`Tum.Siem.Web`):** หน้าจอ React HUD แสดงผลข้อมูลจาก Backend API (ส่วนไฟล์ HTML เดี่ยวใน `hallmark-console/` และ `visualizers/` เป็น `[STATIC_PROTOTYPE / OFFLINE_PREVIEW]` fallback)
 
@@ -89,7 +89,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Tier 1: SIEM Core Foundation** | **Engineering Prototype / In-Progress** | RingBuffer ingestor, PII sanitizer, SHA-256 WORM JSONL ledger, ClickHouse HTTP sink, **20 Baseline Sigma Rules** (`rules/*.yml`). Sustained multi-hour disk-flushed soak & external statutory audit not yet completed. |
 | **Tier 1: eBPF Network & File Monitors** | **[SIMULATED / IN-PROGRESS]** | User-space prototypes and synthetic event hooks (`EbpfPacketSniffer` / `EbpfFileHookMonitor`). Live Linux/Windows kernel eBPF probes are not active. |
-| **Tier 1: DuckDB Embedded OLAP** | **[IN-PROGRESS / PLACEHOLDER]** | Adapter interface exists; native DuckDB embedded driver is not yet integrated. |
+| **Tier 1: DuckDB Embedded OLAP** | **Implemented / Uncertified Soak** | เชื่อม `DuckDB.NET.Data.Full` (`1.5.6.1`) ใน `Tum.Log` และ `DuckDbSinkAdapter` แล้ว; ยังไม่เปิดเป็น default sink ของ Server และยังไม่ผ่านการทดสอบ soak ระยะยาว |
 | **Tier 2: Infra Orchestration & Deployment Generator** | **Prototype / Partially Implemented** | Generates Docker Compose / Helm templates; `LoadTestHarness` is labeled `[SYNTHETIC_HARNESS]` (RAM-only). **AWS EC2 provisioning is fail-closed (`[OFFLINE_UNCONFIGURED_CREDENTIALS]`, not implemented for live EC2 API)**. |
 | **Tier 3: Incident Response & Cyber Range** | **[PLANNED / SIMULATED]** | Stubbed / planned containment playbooks and attack simulation hooks. |
 | **Tier 4: Autonomous Fleet SOC** | **[ROADMAP]** | Planned multi-tenant war room & BYOK AI copilot. |

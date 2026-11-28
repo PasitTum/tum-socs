@@ -107,6 +107,7 @@ public sealed class WebAuditService : IWebAuditService
                 QueryStringMasked = safeQuery,
                 ClientIp = safeIp,
                 WormMirrored = shouldMirrorToWorm && _wormStorage != null,
+                HashVersion = 2,
                 PreviousHashSha256 = prevHash,
                 IntegrityHashSha256 = string.Empty
             };
@@ -455,22 +456,59 @@ public sealed class WebAuditService : IWebAuditService
 
     private static string ComputeRecordHash(WebAuditEventRecord record)
     {
-        string canonical = string.Join("|",
-            record.EventId,
-            record.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-            record.EventType,
-            record.Username,
-            record.UserRole ?? string.Empty,
-            record.HttpMethod,
-            record.RequestPath,
-            record.QueryStringMasked ?? string.Empty,
-            record.StatusCode.ToString(CultureInfo.InvariantCulture),
-            record.ClientIp,
-            record.Outcome,
-            record.PreviousHashSha256);
+        string canonical = record.HashVersion >= 2
+            ? CanonicalizeV2(record)
+            : string.Join("|",
+                record.EventId,
+                record.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                record.EventType,
+                record.Username,
+                record.UserRole ?? string.Empty,
+                record.HttpMethod,
+                record.RequestPath,
+                record.QueryStringMasked ?? string.Empty,
+                record.StatusCode.ToString(CultureInfo.InvariantCulture),
+                record.ClientIp,
+                record.Outcome,
+                record.PreviousHashSha256);
 
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static string CanonicalizeV2(WebAuditEventRecord record)
+    {
+        var sb = new StringBuilder(512);
+        static void AppendField(StringBuilder builder, string? value)
+        {
+            string normalized = value ?? string.Empty;
+            builder.Append(normalized.Length.ToString(CultureInfo.InvariantCulture))
+                .Append(':')
+                .Append(normalized)
+                .Append('|');
+        }
+
+        AppendField(sb, "v2");
+        AppendField(sb, record.EventId);
+        AppendField(sb, record.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AppendField(sb, record.EventType);
+        AppendField(sb, record.Username);
+        AppendField(sb, record.UserRole);
+        AppendField(sb, record.HttpMethod);
+        AppendField(sb, record.RequestPath);
+        AppendField(sb, record.QueryStringMasked);
+        AppendField(sb, record.ActionCategory);
+        AppendField(sb, record.ActionSummary);
+        AppendField(sb, record.ActionDescription);
+        AppendField(sb, record.TargetResource);
+        AppendField(sb, record.EventSeverity);
+        AppendField(sb, record.SessionId);
+        AppendField(sb, record.IsNoisePolling ? "1" : "0");
+        AppendField(sb, record.StatusCode.ToString(CultureInfo.InvariantCulture));
+        AppendField(sb, record.ClientIp);
+        AppendField(sb, record.Outcome);
+        AppendField(sb, record.PreviousHashSha256);
+        return sb.ToString();
     }
 
     private static string CsvCell(string value)

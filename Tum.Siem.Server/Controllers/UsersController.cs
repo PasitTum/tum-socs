@@ -72,7 +72,8 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (user, error) = _authService.CreateUser(request);
+        string? actorUsername = ResolveActorUsername();
+        var (user, error) = _authService.CreateUser(request, actorUsername);
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -309,16 +310,27 @@ public sealed class UsersController : ControllerBase
     [HttpDelete("groups/{groupId}/members/{username}")]
     [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult RemoveUserFromGroup(string groupId, string username)
     {
         var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername());
         if (error != null)
         {
-            return NotFound(new ProblemDetails
+            if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
             {
-                Title = "Group Membership Update Failed",
+                return NotFound(new ProblemDetails
+                {
+                    Title = "Permission Group Not Found",
+                    Detail = error,
+                    Status = StatusCodes.Status404NotFound
+                });
+            }
+
+            return Conflict(new ProblemDetails
+            {
+                Title = "Group Membership Conflict",
                 Detail = error,
-                Status = StatusCodes.Status404NotFound
+                Status = StatusCodes.Status409Conflict
             });
         }
 
@@ -332,11 +344,22 @@ public sealed class UsersController : ControllerBase
     [HttpDelete("groups/{groupId}")]
     [ProducesResponseType(typeof(DeletePermissionGroupResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult DeletePermissionGroup(string groupId)
     {
         var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername());
         if (!deleted)
         {
+            if (error != null && !error.Contains("not found", StringComparison.OrdinalIgnoreCase))
+            {
+                return Conflict(new ProblemDetails
+                {
+                    Title = "Permission Group Conflict",
+                    Detail = error,
+                    Status = StatusCodes.Status409Conflict
+                });
+            }
+
             return NotFound(new ProblemDetails
             {
                 Title = "Permission Group Not Found",
