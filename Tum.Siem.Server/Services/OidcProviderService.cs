@@ -18,8 +18,10 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.DTOs.Requests;
+using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Models;
 
 namespace Tum.Siem.Server.Services;
@@ -58,6 +60,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         "profile",
         "email",
         "roles",
+        "permissions",
         "offline_access"
     };
 
@@ -177,7 +180,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             ResponseTypesSupported = ["code"],
             SubjectTypesSupported = ["public"],
             IdTokenSigningAlgValuesSupported = [SecurityAlgorithms.RsaSha256],
-            ScopesSupported = ["openid", "profile", "email", "roles", "offline_access"],
+            ScopesSupported = ["openid", "profile", "email", "roles", "permissions", "offline_access"],
             TokenEndpointAuthMethodsSupported = ["none", "client_secret_post"],
             RevocationEndpointAuthMethodsSupported = ["none"],
             ClaimsSupported =
@@ -294,7 +297,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             FullName = loginResult.User.FullName,
             Role = loginResult.User.Role,
             Department = loginResult.User.Department,
-            Permissions = ResolvePermissionsForRole(loginResult.User.Role)
+            Permissions = loginResult.User.Permissions is { Count: > 0 }
+                ? loginResult.User.Permissions
+                : ResolvePermissionsForRole(loginResult.User.Role)
         };
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -551,52 +556,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     public static IReadOnlyList<string> ResolvePermissionsForRole(string? role)
     {
-        if (string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase))
-        {
-            return
-            [
-                "siem:read",
-                "siem:write",
-                "siem:ingest",
-                "incidents:read",
-                "incidents:write",
-                "incidents:delete",
-                "compliance:read",
-                "compliance:manage",
-                "compliance:export",
-                "users:manage",
-                "settings:manage",
-                "oidc:manage",
-                "infra:manage",
-                "sigma:manage"
-            ];
-        }
-
-        if (string.Equals(role, AdminUserRoles.ComplianceAuditor, StringComparison.OrdinalIgnoreCase))
-        {
-            return
-            [
-                "siem:read",
-                "incidents:read",
-                "compliance:read",
-                "compliance:export"
-            ];
-        }
-
-        if (string.Equals(role, AdminUserRoles.SocAnalyst, StringComparison.OrdinalIgnoreCase))
-        {
-            return
-            [
-                "siem:read",
-                "siem:ingest",
-                "incidents:read",
-                "incidents:write",
-                "compliance:read"
-            ];
-        }
-
-        return ["siem:read"];
+        return SiemPermissions.GetDefaultPermissionsForRole(role);
     }
 
     public void Dispose()
@@ -873,7 +833,15 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             ExpiresIn = _accessTokenLifetimeSeconds,
             IdToken = idToken,
             RefreshToken = rawRefreshToken,
-            Scope = scope
+            Scope = scope,
+            User = new UserProfileDto
+            {
+                Username = user.Username,
+                FullName = user.FullName,
+                Role = user.Role,
+                Department = user.Department ?? string.Empty,
+                Permissions = permissions
+            }
         };
     }
 
