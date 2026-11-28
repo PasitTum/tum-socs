@@ -15,22 +15,22 @@
 
 ---
 
-## 🪟 2. Windows Standalone Server (.exe)
-* **ไฟล์โปรแกรม:** `dist/win-x64/Tum.Siem.Server.exe`
-* **ลักษณะการทำงาน:** Self-contained Single-file Executable ขนาดกะทัดรัด
-* **ความสะดวก:** **ไม่ต้องติดตั้ง .NET Runtime หรือ Database เพิ่มเติมใดๆ ทั้งสิ้น** (Zero-Dependency) ดับเบิ้ลคลิกแล้วสตาร์ท Web API + Ingestion Engine + WORM Ledger บนพอร์ต 5000/5001 ทันที
+## 🪟 2. Windows Self-Contained Deployment (`win-x64`) — `PARTIAL`
+* **แนวทางการ Deploy จริงที่แนะนำในปัจจุบัน:** ใช้ Docker Appliance (`docker compose up -d`) บนพอร์ต `:5200` (ต้องกำหนด `CLICKHOUSE_PASSWORD` ใน environment หรือ `.env` ก่อน ตาม [Quick Start ใน README](README.md#option-1-docker-compose-appliance)) หรือรันผ่าน .NET 8 SDK (`dotnet run --project Tum.Siem.Server`)
+* **Self-Contained Binary Output (ไม่ใช้ `PublishAot`):** สามารถสั่ง publish สำหรับ Windows x64 ได้ผ่าน CLI (หมายเหตุ: หากไม่ใส่ `-p:PublishSingleFile=true` จะสร้างเป็นโฟลเดอร์ที่มี `.exe` พร้อมไฟล์ `.dll` และ DuckDB/Npgsql ยังไม่รองรับ Native AOT บน Server):
+  ```powershell
+  dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
+  ```
 
 ---
 
-## 🐧 3. Linux Application (Ubuntu / Debian / RHEL / CentOS)
-* **ไฟล์โปรแกรม:** `dist/linux-x64/Tum.Siem.Server`
-* **ลักษณะการทำงาน:** Self-contained ELF Binary ทำงานเป็น Standalone Daemon หรือ Systemd Service
-* **การติดตั้งและรัน:**
+## 🐧 3. Linux Deployment (Ubuntu / Debian / RHEL) — `IMPLEMENTED` (Container / .NET 8)
+* **ไฟล์ Container Production:** ใช้ `Dockerfile` (Debian `bookworm-slim` multi-stage build, non-root user `tumsiem`) รันบนพอร์ต `5200` และ Syslog `5514`
+* **การรันแบบ Binary / Service (.NET 8 Self-contained):**
   ```bash
-  chmod +x Tum.Siem.Server
-  ./Tum.Siem.Server --urls "http://0.0.0.0:5000;https://0.0.0.0:5001"
+  ./Tum.Siem.Server --urls "http://0.0.0.0:5200"
   ```
-* รองรับการรันเป็น Linux Background Daemon ตลอด 24x7 และรองรับ Ingestion สูงสุด 8.8M EPS
+* โปรดตรวจสอบคำอธิบาย Benchmark ใน [README.md](README.md) และไฟล์ทดสอบจริงใน [`tests/Tum.Log.Tests/TumSiemThroughputBenchmarkTests.cs`](tests/Tum.Log.Tests/TumSiemThroughputBenchmarkTests.cs) กับ [`tests/Tum.Log.Tests/TumStressTest24hSoakBenchmark.cs`](tests/Tum.Log.Tests/TumStressTest24hSoakBenchmark.cs) *(หมายเหตุ: ตัวเลข 8.8M EPS มาจาก RAM-only burst เท่านั้น ส่วนผลทดสอบ Disk-Flushed ระยะยาวยังอยู่ในสถานะ uncertified / ยังไม่เปิดเผยผล)*
 
 ---
 

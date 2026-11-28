@@ -1,11 +1,15 @@
-# RFC: TUM-OpenSIEM — Production-Grade Open-Source SIEM Architecture & Community Blueprint
+# RFC: TUM-OpenSIEM — Original Vision & Community Blueprint (`RFC-SOCS-001`)
+
+> [!NOTE]
+> **Documentation Governance Calibration ([`RFC-DOCS-001`](RFC-DOCS-001.md)):**  
+> เอกสารฉบับนี้เป็น **Architectural Vision & Community Concept ดั้งเดิม (`RFC-SOCS-001`)** ข้อความหลายส่วน (เช่น `.NET 10 AOT`, `50,000 EPS`, `Apache 2.0` licensing สำหรับทุกโมดูลในอนาคต, การรับรอง ISO 27001 / พ.ร.บ.คอมพิวเตอร์ฯ) เป็น **Design Target (`PLANNED` / `PARTIAL`)** — กรุณาดูสถานะที่ตรวจสอบกับ Source Code จริงล่าสุดได้ที่ [`docs/FEATURES.md`](FEATURES.md) และแผน Licensing / Product ได้ที่ [`docs/ROADMAP.md`](ROADMAP.md)
 
 - **Document ID:** `RFC-SOCS-001`
 - **Jira Epic / Issue:** [`SCRUM-6`](internal-tracker-archived)
-- **GitHub Tracking:** [`PasitTum/tum-socs#2`](https://github.com/PasitTum/tum-socs/issues/2)
-- **Status:** Approved by CEO 🟢 — Transitioned to Active Execution
+- **GitHub Tracking:** [`TUMOhm/tum-socs#2`](https://github.com/TUMOhm/tum-socs/issues/2)
+- **Status:** Historical Vision Baseline — Superseded for active technical truth by [`RFC-DOCS-001`](RFC-DOCS-001.md) & [`FEATURES.md`](FEATURES.md)
 - **Target Release:** Sprint Q1–Q2
-- **License:** Apache License 2.0 (Open-Source Core)
+- **Current Repository License:** Apache License 2.0 (see [`ROADMAP.md`](ROADMAP.md) for planned Open-Core transition)
 
 ---
 
