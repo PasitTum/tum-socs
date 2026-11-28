@@ -46,6 +46,7 @@ public sealed record ManagedUserDto
     public string Role { get; init; } = string.Empty;
     public string Department { get; init; } = string.Empty;
     public bool IsActive { get; init; } = true;
+    public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
     public DateTimeOffset CreatedAtUtc { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; }
 }
@@ -61,10 +62,11 @@ public sealed record CreateUserRequest
     public string Role { get; init; } = AdminUserRoles.SocAnalyst;
     public string Department { get; init; } = string.Empty;
     public bool IsActive { get; init; } = true;
+    public IReadOnlyList<string>? Permissions { get; init; }
 }
 
 /// <summary>
-/// Admin request payload for updating an existing user's profile, role, active state, or password.
+/// Admin request payload for updating an existing user's profile, role, active state, permissions, or password.
 /// </summary>
 public sealed record UpdateUserRequest
 {
@@ -74,6 +76,28 @@ public sealed record UpdateUserRequest
     public bool? IsActive { get; init; }
     public string? NewPassword { get; init; }
     public string? Password { get; init; }
+    public IReadOnlyList<string>? Permissions { get; init; }
+}
+
+/// <summary>
+/// Serializable metadata for a single granular RBAC permission.
+/// </summary>
+public sealed record PermissionDefinitionDto
+{
+    public string Code { get; init; } = string.Empty;
+    public string Module { get; init; } = string.Empty;
+    public string Label { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public IReadOnlyList<string> DefaultRoles { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>
+/// Complete permission catalog and default role templates returned by GET /api/users/permissions.
+/// </summary>
+public sealed record PermissionCatalogResponse
+{
+    public IReadOnlyList<PermissionDefinitionDto> Permissions { get; init; } = Array.Empty<PermissionDefinitionDto>();
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> RoleTemplates { get; init; } = new Dictionary<string, IReadOnlyList<string>>();
 }
 
 /// <summary>

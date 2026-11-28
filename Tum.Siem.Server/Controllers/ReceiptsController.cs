@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -28,6 +29,7 @@ public class ReceiptsController : ControllerBase
         _receiptService = receiptService;
     }
 
+    [Authorize(Policy = SiemPermissions.LogsIngest)]
     [HttpPost("record")]
     public async Task<IActionResult> RecordReceipt([FromBody] ReceiptSubmissionRequest request, CancellationToken ct)
     {
@@ -55,6 +57,7 @@ public class ReceiptsController : ControllerBase
         }
     }
 
+    [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpPost("verify")]
     public async Task<IActionResult> VerifyReceipt([FromBody] ReceiptVerificationRequest request, CancellationToken ct)
     {
@@ -67,6 +70,7 @@ public class ReceiptsController : ControllerBase
         return Ok(response);
     }
 
+    [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("{id}")]
     public async Task<IActionResult> GetReceipt(string id, CancellationToken ct)
     {
@@ -82,6 +86,7 @@ public class ReceiptsController : ControllerBase
     /// <summary>
     /// Returns merkle root and ledger count from a single atomic snapshot — no root/count race.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("root")]
     public IActionResult GetLedgerRoot()
     {

@@ -3,6 +3,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Services;
@@ -35,6 +36,7 @@ public sealed class LogsController : ControllerBase
     /// <summary>
     /// Ingests a raw security telemetry event through WORM chaining, PII sanitization, and Sigma correlation.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsIngest)]
     [HttpPost("ingest")]
     [ProducesResponseType(typeof(IngestLogResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -57,6 +59,7 @@ public sealed class LogsController : ControllerBase
     /// <summary>
     /// Executes Lucene / SQL-style structured queries over tamper-proof log storage.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("query")]
     [ProducesResponseType(typeof(EventQueryResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> Query([FromQuery] QueryLogsRequest request)
@@ -78,6 +81,7 @@ public sealed class LogsController : ControllerBase
     /// <summary>
     /// Stream of recent tamper-evident logs for real-time console feeds.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("live")]
     [HttpGet("/api/events/live")]
     [ProducesResponseType(typeof(IReadOnlyList<TumLogEntry>), StatusCodes.Status200OK)]

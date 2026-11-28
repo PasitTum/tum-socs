@@ -7,6 +7,7 @@ using Tum.Log;
 using Tum.Log.Core.Interfaces;
 using Tum.Log.Infrastructure.Decoders;
 using Tum.Siem.Server.Authentication;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Persistence;
 using Tum.Siem.Server.Services;
@@ -108,12 +109,22 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 
-        // 5. Authentication & Authorization (Bearer Token)
+        // 5. Authentication & Authorization (Bearer Token + Granular RBAC Permission Policies)
         services.AddAuthentication(BearerAuthenticationDefaults.AuthenticationScheme)
             .AddScheme<AuthenticationSchemeOptions, BearerTokenAuthenticationHandler>(
                 BearerAuthenticationDefaults.AuthenticationScheme,
                 _ => { });
-        services.AddAuthorization();
+        services.AddAuthorization(options =>
+        {
+            foreach (string permission in SiemPermissions.AllCodes)
+            {
+                options.AddPolicy(permission, policy =>
+                {
+                    policy.RequireAuthenticatedUser();
+                    policy.RequireClaim(SiemPermissions.ClaimType, permission);
+                });
+            }
+        });
 
         // 6. Controllers & Web API
         services.AddControllers()

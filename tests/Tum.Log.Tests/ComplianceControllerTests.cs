@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Controllers;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
@@ -94,7 +95,7 @@ namespace Tum.Trust.Security.Tests
                 Assert.Contains(
                     typeof(ComplianceController).GetMethod(nameof(ComplianceController.UpdatePolicy))!
                         .GetCustomAttributes<AuthorizeAttribute>(),
-                    a => a.Roles == "Admin");
+                    a => a.Policy == SiemPermissions.ComplianceWrite);
             }
             finally
             {
