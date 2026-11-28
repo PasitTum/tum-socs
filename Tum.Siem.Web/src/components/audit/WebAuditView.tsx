@@ -21,6 +21,7 @@ import {
 } from '../../api/auditApi';
 import type { Language } from '../../i18n/translations';
 import type { UserProfile } from '../../types/auth';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface WebAuditViewProps {
   lang: Language;
@@ -64,8 +65,9 @@ function formatLocalTimestamp(iso: string): string {
   return dt.toLocaleString('sv-SE', { hour12: false });
 }
 
-export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
+export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang, user }) => {
   const isTh = lang === 'th';
+  const canExportAudit = hasPermission(user, PERMISSIONS.AUDIT_EXPORT);
   const [data, setData] = useState<WebAuditQueryResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -246,24 +248,28 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => void handleExport('csv')}
-              disabled={exporting}
-              className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>CSV</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleExport('json')}
-              disabled={exporting}
-              className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>JSON</span>
-            </button>
+            {canExportAudit && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('csv')}
+                  disabled={exporting}
+                  className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('json')}
+                  disabled={exporting}
+                  className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>JSON</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => void loadAudit()}

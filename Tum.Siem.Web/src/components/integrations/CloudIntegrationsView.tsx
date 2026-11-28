@@ -42,7 +42,7 @@ function getStatusStamp(status: string): string {
 
 export const CloudIntegrationsView: React.FC<CloudIntegrationsViewProps> = ({ lang, user }) => {
   const isTh = lang === 'th';
-  const canOperate = hasPermission(user, PERMISSIONS.INFRA_OPERATE);
+  const canOperate = hasPermission(user, PERMISSIONS.INTEGRATIONS_OPERATE);
 
   const [connectors, setConnectors] = useState<CloudConnectorItem[]>([]);
   const [drafts, setDrafts] = useState<Record<string, DraftState>>({});

@@ -47,7 +47,7 @@ public sealed class OidcFederationController : ControllerBase
     /// <summary>
     /// Returns the sanitized external OIDC federation configuration (client secret is always masked).
     /// </summary>
-    [Authorize(Policy = SiemPermissions.SettingsManage)]
+    [Authorize(Policy = SiemPermissions.OidcManage)]
     [HttpGet("config")]
     [ProducesResponseType(typeof(ExternalOidcConfigDto), StatusCodes.Status200OK)]
     public IActionResult GetConfig()
@@ -58,7 +58,7 @@ public sealed class OidcFederationController : ControllerBase
     /// <summary>
     /// Validates and atomically persists external OIDC federation settings.
     /// </summary>
-    [Authorize(Policy = SiemPermissions.SettingsManage)]
+    [Authorize(Policy = SiemPermissions.OidcManage)]
     [HttpPut("config")]
     [ProducesResponseType(typeof(ExternalOidcConfigDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -95,7 +95,7 @@ public sealed class OidcFederationController : ControllerBase
     /// <summary>
     /// Performs a live OIDC discovery and JWKS verification probe against the configured (or overridden) Authority.
     /// </summary>
-    [Authorize(Policy = SiemPermissions.SettingsManage)]
+    [Authorize(Policy = SiemPermissions.OidcManage)]
     [HttpPost("test")]
     [ProducesResponseType(typeof(OidcDiscoveryTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
