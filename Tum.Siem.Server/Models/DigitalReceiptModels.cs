@@ -13,7 +13,7 @@ public record ReceiptSubmissionRequest
     public required string PayloadHash { get; init; }
     public decimal FiscalAmountThb { get; init; }
     public required string SignatureHex { get; init; }
-    public string PqcAlgorithm { get; init; } = "NIST_FIPS_204_ML_DSA_87";
+    public string SignatureAlgorithm { get; init; } = "HMAC-SHA256";
     public DateTimeOffset Timestamp { get; init; } = DateTimeOffset.UtcNow;
 }
 
@@ -31,6 +31,7 @@ public record ReceiptVerificationResponse
     public bool IsTamperProof { get; init; }
     public string? MerkleRootHash { get; init; }
     public string? AuditProofHex { get; init; }
+    public string? SignatureAlgorithm { get; init; }
     public double VerificationLatencyMs { get; init; }
     public string? StatusMessage { get; init; }
 }
@@ -43,7 +44,7 @@ public record ReceiptLedgerEntry
     public required string PayloadHash { get; init; }
     public decimal FiscalAmountThb { get; init; }
     public required string SignatureHex { get; init; }
-    public required string PqcAlgorithm { get; init; }
+    public required string SignatureAlgorithm { get; init; }
     public required string PreviousHash { get; init; }
     public required string LeafHash { get; init; }
     public DateTimeOffset RecordedAt { get; init; }

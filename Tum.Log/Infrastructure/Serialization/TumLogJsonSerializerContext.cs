@@ -9,6 +9,7 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Query;
 using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Trust.Security.Core.Models.Sigma;
+using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 
 namespace Tum.Trust.Security.Infrastructure.Serialization
 {
@@ -22,6 +23,8 @@ namespace Tum.Trust.Security.Infrastructure.Serialization
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonSerializable(typeof(TumLogEntry))]
     [JsonSerializable(typeof(List<TumLogEntry>))]
+    [JsonSerializable(typeof(Dictionary<StorageSinkType, string>))]
+    [JsonSerializable(typeof(ClickHouseLogRow))]
     [JsonSerializable(typeof(TumAuditExportBundle))]
     [JsonSerializable(typeof(TamperProofReceipt))]
     [JsonSerializable(typeof(PiiDetectionResult))]

@@ -81,10 +81,37 @@ namespace Tum.Trust.Security.Tests
             string[] lines = payload.Trim().Split('\n');
 
             Assert.Equal(2, lines.Length);
-            Assert.Contains("\"LogId\":\"test-log-1\"", lines[0]);
-            Assert.Contains("\"EventName\":\"AUTH.LOGIN\"", lines[0]);
-            Assert.Contains("\"LogId\":\"test-log-2\"", lines[1]);
-            Assert.Contains("\"EventName\":\"DATA.EXPORT\"", lines[1]);
+            Assert.Contains("\"log_id\":\"test-log-1\"", lines[0]);
+            Assert.Contains("\"event_name\":\"AUTH.LOGIN\"", lines[0]);
+            Assert.Contains("\"defense_mode\":\"AuditOnly\"", lines[0]);
+            Assert.Contains("\"log_id\":\"test-log-2\"", lines[1]);
+            Assert.Contains("\"event_name\":\"DATA.EXPORT\"", lines[1]);
+        }
+
+        [Fact]
+        public async Task InitializeAsync_FailsClosed_WhenHttpEndpointFails()
+        {
+            var failingHandler = new FailingHttpMessageHandler();
+            var options = new ClickHouseSinkOptions
+            {
+                EndpointUri = "http://clickhouse.internal:8123",
+                AutoCreateSchema = true,
+                CustomHttpMessageHandler = failingHandler
+            };
+
+            var adapter = new ClickHouseSinkAdapter(options);
+            await Assert.ThrowsAsync<HttpRequestException>(() => adapter.InitializeAsync());
+        }
+
+        private class FailingHttpMessageHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                {
+                    Content = new StringContent("ClickHouse DDL failed")
+                });
+            }
         }
 
         [Fact]

@@ -47,16 +47,31 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
         /// <inheritdoc />
         public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
-            if (_isInitialized || !_options.IsEnabled)
+            if (!_options.IsEnabled)
             {
-                _isInitialized = true;
+                return;
+            }
+
+            if (_isInitialized)
+            {
                 return;
             }
 
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (_options.AutoCreateSchema && _options.CustomCommandExecutor != null)
+                if (_isInitialized)
+                {
+                    return;
+                }
+
+                if (_options.CustomCommandExecutor == null)
+                {
+                    _logger.LogError("DuckDB initialization failed closed: no CustomCommandExecutor or native DuckDB driver is configured.");
+                    throw new InvalidOperationException("DuckDB initialization failed closed: no native DuckDB driver or CustomCommandExecutor is configured.");
+                }
+
+                if (_options.AutoCreateSchema)
                 {
                     string ddl = GetSchemaDefinitionSql();
                     await _options.CustomCommandExecutor(ddl, cancellationToken).ConfigureAwait(false);
@@ -67,7 +82,8 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to initialize DuckDB schema: {Message}", ex.Message);
+                _logger.LogError(ex, "Failed to initialize DuckDB schema: {Message}", ex.Message);
+                throw;
             }
             finally
             {
@@ -83,24 +99,14 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
                 return 0;
             }
 
+            if (_options.CustomCommandExecutor == null)
+            {
+                _logger.LogError("DuckDB ingestion failed closed for {Count} entries: no native DuckDB driver or CustomCommandExecutor is configured.", batch.Count);
+                throw new InvalidOperationException("DuckDB ingestion failed closed: no native DuckDB driver or CustomCommandExecutor is configured.");
+            }
+
             string insertSql = FormatBatchInsertSql(batch);
-
-            if (_options.CustomCommandExecutor != null)
-            {
-                await _options.CustomCommandExecutor(insertSql, cancellationToken).ConfigureAwait(false);
-                return batch.Count;
-            }
-
-            // Fallback: write to staging journal directory for DuckDB batch import
-            string stagingDir = Path.GetDirectoryName(_options.DatabasePath) ?? ".";
-            if (!string.IsNullOrEmpty(stagingDir) && !Directory.Exists(stagingDir))
-            {
-                Directory.CreateDirectory(stagingDir);
-            }
-
-            string journalFile = Path.Combine(stagingDir, $"{Path.GetFileNameWithoutExtension(_options.DatabasePath)}_batch_{DateTime.UtcNow:yyyyMMdd_HHmmss}.sql");
-            await File.AppendAllTextAsync(journalFile, insertSql + Environment.NewLine, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-
+            await _options.CustomCommandExecutor(insertSql, cancellationToken).ConfigureAwait(false);
             return batch.Count;
         }
 

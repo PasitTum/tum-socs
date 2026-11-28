@@ -18,6 +18,26 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         int ActiveRuleCount { get; }
 
         /// <summary>
+        /// Returns a snapshot of all compiled Sigma rules currently active in memory.
+        /// </summary>
+        IReadOnlyList<SigmaRule> GetRules();
+
+        /// <summary>
+        /// Removes an active Sigma rule by its unique identifier and rebuilds internal indices.
+        /// </summary>
+        /// <param name="ruleId">The rule identifier to remove.</param>
+        /// <returns><c>true</c> if a matching rule was removed; otherwise <c>false</c>.</returns>
+        bool RemoveRule(string ruleId);
+
+        /// <summary>
+        /// Enables or disables an existing Sigma rule by its unique identifier and rebuilds internal indices.
+        /// </summary>
+        /// <param name="ruleId">The rule identifier to toggle.</param>
+        /// <param name="enabled"><c>true</c> to enable evaluation; <c>false</c> to exclude from evaluation.</param>
+        /// <returns><c>true</c> if a matching rule was found and updated; otherwise <c>false</c>.</returns>
+        bool SetRuleEnabled(string ruleId, bool enabled);
+
+        /// <summary>
         /// Registers and compiles a Sigma rule into high-performance in-memory delegates.
         /// </summary>
         /// <param name="rule">The Sigma rule.</param>

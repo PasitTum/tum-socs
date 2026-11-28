@@ -4,7 +4,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text.RegularExpressions;
+using System.Text;
+using System.Text.Json;
 using Tum.Trust.Security.Core.Models.Sigma;
 
 namespace Tum.Trust.Security.Infrastructure.Sigma
@@ -26,12 +27,15 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 throw new ArgumentException("Sigma rule YAML cannot be empty", nameof(yaml));
             }
 
+            yaml = yaml.TrimStart('\uFEFF');
+
             var rule = new SigmaRule();
             using var reader = new StringReader(yaml);
             string? line;
             string currentSection = string.Empty;
             string currentSelector = string.Empty;
             string currentField = string.Empty;
+            int? detectionSelectorIndent = null;
 
             while ((line = reader.ReadLine()) != null)
             {
@@ -49,6 +53,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     currentSection = string.Empty;
                     currentSelector = string.Empty;
                     currentField = string.Empty;
+                    detectionSelectorIndent = null;
 
                     var colonIndex = line.IndexOf(':');
                     if (colonIndex > 0)
@@ -114,7 +119,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 else if (currentSection == "detection")
                 {
                     var colonIdx = trimmed.IndexOf(':');
-                    if (indent <= 4 && colonIdx > 0 && !trimmed.StartsWith("-"))
+                    if (colonIdx > 0 && !trimmed.StartsWith("-"))
+                    {
+                        detectionSelectorIndent ??= indent;
+                    }
+
+                    if (detectionSelectorIndent.HasValue && indent <= detectionSelectorIndent.Value && colonIdx > 0 && !trimmed.StartsWith("-"))
                     {
                         string key = trimmed.Substring(0, colonIdx).Trim();
                         string val = trimmed.Substring(colonIdx + 1).Trim().Trim('\'', '"');
@@ -167,6 +177,254 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             }
 
             return rule;
+        }
+
+        /// <summary>
+        /// Parses one or more Sigma rules from a single or multi-document YAML string (separated by '---').
+        /// </summary>
+        public static IReadOnlyList<SigmaRule> ParseYamlDocuments(string yaml)
+        {
+            if (string.IsNullOrWhiteSpace(yaml))
+            {
+                throw new ArgumentException("Sigma rule YAML cannot be empty", nameof(yaml));
+            }
+
+            var documents = new List<string>();
+            var current = new StringBuilder();
+            using var reader = new StringReader(yaml);
+            string? line;
+
+            while ((line = reader.ReadLine()) != null)
+            {
+                string trimmed = line.Trim();
+                if (trimmed == "---" || trimmed == "...")
+                {
+                    if (current.Length > 0)
+                    {
+                        documents.Add(current.ToString());
+                        current.Clear();
+                    }
+                    continue;
+                }
+                current.AppendLine(line);
+            }
+
+            if (current.Length > 0)
+            {
+                documents.Add(current.ToString());
+            }
+
+            var results = new List<SigmaRule>();
+            foreach (var doc in documents)
+            {
+                if (string.IsNullOrWhiteSpace(doc)) continue;
+                var rule = ParseYaml(doc);
+                if (!string.IsNullOrWhiteSpace(rule.Title) || rule.Selections.Count > 0)
+                {
+                    results.Add(rule);
+                }
+            }
+
+            if (results.Count == 0)
+            {
+                throw new ArgumentException("No valid Sigma rule documents were found in YAML content.", nameof(yaml));
+            }
+
+            return results;
+        }
+
+        /// <summary>
+        /// Parses one or more Sigma rules from JSON (single rule object, JSON array, or wrapper with 'rules' array).
+        /// </summary>
+        public static IReadOnlyList<SigmaRule> ParseJson(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                throw new ArgumentException("Sigma rule JSON cannot be empty", nameof(json));
+            }
+
+            json = json.TrimStart('\uFEFF');
+
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var rules = new List<SigmaRule>();
+
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var element in root.EnumerateArray())
+                {
+                    if (element.ValueKind == JsonValueKind.Object)
+                    {
+                        rules.Add(ParseJsonRuleObject(element));
+                    }
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (TryGetPropertyIgnoreCase(root, "rules", out var rulesProp) && rulesProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var element in rulesProp.EnumerateArray())
+                    {
+                        if (element.ValueKind == JsonValueKind.Object)
+                        {
+                            rules.Add(ParseJsonRuleObject(element));
+                        }
+                    }
+                }
+                else
+                {
+                    rules.Add(ParseJsonRuleObject(root));
+                }
+            }
+            else
+            {
+                throw new ArgumentException("JSON root must be a Sigma rule object or an array of rule objects.", nameof(json));
+            }
+
+            if (rules.Count == 0)
+            {
+                throw new ArgumentException("No Sigma rules found in JSON payload.", nameof(json));
+            }
+
+            return rules;
+        }
+
+        private static SigmaRule ParseJsonRuleObject(JsonElement obj)
+        {
+            var rule = new SigmaRule();
+
+            if (TryGetStringIgnoreCase(obj, "id", out var id) && !string.IsNullOrWhiteSpace(id))
+                rule.Id = id;
+            if (TryGetStringIgnoreCase(obj, "title", out var title))
+                rule.Title = title;
+            if (TryGetStringIgnoreCase(obj, "description", out var desc))
+                rule.Description = desc;
+            if (TryGetStringIgnoreCase(obj, "status", out var status) && !string.IsNullOrWhiteSpace(status))
+                rule.Status = status;
+            if (TryGetStringIgnoreCase(obj, "level", out var level))
+                rule.Level = ParseLevel(level);
+
+            if (TryGetPropertyIgnoreCase(obj, "logsource", out var logSource) && logSource.ValueKind == JsonValueKind.Object)
+            {
+                if (TryGetStringIgnoreCase(logSource, "category", out var cat)) rule.LogSource.Category = cat;
+                if (TryGetStringIgnoreCase(logSource, "product", out var prod)) rule.LogSource.Product = prod;
+                if (TryGetStringIgnoreCase(logSource, "service", out var svc)) rule.LogSource.Service = svc;
+            }
+            else
+            {
+                if (TryGetStringIgnoreCase(obj, "logSourceCategory", out var cat)) rule.LogSource.Category = cat;
+                if (TryGetStringIgnoreCase(obj, "logSourceProduct", out var prod)) rule.LogSource.Product = prod;
+                if (TryGetStringIgnoreCase(obj, "logSourceService", out var svc)) rule.LogSource.Service = svc;
+            }
+
+            if (TryGetPropertyIgnoreCase(obj, "tags", out var tagsEl) && tagsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var t in tagsEl.EnumerateArray())
+                {
+                    if (t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString()))
+                        rule.Tags.Add(t.GetString()!);
+                }
+            }
+
+            if (TryGetPropertyIgnoreCase(obj, "falsepositives", out var fpEl) && fpEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var fp in fpEl.EnumerateArray())
+                {
+                    if (fp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(fp.GetString()))
+                        rule.FalsePositives.Add(fp.GetString()!);
+                }
+            }
+
+            // Support standard Sigma JSON ("detection": { "selection": ..., "condition": ... })
+            if (TryGetPropertyIgnoreCase(obj, "detection", out var detectionEl) && detectionEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in detectionEl.EnumerateObject())
+                {
+                    if (prop.Name.Equals("condition", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind == JsonValueKind.String)
+                            rule.Condition = prop.Value.GetString() ?? "selection";
+                    }
+                    else if (prop.Value.ValueKind == JsonValueKind.Object)
+                    {
+                        rule.Selections[prop.Name] = ParseSelectionFields(prop.Value);
+                    }
+                }
+            }
+
+            // Also support exported API DTO format ("selections": { ... }, "condition": "...")
+            if (TryGetPropertyIgnoreCase(obj, "selections", out var selectionsEl) && selectionsEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in selectionsEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Object)
+                    {
+                        rule.Selections[prop.Name] = ParseSelectionFields(prop.Value);
+                    }
+                }
+            }
+
+            if (TryGetStringIgnoreCase(obj, "condition", out var rootCondition) && !string.IsNullOrWhiteSpace(rootCondition))
+            {
+                rule.Condition = rootCondition;
+            }
+
+            return rule;
+        }
+
+        private static Dictionary<string, List<string>> ParseSelectionFields(JsonElement selectionObj)
+        {
+            var fields = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var fieldProp in selectionObj.EnumerateObject())
+            {
+                var values = new List<string>();
+                if (fieldProp.Value.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in fieldProp.Value.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                            values.Add(item.GetString() ?? string.Empty);
+                        else if (item.ValueKind == JsonValueKind.Number || item.ValueKind == JsonValueKind.True || item.ValueKind == JsonValueKind.False)
+                            values.Add(item.ToString());
+                    }
+                }
+                else if (fieldProp.Value.ValueKind == JsonValueKind.String)
+                {
+                    values.Add(fieldProp.Value.GetString() ?? string.Empty);
+                }
+                else if (fieldProp.Value.ValueKind == JsonValueKind.Number || fieldProp.Value.ValueKind == JsonValueKind.True || fieldProp.Value.ValueKind == JsonValueKind.False)
+                {
+                    values.Add(fieldProp.Value.ToString());
+                }
+
+                fields[fieldProp.Name] = values;
+            }
+            return fields;
+        }
+
+        private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+        {
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = prop.Value;
+                    return true;
+                }
+            }
+            value = default;
+            return false;
+        }
+
+        private static bool TryGetStringIgnoreCase(JsonElement obj, string name, out string value)
+        {
+            if (TryGetPropertyIgnoreCase(obj, name, out var el) && el.ValueKind == JsonValueKind.String)
+            {
+                value = el.GetString() ?? string.Empty;
+                return true;
+            }
+            value = string.Empty;
+            return false;
         }
 
         private static SigmaRuleLevel ParseLevel(string level)

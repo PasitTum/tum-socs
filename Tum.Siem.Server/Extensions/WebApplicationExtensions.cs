@@ -23,12 +23,15 @@ public static class WebApplicationExtensions
             c.DocumentTitle = "TUM-SOC Platform API Explorer (SIEM Core)";
         });
 
-        // 3. CORS
-        app.UseCors();
-
-        // 4. Static Files for modern SPA frontend (React / Vite)
+        // 3. Static Files for modern SPA frontend (React / Vite)
         app.UseDefaultFiles();
         app.UseStaticFiles();
+
+        // 4. Routing, CORS, Authentication & Authorization
+        app.UseRouting();
+        app.UseCors();
+        app.UseAuthentication();
+        app.UseAuthorization();
 
         // 5. Health Checks
         app.MapHealthChecks("/health");

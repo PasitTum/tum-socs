@@ -1,6 +1,8 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
@@ -23,6 +25,7 @@ public sealed class AuthController : ControllerBase
     /// <summary>
     /// Authenticates user credentials and issues a cryptographic session bearer token.
     /// </summary>
+    [AllowAnonymous]
     [HttpPost("login")]
     [ProducesResponseType(typeof(LoginResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -55,6 +58,7 @@ public sealed class AuthController : ControllerBase
     /// <summary>
     /// Retrieves current authenticated user profile from bearer token.
     /// </summary>
+    [Authorize]
     [HttpGet("me")]
     [ProducesResponseType(typeof(UserProfileDto), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -62,6 +66,17 @@ public sealed class AuthController : ControllerBase
     {
         string? authHeader = Request.Headers["Authorization"];
         var profile = _authService.ValidateToken(authHeader);
+
+        if (profile == null && User?.Identity?.IsAuthenticated == true)
+        {
+            profile = new UserProfileDto
+            {
+                Username = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.Identity.Name ?? string.Empty,
+                FullName = User.FindFirstValue("full_name") ?? string.Empty,
+                Role = User.FindFirstValue(ClaimTypes.Role) ?? string.Empty,
+                Department = User.FindFirstValue("department") ?? string.Empty
+            };
+        }
 
         if (profile == null)
         {
@@ -77,12 +92,16 @@ public sealed class AuthController : ControllerBase
     }
 
     /// <summary>
-    /// Terminates current authenticated session.
+    /// Terminates and revokes the current authenticated session token.
     /// </summary>
+    [Authorize]
     [HttpPost("logout")]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public IActionResult Logout()
     {
-        return Ok(new { message = "Logged out successfully" });
+        string? authHeader = Request.Headers["Authorization"];
+        bool revoked = _authService.RevokeToken(authHeader);
+        return Ok(new { message = "Logged out successfully", revoked });
     }
 }

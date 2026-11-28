@@ -43,9 +43,9 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
                 Name = "OpenSSH Infrastructure Brute Force (Honeypot Logs)",
                 Category = "Credential Access",
                 Source = "Authentic Loghub OpenSSH / SecRepo Telemetry",
-                Description = "ชุด Log จริงจากการสแกนและพยายามเจาะระบบ SSH (Auth Failures, Invalid Users, Tor/Botnet IPs) กว่า 20+ เหตุการณ์",
+                Description = "ชุด Log จริงจากการสแกนและพยายามเจาะระบบ SSH (Auth Failures, Invalid Users, Tor/Botnet IPs)",
                 MitreTechniques = new[] { "T1110: Brute Force", "T1078: Valid Accounts" },
-                RecordCount = 20
+                RecordCount = GenerateAuthenticEntries("ssh_bruteforce", int.MaxValue).Count
             },
             new()
             {
@@ -55,7 +55,7 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
                 Source = "CVE Database & Threat Hunter Real-World Feeds",
                 Description = "ชุด Log จริงจากการเจาะช่องโหว่เว็บ: Log4Shell (CVE-2021-44228), Struts OGNL, SQLi UNION SELECT, และ Path Traversal",
                 MitreTechniques = new[] { "T1190: Exploit Public App", "T1059: Command Scripting", "T1083: File Discovery" },
-                RecordCount = 15
+                RecordCount = GenerateAuthenticEntries("web_cve_exploits", int.MaxValue).Count
             },
             new()
             {
@@ -65,7 +65,7 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
                 Source = "Sovereign Banking & Payment Transactions",
                 Description = "ชุด Log ธุรกรรมการชำระเงินจริงที่มีข้อมูลส่วนบุคคล (เลขบัตรประชาชนไทย 13 หลัก, เลขบัตรเครดิต Visa/Mastercard) เพื่อทดสอบ AI PII Masking",
                 MitreTechniques = new[] { "PDPA Sec 26: PII Sanitization", "ISO 27001 A.12.4" },
-                RecordCount = 15
+                RecordCount = GenerateAuthenticEntries("pdpa_ecommerce", int.MaxValue).Count
             },
             new()
             {
@@ -75,7 +75,7 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
                 Source = "Advanced Threat Research Lab",
                 Description = "การพยายามแก้ไขไฟล์ Honeypot, คำสั่งลบ Shadow Copies (vssadmin), และการอ่านหน่วยความจำ LSASS ด้วย Mimikatz",
                 MitreTechniques = new[] { "T1486: Data Encrypted for Impact", "T1003.001: LSASS Memory" },
-                RecordCount = 10
+                RecordCount = GenerateAuthenticEntries("ransomware_canary", int.MaxValue).Count
             }
         };
 
@@ -139,14 +139,48 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
                     .Concat(Directory.GetFiles(storageDir, "*.json*"))
                     .Concat(Directory.GetFiles(storageDir, "*.bin*"));
 
+                var failedFiles = new List<string>();
                 foreach (var file in files)
                 {
-                    try { File.Delete(file); } catch { }
+                    try
+                    {
+                        File.Delete(file);
+                    }
+                    catch (Exception deleteEx)
+                    {
+                        _logger.LogError(deleteEx, "Failed to delete storage file during purge: {File}", file);
+                        failedFiles.Add(Path.GetFileName(file));
+                    }
                 }
+
+                if (failedFiles.Count > 0)
+                {
+                    return new DatasetOperationResult
+                    {
+                        Success = false,
+                        Message = $"ไม่สามารถล้างไฟล์ได้ครบถ้วน ({failedFiles.Count} ไฟล์ล้มเหลว): {string.Join(", ", failedFiles)}",
+                        TimestampUtc = DateTimeOffset.UtcNow
+                    };
+                }
+            }
+
+            if (_storage is Tum.Trust.Security.Infrastructure.Logging.TamperProofLogChain logChain)
+            {
+                await logChain.ResetGenesisForAdminPurgeAsync(cancellationToken);
             }
 
             // Verify clean chain integrity
             bool intact = await _storage.VerifyChainIntegrityAsync();
+            if (!intact)
+            {
+                _logger.LogError("Chain integrity verification failed after purge.");
+                return new DatasetOperationResult
+                {
+                    Success = false,
+                    Message = "การตรวจสอบความถูกต้องของ Chain ล้มเหลวหลังการล้างข้อมูล",
+                    TimestampUtc = DateTimeOffset.UtcNow
+                };
+            }
 
             _logger.LogInformation("System purged successfully. Chain verified intact for production installation.");
 
