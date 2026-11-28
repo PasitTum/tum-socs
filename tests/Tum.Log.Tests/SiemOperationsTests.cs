@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
 using Tum.Siem.Server.DTOs.Responses;
@@ -552,21 +553,22 @@ detection:
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.ToggleRule))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
-            Assert.NotNull(
+                a => a.Policy == SiemPermissions.RulesWrite);
+            Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.TestRules))!
-                    .GetCustomAttribute<AuthorizeAttribute>());
+                    .GetCustomAttributes<AuthorizeAttribute>(),
+                a => a.Policy == SiemPermissions.RulesRead);
 
             // AgentsController RBAC & Heartbeat AllowAnonymous
             Assert.NotNull(typeof(AgentsController).GetCustomAttribute<AuthorizeAttribute>());
             Assert.Contains(
                 typeof(AgentsController).GetMethod(nameof(AgentsController.EnrollAgent))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.AgentsManage);
             Assert.Contains(
                 typeof(AgentsController).GetMethod(nameof(AgentsController.DeleteAgent))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.AgentsManage);
             Assert.NotNull(
                 typeof(AgentsController).GetMethod(nameof(AgentsController.Heartbeat))!
                     .GetCustomAttribute<AllowAnonymousAttribute>());
@@ -576,7 +578,7 @@ detection:
             Assert.Contains(
                 typeof(IncidentsController).GetMethod(nameof(IncidentsController.DeleteIncident))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.IncidentsDelete);
         }
     }
 }

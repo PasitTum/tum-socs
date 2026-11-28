@@ -4,6 +4,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Log.Core.Models.Ebpf;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Services;
 
 namespace Tum.Siem.Server.Controllers;
@@ -27,6 +28,7 @@ public class FileTracingController : ControllerBase
     /// <summary>
     /// Gets overall operational statistics of the passive filesystem trace analyzer.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AgentsRead)]
     [HttpGet("status")]
     public ActionResult<EbpfFileStatusResponse> GetStatus()
     {
@@ -44,6 +46,7 @@ public class FileTracingController : ControllerBase
     /// <summary>
     /// Ingests a raw eBPF filesystem tracepoint event.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AgentsManage)]
     [HttpPost("event")]
     public IActionResult IngestTrace([FromBody] EbpfFileTraceRaw rawTrace)
     {
@@ -64,6 +67,7 @@ public class FileTracingController : ControllerBase
     /// <summary>
     /// Gets recent binary tampering and suspicious filesystem alerts.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AgentsRead)]
     [HttpGet("tampering-alerts")]
     public ActionResult<TamperingAlertsResponse> GetTamperingAlerts([FromQuery] int limit = 50)
     {
@@ -78,6 +82,7 @@ public class FileTracingController : ControllerBase
     /// <summary>
     /// Registers or updates the expected cryptographic baseline SHA-256 for a binary.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AgentsManage)]
     [HttpPost("baseline")]
     public ActionResult<RegisterBaselineResponse> RegisterBaseline([FromBody] RegisterBaselineRequest request)
     {
