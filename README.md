@@ -1,104 +1,125 @@
 > [!WARNING]
-> ### 🚨 CTA-RI AUDIT NOTICE: PERFORMANCE & COMPLIANCE CLAIM CALIBRATION
+> ### CTA-RI Audit Notice: Performance & Compliance Claim Calibration
 > **Issued By:** Office of the Chief Technical Auditor & Resident Technical Auditor for Log Mesh (RTA-03)  
-> **Classification:** **ENGINEERING PROTOTYPE & INGESTION BENCHMARK SPECIFICATION**  
-> **Governance Standard:** Conforming to [TUM Group EI-VS v2.0.0 (TUM-STD-ENG-001)](GEMINI.md)  
-> **Audit Finding (Ref: EI-VS Rule 1, Rule 3 & Rule 5):**
-> 1. **Benchmark Context Disclosure:** Any published "8.8M EPS" figure represents an in-memory Channel RingBuffer micro-benchmark over an ~11-millisecond burst without disk write-flush semantics. It does not reflect continuous multi-node ingestion throughput with persistent ClickHouse or WORM ledger storage.
-> 2. **Compliance Status:** The WORM ledger is designed to support the cryptographic chaining pattern for Thai Computer Crime Act Sec 26. Official third-party statutory certification or ISO 27001 lab audit has **NOT** been performed.
-> 3. **Readiness Rating:** Production readiness is **Tier 1 Engineering Prototype / In-Progress** pending verifiable multi-hour soak tests with disk write-flush semantics, 95% confidence intervals, and SHA-256 telemetry digests.
+> **Classification:** **Tier 1 Engineering Prototype / Active Core Development**  
+> **Governance Standard:** [EI-VS v2.0.0 (`TUM-STD-ENG-001`)](GEMINI.md) · [Documentation Standard (`RFC-DOCS-001`)](docs/RFC-DOCS-001.md)
+>
+> 1. **Benchmark Calibration:** Any cited "8.8M EPS" / "737k EPS/core" figure originates from an in-memory `Channel`-based RingBuffer micro-benchmark (~11ms RAM burst, **no disk flush**). Verified sustained disk-flushed multi-hour soak telemetry is tracked separately under [Testing & Benchmarks](docs/development/TESTING.md).
+> 2. **Statutory Compliance Boundary:** The SHA-256 + Merkle chained WORM `.jsonl` ledger implements cryptographic tamper-evidence aligned with Thai Computer Crime Act B.E. 2560 Section 26 design semantics, **without** third-party statutory or ISO/IEC 27001 certification.
+> 3. **Feature Honesty:** Simulated or incomplete modules (kernel eBPF probes, multi-tenant isolation, live NTP sync) are explicitly tagged `IN_PROGRESS` or `PLANNED` across all documentation.
 
-# TUM-SOC Platform — Sovereign Security Operations Suite (Phase 1: SIEM Core Foundation)
+# TUM-OpenSIEM (`TUM-SOCS`)
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![.NET 8.0](https://img.shields.io/badge/.NET-8.0-512BD4.svg)](https://dotnet.microsoft.com/)
-[![Micro-Benchmark](https://img.shields.io/badge/In--Memory_Burst-RingBuffer_Microbenchmark_(No_Disk_Flush)-F59E0B.svg)](#2-performance--benchmark-methodology)
-[![Design Target](https://img.shields.io/badge/Design_Target-Thai_CCA_Sec_26_WORM-38BDF8.svg)](#1-key-architectural-capabilities)
+[![.NET 8.0](https://img.shields.io/badge/.NET-8.0_LTS-512BD4.svg)](https://dotnet.microsoft.com/)
+[![React 19](https://img.shields.io/badge/React-19_%2B_Vite_8-087EA4.svg)](Tum.Siem.Web/package.json)
+[![License](https://img.shields.io/badge/Current_License-Apache_2.0-blue.svg)](LICENSE)
+[![Docs Governance](https://img.shields.io/badge/Docs-RFC--DOCS--001-0F766E.svg)](docs/RFC-DOCS-001.md)
+
+**TUM-OpenSIEM** is a sovereign Security Information & Event Management (SIEM) platform engineered on **.NET 8 LTS** (4-layer Clean Architecture), **React 19 + TypeScript**, **ClickHouse**, **PostgreSQL**, and an immutable **SHA-256 WORM Merkle Ledger**, designed to eliminate per-GB "Ingestion Tax" while maintaining strict engineering integrity.
 
 ---
 
-## 1. Key Architectural Capabilities
+## Architecture Overview
 
 ```mermaid
-flowchart TD
-    subgraph Sources["1. Ingestion Sources"]
-        S1["eBPF Packet/File Monitors (SIMULATED / IN-PROGRESS - User-space Prototype)"]
-        S2["HTTP & REST Microservices (/api/logs/ingest)"]
-        S3["Syslog RFC 5424 / 3164 (Container Port 5514)"]
+flowchart LR
+    subgraph Ingest["1. Ingestion & Parsing"]
+        HTTP["HTTP / Agent Ingest"]
+        SYSLOG["Syslog UDP/TCP (5514)"]
+        DEC["LogDecoderPipeline (5 Decoders)"]
     end
 
-    subgraph CoreEngine["2. TUM-OpenSIEM Engine (.NET 8)"]
-        RB["RingBuffer Ingestor (Channel-based)"]
-        PII["PII Sanitizer (Thai Citizen ID & Luhn PAN)"]
-        SIG["Sigma Rule Engine (20 Baseline Sigma Rules)"]
-        RSK["Dynamic Risk Pipeline (0 - 100 continuous score)"]
+    subgraph Core["2. Tum.Log & Core Pipeline"]
+        RB["RingBuffer Ingestor"]
+        PII["TumPiiSanitizer & Leak Shield"]
+        GOV["SmartSamplingGovernor"]
+        SIG["SigmaRuleEngine (20 Rules) + Risk"]
     end
 
-    subgraph StorageSinks["3. Storage & Telemetry Sinks"]
-        WORM["SHA-256 Merkle Ledger (CCA Sec 26 Design Target)"]
-        CH["ClickHouse HTTP Sink (MergeTree)"]
-        DUCK["DuckDB Sink Adapter (DuckDB.NET.Data.Full 1.5.6.1)"]
+    subgraph Storage["3. Durability & Query"]
+        WORM["TamperProofLogChain (WORM JSONL v2)"]
+        REP["ColumnarLedgerReplicator"]
+        CH["ClickHouse (ReplacingMergeTree + FINAL)"]
+        PG["PostgreSQL / Atomic JSON Control Plane"]
     end
 
-    subgraph Dispatch["4. Dispatch & Console"]
-        ALT["Alert Dispatcher (Discord, Slack, Webhooks)"]
-        HUD["Web Console (Tum.Siem.Web React HUD)"]
+    subgraph App["4. Server & HUD"]
+        API["Tum.Siem.Server (Clean Architecture)"]
+        WEB["Tum.Siem.Web (React 19 Console)"]
     end
 
-    Sources --> RB
-    RB --> PII --> SIG --> RSK
-    RSK --> WORM
-    RSK --> CH
-    RSK --> DUCK
-    RSK --> ALT
-    RSK --> HUD
+    HTTP --> DEC --> RB
+    SYSLOG --> DEC
+    RB --> PII --> WORM
+    WORM --> GOV --> SIG --> API
+    WORM --> REP --> CH --> API
+    PG --> API
+    API <--> WEB
 ```
 
-1. **Zero Ingestion Tax:** Core Engine โอเพนซอร์ส (Apache License 2.0) สำหรับการประมวลผลข้อมูล
-2. **.NET 8 Core Runtime:** พัฒนาบน .NET 8 LTS สำหรับ Ingestion Pipeline, Sigma Evaluation และ WORM Ledger
-3. **In-Memory Channel RingBuffer:** โครงสร้างประมวลผล Channel-based RingBuffer ในหน่วยความจำ
-4. **Sigma Detection Engine:** โหลดและประเมินกฎ Sigma จากไฟล์ YAML ในโฟลเดอร์ `rules/` (**20 Baseline Sigma Rules**)
-5. **Dynamic Risk Scoring (0–100):** คำนวณคะแนนความเสี่ยงต่อเนื่องตามบริบท (Sigma matches, PII Exposure, Asset weights)
-6. **Cryptographic WORM Ledger Architecture:** บันทึกหลักฐานพยานทางกฎหมายด้วย SHA-256 Hash Chaining และ Merkle Root ตามแนวทาง พ.ร.บ.คอมพิวเตอร์ฯ ม.26 (อยู่ระหว่างการทดสอบเสถียรภาพระยะยาว ยังไม่มีใบรับรองจากหน่วยงานภายนอก)
-7. **Storage Adapters:** รองรับ Local JSONL WORM Ledger, ClickHouse HTTP Sink และ **DuckDB Embedded Driver** (`DuckDB.NET.Data.Full` 1.5.6.1 ผ่าน `DuckDbSinkAdapter` — opt-in และยังอยู่ระหว่างการทดสอบ soak ระยะยาว)
-8. **Alert Dispatchers:** ฟอร์แมตแจ้งเตือนไปยัง Discord, Slack และ Generic Webhooks
-9. **Web Console (`Tum.Siem.Web`):** หน้าจอ React HUD แสดงผลข้อมูลจาก Backend API (ส่วนไฟล์ HTML เดี่ยวใน `hallmark-console/` และ `visualizers/` เป็น `[STATIC_PROTOTYPE / OFFLINE_PREVIEW]` fallback)
-
 ---
 
-## 2. Performance & Benchmark Methodology
+## Implementation Snapshot (`develop` Baseline)
 
-ตามข้อกำหนดของ **EI-VS Section 1, Rule 5 (Reproducible Benchmarks)** ผลการทดสอบประสิทธิภาพต้องระบุบริบทการทดสอบและข้อจำกัดอย่างโปร่งใส:
+Status taxonomy per [`RFC-DOCS-001`](docs/RFC-DOCS-001.md): `IMPLEMENTED` · `PARTIAL` · `IN_PROGRESS` · `PLANNED` · `DEPRECATED`.
 
-### 2.1 In-Memory RingBuffer Micro-Benchmark (`TumSiemThroughputBenchmarkTests` / `TumRingBufferBurstCycleTests`)
-การทดสอบ `TumRingBufferIngestor` ในหน่วยความจำ (RAM-only channel burst; **ไม่มี disk write-flush และไม่มี ClickHouse persistence**):
-- รันทดสอบได้ที่ `tests/Tum.Log.Tests/TumSiemThroughputBenchmarkTests.cs` และ `tests/Tum.Log.Tests/TumStressTest24hSoakBenchmark.cs`
-- ตัวเลขความเร็วในหน่วยความจำสูงกว่าอัตรานำเข้าจริงลงดิสก์อย่างมีนัยสำคัญ และใช้สำหรับทดสอบ RingBuffer channel overhead เท่านั้น
-
-### 2.2 End-to-End Persistent Ingestion Soak Test (In-Progress / Uncertified)
-การทดสอบอัตราการนำเข้าข้อมูลจริงผ่าน HTTP/Syslog ลงสู่ดิสก์ (ClickHouse MergeTree + WORM SHA-256 Ledger) ยังอยู่ระหว่างการจัดทำแพ็กเกจทดสอบที่สมบูรณ์ตามเกณฑ์ EI-VS Rule 5:
-1. การบันทึกสเปก Storage (NVMe IOPS, Write-Flush semantics)
-2. สถิติความแปรปรวน (Latency p50, p90, p99) จากการส่งจริงต่อ Event (ไม่ใช้ค่า fallback)
-3. การตรวจวัด Memory ของฝั่ง Server จริง (ยังไม่รองรับผ่าน `/api/status` ในปัจจุบัน จึงยังไม่รับรอง Zero Memory Leak)
-
----
-
-## 3. Product Architecture & Implementation Status (Calibrated per EI-VS Rule 1)
-
-| Component / Tier | Current Engineering Status | Verified Scope & Known Gaps |
+| Capability Area | Status | Verified Summary |
 | :--- | :--- | :--- |
-| **Tier 1: SIEM Core Foundation** | **Engineering Prototype / In-Progress** | RingBuffer ingestor, PII sanitizer, SHA-256 WORM JSONL ledger, ClickHouse HTTP sink, **20 Baseline Sigma Rules** (`rules/*.yml`). Sustained multi-hour disk-flushed soak & external statutory audit not yet completed. |
-| **Tier 1: eBPF Network & File Monitors** | **[SIMULATED / IN-PROGRESS]** | User-space prototypes and synthetic event hooks (`EbpfPacketSniffer` / `EbpfFileHookMonitor`). Live Linux/Windows kernel eBPF probes are not active. |
-| **Tier 1: DuckDB Embedded OLAP** | **Implemented / Uncertified Soak** | เชื่อม `DuckDB.NET.Data.Full` (`1.5.6.1`) ใน `Tum.Log` และ `DuckDbSinkAdapter` แล้ว; ยังไม่เปิดเป็น default sink ของ Server และยังไม่ผ่านการทดสอบ soak ระยะยาว |
-| **Tier 2: Infra Orchestration & Deployment Generator** | **Prototype / Partially Implemented** | Generates Docker Compose / Helm templates; `LoadTestHarness` is labeled `[SYNTHETIC_HARNESS]` (RAM-only). **AWS EC2 provisioning is fail-closed (`[OFFLINE_UNCONFIGURED_CREDENTIALS]`, not implemented for live EC2 API)**. |
-| **Tier 3: Incident Response & Cyber Range** | **[PLANNED / SIMULATED]** | Stubbed / planned containment playbooks and attack simulation hooks. |
-| **Tier 4: Autonomous Fleet SOC** | **[ROADMAP]** | Planned multi-tenant war room & BYOK AI copilot. |
+| **Clean Architecture Backend** | `IMPLEMENTED` | `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server` (29 API controllers + `CleanArchitectureTests`), plus `Tum.Log` & `Tum.Siem.Agent`. |
+| **WORM Ledger & PII Scrubber** | `IMPLEMENTED` | Append-only SHA-256 hash chain (v1/v2), binary Merkle root, Thai ID Modulo-11 / Luhn PAN redaction, offline CLI (`ledger scrub-raw-pii`). External legal audit is `PLANNED`. |
+| **Syslog & Log Decoders** | `IMPLEMENTED` | Bounded UDP/TCP RFC 5426 / 6587 listener (`SyslogListenerService`) + 5 built-in decoders (`SyslogRfc`, `Nginx`, `OpenSsh`, `Firewall`, `WindowsEventXml`). |
+| **ClickHouse Write & Query Pushdown** | `PARTIAL` | `ColumnarLedgerReplicator` + parameterized `ILogQueryStore` (`ReplacingMergeTree` + `FINAL`) implemented & CI-tested; multi-hour live disk soak uncertified. |
+| **Detection, Hunting & Incident Ops** | `IMPLEMENTED` | 20 baseline Sigma YAML rules, Dynamic Risk (0–100), Threat Hunting (14 MITRE tactics), Incident Case Management, OWASP ASVS `WebAuditService`. |
+| **Auth, OIDC & RBAC** | `IMPLEMENTED` | PBKDF2-SHA256 auth, OAuth 2.0 PKCE + RS256 OIDC + IdP Federation, 35 granular RBAC permissions & groups. **Multi-Tenant Isolation is `PLANNED`.** |
+| **DuckDB & Native AOT Publishing** | `PARTIAL` | `DuckDbSinkAdapter` (`DuckDB.NET.Data.Full` `1.5.6.1`) and `<IsAotCompatible>` on SDK/Agent exist; not default server storage / `PublishAot` inactive on Server. |
+| **AI Threat Analyzer (BYOM)** | `PARTIAL` | `AiThreatAnalyzerService` supports Ollama (local), OpenAI-compatible, Gemini, and Anthropic with SSRF & delimiter guards; automated training loop is `PLANNED`. |
+| **Kernel eBPF Probes** | `IN_PROGRESS` | `EbpfPacketSniffer` / `EbpfFileHookMonitor` are user-space simulated prototypes; live kernel eBPF hooks are not active. |
 
-### คำสั่งเริ่มต้นใช้งาน (Quick Start)
+Full details: [Feature Matrix](docs/FEATURES.md)
 
-กำหนดค่า `CLICKHOUSE_PASSWORD` ใน environment หรือไฟล์ `.env` ก่อนรัน:
+---
+
+## Quick Start
+
+### Option 1: Docker Compose Appliance
+
 ```bash
+git clone https://github.com/TUMOhm/tum-socs.git
+cd tum-socs
 export CLICKHOUSE_PASSWORD="your-strong-clickhouse-password"
 docker compose up -d
 ```
-เข้าใช้งาน Web Console ได้ที่: `http://localhost:5200` (Syslog UDP/TCP map จาก host port `514` ไปยัง container port `5514` แบบ non-root)
+
+- **Web Console & API:** `http://localhost:5200`
+- **Syslog Receiver:** Host port `514` (UDP/TCP) mapped to container non-root port `5514`
+- **Offline Maintenance CLI (Stop Server First & Keep Persistent Backup):**
+  ```bash
+  # Stop the server/container first (`&&` skips scrubbing if stopping fails) and mount a persistent host backup directory
+  mkdir -p ./tum_logs_backup && chmod 700 ./tum_logs_backup && \
+    docker compose stop tum-siem-appliance && \
+    docker compose run --rm -v "$(pwd)/tum_logs_backup:/backup" --entrypoint dotnet tum-siem-appliance \
+      Tum.Siem.Server.dll ledger scrub-raw-pii --storage /app/tum_logs --backup /backup && \
+    docker compose start tum-siem-appliance
+  ```
+
+### Option 2: Local Build & Verification
+
+```bash
+dotnet build Tum.Socs.sln
+dotnet test Tum.Socs.sln --configuration Release
+```
+
+For full Windows/Linux setup and Frontend (`Tum.Siem.Web`) commands, see [`README-PLATFORMS.md`](README-PLATFORMS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+---
+
+## Documentation Navigation (`RFC-DOCS-001`)
+
+| Category | Scope | Current Anchors & Target Roadmap |
+| :--- | :--- | :--- |
+| **01 — Overview** | Vision, roadmap, calibrated feature status | [`PROJECT_VISION.md`](docs/PROJECT_VISION.md) · [`ROADMAP.md`](docs/ROADMAP.md) · [`FEATURES.md`](docs/FEATURES.md) · [`RFC-DOCS-001.md`](docs/RFC-DOCS-001.md) |
+| **02 — Architecture** | Clean Architecture layers, data flow, stack, ADRs | Defined in [`RFC-DOCS-001` Category 02](docs/RFC-DOCS-001.md) *(staged in PR #49)* |
+| **03 — Engineering** | Git Flow, setup, coding standards, testing | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`GIT_FLOW.md`](GIT_FLOW.md) · *(extended docs staged in PR #50)* |
+| **04 — Security** | AuthN/OIDC, RBAC, tenant roadmap, WORM audit | [`SECURITY.md`](SECURITY.md) · *(extended docs staged in PR #51)* |
+| **05 — SIEM Features** | Ingestion, parsing, Sigma, detection, incidents, retention | Defined in [`RFC-DOCS-001` Category 05](docs/RFC-DOCS-001.md) *(staged in PR #52)* |
+| **06 — AI Platform** | Agent rules, BYOM AI hosting, security, approval matrix | [`AGENTS.md`](AGENTS.md) · [`GEMINI.md`](GEMINI.md) · [`AI_CODE_REVIEW_STRATEGY.md`](docs/AI_CODE_REVIEW_STRATEGY.md) · [`approval-matrix.md`](.agents/policies/approval-matrix.md) |
