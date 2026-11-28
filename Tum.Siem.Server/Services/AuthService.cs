@@ -43,9 +43,16 @@ public sealed class AuthService : IAuthService
     private const long ClockSkewToleranceSeconds = 60;
     private const int MinPasswordLength = 8;
     private const string RegistryFileName = "users_registry.json";
+    private const string GroupsFileName = "permission_groups.json";
+    private const string GroupsSettingKey = "rbac_permission_groups";
 
     private static readonly Regex ValidUsernameRegex = new(
         @"^[a-zA-Z0-9._-]{3,64}$",
+        RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+
+    private static readonly Regex ValidGroupIdRegex = new(
+        @"^[a-z0-9][a-z0-9_-]{1,47}$",
         RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(100));
 
@@ -60,6 +67,7 @@ public sealed class AuthService : IAuthService
     private readonly TimeProvider _timeProvider;
     private readonly int _tokenLifetimeSeconds;
     private readonly string? _registryFilePath;
+    private readonly string? _groupsFilePath;
     private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly List<AuthBootstrapUser> _pendingBootstrapUsers = new();
     private readonly object _usersLock = new();
@@ -100,7 +108,28 @@ public sealed class AuthService : IAuthService
         long Iat,
         long Exp);
 
+    private sealed record PermissionGroupRecord(
+        string GroupId,
+        string Name,
+        string Description,
+        IReadOnlyList<string> Permissions,
+        List<string> MemberUsernames,
+        DateTimeOffset CreatedAtUtc,
+        DateTimeOffset UpdatedAtUtc);
+
+    private sealed record PersistedGroupRecord
+    {
+        public string GroupId { get; init; } = string.Empty;
+        public string Name { get; init; } = string.Empty;
+        public string Description { get; init; } = string.Empty;
+        public List<string>? Permissions { get; init; }
+        public List<string>? MemberUsernames { get; init; }
+        public DateTimeOffset CreatedAtUtc { get; init; }
+        public DateTimeOffset UpdatedAtUtc { get; init; }
+    }
+
     private readonly Dictionary<string, UserRecord> _users = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PermissionGroupRecord> _groups = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedTokens = new(StringComparer.Ordinal);
 
     public AuthService(
@@ -118,6 +147,9 @@ public sealed class AuthService : IAuthService
         _registryFilePath = _controlPlaneStore != null
             ? null
             : ResolveRegistryFilePath(configuration["Siem:StorageDirectory"]);
+        _groupsFilePath = _controlPlaneStore != null
+            ? null
+            : ResolveGroupsFilePath(configuration["Siem:StorageDirectory"]);
 
         CollectConfiguredBootstrapUsers(configuration);
         if (_controlPlaneStore == null)
@@ -148,6 +180,9 @@ public sealed class AuthService : IAuthService
         _registryFilePath = _controlPlaneStore != null || string.IsNullOrWhiteSpace(storageDirectory)
             ? null
             : Path.Combine(storageDirectory.Trim(), RegistryFileName);
+        _groupsFilePath = _controlPlaneStore != null || string.IsNullOrWhiteSpace(storageDirectory)
+            ? null
+            : Path.Combine(storageDirectory.Trim(), GroupsFileName);
 
         foreach (var user in bootstrapUsers)
         {
@@ -188,6 +223,19 @@ public sealed class AuthService : IAuthService
             : Path.Combine(AppContext.BaseDirectory, rawDir);
 
         return Path.Combine(storageDir, RegistryFileName);
+    }
+
+    private static string ResolveGroupsFilePath(string? configuredStorageDirectory)
+    {
+        string rawDir = string.IsNullOrWhiteSpace(configuredStorageDirectory)
+            ? "tum_logs"
+            : configuredStorageDirectory.Trim();
+
+        string storageDir = Path.IsPathRooted(rawDir)
+            ? rawDir
+            : Path.Combine(AppContext.BaseDirectory, rawDir);
+
+        return Path.Combine(storageDir, GroupsFileName);
     }
 
     private static int ResolveTokenLifetime(IConfiguration configuration)
@@ -281,6 +329,7 @@ public sealed class AuthService : IAuthService
         {
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
             LoadPersistedUsersLocked();
+            LoadPersistedGroupsLocked();
 
             foreach (var u in _pendingBootstrapUsers)
             {
@@ -398,6 +447,7 @@ public sealed class AuthService : IAuthService
             _logger.LogWarning("No authentication accounts configured in control-plane store or bootstrap configuration. Login will fail closed.");
         }
 
+        LoadPersistedGroupsLocked();
         _storeLoaded = true;
     }
 
@@ -587,10 +637,12 @@ public sealed class AuthService : IAuthService
         }
 
         UserRecord? user;
+        IReadOnlyList<string> effectivePermissions;
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
             _users.TryGetValue(request.Username.Trim(), out user);
+            effectivePermissions = user != null ? ResolveEffectivePermissionsForUserLocked(user) : Array.Empty<string>();
         }
 
         if (user == null)
@@ -620,7 +672,7 @@ public sealed class AuthService : IAuthService
             FullName = user.FullName,
             Role = user.Role,
             Department = user.Department,
-            Permissions = user.Permissions
+            Permissions = effectivePermissions
         };
 
         string token = IssueSignedToken(profile);
@@ -650,6 +702,7 @@ public sealed class AuthService : IAuthService
         }
 
         UserRecord? currentUser;
+        IReadOnlyList<string> effectivePermissions;
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
@@ -659,6 +712,7 @@ public sealed class AuthService : IAuthService
             }
 
             _users.TryGetValue(payload.Username, out currentUser);
+            effectivePermissions = currentUser != null ? ResolveEffectivePermissionsForUserLocked(currentUser) : Array.Empty<string>();
         }
 
         if (currentUser == null || !currentUser.IsActive)
@@ -672,7 +726,7 @@ public sealed class AuthService : IAuthService
             FullName = currentUser.FullName,
             Role = currentUser.Role,
             Department = currentUser.Department,
-            Permissions = currentUser.Permissions
+            Permissions = effectivePermissions
         };
     }
 
@@ -718,7 +772,7 @@ public sealed class AuthService : IAuthService
             EnsureStoreLoadedLocked();
             return _users.Values
                 .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
-                .Select(ToManagedUserDto)
+                .Select(ToManagedUserDtoLocked)
                 .ToList();
         }
     }
@@ -786,6 +840,11 @@ public sealed class AuthService : IAuthService
                 return (null, $"Username '{username}' already exists.");
             }
 
+            if (request.GroupIds != null && !ValidateGroupIdsExistLocked(request.GroupIds, out string? missingGroup))
+            {
+                return (null, $"Permission group '{missingGroup}' does not exist.");
+            }
+
             var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive, resolvedPermissions);
             if (_controlPlaneStore != null)
             {
@@ -798,8 +857,13 @@ public sealed class AuthService : IAuthService
                 PersistUsersAtomicallyLocked();
             }
 
+            if (request.GroupIds != null)
+            {
+                SyncUserGroupMembershipsLocked(created.Username, request.GroupIds, username);
+            }
+
             _logger.LogInformation("Created user account '{Username}' with role '{Role}' ({PermissionCount} permissions, active={IsActive})", created.Username, created.Role, created.Permissions.Count, created.IsActive);
-            return (ToManagedUserDto(created), null);
+            return (ToManagedUserDtoLocked(created), null);
         }
     }
 
@@ -922,6 +986,11 @@ public sealed class AuthService : IAuthService
                 UpdatedAtUtc = _timeProvider.GetUtcNow()
             };
 
+            if (request.GroupIds != null && !ValidateGroupIdsExistLocked(request.GroupIds, out string? missingGroup))
+            {
+                return (null, $"Permission group '{missingGroup}' does not exist.");
+            }
+
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(updated));
@@ -933,6 +1002,11 @@ public sealed class AuthService : IAuthService
                 PersistUsersAtomicallyLocked();
             }
 
+            if (request.GroupIds != null)
+            {
+                SyncUserGroupMembershipsLocked(updated.Username, request.GroupIds, actorUsername);
+            }
+
             _logger.LogInformation(
                 "Updated user account '{Username}' (role={Role}, permissions={PermissionCount}, active={IsActive}) by actor '{Actor}'",
                 updated.Username,
@@ -941,7 +1015,7 @@ public sealed class AuthService : IAuthService
                 updated.IsActive,
                 string.IsNullOrWhiteSpace(actorUsername) ? "system" : actorUsername);
 
-            return (ToManagedUserDto(updated), null);
+            return (ToManagedUserDtoLocked(updated), null);
         }
     }
 
@@ -988,6 +1062,8 @@ public sealed class AuthService : IAuthService
                 _users.Remove(existing.Username);
                 PersistUsersAtomicallyLocked();
             }
+
+            RemoveUserFromAllGroupsLocked(existing.Username, actorUsername);
 
             _logger.LogInformation(
                 "Deleted user account '{Username}' by actor '{Actor}'",
@@ -1042,17 +1118,525 @@ public sealed class AuthService : IAuthService
     private static bool IsAdministrator(string role)
         => string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase);
 
-    private static ManagedUserDto ToManagedUserDto(UserRecord user) => new()
+    private ManagedUserDto ToManagedUserDtoLocked(UserRecord user) => new()
     {
         Username = user.Username,
         FullName = user.FullName,
         Role = user.Role,
         Department = user.Department,
         IsActive = user.IsActive,
-        Permissions = user.Permissions,
+        Permissions = ResolveEffectivePermissionsForUserLocked(user),
+        DirectPermissions = user.Permissions,
+        Groups = _groups.Values
+            .Where(g => g.MemberUsernames.Contains(user.Username, StringComparer.OrdinalIgnoreCase))
+            .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new UserGroupRefDto { GroupId = g.GroupId, Name = g.Name })
+            .ToArray(),
         CreatedAtUtc = user.CreatedAtUtc,
         UpdatedAtUtc = user.UpdatedAtUtc
     };
+
+    private IReadOnlyList<string> ResolveEffectivePermissionsForUserLocked(UserRecord user)
+    {
+        var union = new HashSet<string>(user.Permissions, StringComparer.Ordinal);
+        foreach (var group in _groups.Values)
+        {
+            if (group.MemberUsernames.Contains(user.Username, StringComparer.OrdinalIgnoreCase))
+            {
+                foreach (string perm in group.Permissions)
+                {
+                    union.Add(perm);
+                }
+            }
+        }
+
+        if (union.Count == user.Permissions.Count)
+        {
+            return user.Permissions;
+        }
+
+        return SiemPermissions.TryNormalizePermissions(union, out var normalized, out _)
+            ? normalized
+            : user.Permissions;
+    }
+
+    public IReadOnlyList<PermissionGroupDto> GetPermissionGroups()
+    {
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            return _groups.Values
+                .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(ToPermissionGroupDto)
+                .ToList();
+        }
+    }
+
+    public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.Name))
+        {
+            return (null, "Group name is required.");
+        }
+
+        string name = request.Name.Trim();
+        if (name.Length < 2 || name.Length > 80)
+        {
+            return (null, "Group name must be 2 to 80 characters.");
+        }
+
+        string description = (request.Description ?? string.Empty).Trim();
+        if (description.Length > 256)
+        {
+            return (null, "Description cannot exceed 256 characters.");
+        }
+
+        string groupId = string.IsNullOrWhiteSpace(request.GroupId)
+            ? GenerateGroupId(name)
+            : request.GroupId.Trim().ToLowerInvariant();
+        if (!ValidGroupIdRegex.IsMatch(groupId))
+        {
+            return (null, "GroupId must start with a-z/0-9 and use 2 to 48 lowercase alphanumeric, '-' or '_' characters.");
+        }
+
+        if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+        {
+            return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+        }
+
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            if (_groups.ContainsKey(groupId) || _groups.Values.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                return (null, $"Permission group '{name}' ({groupId}) already exists.");
+            }
+
+            if (!TryNormalizeMembersLocked(request.MemberUsernames, out var members, out string? missingUser))
+            {
+                return (null, $"Member user '{missingUser}' not found.");
+            }
+
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            var created = new PermissionGroupRecord(groupId, name, description, normalizedPerms, members, now, now);
+            _groups[groupId] = created;
+            PersistGroupsLocked(actorUsername);
+
+            _logger.LogInformation("Created RBAC group '{GroupId}' ({PermCount} perms, {MemberCount} members) by '{Actor}'",
+                groupId, created.Permissions.Count, created.MemberUsernames.Count, actorUsername ?? "system");
+
+            return (ToPermissionGroupDto(created), null);
+        }
+    }
+
+    public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername)
+    {
+        if (string.IsNullOrWhiteSpace(groupId) || request == null)
+        {
+            return (null, "GroupId and request payload are required.");
+        }
+
+        string key = groupId.Trim().ToLowerInvariant();
+        string name = (request.Name ?? string.Empty).Trim();
+        if (name.Length < 2 || name.Length > 80)
+        {
+            return (null, "Group name must be 2 to 80 characters.");
+        }
+
+        string description = (request.Description ?? string.Empty).Trim();
+        if (description.Length > 256)
+        {
+            return (null, "Description cannot exceed 256 characters.");
+        }
+
+        if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+        {
+            return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+        }
+
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            if (!_groups.TryGetValue(key, out var existing))
+            {
+                return (null, $"Permission group '{key}' not found.");
+            }
+
+            if (_groups.Values.Any(g => !string.Equals(g.GroupId, existing.GroupId, StringComparison.OrdinalIgnoreCase)
+                                     && string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                return (null, $"Another permission group named '{name}' already exists.");
+            }
+
+            List<string> members = existing.MemberUsernames;
+            if (request.MemberUsernames != null &&
+                !TryNormalizeMembersLocked(request.MemberUsernames, out members, out string? missingUser))
+            {
+                return (null, $"Member user '{missingUser}' not found.");
+            }
+
+            var updated = existing with
+            {
+                Name = name,
+                Description = description,
+                Permissions = normalizedPerms,
+                MemberUsernames = members,
+                UpdatedAtUtc = _timeProvider.GetUtcNow()
+            };
+
+            _groups[existing.GroupId] = updated;
+            PersistGroupsLocked(actorUsername);
+
+            _logger.LogInformation("Updated RBAC group '{GroupId}' ({PermCount} perms, {MemberCount} members) by '{Actor}'",
+                updated.GroupId, updated.Permissions.Count, updated.MemberUsernames.Count, actorUsername ?? "system");
+
+            return (ToPermissionGroupDto(updated), null);
+        }
+    }
+
+    public (PermissionGroupDto? Group, string? Error) AddUserToGroup(string groupId, string username, string? actorUsername)
+    {
+        if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(username))
+        {
+            return (null, "GroupId and username are required.");
+        }
+
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            if (!_groups.TryGetValue(groupId.Trim(), out var group))
+            {
+                return (null, $"Permission group '{groupId}' not found.");
+            }
+
+            if (!_users.TryGetValue(username.Trim(), out var user))
+            {
+                return (null, $"User '{username}' not found.");
+            }
+
+            if (!group.MemberUsernames.Contains(user.Username, StringComparer.OrdinalIgnoreCase))
+            {
+                group.MemberUsernames.Add(user.Username);
+                group.MemberUsernames.Sort(StringComparer.OrdinalIgnoreCase);
+                group = group with { UpdatedAtUtc = _timeProvider.GetUtcNow() };
+                _groups[group.GroupId] = group;
+                PersistGroupsLocked(actorUsername);
+            }
+
+            return (ToPermissionGroupDto(group), null);
+        }
+    }
+
+    public (PermissionGroupDto? Group, string? Error) RemoveUserFromGroup(string groupId, string username, string? actorUsername)
+    {
+        if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(username))
+        {
+            return (null, "GroupId and username are required.");
+        }
+
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            if (!_groups.TryGetValue(groupId.Trim(), out var group))
+            {
+                return (null, $"Permission group '{groupId}' not found.");
+            }
+
+            int removed = group.MemberUsernames.RemoveAll(m => string.Equals(m, username.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+            {
+                group = group with { UpdatedAtUtc = _timeProvider.GetUtcNow() };
+                _groups[group.GroupId] = group;
+                PersistGroupsLocked(actorUsername);
+            }
+
+            return (ToPermissionGroupDto(group), null);
+        }
+    }
+
+    public (bool Deleted, string? Error) DeletePermissionGroup(string groupId, string? actorUsername)
+    {
+        if (string.IsNullOrWhiteSpace(groupId))
+        {
+            return (false, "GroupId is required.");
+        }
+
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            string key = groupId.Trim();
+            if (!_groups.Remove(key))
+            {
+                return (false, $"Permission group '{key}' not found.");
+            }
+
+            PersistGroupsLocked(actorUsername);
+            _logger.LogInformation("Deleted RBAC group '{GroupId}' by '{Actor}'", key, actorUsername ?? "system");
+            return (true, null);
+        }
+    }
+
+    private bool ValidateGroupIdsExistLocked(IReadOnlyList<string> groupIds, out string? missingGroupId)
+    {
+        foreach (string rawId in groupIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId) || !_groups.ContainsKey(rawId.Trim()))
+            {
+                missingGroupId = rawId;
+                return false;
+            }
+        }
+
+        missingGroupId = null;
+        return true;
+    }
+
+    private void SyncUserGroupMembershipsLocked(string canonicalUsername, IReadOnlyList<string> targetGroupIds, string? actorUsername)
+    {
+        var desired = new HashSet<string>(
+            targetGroupIds.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+        bool changed = false;
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+
+        foreach (string gid in _groups.Keys.ToList())
+        {
+            var group = _groups[gid];
+            bool shouldBeMember = desired.Contains(gid);
+            bool isMember = group.MemberUsernames.Contains(canonicalUsername, StringComparer.OrdinalIgnoreCase);
+            if (shouldBeMember && !isMember)
+            {
+                group.MemberUsernames.Add(canonicalUsername);
+                group.MemberUsernames.Sort(StringComparer.OrdinalIgnoreCase);
+                _groups[gid] = group with { UpdatedAtUtc = now };
+                changed = true;
+            }
+            else if (!shouldBeMember && isMember)
+            {
+                group.MemberUsernames.RemoveAll(m => string.Equals(m, canonicalUsername, StringComparison.OrdinalIgnoreCase));
+                _groups[gid] = group with { UpdatedAtUtc = now };
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            PersistGroupsLocked(actorUsername);
+        }
+    }
+
+    private void RemoveUserFromAllGroupsLocked(string username, string? actorUsername)
+    {
+        bool changed = false;
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        foreach (string gid in _groups.Keys.ToList())
+        {
+            var group = _groups[gid];
+            if (group.MemberUsernames.RemoveAll(m => string.Equals(m, username, StringComparison.OrdinalIgnoreCase)) > 0)
+            {
+                _groups[gid] = group with { UpdatedAtUtc = now };
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            PersistGroupsLocked(actorUsername);
+        }
+    }
+
+    private bool TryNormalizeMembersLocked(IReadOnlyList<string>? requestedMembers, out List<string> normalized, out string? missingUser)
+    {
+        normalized = new List<string>();
+        if (requestedMembers == null)
+        {
+            missingUser = null;
+            return true;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in requestedMembers)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string trimmed = raw.Trim();
+            if (!_users.TryGetValue(trimmed, out var user))
+            {
+                missingUser = trimmed;
+                return false;
+            }
+
+            if (seen.Add(user.Username))
+            {
+                normalized.Add(user.Username);
+            }
+        }
+
+        normalized.Sort(StringComparer.OrdinalIgnoreCase);
+        missingUser = null;
+        return true;
+    }
+
+    private static string GenerateGroupId(string name)
+    {
+        var sb = new StringBuilder();
+        bool prevDash = false;
+        foreach (char c in name.ToLowerInvariant())
+        {
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            {
+                sb.Append(c);
+                prevDash = false;
+            }
+            else if (!prevDash && sb.Length > 0)
+            {
+                sb.Append('-');
+                prevDash = true;
+            }
+        }
+
+        string slug = sb.ToString().Trim('-');
+        if (slug.Length < 2)
+        {
+            slug = $"grp-{Guid.NewGuid().ToString("N")[..8]}";
+        }
+        return slug.Length > 48 ? slug[..48] : slug;
+    }
+
+    private static PermissionGroupDto ToPermissionGroupDto(PermissionGroupRecord g) => new()
+    {
+        GroupId = g.GroupId,
+        Name = g.Name,
+        Description = g.Description,
+        Permissions = g.Permissions,
+        MemberUsernames = g.MemberUsernames.ToArray(),
+        CreatedAtUtc = g.CreatedAtUtc,
+        UpdatedAtUtc = g.UpdatedAtUtc
+    };
+
+    private void LoadPersistedGroupsLocked()
+    {
+        _groups.Clear();
+        string? json = null;
+
+        try
+        {
+            if (_controlPlaneStore != null)
+            {
+                json = _controlPlaneStore.LoadSettingJson(GroupsSettingKey)?.SettingValueJson;
+            }
+            else if (!string.IsNullOrWhiteSpace(_groupsFilePath) && File.Exists(_groupsFilePath))
+            {
+                json = File.ReadAllText(_groupsFilePath, Encoding.UTF8);
+            }
+
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return;
+            }
+
+            var persisted = JsonSerializer.Deserialize<List<PersistedGroupRecord>>(json, RegistryJsonOptions);
+            if (persisted == null)
+            {
+                return;
+            }
+
+            foreach (var entry in persisted)
+            {
+                if (string.IsNullOrWhiteSpace(entry.GroupId) || string.IsNullOrWhiteSpace(entry.Name))
+                {
+                    continue;
+                }
+
+                string gid = entry.GroupId.Trim().ToLowerInvariant();
+                if (!SiemPermissions.TryNormalizePermissions(entry.Permissions, out var perms, out _))
+                {
+                    perms = Array.Empty<string>();
+                }
+
+                var members = (entry.MemberUsernames ?? new List<string>())
+                    .Where(m => !string.IsNullOrWhiteSpace(m) && _users.ContainsKey(m.Trim()))
+                    .Select(m => _users[m.Trim()].Username)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(m => m, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                _groups[gid] = new PermissionGroupRecord(
+                    gid,
+                    entry.Name.Trim(),
+                    (entry.Description ?? string.Empty).Trim(),
+                    perms,
+                    members,
+                    entry.CreatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.CreatedAtUtc,
+                    entry.UpdatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.UpdatedAtUtc);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed loading persisted RBAC permission groups.");
+        }
+    }
+
+    private void PersistGroupsLocked(string? actorUsername)
+    {
+        var snapshot = _groups.Values
+            .OrderBy(g => g.GroupId, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new PersistedGroupRecord
+            {
+                GroupId = g.GroupId,
+                Name = g.Name,
+                Description = g.Description,
+                Permissions = g.Permissions.ToList(),
+                MemberUsernames = g.MemberUsernames.ToList(),
+                CreatedAtUtc = g.CreatedAtUtc,
+                UpdatedAtUtc = g.UpdatedAtUtc
+            })
+            .ToList();
+
+        string json = JsonSerializer.Serialize(snapshot, RegistryJsonOptions);
+
+        if (_controlPlaneStore != null)
+        {
+            _controlPlaneStore.UpsertSettingJson(GroupsSettingKey, json, actorUsername, _timeProvider.GetUtcNow());
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_groupsFilePath))
+        {
+            return;
+        }
+
+        string? dir = Path.GetDirectoryName(_groupsFilePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tempPath = $"{_groupsFilePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            using (var fs = new FileStream(
+                       tempPath,
+                       FileMode.CreateNew,
+                       FileAccess.Write,
+                       FileShare.None,
+                       bufferSize: 4096,
+                       options: FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, _groupsFilePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+        }
+    }
 
     private TokenPayload? ParseAndVerifyToken(string? token)
     {
