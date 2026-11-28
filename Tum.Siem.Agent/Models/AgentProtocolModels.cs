@@ -179,6 +179,89 @@ public sealed record TailedLogLine
 }
 
 /// <summary>
+/// Installed OS/application software package discovered on the endpoint host.
+/// </summary>
+public sealed record AgentPackageItem
+{
+    public string Ecosystem { get; init; } = "Linux";
+    public string Name { get; init; } = string.Empty;
+    public string Version { get; init; } = string.Empty;
+    public string? Architecture { get; init; }
+    public string? Description { get; init; }
+}
+
+/// <summary>
+/// Active local TCP or UDP listening socket observed via kernel/OS network stack.
+/// </summary>
+public sealed record AgentListeningPortItem
+{
+    public string Protocol { get; init; } = "TCP";
+    public string LocalAddress { get; init; } = string.Empty;
+    public int LocalPort { get; init; }
+    public string State { get; init; } = "LISTEN";
+}
+
+/// <summary>
+/// Running OS process snapshot ordered by memory working set.
+/// </summary>
+public sealed record AgentProcessItem
+{
+    public int Pid { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public double WorkingSetMb { get; init; }
+}
+
+/// <summary>
+/// Host network interface adapter with authentic MAC and IPv4/IPv6 addresses.
+/// </summary>
+public sealed record AgentNetworkInterfaceItem
+{
+    public string Name { get; init; } = string.Empty;
+    public string InterfaceType { get; init; } = string.Empty;
+    public string Status { get; init; } = string.Empty;
+    public string? MacAddress { get; init; }
+    public IReadOnlyList<string> IpAddresses { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>
+/// Full OS IT Hygiene / System Inventory snapshot pushed to POST /api/agents/{agentId}/inventory.
+/// </summary>
+public sealed record AgentInventoryReportPayload
+{
+    public string OsDescription { get; init; } = string.Empty;
+    public string Architecture { get; init; } = string.Empty;
+    public string Hostname { get; init; } = string.Empty;
+    public DateTimeOffset CollectedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public IReadOnlyList<AgentPackageItem> Packages { get; init; } = Array.Empty<AgentPackageItem>();
+    public IReadOnlyList<AgentListeningPortItem> ListeningPorts { get; init; } = Array.Empty<AgentListeningPortItem>();
+    public IReadOnlyList<AgentProcessItem> Processes { get; init; } = Array.Empty<AgentProcessItem>();
+    public IReadOnlyList<AgentNetworkInterfaceItem> NetworkInterfaces { get; init; } = Array.Empty<AgentNetworkInterfaceItem>();
+    public IReadOnlyList<string> CollectionWarnings { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>
+/// Single file entry in the endpoint's SHA-256 File Integrity Monitoring baseline.
+/// </summary>
+public sealed record AgentFimBaselineItem
+{
+    public string FilePath { get; init; } = string.Empty;
+    public string Sha256Hex { get; init; } = string.Empty;
+    public long SizeBytes { get; init; }
+    public DateTime LastWriteTimeUtc { get; init; }
+}
+
+/// <summary>
+/// Full SHA-256 FIM baseline inventory pushed to POST /api/agents/{agentId}/fim-snapshot.
+/// </summary>
+public sealed record AgentFimSnapshotPayload
+{
+    public DateTimeOffset CapturedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public IReadOnlyList<string> MonitoredPaths { get; init; } = Array.Empty<string>();
+    public int TotalIndexedFiles { get; init; }
+    public IReadOnlyList<AgentFimBaselineItem> Files { get; init; } = Array.Empty<AgentFimBaselineItem>();
+}
+
+/// <summary>
 /// Source-generated System.Text.Json serialization context ensuring full Native AOT compatibility.
 /// </summary>
 [JsonSourceGenerationOptions(
@@ -192,6 +275,13 @@ public sealed record TailedLogLine
 [JsonSerializable(typeof(AgentEventDto))]
 [JsonSerializable(typeof(AgentEventBatchPayload))]
 [JsonSerializable(typeof(AgentEventIngestResponse))]
+[JsonSerializable(typeof(AgentPackageItem))]
+[JsonSerializable(typeof(AgentListeningPortItem))]
+[JsonSerializable(typeof(AgentProcessItem))]
+[JsonSerializable(typeof(AgentNetworkInterfaceItem))]
+[JsonSerializable(typeof(AgentInventoryReportPayload))]
+[JsonSerializable(typeof(AgentFimBaselineItem))]
+[JsonSerializable(typeof(AgentFimSnapshotPayload))]
 public sealed partial class AgentJsonContext : JsonSerializerContext
 {
 }

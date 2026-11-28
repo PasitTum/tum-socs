@@ -71,7 +71,11 @@ public sealed class OidcFederationService : IOidcFederationService
         public bool Enabled { get; init; }
         public string ProviderName { get; init; } = "Enterprise SSO";
         public string ProviderType { get; init; } = ExternalOidcProviderTypes.GenericOidc;
+        public string AuthProtocol { get; init; } = ExternalAuthProtocols.Auto;
         public string Authority { get; init; } = string.Empty;
+        public string? AuthorizationEndpoint { get; init; }
+        public string? TokenEndpoint { get; init; }
+        public string? UserInfoEndpoint { get; init; }
         public string ClientId { get; init; } = string.Empty;
         public string? ClientSecret { get; init; }
         public string Scopes { get; init; } = "openid profile email";
@@ -87,7 +91,9 @@ public sealed class OidcFederationService : IOidcFederationService
         string Issuer,
         string AuthorizationEndpoint,
         string TokenEndpoint,
-        string JwksUri);
+        string JwksUri,
+        string? UserInfoEndpoint,
+        bool UseOidcDiscovery);
 
     private sealed record PendingAuthState(
         string Nonce,
@@ -96,6 +102,7 @@ public sealed class OidcFederationService : IOidcFederationService
         string? ReturnUrl,
         string ClientId,
         string? ClientSecret,
+        string ProviderType,
         string RoleClaimName,
         string[] AdminRoleValues,
         string[] AnalystRoleValues,
@@ -229,18 +236,43 @@ public sealed class OidcFederationService : IOidcFederationService
                 : _currentConfig;
         }
 
-        if (string.IsNullOrWhiteSpace(effective.Authority))
+        string effectiveProtocol = ResolveEffectiveProtocol(effective);
+        if (string.IsNullOrWhiteSpace(effective.Authority) &&
+            effectiveProtocol == ExternalAuthProtocols.Oidc)
         {
             throw new OidcFederationValidationException("Authority URL is required before testing OIDC discovery.");
         }
 
-        ValidateEndpointUrl(effective.Authority, "Authority");
+        if (!string.IsNullOrWhiteSpace(effective.Authority))
+        {
+            ValidateEndpointUrl(effective.Authority, "Authority");
+        }
 
         var sw = Stopwatch.StartNew();
         try
         {
-            UpstreamDiscoveryMetadata discovery = await FetchDiscoveryAsync(effective.Authority, cancellationToken)
+            UpstreamDiscoveryMetadata discovery = await ResolveDiscoveryOrOAuth2MetadataAsync(effective, cancellationToken)
                 .ConfigureAwait(false);
+
+            if (!discovery.UseOidcDiscovery)
+            {
+                sw.Stop();
+                return new OidcDiscoveryTestResponse
+                {
+                    Success = true,
+                    AuthProtocol = ExternalAuthProtocols.OAuth2,
+                    Authority = effective.Authority,
+                    Issuer = discovery.Issuer,
+                    AuthorizationEndpoint = discovery.AuthorizationEndpoint,
+                    TokenEndpoint = discovery.TokenEndpoint,
+                    UserInfoEndpoint = discovery.UserInfoEndpoint,
+                    JwksUri = null,
+                    SigningKeyCount = 0,
+                    LatencyMs = sw.ElapsedMilliseconds,
+                    Message = $"OAuth 2.0 endpoints validated for '{effective.ProviderName}' (SSRF-checked Authorization, Token & UserInfo endpoints ready).",
+                    TestedAtUtc = _timeProvider.GetUtcNow()
+                };
+            }
 
             JsonWebKeySet jwks = await FetchJwksAsync(discovery.JwksUri, cancellationToken)
                 .ConfigureAwait(false);
@@ -253,10 +285,12 @@ public sealed class OidcFederationService : IOidcFederationService
                 return new OidcDiscoveryTestResponse
                 {
                     Success = false,
+                    AuthProtocol = ExternalAuthProtocols.Oidc,
                     Authority = effective.Authority,
                     Issuer = discovery.Issuer,
                     AuthorizationEndpoint = discovery.AuthorizationEndpoint,
                     TokenEndpoint = discovery.TokenEndpoint,
+                    UserInfoEndpoint = discovery.UserInfoEndpoint,
                     JwksUri = discovery.JwksUri,
                     SigningKeyCount = 0,
                     LatencyMs = sw.ElapsedMilliseconds,
@@ -268,10 +302,12 @@ public sealed class OidcFederationService : IOidcFederationService
             return new OidcDiscoveryTestResponse
             {
                 Success = true,
+                AuthProtocol = ExternalAuthProtocols.Oidc,
                 Authority = effective.Authority,
                 Issuer = discovery.Issuer,
                 AuthorizationEndpoint = discovery.AuthorizationEndpoint,
                 TokenEndpoint = discovery.TokenEndpoint,
+                UserInfoEndpoint = discovery.UserInfoEndpoint,
                 JwksUri = discovery.JwksUri,
                 SigningKeyCount = keyCount,
                 LatencyMs = sw.ElapsedMilliseconds,
@@ -289,6 +325,7 @@ public sealed class OidcFederationService : IOidcFederationService
             return new OidcDiscoveryTestResponse
             {
                 Success = false,
+                AuthProtocol = effectiveProtocol,
                 Authority = effective.Authority,
                 LatencyMs = sw.ElapsedMilliseconds,
                 Message = ex.Message,
@@ -316,11 +353,15 @@ public sealed class OidcFederationService : IOidcFederationService
         if (!IsConfigured(config))
         {
             throw new OidcFederationUnavailableException(
-                "External OIDC SSO is disabled or not configured. Configure an enabled provider via PUT /api/auth/oidc/config.");
+                "External OIDC/OAuth2 SSO is disabled or not configured. Configure an enabled provider via PUT /api/auth/oidc/config.");
         }
 
-        ValidateEndpointUrl(config.Authority, "Authority");
-        UpstreamDiscoveryMetadata discovery = await FetchDiscoveryAsync(config.Authority, cancellationToken)
+        if (!string.IsNullOrWhiteSpace(config.Authority))
+        {
+            ValidateEndpointUrl(config.Authority, "Authority");
+        }
+
+        UpstreamDiscoveryMetadata discovery = await ResolveDiscoveryOrOAuth2MetadataAsync(config, cancellationToken)
             .ConfigureAwait(false);
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -340,6 +381,7 @@ public sealed class OidcFederationService : IOidcFederationService
             ReturnUrl: safeReturnUrl,
             ClientId: config.ClientId,
             ClientSecret: config.ClientSecret,
+            ProviderType: config.ProviderType,
             RoleClaimName: config.RoleClaimName,
             AdminRoleValues: config.AdminRoleValues,
             AnalystRoleValues: config.AnalystRoleValues,
@@ -349,19 +391,24 @@ public sealed class OidcFederationService : IOidcFederationService
             Discovery: discovery,
             ExpiresAtUtc: now.AddSeconds(PendingStateLifetimeSeconds));
 
-        string scopes = EnsureOpenIdScope(config.Scopes);
-        string query = string.Join("&", new[]
+        string scopes = NormalizeScopesForProtocol(config.Scopes, discovery.UseOidcDiscovery, config.ProviderType);
+        var queryParams = new List<string>
         {
             "response_type=code",
             $"client_id={Uri.EscapeDataString(config.ClientId)}",
             $"redirect_uri={Uri.EscapeDataString(callbackUrl)}",
             $"scope={Uri.EscapeDataString(scopes)}",
             $"state={Uri.EscapeDataString(state)}",
-            $"nonce={Uri.EscapeDataString(nonce)}",
             $"code_challenge={Uri.EscapeDataString(codeChallenge)}",
             "code_challenge_method=S256"
-        });
+        };
 
+        if (discovery.UseOidcDiscovery)
+        {
+            queryParams.Add($"nonce={Uri.EscapeDataString(nonce)}");
+        }
+
+        string query = string.Join("&", queryParams);
         string separator = discovery.AuthorizationEndpoint.Contains('?') ? "&" : "?";
         string authorizationUrl = $"{discovery.AuthorizationEndpoint}{separator}{query}";
 
@@ -415,16 +462,16 @@ public sealed class OidcFederationService : IOidcFederationService
         }
 
         // 1. Exchange authorization code at upstream token_endpoint with PKCE code_verifier
-        string idToken;
+        UpstreamTokenExchangeResult tokenResult;
         try
         {
             ValidateEndpointUrl(pending.Discovery.TokenEndpoint, "token_endpoint");
-            idToken = await ExchangeUpstreamCodeForIdTokenAsync(code.Trim(), pending, cancellationToken)
+            tokenResult = await ExchangeUpstreamCodeAsync(code.Trim(), pending, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Upstream OIDC token exchange failed.");
+            _logger.LogWarning(ex, "Upstream OIDC/OAuth2 token exchange failed.");
             return new OidcFederationCallbackResult
             {
                 Succeeded = false,
@@ -434,26 +481,110 @@ public sealed class OidcFederationService : IOidcFederationService
             };
         }
 
-        // 2. Fetch upstream JWKS and cryptographically verify id_token signature, iss, aud, exp, and nonce
         ClaimsPrincipal validatedPrincipal;
-        try
+        if (pending.Discovery.UseOidcDiscovery)
         {
-            ValidateEndpointUrl(pending.Discovery.JwksUri, "jwks_uri");
-            JsonWebKeySet jwks = await FetchJwksAsync(pending.Discovery.JwksUri, cancellationToken)
-                .ConfigureAwait(false);
-
-            validatedPrincipal = ValidateUpstreamIdToken(idToken, pending, jwks);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Upstream OIDC id_token cryptographic verification failed.");
-            return new OidcFederationCallbackResult
+            if (string.IsNullOrWhiteSpace(tokenResult.IdToken))
             {
-                Succeeded = false,
-                StatusCode = 401,
-                Error = "invalid_id_token",
-                ErrorDescription = ex.Message
-            };
+                return new OidcFederationCallbackResult
+                {
+                    Succeeded = false,
+                    StatusCode = 401,
+                    Error = "upstream_token_exchange_failed",
+                    ErrorDescription = "Upstream token response did not include an id_token."
+                };
+            }
+
+            // 2a. Fetch upstream JWKS and cryptographically verify id_token signature, iss, aud, exp, and nonce
+            try
+            {
+                ValidateEndpointUrl(pending.Discovery.JwksUri, "jwks_uri");
+                JsonWebKeySet jwks = await FetchJwksAsync(pending.Discovery.JwksUri, cancellationToken)
+                    .ConfigureAwait(false);
+
+                validatedPrincipal = ValidateUpstreamIdToken(tokenResult.IdToken, pending, jwks);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Upstream OIDC id_token cryptographic verification failed.");
+                return new OidcFederationCallbackResult
+                {
+                    Succeeded = false,
+                    StatusCode = 401,
+                    Error = "invalid_id_token",
+                    ErrorDescription = ex.Message
+                };
+            }
+
+            // Best-effort UserInfo claim enrichment (e.g. Microsoft Graph / Google email/profile if sparse id_token)
+            if (!string.IsNullOrWhiteSpace(tokenResult.AccessToken) &&
+                !string.IsNullOrWhiteSpace(pending.Discovery.UserInfoEndpoint) &&
+                NeedsUserInfoEnrichment(validatedPrincipal))
+            {
+                try
+                {
+                    var extraClaims = await FetchUserInfoClaimsAsync(
+                        pending.Discovery.UserInfoEndpoint,
+                        tokenResult.AccessToken,
+                        pending.ProviderType,
+                        cancellationToken).ConfigureAwait(false);
+                    if (extraClaims.Count > 0)
+                    {
+                        validatedPrincipal = MergeClaims(validatedPrincipal, extraClaims);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Optional upstream OIDC UserInfo enrichment failed; proceeding with verified id_token claims.");
+                }
+            }
+        }
+        else
+        {
+            // 2b. Standard OAuth 2.0 mode (GitHub / custom OAuth 2.0 providers without OIDC id_token)
+            if (string.IsNullOrWhiteSpace(tokenResult.AccessToken))
+            {
+                return new OidcFederationCallbackResult
+                {
+                    Succeeded = false,
+                    StatusCode = 401,
+                    Error = "upstream_token_exchange_failed",
+                    ErrorDescription = "Upstream OAuth 2.0 token response did not include an access_token."
+                };
+            }
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(pending.Discovery.UserInfoEndpoint))
+                {
+                    throw new OidcFederationUnavailableException("UserInfo endpoint is required for OAuth 2.0 authentication.");
+                }
+
+                ValidateEndpointUrl(pending.Discovery.UserInfoEndpoint, "userinfo_endpoint");
+                var userInfoClaims = await FetchUserInfoClaimsAsync(
+                    pending.Discovery.UserInfoEndpoint,
+                    tokenResult.AccessToken,
+                    pending.ProviderType,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!userInfoClaims.Any(c => c.Type == JwtRegisteredClaimNames.Sub || c.Type == "id" || c.Type == "login" || c.Type == JwtRegisteredClaimNames.Email))
+                {
+                    throw new SecurityTokenException("Upstream OAuth 2.0 UserInfo payload contained no usable user identifier.");
+                }
+
+                validatedPrincipal = new ClaimsPrincipal(new ClaimsIdentity(userInfoClaims, "oauth2-userinfo"));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Upstream OAuth 2.0 UserInfo verification failed.");
+                return new OidcFederationCallbackResult
+                {
+                    Succeeded = false,
+                    StatusCode = 401,
+                    Error = "upstream_userinfo_failed",
+                    ErrorDescription = ex.Message
+                };
+            }
         }
 
         // 3. Map upstream claims + group/role claims to canonical TUM-OpenSIEM identity
@@ -464,7 +595,8 @@ public sealed class OidcFederationService : IOidcFederationService
         OAuth2TokenResponse localTokens = _oidcProvider.IssueTokensForFederatedUser(user, issuerBaseUrl);
 
         _logger.LogInformation(
-            "Federated OIDC login succeeded for external user '{Username}' mapped to role '{Role}' via provider '{Provider}'.",
+            "Federated {Protocol} login succeeded for external user '{Username}' mapped to role '{Role}' via provider '{Provider}'.",
+            pending.Discovery.UseOidcDiscovery ? "OIDC" : "OAuth2",
             user.Username,
             user.Role,
             pending.ProviderName);
@@ -650,6 +782,7 @@ public sealed class OidcFederationService : IOidcFederationService
         string? authorizationEndpoint = TryGetStringProperty(root, "authorization_endpoint");
         string? tokenEndpoint = TryGetStringProperty(root, "token_endpoint");
         string? jwksUri = TryGetStringProperty(root, "jwks_uri");
+        string? userinfoEndpoint = TryGetStringProperty(root, "userinfo_endpoint");
 
         if (string.IsNullOrWhiteSpace(issuer) ||
             string.IsNullOrWhiteSpace(authorizationEndpoint) ||
@@ -663,9 +796,152 @@ public sealed class OidcFederationService : IOidcFederationService
         ValidateEndpointUrl(authorizationEndpoint, "authorization_endpoint");
         ValidateEndpointUrl(tokenEndpoint, "token_endpoint");
         ValidateEndpointUrl(jwksUri, "jwks_uri");
+        if (!string.IsNullOrWhiteSpace(userinfoEndpoint))
+        {
+            ValidateEndpointUrl(userinfoEndpoint, "userinfo_endpoint");
+        }
 
-        return new UpstreamDiscoveryMetadata(issuer, authorizationEndpoint, tokenEndpoint, jwksUri);
+        return new UpstreamDiscoveryMetadata(issuer, authorizationEndpoint, tokenEndpoint, jwksUri, userinfoEndpoint, UseOidcDiscovery: true);
     }
+
+    private async Task<UpstreamDiscoveryMetadata> ResolveDiscoveryOrOAuth2MetadataAsync(
+        PersistedFederationConfig config,
+        CancellationToken cancellationToken)
+    {
+        string effectiveProtocol = ResolveEffectiveProtocol(config);
+        if (effectiveProtocol == ExternalAuthProtocols.OAuth2)
+        {
+            var (authEndpoint, tokenEndpoint, userInfoEndpoint) = ResolveOAuth2Endpoints(config);
+            ValidateEndpointUrl(authEndpoint, "authorizationEndpoint");
+            ValidateEndpointUrl(tokenEndpoint, "tokenEndpoint");
+            if (!string.IsNullOrWhiteSpace(userInfoEndpoint))
+            {
+                ValidateEndpointUrl(userInfoEndpoint, "userInfoEndpoint");
+            }
+
+            string issuer = !string.IsNullOrWhiteSpace(config.Authority)
+                ? config.Authority
+                : ExtractOrigin(authEndpoint);
+
+            return new UpstreamDiscoveryMetadata(
+                Issuer: issuer,
+                AuthorizationEndpoint: authEndpoint,
+                TokenEndpoint: tokenEndpoint,
+                JwksUri: string.Empty,
+                UserInfoEndpoint: userInfoEndpoint,
+                UseOidcDiscovery: false);
+        }
+
+        UpstreamDiscoveryMetadata oidc = await FetchDiscoveryAsync(config.Authority, cancellationToken).ConfigureAwait(false);
+        string? authOverride = !string.IsNullOrWhiteSpace(config.AuthorizationEndpoint) ? config.AuthorizationEndpoint : oidc.AuthorizationEndpoint;
+        string? tokenOverride = !string.IsNullOrWhiteSpace(config.TokenEndpoint) ? config.TokenEndpoint : oidc.TokenEndpoint;
+        string? userInfo = !string.IsNullOrWhiteSpace(config.UserInfoEndpoint)
+            ? config.UserInfoEndpoint
+            : !string.IsNullOrWhiteSpace(oidc.UserInfoEndpoint)
+                ? oidc.UserInfoEndpoint
+                : GetDefaultUserInfoEndpointForProvider(config.ProviderType);
+
+        ValidateEndpointUrl(authOverride, "authorizationEndpoint");
+        ValidateEndpointUrl(tokenOverride, "tokenEndpoint");
+        if (!string.IsNullOrWhiteSpace(userInfo))
+        {
+            ValidateEndpointUrl(userInfo, "userInfoEndpoint");
+        }
+
+        return oidc with
+        {
+            AuthorizationEndpoint = authOverride,
+            TokenEndpoint = tokenOverride,
+            UserInfoEndpoint = userInfo,
+            UseOidcDiscovery = true
+        };
+    }
+
+    private static string ResolveEffectiveProtocol(PersistedFederationConfig config)
+    {
+        if (string.Equals(config.AuthProtocol, ExternalAuthProtocols.OAuth2, StringComparison.OrdinalIgnoreCase))
+        {
+            return ExternalAuthProtocols.OAuth2;
+        }
+
+        if (string.Equals(config.AuthProtocol, ExternalAuthProtocols.Oidc, StringComparison.OrdinalIgnoreCase))
+        {
+            return ExternalAuthProtocols.Oidc;
+        }
+
+        return config.ProviderType switch
+        {
+            ExternalOidcProviderTypes.GitHub => ExternalAuthProtocols.OAuth2,
+            ExternalOidcProviderTypes.CustomOAuth2 => ExternalAuthProtocols.OAuth2,
+            _ => ExternalAuthProtocols.Oidc
+        };
+    }
+
+    private static (string AuthEndpoint, string TokenEndpoint, string? UserInfoEndpoint) ResolveOAuth2Endpoints(
+        PersistedFederationConfig config)
+    {
+        if (string.Equals(config.ProviderType, ExternalOidcProviderTypes.GitHub, StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                !string.IsNullOrWhiteSpace(config.AuthorizationEndpoint)
+                    ? config.AuthorizationEndpoint
+                    : "https://github.com/login/oauth/authorize",
+                !string.IsNullOrWhiteSpace(config.TokenEndpoint)
+                    ? config.TokenEndpoint
+                    : "https://github.com/login/oauth/access_token",
+                !string.IsNullOrWhiteSpace(config.UserInfoEndpoint)
+                    ? config.UserInfoEndpoint
+                    : "https://api.github.com/user");
+        }
+
+        if (string.Equals(config.ProviderType, ExternalOidcProviderTypes.Google, StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                !string.IsNullOrWhiteSpace(config.AuthorizationEndpoint)
+                    ? config.AuthorizationEndpoint
+                    : "https://accounts.google.com/o/oauth2/v2/auth",
+                !string.IsNullOrWhiteSpace(config.TokenEndpoint)
+                    ? config.TokenEndpoint
+                    : "https://oauth2.googleapis.com/token",
+                !string.IsNullOrWhiteSpace(config.UserInfoEndpoint)
+                    ? config.UserInfoEndpoint
+                    : "https://www.googleapis.com/oauth2/v3/userinfo");
+        }
+
+        if (string.Equals(config.ProviderType, ExternalOidcProviderTypes.EntraId, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(config.ProviderType, ExternalOidcProviderTypes.Microsoft, StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                !string.IsNullOrWhiteSpace(config.AuthorizationEndpoint)
+                    ? config.AuthorizationEndpoint
+                    : "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                !string.IsNullOrWhiteSpace(config.TokenEndpoint)
+                    ? config.TokenEndpoint
+                    : "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                !string.IsNullOrWhiteSpace(config.UserInfoEndpoint)
+                    ? config.UserInfoEndpoint
+                    : "https://graph.microsoft.com/v1.0/me");
+        }
+
+        if (string.IsNullOrWhiteSpace(config.AuthorizationEndpoint) ||
+            string.IsNullOrWhiteSpace(config.TokenEndpoint))
+        {
+            throw new OidcFederationValidationException(
+                "AuthorizationEndpoint and TokenEndpoint are required when AuthProtocol is 'oauth2'.");
+        }
+
+        return (config.AuthorizationEndpoint, config.TokenEndpoint, config.UserInfoEndpoint);
+    }
+
+    private static string? GetDefaultUserInfoEndpointForProvider(string providerType) => providerType switch
+    {
+        ExternalOidcProviderTypes.Google => "https://www.googleapis.com/oauth2/v3/userinfo",
+        ExternalOidcProviderTypes.EntraId or ExternalOidcProviderTypes.Microsoft => "https://graph.microsoft.com/v1.0/me",
+        ExternalOidcProviderTypes.GitHub => "https://api.github.com/user",
+        _ => null
+    };
+
+    private sealed record UpstreamTokenExchangeResult(string? IdToken, string? AccessToken);
 
     private async Task<JsonWebKeySet> FetchJwksAsync(string jwksUri, CancellationToken cancellationToken)
     {
@@ -684,7 +960,7 @@ public sealed class OidcFederationService : IOidcFederationService
         return new JsonWebKeySet(body);
     }
 
-    private async Task<string> ExchangeUpstreamCodeForIdTokenAsync(
+    private async Task<UpstreamTokenExchangeResult> ExchangeUpstreamCodeAsync(
         string code,
         PendingAuthState pending,
         CancellationToken cancellationToken)
@@ -704,10 +980,14 @@ public sealed class OidcFederationService : IOidcFederationService
         }
 
         HttpClient client = GetHttpClient();
-        using var content = new FormUrlEncodedContent(formFields);
-        using var response = await client.PostAsync(pending.Discovery.TokenEndpoint, content, cancellationToken)
-            .ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Post, pending.Discovery.TokenEndpoint)
+        {
+            Content = new FormUrlEncodedContent(formFields)
+        };
+        request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.UserAgent.ParseAdd("TUM-OpenSIEM/2.0");
 
+        using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
@@ -717,12 +997,204 @@ public sealed class OidcFederationService : IOidcFederationService
 
         using var doc = JsonDocument.Parse(body);
         string? idToken = TryGetStringProperty(doc.RootElement, "id_token");
-        if (string.IsNullOrWhiteSpace(idToken))
+        string? accessToken = TryGetStringProperty(doc.RootElement, "access_token");
+        return new UpstreamTokenExchangeResult(idToken, accessToken);
+    }
+
+    private async Task<List<Claim>> FetchUserInfoClaimsAsync(
+        string userInfoEndpoint,
+        string accessToken,
+        string providerType,
+        CancellationToken cancellationToken)
+    {
+        HttpClient client = GetHttpClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, userInfoEndpoint);
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
+        request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.UserAgent.ParseAdd("TUM-OpenSIEM/2.0");
+
+        using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
         {
-            throw new SecurityTokenException("Upstream token response did not include an id_token.");
+            throw new OidcFederationUnavailableException(
+                $"Upstream UserInfo endpoint returned HTTP {(int)response.StatusCode}.");
         }
 
-        return idToken;
+        using var doc = JsonDocument.Parse(body);
+        var claims = new List<Claim>();
+        JsonElement root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return claims;
+        }
+
+        void AddIfNonEmpty(string type, string? val)
+        {
+            if (!string.IsNullOrWhiteSpace(val))
+            {
+                claims.Add(new Claim(type, val.Trim()));
+            }
+        }
+
+        // Standard OIDC + Google + Microsoft Graph + GitHub claim normalization (inspired by oauth2-lib/OAuth2)
+        string? sub = TryGetStringOrNumberProperty(root, "sub") ?? TryGetStringOrNumberProperty(root, "id");
+        AddIfNonEmpty(JwtRegisteredClaimNames.Sub, sub);
+
+        string? email = TryGetStringProperty(root, "email")
+            ?? TryGetStringProperty(root, "mail")
+            ?? TryGetStringProperty(root, "userPrincipalName");
+
+        string? login = TryGetStringProperty(root, "preferred_username")
+            ?? TryGetStringProperty(root, "login")
+            ?? TryGetStringProperty(root, "userPrincipalName");
+        AddIfNonEmpty("preferred_username", login);
+
+        string? fullName = TryGetStringProperty(root, "name")
+            ?? TryGetStringProperty(root, "displayName");
+        string? givenName = TryGetStringProperty(root, "given_name")
+            ?? TryGetStringProperty(root, "givenName");
+        string? familyName = TryGetStringProperty(root, "family_name")
+            ?? TryGetStringProperty(root, "surname");
+
+        AddIfNonEmpty("name", fullName);
+        AddIfNonEmpty("given_name", givenName);
+        AddIfNonEmpty("family_name", familyName);
+
+        string? org = TryGetStringProperty(root, "department")
+            ?? TryGetStringProperty(root, "org")
+            ?? TryGetStringProperty(root, "hd") // Google Workspace hosted domain
+            ?? TryGetStringProperty(root, "company"); // GitHub company
+        AddIfNonEmpty("department", org);
+
+        // GitHub private-email fallback: GET /user/emails (exact oauth2-lib/OAuth2 GitHubClient behavior)
+        if (string.IsNullOrWhiteSpace(email) &&
+            string.Equals(providerType, ExternalOidcProviderTypes.GitHub, StringComparison.OrdinalIgnoreCase) &&
+            userInfoEndpoint.EndsWith("/user", StringComparison.OrdinalIgnoreCase))
+        {
+            string emailsUrl = userInfoEndpoint + "/emails";
+            ValidateEndpointUrl(emailsUrl, "github_emails_endpoint");
+            email = await FetchGitHubPrimaryEmailAsync(client, emailsUrl, accessToken, cancellationToken).ConfigureAwait(false);
+        }
+
+        AddIfNonEmpty(JwtRegisteredClaimNames.Email, email);
+
+        foreach (string arrayProp in new[] { "roles", "groups", "role" })
+        {
+            if (root.TryGetProperty(arrayProp, out JsonElement propEl))
+            {
+                if (propEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in propEl.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                        {
+                            claims.Add(new Claim(arrayProp, item.GetString()!.Trim()));
+                        }
+                    }
+                }
+                else if (propEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(propEl.GetString()))
+                {
+                    claims.Add(new Claim(arrayProp, propEl.GetString()!.Trim()));
+                }
+            }
+        }
+
+        return claims;
+    }
+
+    private static async Task<string?> FetchGitHubPrimaryEmailAsync(
+        HttpClient client,
+        string emailsUrl,
+        string accessToken,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, emailsUrl);
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
+            req.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+            req.Headers.UserAgent.ParseAdd("TUM-OpenSIEM/2.0");
+
+            using var resp = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            string json = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            string? fallback = null;
+            foreach (JsonElement item in doc.RootElement.EnumerateArray())
+            {
+                string? addr = TryGetStringProperty(item, "email");
+                if (string.IsNullOrWhiteSpace(addr))
+                {
+                    continue;
+                }
+
+                fallback ??= addr;
+                bool isPrimary = item.TryGetProperty("primary", out var p) && p.ValueKind == JsonValueKind.True;
+                bool isVerified = item.TryGetProperty("verified", out var v) && v.ValueKind == JsonValueKind.True;
+                if (isPrimary && isVerified)
+                {
+                    return addr;
+                }
+            }
+
+            return fallback;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool NeedsUserInfoEnrichment(ClaimsPrincipal principal)
+    {
+        string? email = principal.FindFirst(JwtRegisteredClaimNames.Email)?.Value;
+        string? name = principal.FindFirst("name")?.Value;
+        return string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(name);
+    }
+
+    private static ClaimsPrincipal MergeClaims(ClaimsPrincipal existing, List<Claim> extraClaims)
+    {
+        var merged = new ClaimsIdentity(existing.Identity);
+        foreach (Claim claim in extraClaims)
+        {
+            if (claim.Type == JwtRegisteredClaimNames.Sub && merged.FindFirst(JwtRegisteredClaimNames.Sub) != null)
+            {
+                continue;
+            }
+
+            if (claim.Type is "roles" or "groups" or "role" ||
+                merged.FindFirst(claim.Type) == null)
+            {
+                merged.AddClaim(claim);
+            }
+        }
+
+        return new ClaimsPrincipal(merged);
+    }
+
+    private static string? TryGetStringOrNumberProperty(JsonElement root, string propertyName)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(propertyName, out var el))
+        {
+            return null;
+        }
+
+        return el.ValueKind switch
+        {
+            JsonValueKind.String => el.GetString(),
+            JsonValueKind.Number => el.GetRawText(),
+            _ => null
+        };
     }
 
     private ClaimsPrincipal ValidateUpstreamIdToken(
@@ -961,20 +1433,51 @@ public sealed class OidcFederationService : IOidcFederationService
         if (!ExternalOidcProviderTypes.Allowed.Contains(providerType))
         {
             throw new OidcFederationValidationException(
-                $"Unsupported OIDC providerType '{request.ProviderType}'. Allowed values: generic-oidc, keycloak, entra-id, okta, auth0, google.");
+                $"Unsupported OIDC/OAuth2 providerType '{request.ProviderType}'. Allowed values: generic-oidc, keycloak, entra-id, microsoft, okta, auth0, google, github, oauth2.");
         }
+
+        string authProtocol = string.IsNullOrWhiteSpace(request.AuthProtocol)
+            ? existing.AuthProtocol
+            : request.AuthProtocol.Trim().ToLowerInvariant();
+        if (!ExternalAuthProtocols.Allowed.Contains(authProtocol))
+        {
+            throw new OidcFederationValidationException(
+                $"Unsupported authProtocol '{request.AuthProtocol}'. Allowed values: auto, oidc, oauth2.");
+        }
+
+        string? authorizationEndpoint = request.AuthorizationEndpoint != null
+            ? NormalizeOptionalEndpoint(request.AuthorizationEndpoint, "authorizationEndpoint")
+            : existing.AuthorizationEndpoint;
+        string? tokenEndpoint = request.TokenEndpoint != null
+            ? NormalizeOptionalEndpoint(request.TokenEndpoint, "tokenEndpoint")
+            : existing.TokenEndpoint;
+        string? userInfoEndpoint = request.UserInfoEndpoint != null
+            ? NormalizeOptionalEndpoint(request.UserInfoEndpoint, "userInfoEndpoint")
+            : existing.UserInfoEndpoint;
 
         string authority = request.Authority != null
             ? request.Authority.Trim().TrimEnd('/')
             : existing.Authority;
 
+        // Preset defaults when user picks Google / Microsoft / GitHub without typing Authority manually
+        if (string.IsNullOrWhiteSpace(authority))
+        {
+            authority = providerType switch
+            {
+                ExternalOidcProviderTypes.Google => "https://accounts.google.com",
+                ExternalOidcProviderTypes.GitHub => "https://github.com",
+                _ => string.Empty
+            };
+        }
+
         if (!string.IsNullOrWhiteSpace(authority))
         {
             ValidateEndpointUrl(authority, "Authority");
         }
-        else if (request.Enabled)
+        else if (request.Enabled &&
+                 (string.IsNullOrWhiteSpace(authorizationEndpoint) || string.IsNullOrWhiteSpace(tokenEndpoint)))
         {
-            throw new OidcFederationValidationException("Authority URL is required when external OIDC federation is enabled.");
+            throw new OidcFederationValidationException("Authority URL (or explicit Authorization + Token endpoints) is required when external SSO is enabled.");
         }
 
         string clientId = request.ClientId != null
@@ -1015,8 +1518,12 @@ public sealed class OidcFederationService : IOidcFederationService
             ? request.ProviderName.Trim()
             : existing.ProviderName;
 
+        bool isOAuth2Only = string.Equals(authProtocol, ExternalAuthProtocols.OAuth2, StringComparison.OrdinalIgnoreCase) ||
+                            (string.Equals(authProtocol, ExternalAuthProtocols.Auto, StringComparison.OrdinalIgnoreCase) &&
+                             providerType is ExternalOidcProviderTypes.GitHub or ExternalOidcProviderTypes.CustomOAuth2);
+
         string scopes = !string.IsNullOrWhiteSpace(request.Scopes)
-            ? EnsureOpenIdScope(request.Scopes)
+            ? NormalizeScopesForProtocol(request.Scopes, !isOAuth2Only, providerType)
             : existing.Scopes;
 
         string roleClaimName = !string.IsNullOrWhiteSpace(request.RoleClaimName)
@@ -1028,7 +1535,11 @@ public sealed class OidcFederationService : IOidcFederationService
             Enabled = request.Enabled,
             ProviderName = providerName,
             ProviderType = providerType,
+            AuthProtocol = authProtocol,
             Authority = authority,
+            AuthorizationEndpoint = authorizationEndpoint,
+            TokenEndpoint = tokenEndpoint,
+            UserInfoEndpoint = userInfoEndpoint,
             ClientId = clientId,
             ClientSecret = resolvedSecret,
             Scopes = scopes,
@@ -1039,6 +1550,37 @@ public sealed class OidcFederationService : IOidcFederationService
             DefaultRole = defaultRole,
             UpdatedAtUtc = updatedAtUtc
         };
+    }
+
+    private static string? NormalizeOptionalEndpoint(string raw, string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        ValidateEndpointUrl(trimmed, fieldName);
+        return trimmed;
+    }
+
+    private static string NormalizeScopesForProtocol(string? scopes, bool requireOpenId, string providerType)
+    {
+        string defaultScopes = string.Equals(providerType, ExternalOidcProviderTypes.GitHub, StringComparison.OrdinalIgnoreCase)
+            ? "read:user user:email"
+            : requireOpenId ? "openid profile email" : "profile email";
+
+        var list = (string.IsNullOrWhiteSpace(scopes) ? defaultScopes : scopes)
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        if (requireOpenId && !list.Contains("openid", StringComparer.Ordinal))
+        {
+            list.Insert(0, "openid");
+        }
+
+        return string.Join(' ', list);
     }
 
     private static string[] NormalizeStringArray(string[]? incoming, string[] fallback)
@@ -1072,8 +1614,11 @@ public sealed class OidcFederationService : IOidcFederationService
 
     private static bool IsConfigured(PersistedFederationConfig config)
     {
+        bool hasEndpointSource = !string.IsNullOrWhiteSpace(config.Authority) ||
+                                 (!string.IsNullOrWhiteSpace(config.AuthorizationEndpoint) &&
+                                  !string.IsNullOrWhiteSpace(config.TokenEndpoint));
         return config.Enabled &&
-               !string.IsNullOrWhiteSpace(config.Authority) &&
+               hasEndpointSource &&
                !string.IsNullOrWhiteSpace(config.ClientId);
     }
 
@@ -1084,7 +1629,11 @@ public sealed class OidcFederationService : IOidcFederationService
             Enabled = config.Enabled,
             ProviderName = config.ProviderName,
             ProviderType = config.ProviderType,
+            AuthProtocol = config.AuthProtocol,
             Authority = config.Authority,
+            AuthorizationEndpoint = config.AuthorizationEndpoint,
+            TokenEndpoint = config.TokenEndpoint,
+            UserInfoEndpoint = config.UserInfoEndpoint,
             ClientId = config.ClientId,
             HasClientSecret = !string.IsNullOrWhiteSpace(config.ClientSecret),
             ClientSecretMasked = MaskSecret(config.ClientSecret),
@@ -1125,7 +1674,10 @@ public sealed class OidcFederationService : IOidcFederationService
             Authority = authority,
             ClientId = clientId,
             ClientSecret = clientSecret,
-            Scopes = EnsureOpenIdScope(configuration["Oidc:Federation:Scopes"]),
+            Scopes = NormalizeScopesForProtocol(
+                configuration["Oidc:Federation:Scopes"],
+                providerType is not (ExternalOidcProviderTypes.GitHub or ExternalOidcProviderTypes.CustomOAuth2),
+                providerType),
             RoleClaimName = (configuration["Oidc:Federation:RoleClaimName"] ?? "groups").Trim(),
             DefaultRole = defaultRole
         };
@@ -1144,14 +1696,19 @@ public sealed class OidcFederationService : IOidcFederationService
             var persisted = JsonSerializer.Deserialize<PersistedFederationConfig>(json, IndentedJsonOptions);
             if (persisted != null)
             {
+                string loadedType = ExternalOidcProviderTypes.Allowed.Contains(persisted.ProviderType)
+                    ? persisted.ProviderType.Trim().ToLowerInvariant()
+                    : ExternalOidcProviderTypes.GenericOidc;
+                string loadedProto = ResolveEffectiveProtocol(persisted with { ProviderType = loadedType });
                 return persisted with
                 {
-                    ProviderType = ExternalOidcProviderTypes.Allowed.Contains(persisted.ProviderType)
-                        ? persisted.ProviderType.Trim().ToLowerInvariant()
-                        : ExternalOidcProviderTypes.GenericOidc,
+                    ProviderType = loadedType,
+                    AuthProtocol = ExternalAuthProtocols.Allowed.Contains(persisted.AuthProtocol ?? string.Empty)
+                        ? persisted.AuthProtocol!.Trim().ToLowerInvariant()
+                        : ExternalAuthProtocols.Auto,
                     Authority = (persisted.Authority ?? string.Empty).Trim().TrimEnd('/'),
                     ClientId = (persisted.ClientId ?? string.Empty).Trim(),
-                    Scopes = EnsureOpenIdScope(persisted.Scopes),
+                    Scopes = NormalizeScopesForProtocol(persisted.Scopes, loadedProto != ExternalAuthProtocols.OAuth2, loadedType),
                     DefaultRole = AdminUserRoles.TryNormalize(persisted.DefaultRole, out var normalized)
                         ? normalized
                         : AdminUserRoles.SocAnalyst
