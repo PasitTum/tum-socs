@@ -1,0 +1,84 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: en-US
+
+reviews:
+  profile: chill
+
+  request_changes_workflow: false
+
+  high_level_summary: true
+  review_status: true
+
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    base_branches:
+      - ".*"
+
+  path_filters:
+    - "!**/node_modules/**"
+    - "!**/dist/**"
+    - "!**/build/**"
+    - "!**/coverage/**"
+    - "!**/.venv/**"
+    - "!**/vendor/**"
+
+  path_instructions:
+    - path: "**/*.cs"
+      instructions: |
+        Review C# code for correctness, security,
+        reliability, performance and maintainability.
+
+        Pay particular attention to:
+        - Async/await and concurrency safety
+        - Resource and memory management
+        - Null handling and exception handling
+        - Dependency injection and lifecycle management
+        - API contract consistency
+        - .NET 8 compatibility
+        - Native AOT compatibility where applicable
+
+        Report actionable defects rather than speculative
+        refactoring suggestions.
+
+    - path: "**/rules/**/*.yml"
+      instructions: |
+        Review Sigma detection rules for correctness,
+        detection coverage and false-positive risks.
+
+        Validate:
+        - Detection logic
+        - Selection and filter conditions
+        - Log source definitions
+        - MITRE ATT&CK tags
+        - False-positive documentation
+        - YAML syntax and consistency
+
+    - path: "**/*.csproj"
+      instructions: |
+        Review project configuration, dependency versions,
+        build settings, security settings and Native AOT
+        compatibility where applicable.
+
+    - path: ".github/workflows/**"
+      instructions: |
+        Review GitHub Actions workflows for:
+        - Least-privilege permissions
+        - Untrusted input handling
+        - Third-party action pinning
+        - Secret exposure
+        - Supply-chain security
+        - Workflow trigger safety
+
+    - path: "**/Dockerfile*"
+      instructions: |
+        Review container security, non-root execution,
+        image provenance, dependency management and
+        unnecessary privileges.
+
+    - path: "**/SECURITY.md"
+      instructions: |
+        Check that security reporting procedures and
+        supported-version policies are clear and consistent.
