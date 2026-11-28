@@ -108,6 +108,16 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal(SyslogFrameStatus.Invalid, SyslogFrameReader.TryReadFrame(ref noNewline, Max, out _));
         }
 
+        [Theory]
+        [InlineData("20 <13>short", true)]
+        [InlineData("12", true)]
+        [InlineData("<13>tail", false)]
+        [InlineData("2026-11-28 plain", false)]
+        [InlineData("1234567 x", false)]
+        [InlineData("0 x", false)]
+        public void StartsWithOctetCount_Recognizes_Length_Prefixes(string input, bool expected)
+            => Assert.Equal(expected, SyslogFrameReader.StartsWithOctetCount(Bytes(input)));
+
         private sealed class Segment : ReadOnlySequenceSegment<byte>
         {
             public Segment(ReadOnlyMemory<byte> memory) => Memory = memory;
@@ -209,6 +219,63 @@ namespace Tum.Trust.Security.Tests
 
                 var entries = await pipeline.WaitForAsync(3);
                 Assert.Equal(new[] { "127.0.0.1", "203.0.113.9", "127.0.0.1" }, entries.Select(e => e.ClientIp));
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Truncated_Octet_Frame_At_End_Of_Stream_Is_Not_Ingested()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using (var truncated = new TcpClient())
+                {
+                    await truncated.ConnectAsync(service.TcpEndpoint!);
+                    await truncated.GetStream().WriteAsync(Encoding.UTF8.GetBytes("200 <13>1 cut short"));
+                }
+
+                using (var valid = new TcpClient())
+                {
+                    await valid.ConnectAsync(service.TcpEndpoint!);
+                    await valid.GetStream().WriteAsync(Encoding.UTF8.GetBytes(NoIp));
+                }
+
+                var entry = Assert.Single(await pipeline.WaitForAsync(1));
+                Assert.Contains("nightly job finished", entry.PayloadSanitized);
+                await Task.Delay(200);
+                Assert.Single(pipeline.Entries);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Short_Lived_Connections_Do_Not_Accumulate()
+        {
+            var (service, _) = Create(o => o.UdpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                for (int i = 0; i < 50; i++)
+                {
+                    using var tcp = new TcpClient();
+                    await tcp.ConnectAsync(service.TcpEndpoint!);
+                }
+
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (service.OpenTcpConnections > 0 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(20);
+                }
+
+                Assert.Equal(0, service.OpenTcpConnections);
             }
             finally
             {

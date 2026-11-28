@@ -101,19 +101,21 @@ public sealed class SyslogListenerService : BackgroundService
         }
         finally
         {
+            // Runs on success and on fault alike, so ExecuteAsync never completes while queued
+            // messages are still being written (the host would then dispose the pipeline under them).
             await Task.WhenAll(_connections.Values).ConfigureAwait(false);
             _queue.Writer.TryComplete();
+            await consumer.ConfigureAwait(false);
         }
-
-        await consumer.ConfigureAwait(false);
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        // Closing the sockets unblocks pending receive/accept calls.
+        // Cancel first: ReceiveAsync/AcceptSocketAsync/ReadAsync all observe the stopping token, so the
+        // loops exit through cancellation rather than racing a closed socket. Release the ports afterwards.
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
         _udp?.Dispose();
         _tcp?.Stop();
-        await base.StopAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public override void Dispose()
@@ -177,8 +179,10 @@ public sealed class SyslogListenerService : BackgroundService
             {
                 socket = await _tcp.AcceptSocketAsync(stoppingToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || stoppingToken.IsCancellationRequested)
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException
+                                       || stoppingToken.IsCancellationRequested)
             {
+                // InvalidOperationException: the listener was stopped (e.g. by Dispose) between accepts.
                 return;
             }
             catch (SocketException ex)
@@ -195,14 +199,31 @@ public sealed class SyslogListenerService : BackgroundService
                 continue;
             }
 
+            // Register before attaching cleanup: if the handler has already finished, the continuation
+            // runs inline, and it must find the entry to remove or the dictionary would grow forever.
             var id = Guid.NewGuid();
-            _connections[id] = HandleConnectionAsync(socket, stoppingToken).ContinueWith(_ =>
-            {
-                _connections.TryRemove(id, out Task? _);
-                _connectionSlots.Release();
-            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            var handler = HandleConnectionAsync(socket, stoppingToken);
+            _connections[id] = handler;
+            _ = handler.ContinueWith(_ => ReleaseConnection(id), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
+
+    private void ReleaseConnection(Guid id)
+    {
+        _connections.TryRemove(id, out _);
+        try
+        {
+            _connectionSlots.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Service already disposed during shutdown.
+        }
+    }
+
+    /// <summary>Open TCP connections (for diagnostics and tests).</summary>
+    public int OpenTcpConnections => _connections.Count;
 
     private async Task HandleConnectionAsync(Socket socket, CancellationToken stoppingToken)
     {
@@ -253,8 +274,11 @@ public sealed class SyslogListenerService : BackgroundService
 
                 if (result.IsCompleted)
                 {
-                    // A final message without trailing LF is still a message (common with `logger --tcp`).
-                    if (!buffer.IsEmpty && buffer.Length <= LogDecoderPipeline.MaxRawLogLength)
+                    // A final newline-framed message without trailing LF is still a message (common with
+                    // `logger --tcp`). A truncated octet-counted frame is not: its length says bytes are missing.
+                    if (!buffer.IsEmpty &&
+                        buffer.Length <= LogDecoderPipeline.MaxRawLogLength &&
+                        !SyslogFrameReader.StartsWithOctetCount(buffer))
                     {
                         string tail = SyslogFrameReader.Decode(buffer);
                         if (tail.Length > 0)

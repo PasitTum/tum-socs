@@ -67,6 +67,37 @@ public static class SyslogFrameReader
         return SyslogFrameStatus.Complete;
     }
 
+    /// <summary>
+    /// True when the buffer begins like an octet-counted frame (1–6 digits, the first non-zero, then a
+    /// space or end of data). Used at end of stream to reject truncated octet-counted frames.
+    /// </summary>
+    public static bool StartsWithOctetCount(ReadOnlySequence<byte> buffer)
+    {
+        var reader = new SequenceReader<byte>(buffer);
+        if (!reader.TryPeek(out byte first) || first is < (byte)'1' or > (byte)'9')
+        {
+            return false;
+        }
+
+        int digits = 0;
+        while (reader.TryRead(out byte b))
+        {
+            if (b is >= (byte)'0' and <= (byte)'9')
+            {
+                if (++digits > MaxLengthDigits)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            return b == (byte)' ';
+        }
+
+        return true;
+    }
+
     /// <summary>Normalizes one syslog message: UTF-8, without trailing CR/LF/NUL.</summary>
     public static string Decode(ReadOnlySequence<byte> bytes)
         => Encoding.UTF8.GetString(bytes).TrimEnd('\r', '\n', '\0');
