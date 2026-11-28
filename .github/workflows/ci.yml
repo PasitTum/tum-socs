@@ -7,7 +7,7 @@ on:
     branches: [ main, develop ]
 
 jobs:
-  build-and-test:
+  dotnet-build-and-test:
     name: Build & Test (.NET 8.0 LTS)
     runs-on: ubuntu-latest
 
@@ -31,3 +31,79 @@ jobs:
 
       - name: Publish OpenSIEM Server Artifacts
         run: dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release --no-build -o artifacts/server
+
+  web-lint-typecheck-build:
+    name: Lint, Typecheck & Build (Tum.Siem.Web)
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: Tum.Siem.Web
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'Tum.Siem.Web/package-lock.json'
+
+      - name: Install Web Dependencies
+        run: npm ci
+
+      - name: Lint Web Console
+        run: npm run lint
+
+      - name: Typecheck Web Console
+        run: npx tsc -b --noEmit
+
+      - name: Build Web Console
+        run: npm run build
+
+  infra-and-scripts-check:
+    name: Helm, Scripts & Stress Harness Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint & Render Helm Chart
+        run: |
+          helm lint deploy/helm/tum-opensiem
+          helm template tum-opensiem deploy/helm/tum-opensiem > /dev/null
+
+      - name: Validate JavaScript Syntax
+        run: |
+          node --check tests/stress-test/stress-test-50k-eps.mjs
+          node --check scripts/stress-test-50k-eps.mjs
+
+      - name: Validate Bash Scripts Syntax
+        run: |
+          bash -n scripts/start-appliance.sh
+          bash -n scripts/build-desktop.sh
+          bash -n hallmark-console/launch-console.sh
+
+      - name: Validate PowerShell Scripts Syntax
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -Include *.ps1 -Path verify-system.ps1, scripts, tests/stress-test, hallmark-console
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              throw "PowerShell syntax error in $($f.FullName): $($errors[0].Message)"
+            }
+          }

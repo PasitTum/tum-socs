@@ -2,8 +2,14 @@
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$socsRoot = Resolve-Path (Join-Path $scriptDir "..\..\..\tum-socs")
+$repoRoot = Split-Path -Parent $scriptDir
 $stagingDir = Join-Path $scriptDir ".appliance_staging"
+$linuxDistDir = Join-Path $repoRoot "dist\linux-x64"
+
+if (-not (Test-Path (Join-Path $linuxDistDir "Tum.Siem.Server"))) {
+    Write-Error "Compiled Linux x64 server binary not found at '$linuxDistDir\Tum.Siem.Server'. Publish first with: dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r linux-x64 -o dist/linux-x64"
+    exit 1
+}
 
 Write-Host "Creating staging directory: $stagingDir" -ForegroundColor Cyan
 if (Test-Path $stagingDir) {
@@ -15,20 +21,24 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stagingDir "rules") | Out-
 New-Item -ItemType Directory -Force -Path (Join-Path $stagingDir "server") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stagingDir "web") | Out-Null
 
-# Copy Docker manifests
-Copy-Item (Join-Path $scriptDir "Dockerfile") $stagingDir
-Copy-Item (Join-Path $scriptDir "docker-compose.yml") $stagingDir
+# Copy Docker manifests from repository root
+Copy-Item (Join-Path $repoRoot "Dockerfile") $stagingDir
+Copy-Item (Join-Path $repoRoot "docker-compose.yml") $stagingDir
 
-# Copy SigmaHQ detection rules
-Copy-Item -Recurse (Join-Path $socsRoot "rules\*") (Join-Path $stagingDir "rules")
+# Copy baseline Sigma detection rules
+$rulesDir = Join-Path $repoRoot "rules"
+Copy-Item -Recurse (Join-Path $rulesDir "*") (Join-Path $stagingDir "rules")
+$sigmaRulesCount = (Get-ChildItem -File -Recurse $rulesDir).Count
 
 # Copy compiled Linux x64 server runtime
-Copy-Item (Join-Path $socsRoot "dist\linux-x64\Tum.Siem.Server") (Join-Path $stagingDir "server")
-Copy-Item (Join-Path $socsRoot "dist\linux-x64\appsettings.json") (Join-Path $stagingDir "server")
-Copy-Item -Recurse (Join-Path $socsRoot "dist\linux-x64\wwwroot") (Join-Path $stagingDir "server")
+Copy-Item (Join-Path $linuxDistDir "Tum.Siem.Server") (Join-Path $stagingDir "server")
+Copy-Item (Join-Path $linuxDistDir "appsettings.json") (Join-Path $stagingDir "server")
+if (Test-Path (Join-Path $linuxDistDir "wwwroot")) {
+    Copy-Item -Recurse (Join-Path $linuxDistDir "wwwroot") (Join-Path $stagingDir "server")
+}
 
-# Copy Hallmark Console Web HUD
-Copy-Item (Join-Path $socsRoot "visualizers\index.html") (Join-Path $stagingDir "web\hallmark-console.html")
+# Copy standalone Web Console fallback
+Copy-Item (Join-Path $repoRoot "visualizers\index.html") (Join-Path $stagingDir "web\hallmark-console.html")
 
 # ClickHouse schema initialization script
 $initSchemaSql = @"
@@ -63,7 +73,7 @@ ORDER BY (timestamp, category, severity, application_name);
 "@
 $initSchemaSql | Out-File -FilePath (Join-Path $stagingDir "clickhouse\init-schema.sql") -Encoding utf8
 
-# ClickHouse sink options
+# ClickHouse sink config template (secret injected via CLICKHOUSE_PASSWORD env var at runtime)
 $clickhouseConfig = @"
 {
   "ClickHouseSink": {
@@ -72,7 +82,7 @@ $clickhouseConfig = @"
     "Database": "tum_siem",
     "TableName": "security_events",
     "Username": "tum_admin",
-    "Password": "tum_sovereign_2026",
+    "Password": "${CLICKHOUSE_PASSWORD}",
     "AutoCreateSchema": true,
     "BatchSize": 10000,
     "FlushIntervalMs": 500,
@@ -83,17 +93,18 @@ $clickhouseConfig = @"
 $clickhouseConfig | Out-File -FilePath (Join-Path $stagingDir "clickhouse\clickhouse-sink-config.json") -Encoding utf8
 
 # Package manifest
+$releaseTimestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $manifestJson = @"
 {
   "name": "tum-opensiem-appliance-offline",
   "version": "2.0.0",
-  "releaseDate": "2026-11-09T16:55:00Z",
-  "description": "TUM-OpenSIEM All-in-One Enterprise Appliance Container Offline Bundle",
+  "releaseDate": "$releaseTimestamp",
+  "description": "TUM-OpenSIEM Enterprise Appliance Offline Bundle",
   "components": {
     "tum-siem-appliance": {
       "image": "tum-trust/tum-opensiem:2.0.0",
       "runtime": "dotnet-8.0-aspnet-alpine",
-      "ports": ["5200:5200", "514:514/udp", "514:514/tcp"],
+      "ports": ["5200:5200", "514:5514/udp", "514:5514/tcp"],
       "binary": "server/Tum.Siem.Server"
     },
     "clickhouse-sink": {
@@ -103,16 +114,15 @@ $manifestJson = @"
       "table": "security_events"
     }
   },
-  "sigmaRulesCount": 6,
+  "sigmaRulesCount": $sigmaRulesCount,
   "hallmarkConsoleWeb": "web/hallmark-console.html"
 }
 "@
 $manifestJson | Out-File -FilePath (Join-Path $stagingDir "manifest.json") -Encoding utf8
 
 $targetArchive = Join-Path $scriptDir "tum-opensiem-appliance-offline.tar.gz"
-Write-Host "Compressing offline appliance archive with bsdtar -> $targetArchive" -ForegroundColor Cyan
+Write-Host "Compressing offline appliance archive with tar -> $targetArchive" -ForegroundColor Cyan
 
-# Use bsdtar to create tar.gz
 Set-Location $scriptDir
 & tar -czvf $targetArchive -C $stagingDir .
 
