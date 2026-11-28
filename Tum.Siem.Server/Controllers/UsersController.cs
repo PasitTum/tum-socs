@@ -7,6 +7,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -16,7 +17,7 @@ namespace Tum.Siem.Server.Controllers;
 /// Administrator RBAC user management endpoints.
 /// Never serializes password hashes, salts, or plaintext credentials.
 /// </summary>
-[Authorize(Roles = "Admin")]
+[Authorize(Policy = SiemPermissions.UsersManage)]
 [ApiController]
 [Route("api/users")]
 [Produces("application/json")]
@@ -37,6 +38,16 @@ public sealed class UsersController : ControllerBase
     public IActionResult GetUsers()
     {
         return Ok(_authService.GetUsers());
+    }
+
+    /// <summary>
+    /// Returns the canonical 22-permission catalog and default role templates for RBAC assignment.
+    /// </summary>
+    [HttpGet("permissions")]
+    [ProducesResponseType(typeof(PermissionCatalogResponse), StatusCodes.Status200OK)]
+    public IActionResult GetPermissionCatalog()
+    {
+        return Ok(SiemPermissions.BuildCatalogResponse());
     }
 
     /// <summary>

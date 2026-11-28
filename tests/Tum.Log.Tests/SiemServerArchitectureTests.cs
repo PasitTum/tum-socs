@@ -27,6 +27,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Log.Core.Interfaces;
 using Tum.Siem.Server.Authentication;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
 using Tum.Siem.Server.DTOs.Requests;
@@ -513,59 +514,59 @@ detection:
 
             Assert.Contains(
                 typeof(UsersController).GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.UsersManage);
             Assert.Contains(
                 typeof(DatasetController).GetMethod(nameof(DatasetController.PurgeForProduction))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.InfraOperate);
             Assert.Contains(
                 typeof(InfraController).GetMethod(nameof(InfraController.ExecuteCommand))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.InfraOperate);
             Assert.Contains(
                 typeof(InfraController).GetMethod(nameof(InfraController.Scale))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.InfraOperate);
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.RegisterRule))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.RulesWrite);
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.DeleteRule))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.RulesWrite);
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.UploadRules))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.RulesWrite);
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.ToggleRule))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.RulesWrite);
             Assert.Contains(
                 typeof(AiController).GetMethod(nameof(AiController.UpdateConfig))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.AiConfigure);
             Assert.Contains(
                 typeof(AiController).GetMethod(nameof(AiController.TestConnection))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.AiConfigure);
             Assert.Contains(
                 typeof(ComplianceController).GetMethod(nameof(ComplianceController.UpdatePolicy))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.ComplianceWrite);
             Assert.Contains(
                 typeof(SettingsController).GetMethod(nameof(SettingsController.UpdateSystemSettings))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.SettingsManage);
             Assert.Contains(
                 typeof(AgentsController).GetMethod(nameof(AgentsController.EnrollAgent))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.AgentsManage);
             Assert.Contains(
                 typeof(IncidentsController).GetMethod(nameof(IncidentsController.DeleteIncident))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Roles == "Admin");
+                a => a.Policy == SiemPermissions.IncidentsDelete);
 
             Assert.NotNull(typeof(AuthController).GetMethod(nameof(AuthController.Login))!.GetCustomAttribute<AllowAnonymousAttribute>());
             Assert.NotNull(typeof(AuthController).GetMethod(nameof(AuthController.GetCurrentUser))!.GetCustomAttribute<AuthorizeAttribute>());

@@ -4,6 +4,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 
@@ -112,6 +113,7 @@ public sealed class ComplianceController : ControllerBase
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
     }
 
+    [Authorize(Policy = SiemPermissions.ComplianceRead)]
     [HttpGet("policy")]
     [ProducesResponseType(typeof(CompliancePolicyResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetPolicy(CancellationToken cancellationToken)
@@ -120,7 +122,7 @@ public sealed class ComplianceController : ControllerBase
         return Ok(response);
     }
 
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.ComplianceWrite)]
     [HttpPut("policy")]
     [ProducesResponseType(typeof(CompliancePolicyResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -171,6 +173,7 @@ public sealed class ComplianceController : ControllerBase
         return Ok(updated);
     }
 
+    [Authorize(Policy = SiemPermissions.ComplianceRead)]
     [HttpPost("pdpa/test")]
     [ProducesResponseType(typeof(PdpaTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -213,6 +216,7 @@ public sealed class ComplianceController : ControllerBase
         });
     }
 
+    [Authorize(Policy = SiemPermissions.ComplianceRead)]
     [HttpPost("worm/verify")]
     [ProducesResponseType(typeof(WormVerifyResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> VerifyWormChain(CancellationToken cancellationToken)
@@ -239,6 +243,7 @@ public sealed class ComplianceController : ControllerBase
         });
     }
 
+    [Authorize(Policy = SiemPermissions.ComplianceRead)]
     [HttpGet("pdpa/events")]
     [ProducesResponseType(typeof(IReadOnlyList<RedactedEventSummaryDto>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetRedactedEvents([FromQuery] int limit = 25, CancellationToken cancellationToken = default)
