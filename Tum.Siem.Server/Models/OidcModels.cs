@@ -328,30 +328,53 @@ public sealed record OAuth2OperationResult<T>
 }
 
 /// <summary>
-/// Supported external enterprise OIDC identity provider presets.
+/// Supported external enterprise OIDC and OAuth 2.0 identity provider presets.
 /// </summary>
 public static class ExternalOidcProviderTypes
 {
     public const string GenericOidc = "generic-oidc";
     public const string Keycloak = "keycloak";
     public const string EntraId = "entra-id";
+    public const string Microsoft = "microsoft";
     public const string Okta = "okta";
     public const string Auth0 = "auth0";
     public const string Google = "google";
+    public const string GitHub = "github";
+    public const string CustomOAuth2 = "oauth2";
 
     public static readonly HashSet<string> Allowed = new(StringComparer.OrdinalIgnoreCase)
     {
         GenericOidc,
         Keycloak,
         EntraId,
+        Microsoft,
         Okta,
         Auth0,
-        Google
+        Google,
+        GitHub,
+        CustomOAuth2
     };
 }
 
 /// <summary>
-/// Sanitized external OIDC federation configuration view model returned by admin APIs.
+/// External upstream federation protocol modes.
+/// </summary>
+public static class ExternalAuthProtocols
+{
+    public const string Auto = "auto";
+    public const string Oidc = "oidc";
+    public const string OAuth2 = "oauth2";
+
+    public static readonly HashSet<string> Allowed = new(StringComparer.OrdinalIgnoreCase)
+    {
+        Auto,
+        Oidc,
+        OAuth2
+    };
+}
+
+/// <summary>
+/// Sanitized external OIDC / OAuth 2.0 federation configuration view model returned by admin APIs.
 /// Never exposes plaintext client secrets.
 /// </summary>
 public sealed record ExternalOidcConfigDto
@@ -359,7 +382,11 @@ public sealed record ExternalOidcConfigDto
     public bool Enabled { get; init; }
     public string ProviderName { get; init; } = "Enterprise SSO";
     public string ProviderType { get; init; } = ExternalOidcProviderTypes.GenericOidc;
+    public string AuthProtocol { get; init; } = ExternalAuthProtocols.Auto;
     public string Authority { get; init; } = string.Empty;
+    public string? AuthorizationEndpoint { get; init; }
+    public string? TokenEndpoint { get; init; }
+    public string? UserInfoEndpoint { get; init; }
     public string ClientId { get; init; } = string.Empty;
     public bool HasClientSecret { get; init; }
     public string? ClientSecretMasked { get; init; }
@@ -374,14 +401,18 @@ public sealed record ExternalOidcConfigDto
 }
 
 /// <summary>
-/// Admin request payload for updating external OIDC federation settings.
+/// Admin request payload for updating external OIDC / OAuth 2.0 federation settings.
 /// </summary>
 public sealed record UpdateExternalOidcConfigRequest
 {
     public bool Enabled { get; init; }
     public string? ProviderName { get; init; }
     public string? ProviderType { get; init; }
+    public string? AuthProtocol { get; init; }
     public string? Authority { get; init; }
+    public string? AuthorizationEndpoint { get; init; }
+    public string? TokenEndpoint { get; init; }
+    public string? UserInfoEndpoint { get; init; }
     public string? ClientId { get; init; }
     public string? ClientSecret { get; init; }
     public bool ClearClientSecret { get; init; }
@@ -416,15 +447,17 @@ public sealed record OidcPublicProviderItem
 }
 
 /// <summary>
-/// Live discovery and JWKS connectivity test result for an external OIDC IdP.
+/// Live discovery and JWKS / OAuth 2.0 connectivity test result for an external IdP.
 /// </summary>
 public sealed record OidcDiscoveryTestResponse
 {
     public bool Success { get; init; }
+    public string AuthProtocol { get; init; } = ExternalAuthProtocols.Oidc;
     public string Authority { get; init; } = string.Empty;
     public string? Issuer { get; init; }
     public string? AuthorizationEndpoint { get; init; }
     public string? TokenEndpoint { get; init; }
+    public string? UserInfoEndpoint { get; init; }
     public string? JwksUri { get; init; }
     public int SigningKeyCount { get; init; }
     public long LatencyMs { get; init; }

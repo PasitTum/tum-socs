@@ -73,6 +73,20 @@ public sealed class SiemServerClient : IDisposable
         return PostJsonWithRetryAsync(url, envelope, AgentJsonContext.Default.AgentEventBatchPayload, cancellationToken);
     }
 
+    public Task<SiemPostResult> SendInventorySnapshotAsync(AgentInventoryReportPayload payload, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        string url = $"{_serverUrl}/api/agents/{Uri.EscapeDataString(_agentId)}/inventory";
+        return PostJsonWithRetryAsync(url, payload, AgentJsonContext.Default.AgentInventoryReportPayload, cancellationToken);
+    }
+
+    public Task<SiemPostResult> SendFimSnapshotAsync(AgentFimSnapshotPayload payload, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        string url = $"{_serverUrl}/api/agents/{Uri.EscapeDataString(_agentId)}/fim-snapshot";
+        return PostJsonWithRetryAsync(url, payload, AgentJsonContext.Default.AgentFimSnapshotPayload, cancellationToken);
+    }
+
     private async Task<SiemPostResult> PostJsonWithRetryAsync<T>(
         string url,
         T payload,

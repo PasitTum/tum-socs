@@ -43,6 +43,7 @@ public static class SiemPermissions
     public const string AiConfigure = "ai:configure";
     public const string ComplianceRead = "compliance:read";
     public const string ComplianceWrite = "compliance:write";
+    public const string AuditRead = "audit:read";
     public const string DeploymentRead = "deployment:read";
     public const string InfraOperate = "infra:operate";
     public const string UsersManage = "users:manage";
@@ -60,6 +61,12 @@ public static class SiemPermissions
     [
         AdminUserRoles.Administrator,
         AdminUserRoles.SocAnalyst
+    ];
+
+    private static readonly string[] AdminAndAuditorRoles =
+    [
+        AdminUserRoles.Administrator,
+        AdminUserRoles.ComplianceAuditor
     ];
 
     private static readonly string[] AdminOnlyRoles =
@@ -103,6 +110,8 @@ public static class SiemPermissions
             "Inspect compliance policies, PDPA redaction summaries, test redaction rules, and verify WORM chains.", AllThreeRoles),
         new(ComplianceWrite, "Compliance", "Modify Compliance & PDPA Policies",
             "Modify WORM retention policies, auto-PII masking controls, and PDPA rule toggles.", AdminOnlyRoles),
+        new(AuditRead, "Compliance", "Read Web Usage Audit Logs",
+            "Inspect hash-chained web activity audit logs, login events, and export audit reports.", AdminAndAuditorRoles),
         new(DeploymentRead, "Deployment & Infra", "View Deployment Presets, Nodes & Governor",
             "Generate/download deployment manifests, view cluster host metrics, and inspect sampling governor telemetry.", AdminOnlyRoles),
         new(InfraOperate, "Deployment & Infra", "Operate Infrastructure, Governor & Data Purge",

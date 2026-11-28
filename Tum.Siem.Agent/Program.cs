@@ -93,12 +93,23 @@ public static class Program
             options.FimIncludeSubdirectories);
 
         int baselinedFiles = fim.BuildBaseline();
+        var inventoryCollector = new SystemInventoryCollector();
+        AgentInventoryReportPayload inventory = inventoryCollector.Collect(cancellationToken);
+        telemetry = telemetry with { InstalledPackagesCount = inventory.Packages.Count > 0 ? inventory.Packages.Count : telemetry.InstalledPackagesCount };
+
+        AgentFimSnapshotPayload fimSnapshot = new()
+        {
+            CapturedAtUtc = DateTimeOffset.UtcNow,
+            MonitoredPaths = fim.ConfiguredPaths,
+            TotalIndexedFiles = baselinedFiles,
+            Files = fim.GetCurrentBaselineSnapshot()
+        };
 
         var tailer = new LogFileTailer(options.LogFiles, startAtEndOnFirstSeen: false);
         IReadOnlyList<TailedLogLine> initialLogLines = tailer.PollNewLines(options.LogTailMaxLinesPerPoll);
 
         string telemetryJson = JsonSerializer.Serialize(telemetry, AgentJsonContext.Default.AgentHeartbeatPayload);
-        Console.WriteLine($"[TUM-AGENT --once] Host={Environment.MachineName} BaselinedFimFiles={baselinedFiles} TailedLogLines={initialLogLines.Count}");
+        Console.WriteLine($"[TUM-AGENT --once] Host={Environment.MachineName} BaselinedFimFiles={baselinedFiles} Packages={inventory.Packages.Count} Ports={inventory.ListeningPorts.Count} TailedLogLines={initialLogLines.Count}");
         Console.WriteLine($"[TUM-AGENT --once] Telemetry={telemetryJson}");
 
         bool hasCredentials = !string.IsNullOrWhiteSpace(options.AgentId) && !string.IsNullOrWhiteSpace(options.AgentToken);
@@ -129,6 +140,9 @@ public static class Program
 
         Console.WriteLine($"[TUM-AGENT --once] Heartbeat accepted (HTTP {hbResult.StatusCode}).");
 
+        _ = await client.SendInventorySnapshotAsync(inventory, cancellationToken).ConfigureAwait(false);
+        _ = await client.SendFimSnapshotAsync(fimSnapshot, cancellationToken).ConfigureAwait(false);
+
         if (initialLogLines.Count > 0)
         {
             List<AgentEventDto> events = initialLogLines.Select(l => l.ToAgentEvent()).ToList();
@@ -145,6 +159,7 @@ public static class Program
     private static async Task<int> RunDaemonAsync(AgentOptions options, CancellationToken cancellationToken)
     {
         var telemetryCollector = new SystemTelemetryCollector();
+        var inventoryCollector = new SystemInventoryCollector();
         using var fim = new FileIntegrityMonitor(
             options.FimPaths,
             options.MaxFimFileSizeBytes,
@@ -166,7 +181,9 @@ public static class Program
             $"heartbeatSec={options.HeartbeatIntervalSeconds}");
 
         DateTimeOffset nextHeartbeatUtc = DateTimeOffset.MinValue;
+        DateTimeOffset nextInventoryUtc = DateTimeOffset.MinValue;
         TimeSpan heartbeatInterval = TimeSpan.FromSeconds(options.HeartbeatIntervalSeconds);
+        TimeSpan inventoryInterval = TimeSpan.FromMinutes(5);
         TimeSpan flushInterval = TimeSpan.FromSeconds(options.FlushIntervalSeconds);
 
         try
@@ -189,6 +206,23 @@ public static class Program
                     }
 
                     nextHeartbeatUtc = DateTimeOffset.UtcNow.Add(heartbeatInterval);
+                }
+
+                if (now >= nextInventoryUtc)
+                {
+                    AgentInventoryReportPayload inventory = inventoryCollector.Collect(cancellationToken);
+                    _ = await client.SendInventorySnapshotAsync(inventory, cancellationToken).ConfigureAwait(false);
+
+                    AgentFimSnapshotPayload fimSnapshot = new()
+                    {
+                        CapturedAtUtc = DateTimeOffset.UtcNow,
+                        MonitoredPaths = fim.ConfiguredPaths,
+                        TotalIndexedFiles = fim.BaselineFileCount,
+                        Files = fim.GetCurrentBaselineSnapshot()
+                    };
+                    _ = await client.SendFimSnapshotAsync(fimSnapshot, cancellationToken).ConfigureAwait(false);
+
+                    nextInventoryUtc = DateTimeOffset.UtcNow.Add(inventoryInterval);
                 }
 
                 await FlushPendingEventsAsync(fim, tailer, client, options, cancellationToken).ConfigureAwait(false);
