@@ -1,6 +1,7 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Tum.Siem.Server.Configuration;
@@ -35,6 +36,7 @@ public sealed class StatusController : ControllerBase
     /// <summary>
     /// Checks the operational status, Merkle integrity seal, and active rule engine metrics.
     /// </summary>
+    [AllowAnonymous]
     [HttpGet]
     [ProducesResponseType(typeof(SystemStatusResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetStatus(CancellationToken cancellationToken)
@@ -48,12 +50,13 @@ public sealed class StatusController : ControllerBase
         {
             Engine = "TUM-OpenSIEM Sovereign Edition",
             Version = "2.0.0-PROD",
-            Status = "Operational",
+            Status = intact ? "Operational" : "Degraded",
             ChainIntact = intact,
             LastTamperProofHash = lastHash,
             GlobalMerkleRoot = merkleRoot,
             ActiveSigmaRules = _sigmaEngine.ActiveRuleCount,
-            NtpSynchronizedWith = _tumLogOptions.NtpServerHost ?? _options.NtpServerHost,
+            // No live NTP sync client is implemented in this server build; return null rather than echoing static config.
+            NtpSynchronizedWith = null,
             WormRetentionDays = _tumLogOptions.WormRetentionDays,
             TimestampUtc = DateTimeOffset.UtcNow
         };

@@ -14,4 +14,5 @@ public interface IDigitalReceiptService
     Task<ReceiptLedgerEntry?> GetReceiptAsync(string receiptId, CancellationToken ct = default);
     string GetCurrentMerkleRoot();
     int GetLedgerCount();
+    string ComputeSignatureHex(ReceiptSubmissionRequest request);
 }

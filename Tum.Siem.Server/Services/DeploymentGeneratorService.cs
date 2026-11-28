@@ -13,6 +13,7 @@ public sealed class DeploymentGeneratorService : IDeploymentGeneratorService
     public DeploymentBundleResponse GenerateBundle(DeploymentConfigDto config)
     {
         ArgumentNullException.ThrowIfNull(config);
+        ValidateConfig(config);
 
         return config.Tier switch
         {
@@ -21,6 +22,42 @@ public sealed class DeploymentGeneratorService : IDeploymentGeneratorService
             ArchitectureTier.NationalFlashCrowd => GenerateNationalFlashCrowdBundle(config),
             _ => GenerateSingleNodeBundle(config)
         };
+    }
+
+    private static void ValidateConfig(DeploymentConfigDto config)
+    {
+        ValidateSafeScalar(config.DomainName, nameof(config.DomainName));
+        ValidateSafeScalar(config.NtpServerHost, nameof(config.NtpServerHost));
+        ValidateSafeScalar(config.ClickHousePassword, nameof(config.ClickHousePassword));
+        ValidateSafeScalar(config.ClickHouseMemoryLimit, nameof(config.ClickHouseMemoryLimit));
+
+        if (config.HttpPort is < 1 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(config.HttpPort), "HttpPort must be between 1 and 65535.");
+        }
+
+        if (config.SyslogUdpPort is < 1 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(config.SyslogUdpPort), "SyslogUdpPort must be between 1 and 65535.");
+        }
+
+        if (config.SyslogTcpPort is < 1 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(config.SyslogTcpPort), "SyslogTcpPort must be between 1 and 65535.");
+        }
+    }
+
+    private static void ValidateSafeScalar(string? value, string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new ArgumentException($"{fieldName} cannot be empty.", fieldName);
+        }
+
+        if (value.IndexOfAny(['\r', '\n', '\0', '`', '$', ';', '|', '&']) >= 0)
+        {
+            throw new ArgumentException($"{fieldName} contains disallowed control or shell metacharacters.", fieldName);
+        }
     }
 
     public async Task<byte[]> GenerateZipArchiveAsync(DeploymentConfigDto config)

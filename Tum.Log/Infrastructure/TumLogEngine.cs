@@ -54,7 +54,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         {
             _options = options ?? new TumLogOptions();
             _piiSanitizer = piiSanitizer ?? new TumPiiSanitizer();
-            _threatDetector = threatDetector ?? new TumThreatDetector();
+            _threatDetector = threatDetector ?? new TumThreatDetector(_options);
             _outboundLeakDetector = outboundLeakDetector ?? new OutboundLeakDetector(_piiSanitizer, _options);
             _storage = storage ?? new TamperProofLogChain(_options);
             _sinkDispatcher = sinkDispatcher ?? new LogSinkDispatcher(_options, _storage);
@@ -86,30 +86,87 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             // Apply defense mode
             entry.DefenseModeApplied = _options.DefenseMode;
 
-            // 3. Auto Inbound PII Sanitization
+            // 3. Auto Inbound PII Sanitization (Payload, RequestPath query/segments, and UserId)
             bool inboundPiiFound = false;
-            if (_options.EnableAutoPiiMasking && !string.IsNullOrEmpty(entry.PayloadSanitized))
+            if (_options.EnableAutoPiiMasking)
             {
-                var (sanitized, detections) = _piiSanitizer.SanitizeText(entry.PayloadSanitized);
-                entry.PayloadSanitized = sanitized;
-                entry.PiiRedactedCount = detections.Count;
-                entry.RedactedDetails = detections;
-                inboundPiiFound = detections.Count > 0;
+                if (!string.IsNullOrEmpty(entry.PayloadSanitized))
+                {
+                    var (sanitized, detections) = _piiSanitizer.SanitizeText(entry.PayloadSanitized);
+                    entry.PayloadSanitized = sanitized;
+                    entry.PiiRedactedCount += detections.Count;
+                    entry.RedactedDetails.AddRange(detections);
+                    if (detections.Count > 0) inboundPiiFound = true;
+                }
+
+                if (!string.IsNullOrEmpty(entry.RequestPath))
+                {
+                    int qIdx = entry.RequestPath.IndexOf('?');
+                    if (qIdx >= 0)
+                    {
+                        string pathPart = entry.RequestPath.Substring(0, qIdx);
+                        string queryPart = entry.RequestPath.Substring(qIdx);
+                        var (sanitizedPath, pathDetections) = _piiSanitizer.SanitizeText(pathPart);
+                        var (sanitizedQuery, queryDetections) = _piiSanitizer.SanitizeText(queryPart);
+                        entry.RequestPath = sanitizedPath + sanitizedQuery;
+                        entry.PiiRedactedCount += pathDetections.Count + queryDetections.Count;
+                        entry.RedactedDetails.AddRange(pathDetections);
+                        entry.RedactedDetails.AddRange(queryDetections);
+                        if (pathDetections.Count > 0 || queryDetections.Count > 0) inboundPiiFound = true;
+                    }
+                    else
+                    {
+                        var (sanitizedPath, pathDetections) = _piiSanitizer.SanitizeText(entry.RequestPath);
+                        entry.RequestPath = sanitizedPath;
+                        entry.PiiRedactedCount += pathDetections.Count;
+                        entry.RedactedDetails.AddRange(pathDetections);
+                        if (pathDetections.Count > 0) inboundPiiFound = true;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(entry.UserId))
+                {
+                    var (sanitizedUser, userDetections) = _piiSanitizer.SanitizeText(entry.UserId);
+                    entry.UserId = sanitizedUser;
+                    entry.PiiRedactedCount += userDetections.Count;
+                    entry.RedactedDetails.AddRange(userDetections);
+                    if (userDetections.Count > 0) inboundPiiFound = true;
+                }
             }
 
             // 4. Real-Time Inbound Threat Inspection
             bool threatFound = false;
             if (_options.EnableThreatDetection && _options.DefenseMode != ThreatDefenseMode.Disabled)
             {
+                string? reqPath = entry.RequestPath;
+                string? reqQuery = null;
+                if (!string.IsNullOrEmpty(entry.RequestPath))
+                {
+                    int qIdx = entry.RequestPath.IndexOf('?');
+                    if (qIdx >= 0)
+                    {
+                        reqPath = entry.RequestPath.Substring(0, qIdx);
+                        reqQuery = entry.RequestPath.Substring(qIdx);
+                    }
+                }
+
                 var threats = _threatDetector.InspectRequest(
-                    entry.RequestPath,
+                    reqPath,
                     entry.HttpMethod,
-                    queryString: null,
+                    reqQuery,
                     entry.PayloadSanitized,
                     entry.ClientIp);
 
                 if (threats.Count > 0)
                 {
+                    if (_options.DefenseMode == ThreatDefenseMode.ActiveBlock)
+                    {
+                        foreach (var threat in threats)
+                        {
+                            threat.MitigationAction = "Blocked403";
+                        }
+                    }
+
                     threatFound = true;
                     entry.SecurityThreats.AddRange(threats);
                     entry.Category = LogCategory.SecurityThreat;
@@ -117,6 +174,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
                     _logger.LogWarning("Security Threat detected in request from IP {ClientIp}: {ThreatCount} vector(s)",
                         entry.ClientIp, threats.Count);
+                }
+            }
+
+            // 4b. Outbound Response Leak Inspection when HTTP status code is present
+            if (_options.ScanOutboundResponses && entry.StatusCode.HasValue && entry.OutboundLeaks.Count == 0 && !string.IsNullOrEmpty(entry.PayloadSanitized))
+            {
+                var (outboundSanitized, leaks) = _outboundLeakDetector.InspectAndSanitizeOutbound(entry.PayloadSanitized, entry.StatusCode.Value);
+                if (leaks.Count > 0)
+                {
+                    entry.PayloadSanitized = outboundSanitized;
+                    entry.OutboundLeaks.AddRange(leaks);
                 }
             }
 

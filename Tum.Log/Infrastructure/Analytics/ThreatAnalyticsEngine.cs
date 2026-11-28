@@ -132,6 +132,10 @@ namespace Tum.Trust.Security.Infrastructure.Analytics
                 .Take(10)
                 .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
 
+            bool chainIntact = Task.Run(() => _storage.VerifyChainIntegrityAsync()).GetAwaiter().GetResult();
+            var recent = Task.Run(() => _storage.GetRecentEntriesAsync(1)).GetAwaiter().GetResult();
+            string merkleRoot = recent.Count > 0 ? recent[0].MerkleRoot : string.Empty;
+
             return new ThreatDashboardSummary
             {
                 TotalEventsIngested = Interlocked.Read(ref _totalIngested),
@@ -142,7 +146,8 @@ namespace Tum.Trust.Security.Infrastructure.Analytics
                 LowAlertsCount = _lowAlerts,
                 ActiveSigmaRulesCount = _sigmaEngine.ActiveRuleCount,
                 TotalPiiRedacted = _totalPiiRedacted,
-                ChainIntegrityVerified = true,
+                ChainIntegrityVerified = chainIntact,
+                GlobalMerkleRoot = merkleRoot,
                 TopAttackerIps = topIpsSnapshot,
                 TopAttackedEndpoints = topEndpointsSnapshot,
                 MitreTechniquesSummary = mitreSnapshot,
@@ -250,9 +255,9 @@ namespace Tum.Trust.Security.Infrastructure.Analytics
                 CertificationId = "TUM-TRUST-SECURITY-COMPLIANCE-CCA2560-SEC26",
                 StandardName = "Thai Computer Crime Act B.E. 2560 Section 26 & PDPA B.E. 2562 & ISO/IEC 27001 (A.12.4)",
                 ComputerCrimeActSec26Compliant = integrityOk,
-                ThaiPdpaCompliant = true,
-                Iso27001Compliant = true,
-                NtpStratum1Synchronized = true,
+                ThaiPdpaCompliant = _options.EnableAutoPiiMasking && integrityOk,
+                Iso27001Compliant = false,
+                NtpStratum1Synchronized = false,
                 NtpServerHost = _options.NtpServerHost,
                 ImmutableWormChainHead = headHash,
                 GlobalMerkleRoot = rootHash,

@@ -1,0 +1,157 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Services;
+
+namespace Tum.Siem.Server.Controllers;
+
+[Authorize]
+[ApiController]
+[Route("api/agents")]
+[Produces("application/json")]
+public sealed class AgentsController : ControllerBase
+{
+    public const string AgentTokenHeaderName = "X-Agent-Token";
+
+    private readonly IAgentFleetService _agentFleet;
+
+    public AgentsController(IAgentFleetService agentFleet)
+    {
+        _agentFleet = agentFleet ?? throw new ArgumentNullException(nameof(agentFleet));
+    }
+
+    /// <summary>
+    /// Lists all enrolled endpoint agents and real-time fleet health summary.
+    /// </summary>
+    [HttpGet]
+    [ProducesResponseType(typeof(AgentFleetSummaryResponse), StatusCodes.Status200OK)]
+    public IActionResult GetFleet()
+    {
+        return Ok(_agentFleet.GetFleetSummary());
+    }
+
+    /// <summary>
+    /// Enrolls a new endpoint agent and returns a one-time CSPRNG enrollment token.
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpPost("enroll")]
+    [ProducesResponseType(typeof(EnrollAgentResponse), StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public IActionResult EnrollAgent([FromBody] EnrollAgentRequest? request)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.Hostname))
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Agent Enrollment Request",
+                Detail = "A non-empty 'hostname' field is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        try
+        {
+            string? baseUrl = Request?.Host.HasValue == true
+                ? $"{Request.Scheme}://{Request.Host}"
+                : null;
+
+            var enrolled = _agentFleet.EnrollAgent(request, baseUrl);
+            return Created($"/api/agents/{enrolled.Agent.AgentId}", enrolled);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Agent Enrollment Request",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Receives an authenticated endpoint agent heartbeat and telemetry update via X-Agent-Token.
+    /// </summary>
+    [AllowAnonymous]
+    [HttpPost("{agentId}/heartbeat")]
+    [ProducesResponseType(typeof(AgentSummaryDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public IActionResult Heartbeat(string agentId, [FromBody] AgentHeartbeatRequest? request)
+    {
+        string? agentToken = Request?.Headers[AgentTokenHeaderName].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(agentToken))
+        {
+            return Unauthorized(new ProblemDetails
+            {
+                Title = "Agent Authentication Required",
+                Detail = $"Missing required '{AgentTokenHeaderName}' header.",
+                Status = StatusCodes.Status401Unauthorized
+            });
+        }
+
+        try
+        {
+            var updated = _agentFleet.RecordHeartbeat(agentId, agentToken, request ?? new AgentHeartbeatRequest());
+            if (updated == null)
+            {
+                return Unauthorized(new ProblemDetails
+                {
+                    Title = "Agent Authentication Failed",
+                    Detail = "Invalid agent identifier or X-Agent-Token.",
+                    Status = StatusCodes.Status401Unauthorized
+                });
+            }
+
+            return Ok(updated);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Heartbeat Payload",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Revokes an endpoint agent's credentials and removes it from the fleet registry.
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpDelete("{agentId}")]
+    [ProducesResponseType(typeof(DeleteAgentResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult DeleteAgent(string agentId)
+    {
+        if (string.IsNullOrWhiteSpace(agentId))
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Agent ID",
+                Detail = "An agentId path parameter is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        if (!_agentFleet.DeleteAgent(agentId))
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Agent Not Found",
+                Detail = $"No enrolled agent found with ID '{agentId}'.",
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(new DeleteAgentResponse
+        {
+            Deleted = true,
+            AgentId = agentId.Trim()
+        });
+    }
+}

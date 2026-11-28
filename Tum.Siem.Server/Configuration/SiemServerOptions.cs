@@ -20,5 +20,5 @@ public sealed class SiemServerOptions
     public string RulesDirectory { get; set; } = "rules";
     public double AlertRiskThreshold { get; set; } = 70.0;
     public string NtpServerHost { get; set; } = "time.navy.mi.th";
-    public string[] CorsOrigins { get; set; } = ["*"];
+    public string[] CorsOrigins { get; set; } = ["http://localhost:5173", "http://localhost:5200"];
 }

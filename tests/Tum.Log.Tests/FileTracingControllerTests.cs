@@ -30,8 +30,9 @@ public class FileTracingControllerTests
         var okResult = Assert.IsType<OkObjectResult>(actionResult.Result);
         var response = Assert.IsType<EbpfFileStatusResponse>(okResult.Value);
 
-        Assert.Equal("TUM-eBPF-FIM", response.Engine);
-        Assert.Equal("Active", response.Status);
+        Assert.Equal("TUM-FIM", response.Engine);
+        Assert.Equal("Standby", response.Status);
+        Assert.Equal("PassiveTraceAnalyzer", response.Mode);
         Assert.NotNull(response.Statistics);
     }
 
@@ -83,43 +84,54 @@ public class FileTracingControllerTests
     }
 
     [Fact]
-    public void SimulateTampering_BinaryModification_ReturnsCriticalThreatAlert()
+    public void IngestTrace_BinaryModification_ReturnsCriticalThreatAlert()
     {
-        var request = new SimulateTamperRequest
+        _controller.RegisterBaseline(new RegisterBaselineRequest
         {
-            AttackType = "BinaryModification",
-            TargetPath = "/usr/bin/sudo",
-            AttackerProcess = "apt_simulator.bin"
+            FilePath = "/usr/bin/sudo",
+            ExpectedSha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+        });
+
+        var trace = new EbpfFileTraceRaw
+        {
+            Pid = 9981,
+            Uid = 0,
+            ProcessName = "apt_simulator.bin",
+            FilePath = "/usr/bin/sudo",
+            Syscall = EbpfFileSyscall.Write,
+            BufferContent = System.Text.Encoding.UTF8.GetBytes("MALICIOUS_MODIFICATION"),
+            Timestamp = DateTime.UtcNow
         };
 
-        var actionResult = _controller.SimulateTampering(request);
-        var okResult = Assert.IsType<OkObjectResult>(actionResult.Result);
-        var response = Assert.IsType<SimulateTamperResponse>(okResult.Value);
-        var alert = response.Alert;
+        var actionResult = _controller.IngestTrace(trace);
+        var okResult = Assert.IsType<OkObjectResult>(actionResult);
+        var alert = Assert.IsType<EbpfFileEvent>(okResult.Value);
 
         Assert.NotNull(alert);
-        Assert.True(alert!.IsTampering);
+        Assert.True(alert.IsTampering);
         Assert.Equal("Critical", alert.Severity);
         Assert.Equal("T1565.001", alert.MitreTechniqueId);
     }
 
     [Fact]
-    public void SimulateTampering_LogWipe_ReturnsCriticalAntiForensicAlert()
+    public void IngestTrace_LogWipe_ReturnsCriticalAntiForensicAlert()
     {
-        var request = new SimulateTamperRequest
+        var trace = new EbpfFileTraceRaw
         {
-            AttackType = "LogWipe",
-            TargetPath = "/var/log/tum-siem/tamper_ledger.jsonl",
-            AttackerProcess = "wiper_daemon"
+            Pid = 9982,
+            Uid = 0,
+            ProcessName = "wiper_daemon",
+            FilePath = "/var/log/tum-siem/tamper_ledger.jsonl",
+            Syscall = EbpfFileSyscall.UnlinkAt,
+            Timestamp = DateTime.UtcNow
         };
 
-        var actionResult = _controller.SimulateTampering(request);
-        var okResult = Assert.IsType<OkObjectResult>(actionResult.Result);
-        var response = Assert.IsType<SimulateTamperResponse>(okResult.Value);
-        var alert = response.Alert;
+        var actionResult = _controller.IngestTrace(trace);
+        var okResult = Assert.IsType<OkObjectResult>(actionResult);
+        var alert = Assert.IsType<EbpfFileEvent>(okResult.Value);
 
         Assert.NotNull(alert);
-        Assert.True(alert!.IsTampering);
+        Assert.True(alert.IsTampering);
         Assert.Equal("Critical", alert.Severity);
         Assert.Equal("T1070.004", alert.MitreTechniqueId);
     }
@@ -127,8 +139,16 @@ public class FileTracingControllerTests
     [Fact]
     public void GetTamperingAlerts_ReturnsRecentAlertList()
     {
-        // Generate an alert first via simulation
-        _controller.SimulateTampering(new SimulateTamperRequest());
+        var trace = new EbpfFileTraceRaw
+        {
+            Pid = 9982,
+            Uid = 0,
+            ProcessName = "wiper_daemon",
+            FilePath = "/var/log/tum-siem/tamper_ledger.jsonl",
+            Syscall = EbpfFileSyscall.UnlinkAt,
+            Timestamp = DateTime.UtcNow
+        };
+        _controller.IngestTrace(trace);
 
         var actionResult = _controller.GetTamperingAlerts(10);
         var okResult = Assert.IsType<OkObjectResult>(actionResult.Result);

@@ -30,13 +30,69 @@ public class EbpfPacketSnifferTests
         Assert.Equal("10.0.0.1", ev.DestinationIp);
         Assert.Equal(54321, ev.SourcePort);
         Assert.Equal(443, ev.DestinationPort);
-        Assert.True(ev.IsSynScan);
+        Assert.False(ev.IsSynScan);
         Assert.Contains("SYN", ev.TcpFlags);
 
         var stats = sniffer.GetStatistics();
         Assert.Equal(1, stats.TotalPacketsCaptured);
         Assert.Equal(1, stats.TcpPackets);
-        Assert.Equal(1, stats.SynScansDetected);
+        Assert.Equal(0, stats.SynScansDetected);
+    }
+
+    [Fact]
+    public void IngestPacket_MultiPortTcpSynBurst_DetectsSynScanAboveThreshold()
+    {
+        var sniffer = new EbpfPacketSniffer();
+        var baseTime = new DateTime(2026, 11, 27, 12, 0, 0, DateTimeKind.Utc);
+        EbpfPacketEvent? lastEvent = null;
+
+        for (ushort port = 20; port < 30; port++)
+        {
+            var packet = CreateMockTcpPacket(
+                srcIp: new byte[] { 198, 51, 100, 77 },
+                dstIp: new byte[] { 10, 0, 0, 1 },
+                srcPort: (ushort)(40000 + port),
+                dstPort: port,
+                tcpFlags: 0x02 // SYN only
+            );
+
+            lastEvent = sniffer.IngestPacket(packet, baseTime.AddMilliseconds(port));
+            if (port < 29)
+            {
+                Assert.False(lastEvent!.IsSynScan);
+            }
+        }
+
+        Assert.NotNull(lastEvent);
+        Assert.True(lastEvent!.IsSynScan);
+        Assert.Equal(1, sniffer.GetStatistics().SynScansDetected);
+    }
+
+    [Fact]
+    public void IngestPacket_ValidTlsClientHello_ExtractsRealSniExtension()
+    {
+        var sniffer = new EbpfPacketSniffer();
+        var tlsPacket = CreateMockTlsClientHelloPacket(
+            srcIp: new byte[] { 192, 168, 1, 20 },
+            dstIp: new byte[] { 93, 184, 216, 34 },
+            sniHost: "vault.tum.internal");
+
+        var ev = sniffer.IngestPacket(tlsPacket, DateTime.UtcNow);
+
+        Assert.NotNull(ev);
+        Assert.Equal("vault.tum.internal", ev!.TlsSni);
+
+        // Non-ClientHello payload containing ".com" text must NOT trigger fake SNI extraction
+        var fakeTlsPacket = CreateMockTcpPacketWithPayload(
+            srcIp: new byte[] { 192, 168, 1, 21 },
+            dstIp: new byte[] { 93, 184, 216, 34 },
+            srcPort: 50000,
+            dstPort: 443,
+            tcpFlags: 0x18,
+            payload: Encoding.ASCII.GetBytes("\x16\x03\x03\x00\x20" + "random_data_evil.com_padding_bytes"));
+
+        var fakeEv = sniffer.IngestPacket(fakeTlsPacket, DateTime.UtcNow);
+        Assert.Null(fakeEv!.TlsSni);
     }
 
     [Fact]
@@ -202,5 +258,69 @@ public class EbpfPacketSnifferTests
         list.AddRange(new byte[] { 0x00, 0x01 }); // QCLASS IN
 
         return list.ToArray();
+    }
+
+    private static byte[] CreateMockTcpPacketWithPayload(byte[] srcIp, byte[] dstIp, ushort srcPort, ushort dstPort, byte tcpFlags, byte[] payload)
+    {
+        var header = CreateMockTcpPacket(srcIp, dstIp, srcPort, dstPort, tcpFlags);
+        var full = new byte[header.Length + payload.Length];
+        Buffer.BlockCopy(header, 0, full, 0, header.Length);
+        Buffer.BlockCopy(payload, 0, full, header.Length, payload.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(full.AsSpan(16, 2), (ushort)(20 + 20 + payload.Length));
+        return full;
+    }
+
+    private static byte[] CreateMockTlsClientHelloPacket(byte[] srcIp, byte[] dstIp, string sniHost)
+    {
+        byte[] hostBytes = Encoding.ASCII.GetBytes(sniHost);
+
+        // server_name extension payload: listLen(2) + type(1=0x00) + hostLen(2) + hostBytes
+        var sniData = new List<byte>();
+        ushort listLen = (ushort)(3 + hostBytes.Length);
+        sniData.Add((byte)(listLen >> 8));
+        sniData.Add((byte)(listLen & 0xFF));
+        sniData.Add(0x00); // host_name
+        sniData.Add((byte)(hostBytes.Length >> 8));
+        sniData.Add((byte)(hostBytes.Length & 0xFF));
+        sniData.AddRange(hostBytes);
+
+        // Extensions block: extType(2=0x0000) + extLen(2) + sniData
+        var extBlock = new List<byte>();
+        extBlock.AddRange(new byte[] { 0x00, 0x00 });
+        extBlock.Add((byte)(sniData.Count >> 8));
+        extBlock.Add((byte)(sniData.Count & 0xFF));
+        extBlock.AddRange(sniData);
+
+        // ClientHello body
+        var clientHello = new List<byte>();
+        clientHello.AddRange(new byte[] { 0x03, 0x03 }); // TLS 1.2
+        clientHello.AddRange(new byte[32]); // Random
+        clientHello.Add(0x00); // SessionID len 0
+        clientHello.AddRange(new byte[] { 0x00, 0x02, 0x13, 0x01 }); // CipherSuites len 2
+        clientHello.AddRange(new byte[] { 0x01, 0x00 }); // CompressionMethods len 1 (null)
+        clientHello.Add((byte)(extBlock.Count >> 8));
+        clientHello.Add((byte)(extBlock.Count & 0xFF));
+        clientHello.AddRange(extBlock);
+
+        // Handshake header: 0x01 + 3-byte length
+        var handshake = new List<byte>
+        {
+            0x01,
+            (byte)((clientHello.Count >> 16) & 0xFF),
+            (byte)((clientHello.Count >> 8) & 0xFF),
+            (byte)(clientHello.Count & 0xFF)
+        };
+        handshake.AddRange(clientHello);
+
+        // TLS record header: 0x16 0x03 0x01 + 2-byte length
+        var tlsRecord = new List<byte>
+        {
+            0x16, 0x03, 0x01,
+            (byte)(handshake.Count >> 8),
+            (byte)(handshake.Count & 0xFF)
+        };
+        tlsRecord.AddRange(handshake);
+
+        return CreateMockTcpPacketWithPayload(srcIp, dstIp, 54321, 443, 0x18, tlsRecord.ToArray());
     }
 }

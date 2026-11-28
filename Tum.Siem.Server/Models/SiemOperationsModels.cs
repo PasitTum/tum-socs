@@ -1,0 +1,233 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+namespace Tum.Siem.Server.Models;
+
+// =========================================================================
+// 1. Sigma Rule Toggle & Live Log Sandbox Tester Models
+// =========================================================================
+
+public sealed record ToggleSigmaRuleRequest
+{
+    public bool Enabled { get; init; }
+}
+
+public sealed record ToggleSigmaRuleResponse
+{
+    public string RuleId { get; init; } = string.Empty;
+    public bool Enabled { get; init; }
+    public int ActiveRuleCount { get; init; }
+    public int TotalRuleCount { get; init; }
+}
+
+public sealed record TestSigmaRulesRequest
+{
+    public string? RawLog { get; init; }
+    public string? EventName { get; init; }
+    public string? ClientIp { get; init; }
+    public string? HttpMethod { get; init; }
+    public string? RequestPath { get; init; }
+    public string? Severity { get; init; }
+}
+
+public sealed record TestSigmaRuleMatchDto
+{
+    public string RuleId { get; init; } = string.Empty;
+    public string Title { get; init; } = string.Empty;
+    public string Level { get; init; } = string.Empty;
+    public IReadOnlyList<string> MitreTechniques { get; init; } = Array.Empty<string>();
+    public string Condition { get; init; } = string.Empty;
+}
+
+public sealed record TestSigmaRulesResponse
+{
+    public string SanitizedPayload { get; init; } = string.Empty;
+    public int PiiRedactedCount { get; init; }
+    public double RiskScore { get; init; }
+    public string SeverityBand { get; init; } = "Informational";
+    public int MatchedCount { get; init; }
+    public IReadOnlyList<TestSigmaRuleMatchDto> Matches { get; init; } = Array.Empty<TestSigmaRuleMatchDto>();
+}
+
+// =========================================================================
+// 2. Endpoint Agent Fleet Models
+// =========================================================================
+
+public static class AgentStatusValues
+{
+    public const string Pending = "pending";
+    public const string Active = "active";
+    public const string Disconnected = "disconnected";
+}
+
+public sealed record EnrollAgentRequest
+{
+    public string Hostname { get; init; } = string.Empty;
+    public string? AgentGroup { get; init; }
+    public string? OsPlatform { get; init; }
+}
+
+public sealed record AgentHeartbeatRequest
+{
+    public string? IpAddress { get; init; }
+    public string? OsVersion { get; init; }
+    public double? CpuUsagePercent { get; init; }
+    public double? MemoryUsagePercent { get; init; }
+    public double? DiskUsagePercent { get; init; }
+    public int? InstalledPackagesCount { get; init; }
+}
+
+public sealed record AgentSummaryDto
+{
+    public string AgentId { get; init; } = string.Empty;
+    public string Hostname { get; init; } = string.Empty;
+    public string AgentGroup { get; init; } = "default";
+    public string OsPlatform { get; init; } = "linux";
+    public string? OsVersion { get; init; }
+    public string? IpAddress { get; init; }
+    public string Status { get; init; } = AgentStatusValues.Pending;
+    public double? CpuUsagePercent { get; init; }
+    public double? MemoryUsagePercent { get; init; }
+    public double? DiskUsagePercent { get; init; }
+    public int? InstalledPackagesCount { get; init; }
+    public DateTimeOffset EnrolledAtUtc { get; init; }
+    public DateTimeOffset? LastHeartbeatUtc { get; init; }
+}
+
+public sealed record AgentFleetSummaryResponse
+{
+    public int TotalAgents { get; init; }
+    public int ActiveAgents { get; init; }
+    public int DisconnectedAgents { get; init; }
+    public int PendingAgents { get; init; }
+    public IReadOnlyList<AgentSummaryDto> Agents { get; init; } = Array.Empty<AgentSummaryDto>();
+}
+
+public sealed record EnrollAgentResponse
+{
+    public AgentSummaryDto Agent { get; init; } = new();
+    public string EnrollmentToken { get; init; } = string.Empty;
+    public string HeartbeatEndpoint { get; init; } = string.Empty;
+    public string CurlCommand { get; init; } = string.Empty;
+    public string PowerShellCommand { get; init; } = string.Empty;
+}
+
+public sealed record DeleteAgentResponse
+{
+    public bool Deleted { get; init; }
+    public string AgentId { get; init; } = string.Empty;
+}
+
+// =========================================================================
+// 3. Security Incident Triage Models
+// =========================================================================
+
+public static class IncidentTaxonomy
+{
+    public static readonly IReadOnlySet<string> AllowedStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "open",
+        "investigating",
+        "contained",
+        "resolved",
+        "false_positive"
+    };
+
+    public static readonly IReadOnlyDictionary<string, string> CanonicalSeverities =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Critical"] = "Critical",
+            ["High"] = "High",
+            ["Medium"] = "Medium",
+            ["Low"] = "Low"
+        };
+
+    public static bool TryNormalizeStatus(string? status, out string normalized)
+    {
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            string trimmed = status.Trim().ToLowerInvariant();
+            if (AllowedStatuses.Contains(trimmed))
+            {
+                normalized = trimmed;
+                return true;
+            }
+        }
+
+        normalized = string.Empty;
+        return false;
+    }
+
+    public static bool TryNormalizeSeverity(string? severity, out string normalized)
+    {
+        if (!string.IsNullOrWhiteSpace(severity) &&
+            CanonicalSeverities.TryGetValue(severity.Trim(), out string? canonical))
+        {
+            normalized = canonical;
+            return true;
+        }
+
+        normalized = string.Empty;
+        return false;
+    }
+}
+
+public sealed record IncidentNoteDto
+{
+    public string NoteId { get; init; } = string.Empty;
+    public string Author { get; init; } = string.Empty;
+    public string Content { get; init; } = string.Empty;
+    public DateTimeOffset CreatedAtUtc { get; init; }
+}
+
+public sealed record SecurityIncidentDto
+{
+    public string IncidentId { get; init; } = string.Empty;
+    public string Title { get; init; } = string.Empty;
+    public string Severity { get; init; } = "Medium";
+    public string Status { get; init; } = "open";
+    public string Description { get; init; } = string.Empty;
+    public string? AssignedTo { get; init; }
+    public string CreatedBy { get; init; } = "system";
+    public string? SourceIp { get; init; }
+    public IReadOnlyList<string> RelatedLogIds { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> MitreTechniques { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<IncidentNoteDto> Notes { get; init; } = Array.Empty<IncidentNoteDto>();
+    public DateTimeOffset CreatedAtUtc { get; init; }
+    public DateTimeOffset UpdatedAtUtc { get; init; }
+}
+
+public sealed record IncidentListResponse
+{
+    public int TotalCount { get; init; }
+    public int OpenCount { get; init; }
+    public int InvestigatingCount { get; init; }
+    public int ContainedCount { get; init; }
+    public int ResolvedCount { get; init; }
+    public IReadOnlyList<SecurityIncidentDto> Items { get; init; } = Array.Empty<SecurityIncidentDto>();
+}
+
+public sealed record CreateIncidentRequest
+{
+    public string Title { get; init; } = string.Empty;
+    public string Severity { get; init; } = "Medium";
+    public string? Description { get; init; }
+    public string? AssignedTo { get; init; }
+    public IReadOnlyList<string>? RelatedLogIds { get; init; }
+    public IReadOnlyList<string>? MitreTechniques { get; init; }
+    public string? SourceIp { get; init; }
+}
+
+public sealed record UpdateIncidentRequest
+{
+    public string? Status { get; init; }
+    public string? AssignedTo { get; init; }
+    public string? AppendNote { get; init; }
+    public string? Severity { get; init; }
+}
+
+public sealed record DeleteIncidentResponse
+{
+    public bool Deleted { get; init; }
+    public string IncidentId { get; init; } = string.Empty;
+}

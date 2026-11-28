@@ -1,13 +1,19 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Trust.Security.Infrastructure.Risk;
 
 namespace Tum.Siem.Server.Controllers;
 
+[Authorize]
 [ApiController]
 [Route("api/[controller]")]
 [Produces("application/json")]
@@ -15,31 +21,69 @@ public sealed class SigmaController : ControllerBase
 {
     private readonly ISigmaRuleEngine _sigmaEngine;
     private readonly ISigmaRuleLoaderService _ruleLoader;
+    private readonly ITumPiiSanitizer _piiSanitizer;
+    private readonly IDynamicRiskEngine _riskEngine;
 
     public SigmaController(
         ISigmaRuleEngine sigmaEngine,
-        ISigmaRuleLoaderService ruleLoader)
+        ISigmaRuleLoaderService ruleLoader,
+        ITumPiiSanitizer? piiSanitizer = null,
+        IDynamicRiskEngine? riskEngine = null)
     {
         _sigmaEngine = sigmaEngine ?? throw new ArgumentNullException(nameof(sigmaEngine));
         _ruleLoader = ruleLoader ?? throw new ArgumentNullException(nameof(ruleLoader));
+        _piiSanitizer = piiSanitizer ?? new TumPiiSanitizer();
+        _riskEngine = riskEngine ?? new DynamicRiskEngine();
     }
 
     /// <summary>
-    /// Gets metrics regarding currently loaded and active SigmaHQ detection rules.
+    /// Gets metrics and full inventory of currently loaded SigmaHQ detection rules (including disabled rules).
     /// </summary>
     [HttpGet("rules")]
     [ProducesResponseType(typeof(SigmaRulesCountResponse), StatusCodes.Status200OK)]
     public IActionResult GetRulesSummary()
     {
+        var rules = _sigmaEngine.GetRules()
+            .Select(r => new SigmaRuleItemDto
+            {
+                Id = r.Id,
+                Title = r.Title,
+                Description = r.Description,
+                Status = r.Status,
+                Level = r.Level.ToString().ToLowerInvariant(),
+                LogSourceCategory = r.LogSource?.Category,
+                LogSourceProduct = r.LogSource?.Product,
+                LogSourceService = r.LogSource?.Service,
+                Tags = r.Tags,
+                MitreTechniques = r.GetMitreTechniques(),
+                Condition = r.Condition,
+                Selections = r.Selections,
+                FalsePositives = r.FalsePositives,
+                Enabled = r.Enabled,
+                Source = string.IsNullOrWhiteSpace(r.Source) ? "standard" : r.Source
+            })
+            .OrderByDescending(r => r.Level switch
+            {
+                "critical" => 4,
+                "high" => 3,
+                "medium" => 2,
+                _ => 1
+            })
+            .ThenBy(r => r.Title, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         return Ok(new SigmaRulesCountResponse
         {
-            ActiveRuleCount = _sigmaEngine.ActiveRuleCount
+            ActiveRuleCount = _sigmaEngine.ActiveRuleCount,
+            TotalRuleCount = rules.Count,
+            Rules = rules
         });
     }
 
     /// <summary>
     /// Compiles and hot-registers a community Sigma rule from raw YAML content.
     /// </summary>
+    [Authorize(Roles = "Admin")]
     [HttpPost("rules")]
     [Consumes("text/plain", "application/x-yaml", "application/json")]
     [ProducesResponseType(typeof(RegisterSigmaRuleResponse), StatusCodes.Status200OK)]
@@ -78,5 +122,210 @@ public sealed class SigmaController : ControllerBase
                 Status = StatusCodes.Status400BadRequest
             });
         }
+    }
+
+    /// <summary>
+    /// Uploads and hot-compiles one or more Sigma rule configuration files (.yml, .yaml, .json, .zip).
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpPost("rules/upload")]
+    [Consumes("multipart/form-data")]
+    [RequestSizeLimit(5 * 1024 * 1024)]
+    [ProducesResponseType(typeof(UploadSigmaRulesResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(UploadSigmaRulesResponse), StatusCodes.Status400BadRequest)]
+    public IActionResult UploadRules([FromForm] List<IFormFile>? files)
+    {
+        if (files == null || files.Count == 0)
+        {
+            return BadRequest(new UploadSigmaRulesResponse
+            {
+                ImportedCount = 0,
+                FailedCount = 1,
+                ActiveRuleCount = _sigmaEngine.ActiveRuleCount,
+                Errors = new[]
+                {
+                    new SigmaRuleImportErrorDto
+                    {
+                        SourceFile = "(request)",
+                        Error = "At least one .yml, .yaml, .json, or .zip rule file must be uploaded."
+                    }
+                }
+            });
+        }
+
+        var openedStreams = new List<Stream>(files.Count);
+        try
+        {
+            var inputs = new List<(string FileName, Stream Content)>(files.Count);
+            foreach (var file in files)
+            {
+                var stream = file.OpenReadStream();
+                openedStreams.Add(stream);
+                inputs.Add((file.FileName, stream));
+            }
+
+            var result = _ruleLoader.ImportFromFiles(inputs);
+            if (result.ImportedCount == 0 && result.FailedCount > 0)
+            {
+                return BadRequest(result);
+            }
+
+            return Ok(result);
+        }
+        finally
+        {
+            foreach (var stream in openedStreams)
+            {
+                stream.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enables or disables a Sigma detection rule without deleting it.
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpPatch("rules/{ruleId}/toggle")]
+    [ProducesResponseType(typeof(ToggleSigmaRuleResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult ToggleRule(string ruleId, [FromBody] ToggleSigmaRuleRequest? request)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId))
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Rule ID",
+                Detail = "A ruleId path parameter is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Toggle Request",
+                Detail = "Request body with 'enabled' boolean is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        bool updated = _ruleLoader.SetRuleEnabled(ruleId, request.Enabled);
+        if (!updated)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Sigma Rule Not Found",
+                Detail = $"No Sigma rule found with ID '{ruleId}'.",
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(new ToggleSigmaRuleResponse
+        {
+            RuleId = ruleId.Trim(),
+            Enabled = request.Enabled,
+            ActiveRuleCount = _sigmaEngine.ActiveRuleCount,
+            TotalRuleCount = _sigmaEngine.GetRules().Count
+        });
+    }
+
+    /// <summary>
+    /// Evaluates an ephemeral log event against active compiled Sigma rules, PII sanitizer, and risk scoring without writing to WORM storage.
+    /// </summary>
+    [Authorize]
+    [HttpPost("rules/test")]
+    [ProducesResponseType(typeof(TestSigmaRulesResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public IActionResult TestRules([FromBody] TestSigmaRulesRequest? request)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Sandbox Payload",
+                Detail = "A JSON request body is required for log sandbox evaluation.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var (sanitizedPayload, detections) = _piiSanitizer.SanitizeText(request.RawLog ?? string.Empty);
+
+        var ephemeralEntry = new TumLogEntry
+        {
+            EventName = string.IsNullOrWhiteSpace(request.EventName) ? "SANDBOX.TEST" : request.EventName.Trim(),
+            ClientIp = string.IsNullOrWhiteSpace(request.ClientIp) ? "127.0.0.1" : request.ClientIp.Trim(),
+            HttpMethod = string.IsNullOrWhiteSpace(request.HttpMethod) ? null : request.HttpMethod.Trim(),
+            RequestPath = string.IsNullOrWhiteSpace(request.RequestPath) ? null : request.RequestPath.Trim(),
+            Severity = string.IsNullOrWhiteSpace(request.Severity) ? "Information" : request.Severity.Trim(),
+            PayloadSanitized = sanitizedPayload,
+            PiiRedactedCount = detections.Count,
+            RedactedDetails = detections
+        };
+
+        var matches = _sigmaEngine.Evaluate(ephemeralEntry);
+        var risk = _riskEngine.EvaluateRisk(ephemeralEntry, matches);
+
+        var conditionByRuleId = _sigmaEngine.GetRules()
+            .GroupBy(r => r.Id, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First().Condition, StringComparer.OrdinalIgnoreCase);
+
+        var matchDtos = matches.Select(m => new TestSigmaRuleMatchDto
+        {
+            RuleId = m.RuleId,
+            Title = m.RuleTitle,
+            Level = m.Level.ToString().ToLowerInvariant(),
+            MitreTechniques = m.MitreTechniques,
+            Condition = conditionByRuleId.TryGetValue(m.RuleId, out string? cond) ? cond : string.Empty
+        }).ToList();
+
+        return Ok(new TestSigmaRulesResponse
+        {
+            SanitizedPayload = sanitizedPayload,
+            PiiRedactedCount = detections.Count,
+            RiskScore = risk.Score,
+            SeverityBand = risk.SeverityBand.ToString(),
+            MatchedCount = matchDtos.Count,
+            Matches = matchDtos
+        });
+    }
+
+    /// <summary>
+    /// Removes an active Sigma detection rule from the engine and deletes persisted custom rule artifacts.
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpDelete("rules/{ruleId}")]
+    [ProducesResponseType(typeof(DeleteSigmaRuleResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult DeleteRule(string ruleId)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId))
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Rule ID",
+                Detail = "A ruleId path parameter is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        bool removed = _ruleLoader.DeleteRule(ruleId);
+        if (!removed)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Sigma Rule Not Found",
+                Detail = $"No active Sigma rule found with ID '{ruleId}'.",
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(new DeleteSigmaRuleResponse
+        {
+            Message = "Rule removed successfully",
+            RuleId = ruleId,
+            ActiveRuleCount = _sigmaEngine.ActiveRuleCount
+        });
     }
 }

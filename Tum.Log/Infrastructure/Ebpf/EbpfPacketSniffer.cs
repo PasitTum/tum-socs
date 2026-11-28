@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Text;
 using Tum.Log.Core.Interfaces;
 using Tum.Log.Core.Models;
@@ -9,15 +10,66 @@ using Tum.Trust.Security.Core.Models.Logging;
 namespace Tum.Log.Infrastructure.Ebpf;
 
 /// <summary>
-/// Production-ready eBPF / Kernel Network Packet Sniffing &amp; Telemetry Hook engine.
-/// Parses raw link-layer Ethernet, IPv4, TCP, UDP, DNS, and TLS SNI frames,
+/// Network Packet &amp; Frame Telemetry Parser.
+/// Parses raw link-layer Ethernet, IPv4, TCP, UDP, DNS, and TLS SNI frames (received via raw socket, AF_XDP, or pcap),
 /// detecting port scans and streaming telemetry into the OpenSIEM RingBuffer.
 /// </summary>
 public class EbpfPacketSniffer : IEbpfPacketSniffer
 {
+    private sealed class SynSourceTracker
+    {
+        private readonly Queue<(DateTime Timestamp, int Port)> _synEvents = new();
+        private readonly object _gate = new();
+
+        public bool RecordSynAndCheckScan(DateTime timestamp, int dstPort, TimeSpan window, int distinctPortThreshold, int totalSynThreshold)
+        {
+            DateTime effectiveTs = timestamp == default ? DateTime.UtcNow : timestamp;
+            DateTime cutoff = effectiveTs - window;
+
+            lock (_gate)
+            {
+                while (_synEvents.Count > 0 && _synEvents.Peek().Timestamp < cutoff)
+                {
+                    _synEvents.Dequeue();
+                }
+
+                _synEvents.Enqueue((effectiveTs, dstPort));
+
+                if (_synEvents.Count >= totalSynThreshold)
+                {
+                    return true;
+                }
+
+                var distinctPorts = new HashSet<int>();
+                foreach (var ev in _synEvents)
+                {
+                    distinctPorts.Add(ev.Port);
+                    if (distinctPorts.Count >= distinctPortThreshold)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+    }
+
+    private static readonly TimeSpan SynScanWindow = TimeSpan.FromSeconds(60);
+    private const int SynScanDistinctPortThreshold = 10;
+    private const int SynScanTotalSynThreshold = 20;
+
     private readonly EbpfSnifferOptions _options;
     private readonly ITumRingBufferIngestor? _ringBuffer;
-    private readonly EbpfSnifferStats _stats = new();
+    private readonly ConcurrentDictionary<string, SynSourceTracker> _synTrackers = new(StringComparer.Ordinal);
+
+    private long _totalPacketsCaptured;
+    private long _totalBytesCaptured;
+    private long _tcpPackets;
+    private long _udpPackets;
+    private long _icmpPackets;
+    private long _synScansDetected;
+    private long _dnsQueriesExtracted;
     private bool _isRunning;
 
     public bool IsRunning => _isRunning;
@@ -43,15 +95,24 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
     }
 
     /// <inheritdoc />
-    public EbpfSnifferStats GetStatistics() => _stats;
+    public EbpfSnifferStats GetStatistics() => new()
+    {
+        TotalPacketsCaptured = Interlocked.Read(ref _totalPacketsCaptured),
+        TotalBytesCaptured = Interlocked.Read(ref _totalBytesCaptured),
+        TcpPackets = Interlocked.Read(ref _tcpPackets),
+        UdpPackets = Interlocked.Read(ref _udpPackets),
+        IcmpPackets = Interlocked.Read(ref _icmpPackets),
+        SynScansDetected = Interlocked.Read(ref _synScansDetected),
+        DnsQueriesExtracted = Interlocked.Read(ref _dnsQueriesExtracted)
+    };
 
     /// <inheritdoc />
     public EbpfPacketEvent? IngestPacket(byte[] rawPacketBytes, DateTime timestamp)
     {
         if (rawPacketBytes == null || rawPacketBytes.Length < 14) return null;
 
-        _stats.TotalPacketsCaptured++;
-        _stats.TotalBytesCaptured += rawPacketBytes.Length;
+        Interlocked.Increment(ref _totalPacketsCaptured);
+        Interlocked.Add(ref _totalBytesCaptured, rawPacketBytes.Length);
 
         // 1. Ethernet Header (14 bytes)
         ushort etherType = BinaryPrimitives.ReadUInt16BigEndian(rawPacketBytes.AsSpan(12, 2));
@@ -86,7 +147,7 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
         // 3. TCP Protocol (6)
         if (protocolNum == 6 && rawPacketBytes.Length >= transportStart + 20)
         {
-            _stats.TcpPackets++;
+            Interlocked.Increment(ref _tcpPackets);
             packetEvent.Protocol = "TCP";
             packetEvent.SourcePort = BinaryPrimitives.ReadUInt16BigEndian(rawPacketBytes.AsSpan(transportStart, 2));
             packetEvent.DestinationPort = BinaryPrimitives.ReadUInt16BigEndian(rawPacketBytes.AsSpan(transportStart + 2, 2));
@@ -101,11 +162,15 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
 
             packetEvent.TcpFlags = flagsBuilder.ToString().Trim();
 
-            // Detect SYN Scan (SYN is set without ACK)
+            // Detect SYN Scan via sliding-window threshold (>= 10 distinct dst ports or >= 20 SYNs without ACK)
             if ((flagsByte & 0x02) != 0 && (flagsByte & 0x10) == 0)
             {
-                packetEvent.IsSynScan = true;
-                _stats.SynScansDetected++;
+                var tracker = _synTrackers.GetOrAdd(srcIp, static _ => new SynSourceTracker());
+                if (tracker.RecordSynAndCheckScan(timestamp, packetEvent.DestinationPort, SynScanWindow, SynScanDistinctPortThreshold, SynScanTotalSynThreshold))
+                {
+                    packetEvent.IsSynScan = true;
+                    Interlocked.Increment(ref _synScansDetected);
+                }
             }
 
             int tcpDataOffset = ((rawPacketBytes[transportStart + 12] >> 4) & 0x0F) * 4;
@@ -114,13 +179,13 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
             // Extract TLS SNI on Port 443
             if (_options.EnableTlsSniExtraction && (packetEvent.DestinationPort == 443 || packetEvent.SourcePort == 443))
             {
-                if (rawPacketBytes.Length > payloadStart + 5 && rawPacketBytes[payloadStart] == 0x16) // TLS Handshake
+                if (tcpDataOffset >= 20 && rawPacketBytes.Length > payloadStart + 5 && rawPacketBytes[payloadStart] == 0x16)
                 {
                     packetEvent.TlsSni = ExtractTlsSni(rawPacketBytes, payloadStart);
                 }
             }
 
-            if (rawPacketBytes.Length > payloadStart)
+            if (tcpDataOffset >= 20 && rawPacketBytes.Length > payloadStart)
             {
                 int len = Math.Min(_options.MaxPayloadSnippetLength, rawPacketBytes.Length - payloadStart);
                 packetEvent.PayloadSnippet = Encoding.ASCII.GetString(rawPacketBytes, payloadStart, len);
@@ -129,7 +194,7 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
         // 4. UDP Protocol (17)
         else if (protocolNum == 17 && rawPacketBytes.Length >= transportStart + 8)
         {
-            _stats.UdpPackets++;
+            Interlocked.Increment(ref _udpPackets);
             packetEvent.Protocol = "UDP";
             packetEvent.SourcePort = BinaryPrimitives.ReadUInt16BigEndian(rawPacketBytes.AsSpan(transportStart, 2));
             packetEvent.DestinationPort = BinaryPrimitives.ReadUInt16BigEndian(rawPacketBytes.AsSpan(transportStart + 2, 2));
@@ -140,7 +205,7 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
                 packetEvent.DnsQuery = ExtractDnsQuery(rawPacketBytes, payloadStart);
                 if (packetEvent.DnsQuery != null)
                 {
-                    _stats.DnsQueriesExtracted++;
+                    Interlocked.Increment(ref _dnsQueriesExtracted);
                 }
             }
 
@@ -153,7 +218,7 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
         // 5. ICMP (1)
         else if (protocolNum == 1)
         {
-            _stats.IcmpPackets++;
+            Interlocked.Increment(ref _icmpPackets);
             packetEvent.Protocol = "ICMP";
         }
 
@@ -202,19 +267,122 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
 
     private static string? ExtractTlsSni(byte[] packet, int payloadStart)
     {
-        // Simple search for SNI extension marker in TLS Client Hello
-        string text = Encoding.ASCII.GetString(packet, payloadStart, Math.Min(256, packet.Length - payloadStart));
-        int hostIdx = text.IndexOf(".com", StringComparison.OrdinalIgnoreCase);
-        if (hostIdx > 4)
+        // TLS Record Header: ContentType(1)=0x16, Version(2), Length(2)
+        if (payloadStart + 5 > packet.Length || packet[payloadStart] != 0x16)
         {
-            int start = Math.Max(0, hostIdx - 20);
-            return text.Substring(start, hostIdx - start + 4).Trim('\0', ' ', '\r', '\n');
+            return null;
         }
+
+        ushort recordLength = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(payloadStart + 3, 2));
+        int recordEnd = Math.Min(packet.Length, payloadStart + 5 + recordLength);
+        int pos = payloadStart + 5;
+
+        // Handshake Header: HandshakeType(1)=0x01 (ClientHello), Length(3)
+        if (pos + 4 > recordEnd || packet[pos] != 0x01)
+        {
+            return null;
+        }
+        pos += 4;
+
+        // ClientHello: ClientVersion(2) + Random(32)
+        if (pos + 34 > recordEnd)
+        {
+            return null;
+        }
+        pos += 34;
+
+        // SessionID: Length(1) + bytes
+        if (pos + 1 > recordEnd)
+        {
+            return null;
+        }
+        int sessionIdLen = packet[pos++];
+        if (pos + sessionIdLen > recordEnd)
+        {
+            return null;
+        }
+        pos += sessionIdLen;
+
+        // CipherSuites: Length(2) + bytes
+        if (pos + 2 > recordEnd)
+        {
+            return null;
+        }
+        ushort cipherSuitesLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(pos, 2));
+        pos += 2;
+        if (pos + cipherSuitesLen > recordEnd)
+        {
+            return null;
+        }
+        pos += cipherSuitesLen;
+
+        // CompressionMethods: Length(1) + bytes
+        if (pos + 1 > recordEnd)
+        {
+            return null;
+        }
+        int compressionLen = packet[pos++];
+        if (pos + compressionLen > recordEnd)
+        {
+            return null;
+        }
+        pos += compressionLen;
+
+        // Extensions: Length(2)
+        if (pos + 2 > recordEnd)
+        {
+            return null;
+        }
+        ushort extensionsLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(pos, 2));
+        pos += 2;
+        int extensionsEnd = Math.Min(recordEnd, pos + extensionsLen);
+
+        while (pos + 4 <= extensionsEnd)
+        {
+            ushort extType = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(pos, 2));
+            ushort extLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(pos + 2, 2));
+            pos += 4;
+
+            if (pos + extLen > extensionsEnd)
+            {
+                break;
+            }
+
+            if (extType == 0x0000 && extLen >= 5) // server_name extension
+            {
+                ushort serverNameListLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(pos, 2));
+                int namePos = pos + 2;
+                int nameListEnd = Math.Min(pos + extLen, namePos + serverNameListLen);
+
+                while (namePos + 3 <= nameListEnd)
+                {
+                    byte nameType = packet[namePos];
+                    ushort nameLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(namePos + 1, 2));
+                    namePos += 3;
+
+                    if (namePos + nameLen > nameListEnd)
+                    {
+                        break;
+                    }
+
+                    if (nameType == 0x00 && nameLen > 0) // host_name
+                    {
+                        return Encoding.ASCII.GetString(packet, namePos, nameLen);
+                    }
+
+                    namePos += nameLen;
+                }
+            }
+
+            pos += extLen;
+        }
+
         return null;
     }
 
     public void Dispose()
     {
         _isRunning = false;
+        _synTrackers.Clear();
     }
 }

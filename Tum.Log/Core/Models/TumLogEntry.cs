@@ -133,6 +133,11 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public List<StorageSinkType> DispatchedSinks { get; set; } = new List<StorageSinkType> { StorageSinkType.LocalWormFile };
 
         /// <summary>
+        /// Gets or sets the map of storage destination sinks that failed or are unimplemented, along with their failure reason.
+        /// </summary>
+        public Dictionary<StorageSinkType, string> FailedSinks { get; set; } = new Dictionary<StorageSinkType, string>();
+
+        /// <summary>
         /// Gets or sets the threat defense operating mode applied during the ingestion of this event.
         /// </summary>
         public ThreatDefenseMode DefenseModeApplied { get; set; } = ThreatDefenseMode.AuditOnly;
