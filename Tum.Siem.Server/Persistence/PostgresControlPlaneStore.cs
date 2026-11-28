@@ -36,17 +36,19 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
     {
         """
         CREATE TABLE IF NOT EXISTS app_users (
-            user_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            username        VARCHAR(64) NOT NULL UNIQUE,
-            full_name       VARCHAR(160) NOT NULL,
-            role            VARCHAR(32) NOT NULL CHECK (role IN ('Administrator', 'SOCAnalyst', 'ComplianceAuditor')),
-            department      VARCHAR(128) NOT NULL DEFAULT '',
-            password_salt   BYTEA NOT NULL,
-            password_hash   BYTEA NOT NULL,
-            is_active       BOOLEAN NOT NULL DEFAULT TRUE,
-            created_at_utc  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at_utc  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            user_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            username         VARCHAR(64) NOT NULL UNIQUE,
+            full_name        VARCHAR(160) NOT NULL,
+            role             VARCHAR(32) NOT NULL CHECK (role IN ('Administrator', 'SOCAnalyst', 'ComplianceAuditor')),
+            department       VARCHAR(128) NOT NULL DEFAULT '',
+            password_salt    BYTEA NOT NULL,
+            password_hash    BYTEA NOT NULL,
+            is_active        BOOLEAN NOT NULL DEFAULT TRUE,
+            permissions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            created_at_utc   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at_utc   TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE app_users ADD COLUMN IF NOT EXISTS permissions_json JSONB NOT NULL DEFAULT '[]'::jsonb;
         """,
         """
         CREATE TABLE IF NOT EXISTS auth_revoked_tokens (
@@ -163,17 +165,17 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
     };
 
     private const string SqlSelectUsers = """
-        SELECT username, full_name, role, department, password_salt, password_hash, is_active, created_at_utc, updated_at_utc
+        SELECT username, full_name, role, department, password_salt, password_hash, is_active, permissions_json::text, created_at_utc, updated_at_utc
         FROM app_users
         ORDER BY username ASC;
         """;
 
     private const string SqlUpsertUser = """
         INSERT INTO app_users (
-            username, full_name, role, department, password_salt, password_hash, is_active, created_at_utc, updated_at_utc
+            username, full_name, role, department, password_salt, password_hash, is_active, permissions_json, created_at_utc, updated_at_utc
         )
         VALUES (
-            @username, @full_name, @role, @department, @password_salt, @password_hash, @is_active, @created_at_utc, @updated_at_utc
+            @username, @full_name, @role, @department, @password_salt, @password_hash, @is_active, @permissions_json, @created_at_utc, @updated_at_utc
         )
         ON CONFLICT (username) DO UPDATE SET
             full_name = EXCLUDED.full_name,
@@ -182,6 +184,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             password_salt = EXCLUDED.password_salt,
             password_hash = EXCLUDED.password_hash,
             is_active = EXCLUDED.is_active,
+            permissions_json = EXCLUDED.permissions_json,
             updated_at_utc = EXCLUDED.updated_at_utc;
         """;
 
@@ -504,8 +507,9 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                     Salt = reader.GetFieldValue<byte[]>(4),
                     PasswordHash = reader.GetFieldValue<byte[]>(5),
                     IsActive = reader.GetBoolean(6),
-                    CreatedAtUtc = reader.GetFieldValue<DateTimeOffset>(7),
-                    UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(8)
+                    Permissions = DeserializeStringList(reader.IsDBNull(7) ? null : reader.GetString(7)),
+                    CreatedAtUtc = reader.GetFieldValue<DateTimeOffset>(8),
+                    UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(9)
                 });
             }
 
@@ -527,6 +531,10 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             cmd.Parameters.Add(new NpgsqlParameter("password_salt", NpgsqlDbType.Bytea) { Value = user.Salt });
             cmd.Parameters.Add(new NpgsqlParameter("password_hash", NpgsqlDbType.Bytea) { Value = user.PasswordHash });
             cmd.Parameters.Add(new NpgsqlParameter("is_active", NpgsqlDbType.Boolean) { Value = user.IsActive });
+            cmd.Parameters.Add(new NpgsqlParameter("permissions_json", NpgsqlDbType.Jsonb)
+            {
+                Value = JsonSerializer.Serialize(user.Permissions ?? Array.Empty<string>(), JsonOptions)
+            });
             cmd.Parameters.Add(new NpgsqlParameter("created_at_utc", NpgsqlDbType.TimestampTz) { Value = user.CreatedAtUtc.ToUniversalTime() });
             cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = user.UpdatedAtUtc.ToUniversalTime() });
             cmd.ExecuteNonQuery();

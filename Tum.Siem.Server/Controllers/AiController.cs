@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -32,6 +33,7 @@ public sealed class AiController : ControllerBase
     /// <summary>
     /// Gets the current BYOM AI provider configuration (with API keys masked).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AiAnalyze)]
     [HttpGet("config")]
     [ProducesResponseType(typeof(AiProviderConfigResponse), StatusCodes.Status200OK)]
     public IActionResult GetConfig()
@@ -40,9 +42,9 @@ public sealed class AiController : ControllerBase
     }
 
     /// <summary>
-    /// Validates and persists BYOM AI provider configuration (Admin only).
+    /// Validates and persists BYOM AI provider configuration.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AiConfigure)]
     [HttpPut("config")]
     [ProducesResponseType(typeof(AiProviderConfigResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -77,9 +79,9 @@ public sealed class AiController : ControllerBase
     }
 
     /// <summary>
-    /// Tests live connectivity to the submitted or currently saved AI provider (Admin only).
+    /// Tests live connectivity to the submitted or currently saved AI provider.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AiConfigure)]
     [HttpPost("test")]
     [ProducesResponseType(typeof(AiConnectionTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -107,6 +109,7 @@ public sealed class AiController : ControllerBase
     /// Runs AI-assisted threat triage on a single event or recent batch of sanitized telemetry events.
     /// Fails closed with HTTP 503 if no AI provider is enabled/configured.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AiAnalyze)]
     [HttpPost("analyze")]
     [ProducesResponseType(typeof(AiThreatAnalysisResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]

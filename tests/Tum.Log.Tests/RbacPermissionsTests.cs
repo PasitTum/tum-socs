@@ -1,0 +1,515 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Tum.Log.Core.Models.Ebpf;
+using Tum.Siem.Server.Authorization;
+using Tum.Siem.Server.Controllers;
+using Tum.Siem.Server.DTOs.Requests;
+using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Extensions;
+using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Persistence;
+using Tum.Siem.Server.Services;
+using Tum.Trust.Security.Core.Models.Logging;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests;
+
+public sealed class RbacPermissionsTests
+{
+    private sealed class InMemoryUsersControlPlaneHarness : IControlPlaneStore
+    {
+        private readonly Dictionary<string, ControlPlaneUserRecord> _users = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ControlPlaneRevokedTokenRecord> _revoked = new(StringComparer.Ordinal);
+
+        public string BackendName => ControlPlanePersistenceOptions.PostgresBackendName;
+        public Task EnsureSchemaAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> CheckHealthAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+
+        public IReadOnlyList<ControlPlaneUserRecord> LoadUsers() => _users.Values.ToList();
+        public void UpsertUser(ControlPlaneUserRecord user) => _users[user.Username] = user;
+        public bool DeleteUser(string username) => _users.Remove(username);
+
+        public IReadOnlyList<ControlPlaneRevokedTokenRecord> LoadRevokedTokens(DateTimeOffset nowUtc)
+            => _revoked.Values.Where(r => r.ExpiresAtUtc > nowUtc).ToList();
+        public void UpsertRevokedToken(ControlPlaneRevokedTokenRecord token) => _revoked[token.Jti] = token;
+        public int PurgeExpiredRevokedTokens(DateTimeOffset nowUtc) => 0;
+
+        public ControlPlaneSettingRecord? LoadSettingJson(string settingKey) => null;
+        public void UpsertSettingJson(string settingKey, string jsonValue, string? updatedBy, DateTimeOffset updatedAtUtc) { }
+        public ControlPlaneAiConfigRecord? LoadAiConfig(string configId = "default") => null;
+        public void UpsertAiConfig(ControlPlaneAiConfigRecord config) { }
+        public void AppendAiHistory(ControlPlaneAiHistoryRecord entry) { }
+        public IReadOnlyList<ControlPlaneAiHistoryRecord> LoadRecentAiHistory(int limit = 50) => Array.Empty<ControlPlaneAiHistoryRecord>();
+        public IReadOnlyList<ControlPlaneAlertChannelRecord> LoadAlertChannels() => Array.Empty<ControlPlaneAlertChannelRecord>();
+        public void UpsertAlertChannel(ControlPlaneAlertChannelRecord channel) { }
+        public bool DeleteAlertChannel(string channelId) => false;
+        public IReadOnlyList<ControlPlaneAgentRecord> LoadAgents() => Array.Empty<ControlPlaneAgentRecord>();
+        public void UpsertAgent(ControlPlaneAgentRecord agent) { }
+        public bool DeleteAgent(string agentId) => false;
+        public IReadOnlyList<ControlPlaneIncidentRecord> LoadIncidents() => Array.Empty<ControlPlaneIncidentRecord>();
+        public void UpsertIncident(ControlPlaneIncidentRecord incident) { }
+        public bool DeleteIncident(string incidentId) => false;
+    }
+
+    private static string CreateTempDir(string prefix)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"{prefix}_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void CleanupDir(string dir)
+    {
+        if (Directory.Exists(dir))
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task<(WebApplication App, HttpClient Client)> StartTestServerAsync(string storageDir)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Siem:StorageDirectory"] = storageDir,
+            ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_rbac_test",
+            ["Auth:SigningKey"] = "rbac-integration-test-signing-key-32-bytes-minimum!!",
+            ["Auth:AdminPassword"] = "RbacAdmin!2026",
+            ["Auth:AnalystPassword"] = "RbacAnalyst!2026",
+            ["Auth:AuditorPassword"] = "RbacAuditor!2026"
+        });
+
+        builder.Services.AddSiemInfrastructure(builder.Configuration);
+        builder.Services.AddMvcCore().AddApplicationPart(typeof(AuthController).Assembly);
+
+        var app = builder.Build();
+        app.UseSiemPipeline();
+        await app.StartAsync();
+
+        var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+        return (app, client);
+    }
+
+    private static async Task<LoginResponse> LoginAsAsync(HttpClient client, string username, string password)
+    {
+        client.DefaultRequestHeaders.Authorization = null;
+        var resp = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest
+        {
+            Username = username,
+            Password = password
+        });
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        var payload = await resp.Content.ReadFromJsonAsync<LoginResponse>();
+        Assert.NotNull(payload);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", payload!.Token);
+        return payload;
+    }
+
+    [Fact]
+    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_22_Canonical_Permissions()
+    {
+        Assert.Equal(22, SiemPermissions.AllCodes.Count);
+        Assert.Equal(22, SiemPermissions.Catalog.Count);
+        Assert.Equal(22, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
+
+        Assert.Equal(22, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
+        Assert.Equal(12, SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Count);
+        Assert.Equal(6, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor].Count);
+
+        string[] expectedAuditor =
+        [
+            SiemPermissions.RadarRead,
+            SiemPermissions.LogsRead,
+            SiemPermissions.IncidentsRead,
+            SiemPermissions.RulesRead,
+            SiemPermissions.PostureRead,
+            SiemPermissions.ComplianceRead
+        ];
+        Assert.Equal(expectedAuditor, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor]);
+
+        Assert.True(SiemPermissions.TryNormalizePermissions(
+            new[] { "SETTINGS:MANAGE", "radar:read", "radar:read" },
+            out var normalized,
+            out var invalid));
+        Assert.Empty(invalid);
+        Assert.Equal(new[] { SiemPermissions.RadarRead, SiemPermissions.SettingsManage }, normalized);
+
+        Assert.False(SiemPermissions.TryNormalizePermissions(
+            new[] { SiemPermissions.RadarRead, "bogus:permission" },
+            out _,
+            out var invalidCodes));
+        Assert.Contains("bogus:permission", invalidCodes);
+    }
+
+    [Fact]
+    public void AuthService_Should_Inherit_RoleDefaults_From_LegacyJson_And_EmptyPostgresRow_And_Persist_CustomPermissions()
+    {
+        string dir = CreateTempDir("rbac_legacy_compat");
+        try
+        {
+            // 1. Legacy users_registry.json without permissions field
+            byte[] salt = RandomNumberGenerator.GetBytes(16);
+            byte[] hash = Rfc2898DeriveBytes.Pbkdf2("LegacyPass!2026", salt, 120_000, HashAlgorithmName.SHA256, 32);
+
+            string legacyJson = JsonSerializer.Serialize(new[]
+            {
+                new
+                {
+                    username = "legacy.auditor",
+                    saltBase64 = Convert.ToBase64String(salt),
+                    passwordHashBase64 = Convert.ToBase64String(hash),
+                    fullName = "Legacy Auditor",
+                    role = "ComplianceAuditor",
+                    department = "Legal",
+                    isActive = true,
+                    createdAtUtc = DateTimeOffset.UtcNow,
+                    updatedAtUtc = DateTimeOffset.UtcNow
+                }
+            });
+            File.WriteAllText(Path.Combine(dir, "users_registry.json"), legacyJson, Encoding.UTF8);
+
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "legacy-compat-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+
+            var auth1 = new AuthService(NullLogger<AuthService>.Instance, config);
+            var legacyLogin = auth1.Authenticate(new LoginRequest { Username = "legacy.auditor", Password = "LegacyPass!2026" });
+            Assert.NotNull(legacyLogin);
+            Assert.Equal(SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor], legacyLogin!.User.Permissions);
+
+            // 2. Create user with custom permissions -> persisted in users_registry.json across restart
+            var customPerms = new[] { SiemPermissions.RadarRead, SiemPermissions.DeploymentRead };
+            var (created, createErr) = auth1.CreateUser(new CreateUserRequest
+            {
+                Username = "infra.viewer",
+                Password = "ViewerPass!2026",
+                FullName = "Infra Viewer",
+                Role = AdminUserRoles.ComplianceAuditor,
+                Permissions = customPerms
+            });
+            Assert.Null(createErr);
+            Assert.NotNull(created);
+            Assert.Equal(customPerms, created!.Permissions);
+
+            var auth2 = new AuthService(NullLogger<AuthService>.Instance, config);
+            var viewerLogin = auth2.Authenticate(new LoginRequest { Username = "infra.viewer", Password = "ViewerPass!2026" });
+            Assert.NotNull(viewerLogin);
+            Assert.Equal(customPerms, viewerLogin!.User.Permissions);
+
+            // 3. Control-plane store row with empty Permissions inherits role defaults; custom permissions persist
+            var harness = new InMemoryUsersControlPlaneHarness();
+            harness.UpsertUser(new ControlPlaneUserRecord
+            {
+                Username = "pg.legacy.admin",
+                Salt = salt,
+                PasswordHash = hash,
+                FullName = "PG Legacy Admin",
+                Role = AdminUserRoles.Administrator,
+                IsActive = true,
+                Permissions = Array.Empty<string>(),
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            });
+
+            var pgAuth = AuthService.CreateWithUsers(
+                NullLogger<AuthService>.Instance,
+                Array.Empty<AuthBootstrapUser>(),
+                controlPlaneStore: harness);
+
+            var pgLegacyLogin = pgAuth.Authenticate(new LoginRequest { Username = "pg.legacy.admin", Password = "LegacyPass!2026" });
+            Assert.NotNull(pgLegacyLogin);
+            Assert.Equal(22, pgLegacyLogin!.User.Permissions.Count);
+
+            var (_, pgCreateErr) = pgAuth.CreateUser(new CreateUserRequest
+            {
+                Username = "pg.custom",
+                Password = "CustomPass!2026",
+                Role = AdminUserRoles.SocAnalyst,
+                Permissions = new[] { SiemPermissions.LogsRead, SiemPermissions.AlertsManage }
+            });
+            Assert.Null(pgCreateErr);
+
+            var pgAuthReloaded = AuthService.CreateWithUsers(
+                NullLogger<AuthService>.Instance,
+                Array.Empty<AuthBootstrapUser>(),
+                controlPlaneStore: harness);
+            var reloadedCustom = pgAuthReloaded.GetUsers().Single(u => u.Username == "pg.custom");
+            Assert.Equal(new[] { SiemPermissions.LogsRead, SiemPermissions.AlertsManage }, reloadedCustom.Permissions);
+
+            // 4. Verify PostgresControlPlaneStore schema & SQL include permissions_json
+            var schemaField = typeof(PostgresControlPlaneStore).GetField("SchemaStatements", BindingFlags.NonPublic | BindingFlags.Static)!;
+            string combinedSchema = string.Join("\n", (string[])schemaField.GetValue(null)!);
+            Assert.Contains("ADD COLUMN IF NOT EXISTS permissions_json JSONB NOT NULL DEFAULT '[]'::jsonb", combinedSchema, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task HttpPipeline_Should_Enforce_ComplianceAuditor_And_SocAnalyst_Boundaries()
+    {
+        string dir = CreateTempDir("rbac_http_boundaries");
+        WebApplication? app = null;
+        try
+        {
+            var (startedApp, client) = await StartTestServerAsync(dir);
+            app = startedApp;
+            using (client)
+            {
+                // Unauthenticated request to permission catalog -> 401
+                Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/users/permissions")).StatusCode);
+
+                // =============================================================
+                // 1. ComplianceAuditor: read-only audit scope; 403 on write/ingest/agents/ai/deployment/settings
+                // =============================================================
+                var auditorLogin = await LoginAsAsync(client, "auditor", "RbacAuditor!2026");
+                Assert.Equal(6, auditorLogin.User.Permissions.Count);
+
+                // Allowed (200 OK)
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/summary")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/attack-graph")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/compliance")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/live")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/query")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/v1/receipts/root")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dataset/catalog")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/incidents")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/sigma/rules")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/posture/sca")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/compliance/policy")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/compliance/pdpa/events")).StatusCode);
+
+                // Forbidden (403)
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "TEST" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/v1/receipts/record", new ReceiptSubmissionRequest
+                {
+                    ReceiptId = "r1",
+                    TransactionRef = "tx-1",
+                    IssuerDid = "did:tum:test",
+                    PayloadHash = "0000",
+                    SignatureHex = "0000"
+                })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/dataset/load", new LoadDatasetRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/incidents", new CreateIncidentRequest { Title = "T", Severity = "High" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PatchAsJsonAsync("/api/incidents/INC-1", new UpdateIncidentRequest { Status = "investigating" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.DeleteAsync("/api/incidents/INC-1")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/decoders")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/decoders/parse", new ParseRawLogRequest { RawLog = "test" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/decoders/ingest", new IngestRawLogsRequest { RawLog = "test" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/posture/cve/scan", new CveScanRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/agents")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/agents/enroll", new EnrollAgentRequest { Hostname = "h1" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/ebpf/files/status")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/ebpf/files/tampering-alerts")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/ebpf/files/event", new EbpfFileTraceRaw { FilePath = "/etc/passwd" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/ebpf/files/baseline", new RegisterBaselineRequest { FilePath = "/bin/ls", ExpectedSha256 = "abc" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/ai/config")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/ai/analyze", new AnalyzeAttackRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/ai/config", new UpdateAiProviderConfigRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/compliance/policy", new UpdateCompliancePolicyRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/deployment/generate", new DeploymentConfigDto())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/infra/nodes")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/infra/orchestrate/command", new HostCommandRequest { Command = "uptime" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/governor/status")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/governor/configure", new ConfigureGovernorRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users/permissions")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/alerts/channels")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/settings/system", new UpdateSystemSettingsRequest())).StatusCode);
+
+                // =============================================================
+                // 2. SOCAnalyst: operational read/triage; 403 on users/settings/alerts/rules:write/agents:manage/deployment/infra
+                // =============================================================
+                var analystLogin = await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(12, analystLogin.User.Permissions.Count);
+
+                // Allowed
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/summary")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/live")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "SOC.EVENT", PayloadSanitized = "ok" })).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/decoders")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/agents")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/ebpf/files/status")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/ai/config")).StatusCode);
+                Assert.Equal(HttpStatusCode.Created, (await client.PostAsJsonAsync("/api/incidents", new CreateIncidentRequest { Title = "Analyst Finding", Severity = "High" })).StatusCode);
+
+                // Forbidden (403)
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users/permissions")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/settings/system", new UpdateSystemSettingsRequest { WormRetentionDays = 180 })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/alerts/channels")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.DeleteAsync("/api/incidents/INC-NONEXISTENT")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PatchAsJsonAsync("/api/sigma/rules/rule-1/toggle", new ToggleSigmaRuleRequest { Enabled = false })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.DeleteAsync("/api/sigma/rules/rule-1")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/agents/enroll", new EnrollAgentRequest { Hostname = "node-1" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.DeleteAsync("/api/agents/agt-1")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/ebpf/files/event", new EbpfFileTraceRaw { FilePath = "/etc/shadow" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/ebpf/files/baseline", new RegisterBaselineRequest { FilePath = "/bin/sh", ExpectedSha256 = "abc" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/ai/config", new UpdateAiProviderConfigRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync("/api/ai/test", null)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/compliance/policy", new UpdateCompliancePolicyRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/infra/nodes")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/infra/nodes/register", new HostNodeMetrics { NodeId = "n1" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/governor/status")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/governor/configure", new ConfigureGovernorRequest())).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);
+            }
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task HttpPipeline_Should_Support_CustomPermissionGrants_RejectInvalidCodes_And_ProtectLastAdmin()
+    {
+        string dir = CreateTempDir("rbac_http_overrides");
+        WebApplication? app = null;
+        try
+        {
+            var (startedApp, client) = await StartTestServerAsync(dir);
+            app = startedApp;
+            using (client)
+            {
+                var adminLogin = await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                Assert.Equal(22, adminLogin.User.Permissions.Count);
+
+                // 1. GET /api/users/permissions returns catalog + role templates
+                var catalogResp = await client.GetAsync("/api/users/permissions");
+                Assert.Equal(HttpStatusCode.OK, catalogResp.StatusCode);
+                var catalog = await catalogResp.Content.ReadFromJsonAsync<PermissionCatalogResponse>();
+                Assert.NotNull(catalog);
+                Assert.Equal(22, catalog!.Permissions.Count);
+                Assert.Equal(3, catalog.RoleTemplates.Count);
+
+                // 2. Creating a user with an invalid permission code fails closed with 400 Bad Request
+                var invalidCreateResp = await client.PostAsJsonAsync("/api/users", new CreateUserRequest
+                {
+                    Username = "bad.perm.user",
+                    Password = "ValidPassword!2026",
+                    FullName = "Invalid Perm User",
+                    Role = AdminUserRoles.SocAnalyst,
+                    Permissions = new[] { SiemPermissions.RadarRead, "super:root" }
+                });
+                Assert.Equal(HttpStatusCode.BadRequest, invalidCreateResp.StatusCode);
+
+                // 3. Updating a user with an invalid permission code fails closed with 400 Bad Request
+                var invalidUpdateResp = await client.PutAsJsonAsync("/api/users/auditor", new UpdateUserRequest
+                {
+                    Permissions = new[] { "unknown:action" }
+                });
+                Assert.Equal(HttpStatusCode.BadRequest, invalidUpdateResp.StatusCode);
+
+                // 4. Last active Administrator cannot remove users:manage from themselves -> 400 Bad Request
+                var selfStripResp = await client.PutAsJsonAsync("/api/users/admin", new UpdateUserRequest
+                {
+                    Permissions = new[] { SiemPermissions.RadarRead, SiemPermissions.LogsRead }
+                });
+                Assert.Equal(HttpStatusCode.BadRequest, selfStripResp.StatusCode);
+                string selfStripBody = await selfStripResp.Content.ReadAsStringAsync();
+                Assert.Contains("users:manage", selfStripBody, StringComparison.OrdinalIgnoreCase);
+
+                // Admin still retains users:manage
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/users")).StatusCode);
+
+                // 5. Grant custom permission override: give ComplianceAuditor 'deployment:read' + 'settings:manage'
+                var createCustomResp = await client.PostAsJsonAsync("/api/users", new CreateUserRequest
+                {
+                    Username = "custom.ops",
+                    Password = "CustomOps!2026",
+                    FullName = "Custom Ops Auditor",
+                    Role = AdminUserRoles.ComplianceAuditor,
+                    Permissions = new[]
+                    {
+                        SiemPermissions.RadarRead,
+                        SiemPermissions.DeploymentRead,
+                        SiemPermissions.SettingsManage
+                    }
+                });
+                Assert.Equal(HttpStatusCode.Created, createCustomResp.StatusCode);
+                var createdUser = await createCustomResp.Content.ReadFromJsonAsync<ManagedUserDto>();
+                Assert.NotNull(createdUser);
+                Assert.Equal(3, createdUser!.Permissions.Count);
+
+                // Login as custom.ops -> immediate enforcement of granted & denied permissions
+                var customLogin = await LoginAsAsync(client, "custom.ops", "CustomOps!2026");
+                Assert.Equal(
+                    new[] { SiemPermissions.RadarRead, SiemPermissions.DeploymentRead, SiemPermissions.SettingsManage },
+                    customLogin.User.Permissions);
+
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/summary")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/infra/nodes")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/settings/system")).StatusCode);
+                // Denied because not in custom permissions (even though standard ComplianceAuditor has logs:read!)
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/logs/live")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/infra/orchestrate/command", new HostCommandRequest { Command = "uptime" })).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users")).StatusCode);
+
+                // 6. Admin updates custom.ops permissions dynamically -> takes effect immediately on re-login
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                var updateCustomResp = await client.PutAsJsonAsync("/api/users/custom.ops", new UpdateUserRequest
+                {
+                    Permissions = new[] { SiemPermissions.LogsRead }
+                });
+                Assert.Equal(HttpStatusCode.OK, updateCustomResp.StatusCode);
+
+                var customRelogin = await LoginAsAsync(client, "custom.ops", "CustomOps!2026");
+                Assert.Equal(new[] { SiemPermissions.LogsRead }, customRelogin.User.Permissions);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/live")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+            }
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
+}

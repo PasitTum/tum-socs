@@ -3,13 +3,14 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Services;
 
 namespace Tum.Siem.Server.Controllers;
 
-[Authorize]
+[Authorize(Policy = SiemPermissions.DeploymentRead)]
 [ApiController]
 [Route("api/[controller]")]
 [Produces("application/json")]
@@ -25,6 +26,7 @@ public sealed class DeploymentController : ControllerBase
     /// <summary>
     /// Generates tailored Docker Compose, Helm charts, and KEDA autoscaling manifests for the selected traffic tier.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.DeploymentRead)]
     [HttpPost("generate")]
     [ProducesResponseType(typeof(DeploymentBundleResponse), StatusCodes.Status200OK)]
     public IActionResult Generate([FromBody] DeploymentConfigDto? config)
@@ -37,6 +39,7 @@ public sealed class DeploymentController : ControllerBase
     /// <summary>
     /// Downloads the complete deployment configuration package as a ready-to-unzip archive.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.DeploymentRead)]
     [HttpPost("download")]
     [Produces("application/zip")]
     [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK)]
@@ -52,6 +55,7 @@ public sealed class DeploymentController : ControllerBase
     /// <summary>
     /// Retrieves architectural presets and capabilities across deployment tiers.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.DeploymentRead)]
     [HttpGet("presets")]
     public IActionResult GetPresets()
     {
