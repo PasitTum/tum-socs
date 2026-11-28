@@ -351,6 +351,7 @@ export const TAB_ORDER: readonly ActiveTab[] = [
   'compliance',
   'audit',
   'deployment',
+  'integrations',
   'settings',
 ];
 
@@ -412,6 +413,7 @@ export function getRequiredPermissionForTab(tab: ActiveTab): PermissionCode | re
     case 'audit':
       return PERMISSIONS.AUDIT_READ;
     case 'deployment':
+    case 'integrations':
       return PERMISSIONS.DEPLOYMENT_READ;
     case 'settings':
       return SETTINGS_REQUIRED_PERMISSIONS;

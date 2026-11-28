@@ -108,6 +108,7 @@ export const Header: React.FC<HeaderProps> = ({
     compliance: t.complianceTitle,
     audit: t.auditTitle,
     deployment: t.deploymentTitle,
+    integrations: t.integrationsTitle,
     settings: t.settingsTitle,
   };
 
