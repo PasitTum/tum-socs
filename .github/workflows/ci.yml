@@ -23,6 +23,9 @@ jobs:
       - name: Restore Dependencies
         run: dotnet restore Tum.Socs.sln
 
+      - name: Check for Vulnerable Dependencies
+        run: dotnet list Tum.Socs.sln package --vulnerable --include-transitive
+
       - name: Build Solution (Release Mode)
         run: dotnet build Tum.Socs.sln -c Release --no-restore
 
@@ -53,6 +56,9 @@ jobs:
 
       - name: Install Web Dependencies
         run: npm ci
+
+      - name: Audit Web Dependencies
+        run: npm audit --audit-level=high
 
       - name: Lint Web Console
         run: npm run lint
