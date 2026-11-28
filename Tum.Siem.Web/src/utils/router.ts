@@ -1,0 +1,73 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+import type { ActiveTab } from '../components/layout/Sidebar';
+
+export const TAB_ROUTES: Record<ActiveTab, string> = {
+  radar: '/radar',
+  explorer: '/explorer',
+  graph: '/graph',
+  incidents: '/incidents',
+  rules: '/rules',
+  agents: '/agents',
+  ai: '/ai',
+  compliance: '/compliance',
+  deployment: '/deployment',
+  settings: '/settings',
+};
+
+const ROUTE_TO_TAB: Record<string, ActiveTab> = {
+  '/': 'radar',
+  '/radar': 'radar',
+  '/explorer': 'explorer',
+  '/graph': 'graph',
+  '/incidents': 'incidents',
+  '/rules': 'rules',
+  '/agents': 'agents',
+  '/ai': 'ai',
+  '/compliance': 'compliance',
+  '/deployment': 'deployment',
+  '/settings': 'settings',
+};
+
+export function parseTabFromPath(pathname: string): ActiveTab {
+  const normalized = pathname.replace(/\/+$/, '').toLowerCase() || '/';
+  return ROUTE_TO_TAB[normalized] ?? 'radar';
+}
+
+export function getInitialTab(): ActiveTab {
+  if (typeof window === 'undefined') return 'radar';
+  return parseTabFromPath(window.location.pathname);
+}
+
+export function navigateToTab(tab: ActiveTab, options?: { replace?: boolean }): void {
+  if (typeof window === 'undefined') return;
+  const targetPath = TAB_ROUTES[tab];
+  const currentPath = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (currentPath === targetPath) return;
+
+  if (options?.replace) {
+    window.history.replaceState({ tab }, '', targetPath);
+  } else {
+    window.history.pushState({ tab }, '', targetPath);
+  }
+}
+
+export function getQueryParam(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  return new URLSearchParams(window.location.search).get(key);
+}
+
+export function setQueryParam(key: string, value: string | null): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (value === null || value === '') {
+    url.searchParams.delete(key);
+  } else {
+    url.searchParams.set(key, value);
+  }
+  const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+  if (nextUrl !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+    window.history.replaceState(window.history.state, '', nextUrl);
+  }
+}
