@@ -92,12 +92,14 @@ docker compose up -d
 
 - **Web Console & API:** `http://localhost:5200`
 - **Syslog Receiver:** Host port `514` (UDP/TCP) mapped to container non-root port `5514`
-- **Offline Maintenance CLI (Stop Server First):**
+- **Offline Maintenance CLI (Stop Server First & Keep Persistent Backup):**
   ```bash
-  # Stop the server / container before scrubbing so no concurrent writes occur during file replacement
-  docker compose stop tum-siem-appliance
-  docker compose run --rm --entrypoint dotnet tum-siem-appliance Tum.Siem.Server.dll ledger scrub-raw-pii --storage /app/tum_logs --backup /app/tum_logs_backup
-  docker compose start tum-siem-appliance
+  # Stop the server/container first (`&&` skips scrubbing if stopping fails) and mount a persistent host backup directory
+  mkdir -p ./tum_logs_backup && chmod 700 ./tum_logs_backup && \
+    docker compose stop tum-siem-appliance && \
+    docker compose run --rm -v "$(pwd)/tum_logs_backup:/backup" --entrypoint dotnet tum-siem-appliance \
+      Tum.Siem.Server.dll ledger scrub-raw-pii --storage /app/tum_logs --backup /backup && \
+    docker compose start tum-siem-appliance
   ```
 
 ### Option 2: Local Build & Verification
