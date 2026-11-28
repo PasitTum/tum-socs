@@ -138,8 +138,8 @@ services:
       Siem__AlertRiskThreshold: ${ALERT_RISK_THRESHOLD:-70.0}
       Siem__NtpServerHost: ${NTP_SERVER_HOST:-time.navy.mi.th}
       Siem__CorsOrigins__0: ${SIEM_CORS_ORIGIN:-https://localhost:5200}
-      SIEM_SYSLOG_UDP_PORT: 5514
-      SIEM_SYSLOG_TCP_PORT: 5514
+      Siem__Syslog__UdpPort: 5514
+      Siem__Syslog__TcpPort: 5514
 
       # Optional BYOM AI Provider Bootstrap (defaults to disabled unless configured)
       TUM_AI_ENABLED: ${TUM_AI_ENABLED:-false}
