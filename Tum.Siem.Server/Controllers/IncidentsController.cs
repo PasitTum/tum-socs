@@ -4,9 +4,9 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Operations;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Entities.Operations;
 
 namespace Tum.Siem.Server.Controllers;
 

@@ -22,10 +22,7 @@ using Microsoft.Extensions.Options;
 using Tum.Siem.Agent.Configuration;
 using Tum.Siem.Agent.Models;
 using Tum.Siem.Agent.Services;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Alerts;
@@ -34,6 +31,10 @@ using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Risk;
 using Tum.Trust.Security.Infrastructure.Sigma;
 using Xunit;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Endpoint;
+using Tum.Siem.Infrastructure.Ingestion;
 
 namespace Tum.Trust.Security.Tests
 {

@@ -27,14 +27,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Log.Core.Interfaces;
 using Tum.Siem.Server.Authentication;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Alerts;
@@ -46,6 +40,18 @@ using Tum.Trust.Security.Infrastructure.Query;
 using Tum.Trust.Security.Infrastructure.Risk;
 using Tum.Trust.Security.Infrastructure.Sigma;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Siem.Infrastructure.Identity;
+using Tum.Siem.Infrastructure.Ingestion;
+using Tum.Siem.Server.Middleware;
+using Tum.Siem.Server.DTOs.Requests;
+using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Trust.Security.Tests
 {

@@ -6,8 +6,9 @@ using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Infrastructure.Identity;
 
 namespace Tum.Siem.Server.Authentication;
 

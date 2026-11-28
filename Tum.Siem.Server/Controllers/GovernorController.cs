@@ -3,8 +3,9 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Application.Contracts.Ingestion;
 
 namespace Tum.Siem.Server.Controllers;
 

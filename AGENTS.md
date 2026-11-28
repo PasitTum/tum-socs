@@ -26,7 +26,7 @@ Every AI coding agent operating within `tum-socs` must strictly adhere to the fo
    - Do not use performative filler or sycophancy. Output direct technical data, metrics, and actionable architectural trade-offs.
 
 4. **Strict Segregation of Test & Mock Artifacts (Zero-Mock in Production Folders):**
-   - Absolutely NO mock classes, fake data generators, simulated harnesses, or test functions are permitted inside production project directories (`Tum.Log`, `Tum.Siem.Server`, `Tum.Siem.Web`, `Tum.Siem.Agent`).
+   - Absolutely NO mock classes, fake data generators, simulated harnesses, or test functions are permitted inside production project directories (`Tum.Log`, `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, `Tum.Siem.Web`, `Tum.Siem.Agent`).
    - If testing, mocking, or simulation is required, it MUST be created in a completely separate test project or directory (e.g., `tests/`). Never mix test/mock code into the same folder as production code.
    - Any telemetry metrics that cannot be read from authentic OS/kernel interfaces must return `null` or an explicit unsupported state, never fabricated or calculated from unrelated metrics.
 
@@ -68,3 +68,20 @@ Every AI coding agent operating within `tum-socs` must strictly adhere to the fo
 - Detection rules (`rules/`) require positive, negative, boundary, and false-positive tests.
 - WORM/compliance claims require durability, tamper, clock, retention, and recovery evidence.
 - Enforce authorization server-side for every sensitive API (`SiemPermissions` policies) and fail closed on security boundaries.
+
+## 4. Clean Architecture & Layer Boundary Mandate (`Tum.Siem.*`)
+
+`Tum.Siem.*` strictly enforces 4-layer Clean Architecture alongside the standalone `Tum.Log` SDK, guarded automatically by `CleanArchitectureTests` (`dotnet test`):
+
+1. **`Tum.Siem.Domain`** (`Entities/<Context>/`, `Authorization/`, `Configuration/`):
+   - Pure domain entities, permissions, policies, and options ONLY.
+   - Forbidden: `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, `Microsoft.AspNetCore.*`, `Npgsql`, `HttpClient`, or direct file/network I/O.
+2. **`Tum.Siem.Application`** (`Contracts/<Context>/`, `Ports/<Context>/`, `Ports/Persistence/`):
+   - Pure application commands/results and `I*` port interfaces grouped by bounded context.
+   - Depends ONLY on `Tum.Siem.Domain` and `Tum.Log`. Never reference `DTOs`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, `Microsoft.AspNetCore.*`, or `Npgsql`.
+3. **`Tum.Siem.Infrastructure`** (`<Context>/`, `Persistence/`, `DependencyInjection.cs`):
+   - Concrete port implementations, PostgreSQL/JSON persistence, external HTTP/OIDC/CVE clients, and OS telemetry adapters.
+   - Depends on `Tum.Siem.Application`, `Tum.Siem.Domain`, and `Tum.Log`. Never reference `Tum.Siem.Server` or `Microsoft.AspNetCore.*`.
+4. **`Tum.Siem.Server`** (`Controllers/`, `Middleware/`, `Authentication/`, `DTOs/`, `Extensions/`):
+   - Thin Presentation / Composition Root ONLY. Controllers and Middleware inject `Tum.Siem.Application` ports, never concrete `Tum.Siem.Infrastructure` types.
+   - Strictly prohibited: adding `.cs` files under `Tum.Siem.Server/Services/`, `Persistence/`, `Models/`, `Authorization/`, or `Configuration/`.

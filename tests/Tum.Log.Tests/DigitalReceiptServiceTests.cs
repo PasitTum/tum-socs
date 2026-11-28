@@ -6,9 +6,9 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Domain.Entities.Audit;
+using Tum.Siem.Infrastructure.Audit;
 
 namespace Tum.Trust.Security.Tests;
 

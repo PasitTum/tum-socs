@@ -26,6 +26,9 @@ WORKDIR /src
 # Copy solution and project files for layer caching
 COPY global.json Tum.Socs.sln ./
 COPY Tum.Log/Tum.Log.csproj ./Tum.Log/
+COPY Tum.Siem.Domain/Tum.Siem.Domain.csproj ./Tum.Siem.Domain/
+COPY Tum.Siem.Application/Tum.Siem.Application.csproj ./Tum.Siem.Application/
+COPY Tum.Siem.Infrastructure/Tum.Siem.Infrastructure.csproj ./Tum.Siem.Infrastructure/
 COPY Tum.Siem.Agent/Tum.Siem.Agent.csproj ./Tum.Siem.Agent/
 COPY Tum.Siem.Server/Tum.Siem.Server.csproj ./Tum.Siem.Server/
 COPY tests/Tum.Log.Tests/Tum.Log.Tests.csproj ./tests/Tum.Log.Tests/
@@ -34,6 +37,9 @@ RUN dotnet restore Tum.Siem.Server/Tum.Siem.Server.csproj
 
 # Copy C# sources and rules
 COPY Tum.Log/ ./Tum.Log/
+COPY Tum.Siem.Domain/ ./Tum.Siem.Domain/
+COPY Tum.Siem.Application/ ./Tum.Siem.Application/
+COPY Tum.Siem.Infrastructure/ ./Tum.Siem.Infrastructure/
 COPY Tum.Siem.Server/ ./Tum.Siem.Server/
 COPY rules/ ./rules/
 

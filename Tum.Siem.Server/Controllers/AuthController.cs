@@ -6,12 +6,12 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
 using Tum.Siem.Server.Middleware;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Tum.Siem.Application</RootNamespace>
+    <AssemblyName>Tum.Siem.Application</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Tum.Siem.Domain\Tum.Siem.Domain.csproj" />
+    <ProjectReference Include="..\Tum.Log\Tum.Log.csproj" />
+  </ItemGroup>
+
+</Project>

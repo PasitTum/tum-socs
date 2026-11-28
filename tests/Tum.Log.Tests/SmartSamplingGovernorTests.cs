@@ -1,9 +1,9 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Models.Logging;
 using Xunit;
+using Tum.Siem.Infrastructure.Ingestion;
 
 namespace Tum.Trust.Security.Tests;
 

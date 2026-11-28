@@ -19,14 +19,13 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Log.Infrastructure;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Domain.Entities.Endpoint;
+using Tum.Siem.Domain.Entities.Operations;
 
 namespace Tum.Trust.Security.Tests;
 

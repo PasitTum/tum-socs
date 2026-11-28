@@ -23,12 +23,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Log.Core.Interfaces;
 using Tum.Log.Infrastructure.Decoders;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Alerts;
@@ -37,6 +33,10 @@ using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Risk;
 using Tum.Trust.Security.Infrastructure.Sigma;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Siem.Infrastructure.Ingestion;
 
 namespace Tum.Trust.Security.Tests
 {

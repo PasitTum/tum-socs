@@ -4,8 +4,8 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Log.Core.Models.Ebpf;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Domain.Authorization;
 
 namespace Tum.Siem.Server.Controllers;
 
