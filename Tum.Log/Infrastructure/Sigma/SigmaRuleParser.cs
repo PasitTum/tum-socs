@@ -40,6 +40,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             while ((line = reader.ReadLine()) != null)
             {
+                line = StripInlineComment(line);
                 string trimmed = line.Trim();
                 if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith("#"))
                 {
@@ -445,6 +446,33 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             }
             value = string.Empty;
             return false;
+        }
+
+        /// <summary>
+        /// Removes a YAML end-of-line comment: a '#' preceded by whitespace and outside single or double quotes
+        /// (so <c>- f6a7... # rule name</c> yields the id, while <c>'a #b'</c> and <c>C#</c> are kept).
+        /// </summary>
+        internal static string StripInlineComment(string line)
+        {
+            char quote = '\0';
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (quote != '\0')
+                {
+                    if (c == quote) quote = '\0';
+                }
+                else if (c is '\'' or '"')
+                {
+                    quote = c;
+                }
+                else if (c == '#' && i > 0 && char.IsWhiteSpace(line[i - 1]))
+                {
+                    return line.Substring(0, i).TrimEnd();
+                }
+            }
+
+            return line;
         }
 
         private static SigmaRuleLevel ParseLevel(string level)
