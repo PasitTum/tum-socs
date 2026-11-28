@@ -133,28 +133,39 @@ public sealed class WebAuditMiddleware
         string eventType = ClassifyEventType(method, path, statusCode);
         string? maskedQuery = MaskQueryString(context.Request.QueryString);
 
-        string clientIp = context.Connection?.RemoteIpAddress?.ToString() ?? "unknown";
-        string? userAgent = context.Request.Headers.UserAgent.FirstOrDefault();
+        string clientIp = StripControlChars(context.Connection?.RemoteIpAddress?.ToString()) ?? "unknown";
+        string? userAgent = StripControlChars(context.Request.Headers.UserAgent.FirstOrDefault());
         if (!string.IsNullOrEmpty(userAgent) && userAgent.Length > 200)
         {
             userAgent = userAgent[..200];
         }
 
-        string summary = $"{method} {path} -> HTTP {statusCode} ({durationMs:F1}ms)";
+        string safePath = StripControlChars(path) ?? "/";
+        string safeUser = StripControlChars(username) ?? "anonymous";
+        string? sessionId = ResolveSessionId(context);
+        bool isPolling = IsBackgroundPolling(method, safePath, statusCode);
+        var (description, targetResource) = DescribeAction(method, safePath, maskedQuery, statusCode);
+        string severity = ClassifySeverity(statusCode, eventType, method, category);
+        string summary = $"{method} {safePath} -> HTTP {statusCode} ({durationMs:F1}ms)";
 
         return new WebAuditEventRecord
         {
             EventType = eventType,
-            Username = username,
-            UserRole = userRole,
+            Username = safeUser,
+            UserRole = StripControlChars(userRole),
             AuthScheme = authScheme,
             HttpMethod = method,
-            RequestPath = path,
-            QueryStringMasked = maskedQuery,
+            RequestPath = safePath,
+            QueryStringMasked = StripControlChars(maskedQuery),
             ControllerName = descriptor?.ControllerName,
             ActionName = descriptor?.ActionName,
             ActionCategory = category,
             ActionSummary = summary,
+            ActionDescription = description,
+            TargetResource = targetResource,
+            EventSeverity = severity,
+            SessionId = sessionId,
+            IsNoisePolling = isPolling,
             StatusCode = statusCode,
             DurationMs = Math.Round(durationMs, 2),
             ClientIp = clientIp,
@@ -163,6 +174,50 @@ public sealed class WebAuditMiddleware
             Outcome = outcome,
             ExceptionType = exceptionType
         };
+    }
+
+    private static string? ResolveSessionId(HttpContext context)
+    {
+        string? jti = context.User?.FindFirst("jti")?.Value
+            ?? context.User?.FindFirst("sid")?.Value;
+        if (string.IsNullOrWhiteSpace(jti))
+        {
+            return null;
+        }
+
+        string cleaned = StripControlChars(jti.Trim()) ?? string.Empty;
+        return cleaned.Length > 24 ? cleaned[..24] : cleaned;
+    }
+
+    internal static string? StripControlChars(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return value;
+        }
+
+        bool hasControl = false;
+        foreach (char c in value)
+        {
+            if (char.IsControl(c))
+            {
+                hasControl = true;
+                break;
+            }
+        }
+
+        if (!hasControl)
+        {
+            return value;
+        }
+
+        return string.Create(value.Length, value, static (span, src) =>
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                span[i] = char.IsControl(src[i]) ? ' ' : src[i];
+            }
+        }).Trim();
     }
 
     private static (string Username, string? Role, string AuthScheme) ResolveActor(HttpContext context, string path)
@@ -273,6 +328,10 @@ public sealed class WebAuditMiddleware
             path.StartsWith("/api/vulnerabilities", StringComparison.OrdinalIgnoreCase)) return "PostureAndCve";
         if (path.StartsWith("/api/audit", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/compliance", StringComparison.OrdinalIgnoreCase)) return "ComplianceAndAudit";
+        if (path.StartsWith("/api/integrations", StringComparison.OrdinalIgnoreCase)) return "Integrations";
+        if (path.StartsWith("/api/threat-hunting", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/mitre", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/malware", StringComparison.OrdinalIgnoreCase)) return "ThreatHuntingAndMitre";
         if (path.StartsWith("/api/deployment", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/infra", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/governor", StringComparison.OrdinalIgnoreCase)) return "Infrastructure";
@@ -303,8 +362,184 @@ public sealed class WebAuditMiddleware
             return statusCode is >= 200 and < 400 ? "OIDC_SSO_CALLBACK" : "OIDC_SSO_FAILED";
         }
 
+        if (path.StartsWith("/api/audit/web/export", StringComparison.OrdinalIgnoreCase))
+        {
+            return "AUDIT_LOG_EXPORTED";
+        }
+
+        if (path.StartsWith("/api/audit/web", StringComparison.OrdinalIgnoreCase))
+        {
+            return "AUDIT_LOG_VIEWED";
+        }
+
+        if (path.StartsWith("/api/integrations/connectors/", StringComparison.OrdinalIgnoreCase) &&
+            path.EndsWith("/sync", StringComparison.OrdinalIgnoreCase))
+        {
+            return "INTEGRATION_SYNC";
+        }
+
         return method is "POST" or "PUT" or "PATCH" or "DELETE"
             ? "WEB_API_MUTATION"
             : "WEB_API_READ";
+    }
+
+    private static bool IsBackgroundPolling(string method, string path, int statusCode)
+    {
+        if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) || statusCode >= 400)
+        {
+            return false;
+        }
+
+        return path.Equals("/api/status", StringComparison.OrdinalIgnoreCase) ||
+               path.Equals("/api/logs/live", StringComparison.OrdinalIgnoreCase) ||
+               path.StartsWith("/api/dashboard/", StringComparison.OrdinalIgnoreCase) ||
+               path.Equals("/api/alerts/recent", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ClassifySeverity(int statusCode, string eventType, string method, string category)
+    {
+        if (statusCode >= 500 || eventType is "OIDC_SSO_FAILED")
+        {
+            return "High";
+        }
+
+        if (statusCode is 401 or 403 || eventType is "AUTH_DENIED" or "AUTH_LOGIN_FAILED" or "AUDIT_LOG_EXPORTED")
+        {
+            return "High";
+        }
+
+        if (method is "DELETE")
+        {
+            return "High";
+        }
+
+        if (method is "POST" or "PUT" or "PATCH" &&
+            category is "UsersAndRbac" or "SettingsAndAi" or "DetectionAndRules" or "OAuth2AndOidc" or "ComplianceAndAudit" or "Integrations")
+        {
+            return "Medium";
+        }
+
+        if (eventType is "AUTH_LOGIN" or "AUTH_LOGOUT" or "OIDC_SSO_CALLBACK" || method is "POST" or "PUT" or "PATCH")
+        {
+            return "Low";
+        }
+
+        return "Informational";
+    }
+
+    private static (string Description, string? TargetResource) DescribeAction(
+        string method,
+        string path,
+        string? maskedQuery,
+        int statusCode)
+    {
+        if (statusCode is 401 or 403)
+        {
+            return ($"Access denied ({statusCode}) for {method} {path}", ExtractSegmentResource(path));
+        }
+
+        if (path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase))
+        {
+            return (statusCode < 400 ? "Operator signed in with local credentials" : "Operator local login failed", "auth:local");
+        }
+
+        if (path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("Operator signed out", "auth:session");
+        }
+
+        if (path.Equals("/api/auth/oidc/callback", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("OIDC/OAuth2 SSO callback exchange", "auth:oidc");
+        }
+
+        if (path.StartsWith("/api/audit/web/export", StringComparison.OrdinalIgnoreCase))
+        {
+            string fmt = maskedQuery != null && maskedQuery.Contains("json", StringComparison.OrdinalIgnoreCase) ? "json" : "csv";
+            return ($"Exported Web Activity Audit Log ({fmt.ToUpperInvariant()})", $"audit-export:{fmt}");
+        }
+
+        if (path.StartsWith("/api/audit/web", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("Viewed Web Activity Audit Log", "audit:web");
+        }
+
+        if (path.StartsWith("/api/integrations/connectors/", StringComparison.OrdinalIgnoreCase))
+        {
+            string? id = ExtractThirdSegment(path, "/api/integrations/connectors/");
+            if (path.EndsWith("/sync", StringComparison.OrdinalIgnoreCase))
+                return ($"Synced external connector '{id ?? "unknown"}' to WORM ledger", id != null ? $"connector:{id}" : null);
+            if (path.EndsWith("/test", StringComparison.OrdinalIgnoreCase))
+                return ($"Probed connectivity to connector '{id ?? "unknown"}'", id != null ? $"connector:{id}" : null);
+            return ($"{method} connector configuration '{id ?? "list"}'", id != null ? $"connector:{id}" : "connectors");
+        }
+
+        if (path.StartsWith("/api/compliance/frameworks", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("Evaluated multi-framework compliance posture (PCI/GDPR/HIPAA/NIST/SOC2)", "compliance:frameworks");
+        }
+
+        if (path.StartsWith("/api/compliance", StringComparison.OrdinalIgnoreCase))
+        {
+            return ($"{(method == "GET" ? "Viewed" : "Updated")} PDPA / CCA Sec.26 compliance policy", "compliance:policy");
+        }
+
+        if (path.StartsWith("/api/users", StringComparison.OrdinalIgnoreCase))
+        {
+            string? targetUser = ExtractThirdSegment(path, "/api/users/");
+            return ($"{method} RBAC user account {(targetUser ?? "directory")}", targetUser != null ? $"user:{targetUser}" : "users");
+        }
+
+        if (path.StartsWith("/api/sigma", StringComparison.OrdinalIgnoreCase))
+        {
+            return ($"{(method == "GET" ? "Inspected" : "Modified")} Sigma detection rules", "sigma:rules");
+        }
+
+        if (path.StartsWith("/api/agents", StringComparison.OrdinalIgnoreCase))
+        {
+            string? agent = ExtractThirdSegment(path, "/api/agents/");
+            return ($"{(method == "GET" ? "Inspected" : "Updated")} endpoint agent {(agent ?? "fleet")}", agent != null ? $"agent:{agent}" : "agents");
+        }
+
+        if (path.StartsWith("/api/threat-hunting", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("Queried Threat Hunting timeline & Sigma alerts", "hunting:summary");
+        }
+
+        if (path.StartsWith("/api/mitre", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("Viewed MITRE ATT&CK 14-tactic coverage matrix", "mitre:matrix");
+        }
+
+        if (path.StartsWith("/api/malware", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("Inspected Malware & Process anomaly telemetry", "malware:summary");
+        }
+
+        if (path.StartsWith("/api/status", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/logs/live", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/dashboard/", StringComparison.OrdinalIgnoreCase))
+        {
+            return ($"UI background telemetry refresh ({path})", "ui:polling");
+        }
+
+        return ($"{method} {path}", ExtractSegmentResource(path));
+    }
+
+    private static string? ExtractThirdSegment(string path, string prefix)
+    {
+        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        string rest = path[prefix.Length..].Trim('/');
+        if (string.IsNullOrEmpty(rest)) return null;
+        int slash = rest.IndexOf('/');
+        return slash >= 0 ? rest[..slash] : rest;
+    }
+
+    private static string? ExtractSegmentResource(string path)
+    {
+        string trimmed = path.Trim('/');
+        if (!trimmed.StartsWith("api/", StringComparison.OrdinalIgnoreCase)) return null;
+        string[] segs = trimmed.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segs.Length >= 3 ? $"{segs[1]}:{segs[2]}" : segs.Length == 2 ? segs[1] : null;
     }
 }
