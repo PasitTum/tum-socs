@@ -180,8 +180,17 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           {result && (
             <div className="flex flex-wrap items-center gap-3 font-tabular text-[11px] text-[var(--ink-secondary)]">
               <span>Matched: <strong className="text-[var(--ink-primary)]">{result.totalMatched}</strong></span>
-              <span>Scanned: <strong className="text-[var(--ink-primary)]">{result.totalScanned}</strong></span>
+              <span>Scanned: <strong className="text-[var(--ink-primary)]">{result.totalScanned ?? '—'}</strong></span>
               <span>Duration: <strong className="text-[var(--state-verified)]">{result.executionDurationMs.toFixed(2)} ms</strong></span>
+              <span
+                title={result.backend === 'ClickHouse'
+                  ? 'Searched the full history in ClickHouse'
+                  : 'ClickHouse is not configured: only the most recent in-memory events were searched'}
+              >
+                Source: <strong className="text-[var(--ink-primary)]">
+                  {result.backend === 'ClickHouse' ? 'ClickHouse (full history)' : 'Recent events only'}
+                </strong>
+              </span>
             </div>
           )}
         </div>

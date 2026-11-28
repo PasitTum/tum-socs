@@ -3,6 +3,7 @@
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tum.Log;
@@ -22,10 +23,13 @@ using Tum.Siem.Infrastructure.Endpoint;
 using Tum.Siem.Infrastructure.Identity;
 using Tum.Siem.Infrastructure.Ingestion;
 using Tum.Siem.Infrastructure.Operations;
+using Tum.Siem.Infrastructure.Operations.Syslog;
 using Tum.Siem.Infrastructure.Persistence;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 using Tum.Trust.Security.Infrastructure.Analytics;
+using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Query;
 
 namespace Tum.Siem.Infrastructure;
@@ -45,6 +49,52 @@ public static class DependencyInjection
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(siemOptions);
 
+        string storageDirectory = Path.IsPathRooted(siemOptions.StorageDirectory)
+            ? siemOptions.StorageDirectory
+            : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
+
+        // 0.5 ClickHouse columnar log store (registered ONLY when Siem:Storage:ClickHouse:Endpoint is configured).
+        // Registered before AddTumLog so its TryAdd registration of ClickHouseSinkAdapter picks up these options.
+        var clickHouseOptions = configuration.GetSection(ClickHouseStorageOptions.SectionName).Get<ClickHouseStorageOptions>()
+            ?? new ClickHouseStorageOptions();
+        clickHouseOptions.Validate();
+        if (clickHouseOptions.IsConfigured)
+        {
+            string trimmedEndpoint = clickHouseOptions.Endpoint!.Trim();
+            bool hasCredentials = !string.IsNullOrEmpty(clickHouseOptions.Username) || !string.IsNullOrEmpty(clickHouseOptions.Password);
+            bool usesHttpWithCreds = hasCredentials && Uri.TryCreate(trimmedEndpoint, UriKind.Absolute, out var chUri) && chUri.Scheme == Uri.UriSchemeHttp;
+
+            services.AddSingleton(new ClickHouseSinkOptions
+            {
+                EndpointUri = trimmedEndpoint,
+                Database = clickHouseOptions.Database,
+                TableName = clickHouseOptions.Table,
+                Username = clickHouseOptions.Username,
+                Password = clickHouseOptions.Password,
+                AllowInsecureTransport = clickHouseOptions.AllowInsecureTransport,
+                BatchSize = clickHouseOptions.BatchSize,
+                IsEnabled = true
+            });
+            services.AddSingleton(sp =>
+            {
+                var logger = sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>();
+                if (usesHttpWithCreds)
+                {
+                    logger.LogWarning(
+                        "ClickHouse endpoint '{Endpoint}' uses unencrypted http:// with credentials; use https:// outside trusted private networks.",
+                        trimmedEndpoint);
+                }
+
+                return new ColumnarLedgerReplicator(
+                    sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                    new LedgerFileReader(storageDirectory),
+                    Path.Combine(storageDirectory, ".replication", clickHouseOptions.CheckpointFileName),
+                    clickHouseOptions.BatchSize,
+                    logger);
+            });
+            services.AddHostedService<ColumnarReplicationService>();
+        }
+
         // 1. OpenSIEM / TumLog Core Compliance & WORM Engine
         services.AddTumLog(opts =>
         {
@@ -54,14 +104,21 @@ public static class DependencyInjection
             opts.EnableThreatDetection = siemOptions.EnableThreatDetection;
             opts.EnableMerkleChaining = siemOptions.EnableMerkleChaining;
             opts.WormRetentionDays = siemOptions.WormRetentionDays;
-            opts.StorageDirectory = Path.IsPathRooted(siemOptions.StorageDirectory)
-                ? siemOptions.StorageDirectory
-                : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
+            opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
+            opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
         });
 
         // 2. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
+        if (clickHouseOptions.IsConfigured)
+        {
+            services.AddSingleton<ILogQueryStore>(sp => sp.GetRequiredService<ClickHouseSinkAdapter>());
+        }
+        else
+        {
+            services.AddSingleton<ILogQueryStore, InMemoryRecentLogQueryStore>();
+        }
         services.AddSingleton<IThreatAnalyticsEngine, ThreatAnalyticsEngine>();
 
         // 3. Durable PostgreSQL Control-Plane Store (registered ONLY when ConnectionStrings:AppDatabase is configured)
@@ -173,6 +230,15 @@ public static class DependencyInjection
             sp.GetService<TimeProvider>()));
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
+
+        // 5. Syslog receiver (registered ONLY when Siem:Syslog:UdpPort and/or TcpPort is configured)
+        var syslogSection = configuration.GetSection(SyslogListenerOptions.SectionName);
+        if ((syslogSection.Get<SyslogListenerOptions>() ?? new SyslogListenerOptions()).IsEnabled)
+        {
+            services.Configure<SyslogListenerOptions>(syslogSection);
+            services.AddSingleton<SyslogListenerService>();
+            services.AddHostedService(sp => sp.GetRequiredService<SyslogListenerService>());
+        }
 
         return services;
     }

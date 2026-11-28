@@ -17,6 +17,7 @@ public sealed class SiemServerOptions
     public bool EnableMerkleChaining { get; set; } = true;
     public int WormRetentionDays { get; set; } = 90;
     public string StorageDirectory { get; set; } = "tum_logs";
+    public int RecentEntryCacheSize { get; set; } = 10_000;
     public string RulesDirectory { get; set; } = "rules";
     public double AlertRiskThreshold { get; set; } = 70.0;
     public string NtpServerHost { get; set; } = "time.navy.mi.th";

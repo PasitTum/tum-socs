@@ -2,7 +2,14 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 using System.Security.Authentication;
+using Tum.Siem.Server.Cli;
 using Tum.Siem.Server.Extensions;
+
+// Offline maintenance commands run instead of the web host (e.g. `ledger scrub-raw-pii`).
+if (args.Length > 0 && args[0] == LedgerCommand.Name)
+{
+    return await LedgerCommand.RunAsync(args[1..], Console.Out, Console.Error);
+}
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -60,5 +67,6 @@ var app = builder.Build();
 app.UseSiemPipeline();
 
 app.Run();
+return 0;
 
 public partial class Program { }

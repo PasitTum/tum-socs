@@ -150,5 +150,11 @@ namespace Tum.Trust.Security.Core.Models.Logging
             ComplianceStandard.ThaiPdpa |
             ComplianceStandard.Gdpr |
             ComplianceStandard.Iso27001;
+
+        /// <summary>
+        /// Gets or sets the ledger hash format this entry was sealed with. <c>0</c> (absent in older ledger
+        /// lines) and <c>1</c> mean the original format; the ledger sets the current version on append.
+        /// </summary>
+        public int HashVersion { get; set; }
     }
 }
