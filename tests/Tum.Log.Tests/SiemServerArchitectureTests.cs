@@ -40,6 +40,8 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Alerts;
 using Tum.Trust.Security.Infrastructure.Analytics;
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Query;
 using Tum.Trust.Security.Infrastructure.Query;
 using Tum.Trust.Security.Infrastructure.Risk;
 using Tum.Trust.Security.Infrastructure.Sigma;
@@ -210,6 +212,27 @@ detection:
             Assert.DoesNotContain("InvalidOperationException", body, StringComparison.Ordinal);
         }
 
+        [Fact]
+        public async Task GlobalExceptionMiddleware_Should_Map_LogStoreUnavailable_To_503_Without_Leaking_Details()
+        {
+            var env = new TestHostEnvironment { EnvironmentName = "Production" };
+            var middleware = new Tum.Siem.Server.Middleware.GlobalExceptionMiddleware(
+                _ => throw new LogStoreUnavailableException("ClickHouse query failed (500) at 10.0.0.5"),
+                NullLogger<Tum.Siem.Server.Middleware.GlobalExceptionMiddleware>.Instance,
+                env);
+
+            var context = new DefaultHttpContext();
+            await using var bodyStream = new MemoryStream();
+            context.Response.Body = bodyStream;
+
+            await middleware.InvokeAsync(context);
+
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
+            bodyStream.Position = 0;
+            string body = await new StreamReader(bodyStream).ReadToEndAsync();
+            Assert.DoesNotContain("10.0.0.5", body, StringComparison.Ordinal);
+        }
+
         private sealed class TestHostEnvironment : Microsoft.Extensions.Hosting.IHostEnvironment
         {
             public string EnvironmentName { get; set; } = "Production";
@@ -310,7 +333,7 @@ detection:
                 var siemOptions = Options.Create(new SiemServerOptions());
 
                 var pipeline = new EventIngestionPipeline(engine, sigmaEngine, riskEngine, analytics, alertDispatcher, siemOptions, NullLogger<EventIngestionPipeline>.Instance);
-                var controller = new LogsController(pipeline, storage, queryEngine);
+                var controller = new LogsController(pipeline, storage, new InMemoryRecentLogQueryStore(storage, queryEngine));
 
                 var entry = new TumLogEntry
                 {
@@ -324,7 +347,9 @@ detection:
                 Assert.NotNull(ingestResult.Value);
 
                 var queryResult = Assert.IsType<OkObjectResult>(await controller.Query(new QueryLogsRequest { Query = "*" }));
-                Assert.NotNull(queryResult.Value);
+                var queryPayload = Assert.IsType<EventQueryResult>(queryResult.Value);
+                Assert.Equal(LogQueryBackends.InMemoryRecent, queryPayload.Backend);
+                Assert.Contains(queryPayload.Items, e => e.EventName == "TEST.EVENT");
 
                 var liveResult = Assert.IsType<OkObjectResult>(await controller.GetLiveFeed(10));
                 Assert.NotNull(liveResult.Value);

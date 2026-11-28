@@ -99,6 +99,8 @@ export interface EventQueryResult {
   executionDurationMs: number;
   items: TumLogEntry[];
   translatedSqlWhere: string;
+  /** Which store answered: full history in ClickHouse, or only the recent in-memory window. */
+  backend: 'ClickHouse' | 'InMemoryRecent';
 }
 
 export interface IngestLogResponse {

@@ -1,0 +1,170 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text.RegularExpressions;
+
+namespace Tum.Trust.Security.Infrastructure.Query
+{
+    /// <summary>A bound query parameter, sent to ClickHouse as <c>param_{Name}</c>.</summary>
+    public sealed record ClickHouseQueryParameter(string Name, string Type, string Value);
+
+    /// <summary>
+    /// A WHERE expression that references user input only through <c>{name:Type}</c> placeholders.
+    /// </summary>
+    public sealed class ClickHouseSqlFilter
+    {
+        private static readonly Regex PlaceholderRegex = new(
+            @"\{(?<name>[A-Za-z_][A-Za-z0-9_]*):(?<type>[A-Za-z0-9_()]+)\}",
+            RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(100));
+
+        public ClickHouseSqlFilter(string sql, IReadOnlyList<ClickHouseQueryParameter> parameters)
+        {
+            Sql = sql;
+            Parameters = parameters;
+        }
+
+        /// <summary>Executable SQL with placeholders.</summary>
+        public string Sql { get; }
+
+        public IReadOnlyList<ClickHouseQueryParameter> Parameters { get; }
+
+        /// <summary>
+        /// Human-readable SQL with values inlined as escaped literals. For display only;
+        /// it is never sent to the database.
+        /// </summary>
+        public string ToDisplayString()
+        {
+            var byName = new Dictionary<string, ClickHouseQueryParameter>(StringComparer.Ordinal);
+            foreach (var p in Parameters)
+            {
+                byName[p.Name] = p;
+            }
+
+            return PlaceholderRegex.Replace(Sql, m =>
+            {
+                if (!byName.TryGetValue(m.Groups["name"].Value, out var p))
+                {
+                    return m.Value;
+                }
+
+                return p.Type == "String"
+                    ? "'" + p.Value.Replace("\\", "\\\\").Replace("'", "\\'") + "'"
+                    : p.Value;
+            });
+        }
+    }
+
+    /// <summary>
+    /// Compiles an event query into a parameterized ClickHouse WHERE expression with the same
+    /// semantics as <see cref="EventQueryEngine.CompilePredicate"/>: case-insensitive matching,
+    /// leading/trailing '*' wildcards on wildcard fields, NULL treated as an empty string.
+    /// </summary>
+    public static class ClickHouseQueryTranslator
+    {
+        public static ClickHouseSqlFilter Translate(string? query, string parameterPrefix = "q")
+        {
+            var builder = new Builder(parameterPrefix);
+            string sql = builder.Emit(EventQueryParser.Parse(query));
+            return new ClickHouseSqlFilter(sql, builder.Parameters);
+        }
+
+        /// <summary>Escapes LIKE metacharacters so user text matches literally.</summary>
+        internal static string EscapeLike(string value)
+            => value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
+        /// <summary>Mirrors EventQueryEngine wildcard handling: only leading/trailing '*' are special.</summary>
+        internal static string WildcardToLikePattern(string pattern)
+        {
+            if (pattern.StartsWith('*') && pattern.EndsWith('*'))
+            {
+                return "%" + EscapeLike(pattern.Trim('*')) + "%";
+            }
+
+            if (pattern.EndsWith('*'))
+            {
+                return EscapeLike(pattern.TrimEnd('*')) + "%";
+            }
+
+            if (pattern.StartsWith('*'))
+            {
+                return "%" + EscapeLike(pattern.TrimStart('*'));
+            }
+
+            return EscapeLike(pattern);
+        }
+
+        private static string ColumnOf(QueryField field) => field switch
+        {
+            QueryField.Category => "category",
+            QueryField.Severity => "severity",
+            QueryField.EventName => "event_name",
+            QueryField.ClientIp => "client_ip",
+            QueryField.UserId => "ifNull(user_id, '')",
+            QueryField.RequestPath => "ifNull(request_path, '')",
+            QueryField.HttpMethod => "ifNull(http_method, '')",
+            QueryField.StandardAction => "standard_action",
+            QueryField.ApplicationName => "application_name",
+            QueryField.Environment => "environment",
+            QueryField.StatusCode => "status_code",
+            QueryField.Payload => "payload_sanitized",
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field, null)
+        };
+
+        private sealed class Builder
+        {
+            private readonly string _prefix;
+            private readonly List<ClickHouseQueryParameter> _parameters = new();
+
+            public Builder(string prefix) => _prefix = prefix;
+
+            public IReadOnlyList<ClickHouseQueryParameter> Parameters => _parameters;
+
+            public string Emit(QueryNode node) => node switch
+            {
+                MatchAllNode => "1",
+                MatchNoneNode => "0",
+                AndNode and => $"({Emit(and.Left)} AND {Emit(and.Right)})",
+                OrNode or => $"({Emit(or.Left)} OR {Emit(or.Right)})",
+                NotNode not => $"NOT ({Emit(not.Inner)})",
+                FreeTextNode text => EmitFreeText(text.Term),
+                FieldNode field => EmitField(field),
+                _ => throw new NotSupportedException(node.GetType().Name)
+            };
+
+            private string EmitFreeText(string term)
+            {
+                string p = Bind("String", "%" + EscapeLike(term) + "%");
+                return $"(ilike(payload_sanitized, {p}) OR ilike(event_name, {p}) OR ilike(ifNull(request_path, ''), {p}) OR ilike(client_ip, {p}))";
+            }
+
+            private string EmitField(FieldNode node)
+            {
+                string column = ColumnOf(node.Field);
+                switch (EventQueryParser.MatchKindOf(node.Field))
+                {
+                    case MatchKind.Integer:
+                        return int.TryParse(node.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int code)
+                            ? $"{column} = {Bind("Int32", code.ToString(CultureInfo.InvariantCulture))}"
+                            : "0";
+                    case MatchKind.Wildcard:
+                        return $"ilike({column}, {Bind("String", WildcardToLikePattern(node.Value))})";
+                    case MatchKind.Contains:
+                        return $"ilike({column}, {Bind("String", "%" + EscapeLike(node.Value) + "%")})";
+                    default:
+                        return $"ilike({column}, {Bind("String", EscapeLike(node.Value))})";
+                }
+            }
+
+            private string Bind(string type, string value)
+            {
+                string name = _prefix + _parameters.Count.ToString(CultureInfo.InvariantCulture);
+                _parameters.Add(new ClickHouseQueryParameter(name, type, value));
+                return "{" + name + ":" + type + "}";
+            }
+        }
+    }
+}

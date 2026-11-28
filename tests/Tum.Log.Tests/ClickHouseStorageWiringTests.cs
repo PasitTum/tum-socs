@@ -22,6 +22,7 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Trust.Security.Infrastructure.Query;
 using Tum.Trust.Security.Infrastructure.Serialization;
 using Xunit;
 
@@ -86,6 +87,7 @@ namespace Tum.Trust.Security.Tests
 
             Assert.False(HasReplicationService(provider));
             Assert.Empty(provider.GetServices<ColumnarLedgerReplicator>());
+            Assert.IsType<InMemoryRecentLogQueryStore>(provider.GetRequiredService<ILogQueryStore>());
         }
 
         [Fact]
@@ -105,7 +107,9 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal("http://127.0.0.1:8123", sinkOptions.EndpointUri);
             Assert.Equal("writer", sinkOptions.Username);
             Assert.Equal("s3cret", sinkOptions.Password);
-            Assert.Contains("CREATE TABLE IF NOT EXISTS siem_prod.events", provider.GetRequiredService<ClickHouseSinkAdapter>().GetSchemaDefinitionSql());
+            var adapter = provider.GetRequiredService<ClickHouseSinkAdapter>();
+            Assert.Contains("CREATE TABLE IF NOT EXISTS siem_prod.events", adapter.GetSchemaDefinitionSql());
+            Assert.Same(adapter, provider.GetRequiredService<ILogQueryStore>());
 
             var replicator = Assert.Single(provider.GetServices<ColumnarLedgerReplicator>());
             Assert.Equal(StorageSinkType.ClickHouseColumnar, replicator.SinkType);
