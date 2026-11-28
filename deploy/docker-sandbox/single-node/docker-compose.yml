@@ -21,6 +21,8 @@
 #   +All   : docker compose --profile local-ai --profile log-store --profile cyber-range up -d --build
 # ==============================================================================
 
+name: tum-opensiem-sandbox
+
 networks:
   tum-sandbox-net:
     name: tum-opensiem-sandbox-net

@@ -7,24 +7,26 @@
 # ==============================================================================
 
 # STAGE 1: Web HUD Production Bundle
-FROM node:20-alpine AS web-builder
+FROM node:22-alpine AS web-builder
 WORKDIR /web
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 
 # Cache package manifests
 COPY Tum.Siem.Web/package*.json ./
-RUN npm ci
+RUN npm install --ignore-scripts --no-audit --no-fund
 
 # Copy web source and compile into static assets
 COPY Tum.Siem.Web/ ./
 RUN npm run build
 
-# STAGE 2: .NET 8.0 SDK Publish
-FROM mcr.microsoft.com/dotnet/sdk:8.0-alpine AS dotnet-builder
+# STAGE 2: .NET 8.0 SDK Publish (Debian glibc for native DuckDB + Npgsql compatibility)
+FROM mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim AS dotnet-builder
 WORKDIR /src
 
 # Copy solution and project files for layer caching
 COPY Tum.Socs.sln ./
 COPY Tum.Log/Tum.Log.csproj ./Tum.Log/
+COPY Tum.Siem.Agent/Tum.Siem.Agent.csproj ./Tum.Siem.Agent/
 COPY Tum.Siem.Server/Tum.Siem.Server.csproj ./Tum.Siem.Server/
 COPY tests/Tum.Log.Tests/Tum.Log.Tests.csproj ./tests/Tum.Log.Tests/
 
@@ -44,14 +46,16 @@ RUN dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj \
     -o /app/publish \
     /p:UseAppHost=false
 
-# STAGE 3: Minimal Hardened Runtime
-FROM mcr.microsoft.com/dotnet/aspnet:8.0-alpine AS final
+# STAGE 3: Minimal Hardened Runtime (glibc Debian bookworm-slim for native DuckDB bindings)
+FROM mcr.microsoft.com/dotnet/aspnet:8.0-bookworm-slim AS final
 WORKDIR /app
 
-RUN apk add --no-cache curl wget tzdata
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl wget ca-certificates tzdata && \
+    rm -rf /var/lib/apt/lists/*
 
 # Create non-root system user and groups for security hardening
-RUN addgroup -S tumsiem && adduser -S tumsiem -G tumsiem && \
+RUN groupadd -r tumsiem && useradd -r -g tumsiem -d /app -s /sbin/nologin tumsiem && \
     mkdir -p /app/tum_logs /app/rules && \
     chown -R tumsiem:tumsiem /app
 
