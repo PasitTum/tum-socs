@@ -36,6 +36,11 @@ public sealed record WebAuditEventRecord
     public string? ActionName { get; init; }
     public string ActionCategory { get; init; } = "General";
     public string ActionSummary { get; init; } = string.Empty;
+    public string? ActionDescription { get; init; }
+    public string? TargetResource { get; init; }
+    public string EventSeverity { get; init; } = "Informational";
+    public string? SessionId { get; init; }
+    public bool IsNoisePolling { get; init; }
     public int StatusCode { get; init; }
     public double DurationMs { get; init; }
     public string ClientIp { get; init; } = "unknown";
@@ -58,6 +63,8 @@ public sealed record WebAuditQueryFilter
     public string? PathContains { get; init; }
     public string? ActionCategory { get; init; }
     public string? Outcome { get; init; }
+    public string? EventSeverity { get; init; }
+    public bool IncludePolling { get; init; } = true;
     public int? MinStatus { get; init; }
     public int? MaxStatus { get; init; }
     public DateTimeOffset? FromUtc { get; init; }
@@ -87,6 +94,8 @@ public sealed record WebAuditSummaryStats
     public int UniqueUsersCount { get; init; }
     public int UniqueIpsCount { get; init; }
     public int WormMirroredCount { get; init; }
+    public int HighSeverityCount { get; init; }
+    public int PollingFilteredCount { get; init; }
     public bool HashChainValid { get; init; } = true;
     public IReadOnlyList<WebAuditBucketCount> TopUsers { get; init; } = Array.Empty<WebAuditBucketCount>();
     public IReadOnlyList<WebAuditBucketCount> TopCategories { get; init; } = Array.Empty<WebAuditBucketCount>();
