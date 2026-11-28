@@ -24,6 +24,7 @@ public sealed class SyslogListenerService : BackgroundService
 {
     private const int IngestBatchSize = 100;
     private const string SourceHint = "syslog";
+    private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
 
     private readonly SyslogListenerOptions _options;
     private readonly IServiceScopeFactory _scopeFactory;
@@ -32,6 +33,7 @@ public sealed class SyslogListenerService : BackgroundService
     private readonly Channel<SyslogMessage> _queue;
     private readonly SemaphoreSlim _connectionSlots;
     private readonly ConcurrentDictionary<Guid, Task> _connections = new();
+    private readonly CancellationTokenSource _drainCts = new();
 
     private UdpClient? _udp;
     private TcpListener? _tcp;
@@ -94,18 +96,33 @@ public sealed class SyslogListenerService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var consumer = ConsumeAsync();
+        var consumer = ConsumeAsync(_drainCts.Token);
         try
         {
             await Task.WhenAll(ReceiveUdpAsync(stoppingToken), AcceptTcpAsync(stoppingToken)).ConfigureAwait(false);
         }
         finally
         {
-            // Runs on success and on fault alike, so ExecuteAsync never completes while queued
-            // messages are still being written (the host would then dispose the pipeline under them).
-            await Task.WhenAll(_connections.Values).ConfigureAwait(false);
+            // Bound shutdown drain so stalled storage cannot wedge connection handlers or host shutdown indefinitely.
+            _drainCts.CancelAfter(ShutdownDrainTimeout);
+            try
+            {
+                await Task.WhenAll(_connections.Values).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Bounded drain deadline expired while connections were waiting on queue capacity.
+            }
+
             _queue.Writer.TryComplete();
-            await consumer.ConfigureAwait(false);
+            try
+            {
+                await consumer.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogWarning("Syslog shutdown drain exceeded {Timeout}s; remaining queued messages were aborted.", ShutdownDrainTimeout.TotalSeconds);
+            }
         }
     }
 
@@ -120,6 +137,7 @@ public sealed class SyslogListenerService : BackgroundService
 
     public override void Dispose()
     {
+        _drainCts.Dispose();
         _udp?.Dispose();
         _tcp?.Stop();
         _connectionSlots.Dispose();
@@ -268,7 +286,7 @@ public sealed class SyslogListenerService : BackgroundService
                     if (!string.IsNullOrEmpty(message))
                     {
                         // Backpressure: a slow pipeline slows the sender instead of dropping its messages.
-                        await _queue.Writer.WriteAsync(new SyslogMessage(message, peer), CancellationToken.None).ConfigureAwait(false);
+                        await _queue.Writer.WriteAsync(new SyslogMessage(message, peer), _drainCts.Token).ConfigureAwait(false);
                     }
                 }
 
@@ -283,7 +301,7 @@ public sealed class SyslogListenerService : BackgroundService
                         string tail = SyslogFrameReader.Decode(buffer);
                         if (tail.Length > 0)
                         {
-                            await _queue.Writer.WriteAsync(new SyslogMessage(tail, peer), CancellationToken.None).ConfigureAwait(false);
+                            await _queue.Writer.WriteAsync(new SyslogMessage(tail, peer), _drainCts.Token).ConfigureAwait(false);
                         }
                     }
 
@@ -303,10 +321,10 @@ public sealed class SyslogListenerService : BackgroundService
         }
     }
 
-    private async Task ConsumeAsync()
+    private async Task ConsumeAsync(CancellationToken drainToken)
     {
         var batch = new List<SyslogMessage>(IngestBatchSize);
-        while (await _queue.Reader.WaitToReadAsync().ConfigureAwait(false))
+        while (await _queue.Reader.WaitToReadAsync(drainToken).ConfigureAwait(false))
         {
             batch.Clear();
             while (batch.Count < IngestBatchSize && _queue.Reader.TryRead(out var message))
@@ -320,6 +338,7 @@ public sealed class SyslogListenerService : BackgroundService
 
             foreach (var message in batch)
             {
+                drainToken.ThrowIfCancellationRequested();
                 try
                 {
                     var decoded = _decoder.Decode(message.Raw);
@@ -330,9 +349,13 @@ public sealed class SyslogListenerService : BackgroundService
                         entry.ClientIp = message.Peer.ToString();
                     }
 
-                    // Not tied to the stopping token: accepted messages are written even during shutdown.
-                    await pipeline.IngestAsync(entry, CancellationToken.None).ConfigureAwait(false);
+                    // Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
+                    await pipeline.IngestAsync(entry, drainToken).ConfigureAwait(false);
                     Interlocked.Increment(ref _ingestedMessages);
+                }
+                catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {

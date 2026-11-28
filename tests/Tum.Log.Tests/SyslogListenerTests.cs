@@ -259,15 +259,20 @@ namespace Tum.Trust.Security.Tests
         [Fact]
         public async Task Short_Lived_Connections_Do_Not_Accumulate()
         {
-            var (service, _) = Create(o => o.UdpPort = null);
+            var (service, pipeline) = Create(o => o.UdpPort = null);
             await service.StartAsync(CancellationToken.None);
             try
             {
+                byte[] payload = Encoding.UTF8.GetBytes(NoIp);
                 for (int i = 0; i < 50; i++)
                 {
                     using var tcp = new TcpClient();
                     await tcp.ConnectAsync(service.TcpEndpoint!);
+                    await tcp.GetStream().WriteAsync(payload);
                 }
+
+                // Wait for all 50 connections to be accepted and processed before asserting cleanup.
+                await pipeline.WaitForAsync(50);
 
                 var deadline = DateTime.UtcNow.AddSeconds(5);
                 while (service.OpenTcpConnections > 0 && DateTime.UtcNow < deadline)
