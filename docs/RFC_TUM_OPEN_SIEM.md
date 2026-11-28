@@ -79,5 +79,5 @@ flowchart TD
 ## 4. Technical Extensibility Foundations
 
 - **Open Source License:** Published under **[Apache License 2.0](../LICENSE)**.
-- **Sigma Rule Contributions:** Detection signatures reside in `rules/` in standard Sigma YAML format and can be tested against raw payloads in the built-in sandbox (`POST /api/sigma/rules/test`).
+- **Sigma Rule Contributions (`IMPLEMENTED` Sandbox):** Detection signatures reside in `rules/` in standard Sigma YAML format and can be tested against raw payloads in the built-in sandbox (`POST /api/sigma/rules/test`; see [`SIGMA_INTEGRATION.md`](features/SIGMA_INTEGRATION.md) & [`FEATURES.md`](FEATURES.md)).
 - **Modular Decoders & Sinks:** Clean interfaces (`Tum.Siem.Application` ports and `Tum.Log` interfaces) separate transport, decoding, ledger persistence, and query adapters.

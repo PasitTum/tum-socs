@@ -111,7 +111,7 @@ Commit history across all branches contains **4 author identities belonging to 2
 
 No external third-party commits exist in the repository history:
 - Root `LICENSE` is **Apache License 2.0**, and existing `.cs` files carry `Apache-2.0` headers under joint authorship of **Pasit Boonpanase** and **Patchanon Wongtangton** (`Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton`).
-- Per licensing integrity rules, **Apache 2.0 grants on already-published commits and releases remain perpetual and irrevocable**. No corporate legal entity has been incorporated; individual joint authors hold attribution directly in `Tum.Log/Tum.Log.csproj`, `Tum.Siem.Web/package.json`, and `README.md`.
+- Per Apache 2.0, **copyright grants (Section 2) on already-published commits and releases remain perpetual and irrevocable**, while patent licenses granted under Section 3 terminate upon specified patent litigation against the work (`LICENSE` Section 3). No corporate legal entity has been incorporated; individual joint authors hold attribution directly in `Tum.Log/Tum.Log.csproj`, `Tum.Siem.Web/package.json`, and `README.md`.
 - Public documentation remains strictly scoped to current open-source engineering capabilities and technical potential rather than undisclosed future business or commercial plans.
 
 ---

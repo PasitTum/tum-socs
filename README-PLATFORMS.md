@@ -37,8 +37,9 @@
 ---
 
 ## 4. macOS Runtime (Apple Silicon & Intel) — `PARTIAL`
-- **Binary Artifact:** `dist/osx-arm64/Tum.Siem.Server` (compiled for ARM64 / Intel targets via `dotnet publish -r osx-arm64`).
-- **Execution:**
+- **Apple Silicon (`osx-arm64`) Artifact:** `dist/osx-arm64/Tum.Siem.Server` (`dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r osx-arm64`)
+- **Intel (`osx-x64`) Artifact:** `dist/osx-x64/Tum.Siem.Server` (`dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r osx-x64`)
+- **Execution (run matching architecture binary):**
   ```bash
   chmod +x Tum.Siem.Server
   ./Tum.Siem.Server --urls "http://0.0.0.0:5200"

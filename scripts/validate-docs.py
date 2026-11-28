@@ -42,7 +42,7 @@ for sub in ("architecture", "development", "security", "features", "ai"):
         GOVERNED_LINK_FILES.extend(sorted(subdir.rglob("*.md")))
 
 INLINE_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-HTML_IMG_SRC_RE = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+HTML_IMG_SRC_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)')", re.IGNORECASE | re.DOTALL)
 REF_DEF_RE = re.compile(r"^ {0,3}\[(?!\^)([^\]]+)\]:\s*(<[^>\r\n]+>|\S+)")
 FULL_OR_COLLAPSED_REF_RE = re.compile(r"\[([^\]]*)\]\[([^\]]*)\]")
 SHORTCUT_REF_RE = re.compile(r"(?<![\\!])\[([^\[\]]+)\](?![\(\[:])")
@@ -130,14 +130,17 @@ def validate_link_target(
     line_no: int,
     raw_target: str,
     errors: list[str],
+    *,
+    is_html_attr: bool = False,
 ) -> None:
     target = raw_target.strip()
     if not target:
         return
-    if target.startswith("<") and ">" in target:
-        target = target[1 : target.index(">")]
-    elif " " in target:
-        target = target.split(" ", 1)[0]
+    if not is_html_attr:
+        if target.startswith("<") and ">" in target:
+            target = target[1 : target.index(">")]
+        elif " " in target:
+            target = target.split(" ", 1)[0]
 
     if not target or target.startswith(("http://", "https://", "mailto:", "#")):
         return
@@ -160,8 +163,14 @@ def check_links(
 ) -> None:
     ref_defs: dict[str, tuple[int, str]] = {}
     used_refs: list[tuple[int, str]] = []
+    contiguous_blocks: list[list[tuple[int, str]]] = []
 
     for line_no, line in outside_lines:
+        if contiguous_blocks and contiguous_blocks[-1][-1][0] + 1 == line_no:
+            contiguous_blocks[-1].append((line_no, line))
+        else:
+            contiguous_blocks.append([(line_no, line)])
+
         ref_def = REF_DEF_RE.match(line)
         if ref_def:
             ref_id = " ".join(ref_def.group(1).split()).lower()
@@ -169,9 +178,6 @@ def check_links(
             continue
 
         for match in INLINE_LINK_RE.finditer(line):
-            validate_link_target(path.parent, rel_label, line_no, match.group(1), errors)
-
-        for match in HTML_IMG_SRC_RE.finditer(line):
             validate_link_target(path.parent, rel_label, line_no, match.group(1), errors)
 
         for match in FULL_OR_COLLAPSED_REF_RE.finditer(line):
@@ -186,6 +192,14 @@ def check_links(
                 ref_id = " ".join(match.group(1).split()).lower()
                 if ref_id:
                     used_refs.append((line_no, ref_id))
+
+    for block in contiguous_blocks:
+        start_line = block[0][0]
+        joined = "\n".join(text for _, text in block)
+        for match in HTML_IMG_SRC_RE.finditer(joined):
+            src_val = match.group(1) if match.group(1) is not None else (match.group(2) or "")
+            match_line = start_line + joined[: match.start()].count("\n")
+            validate_link_target(path.parent, rel_label, match_line, src_val, errors, is_html_attr=True)
 
     validated_ref_defs: set[str] = set()
     for _use_line, ref_id in used_refs:
@@ -301,12 +315,20 @@ def run_self_tests() -> int:
         expect_fail("stray-ff", "left\fright\n", root, "stray control character \\f")
         expect_fail("thai-text", "English line\nภาษาไทย\n", root, "English-only governed documentation")
 
-        # Reference-style and HTML img link controls
+        # Reference-style and HTML img link controls (including spaces & multiline tags)
+        (root / "pic with spaces.png").write_bytes(b"PNG")
         expect_ok("valid-ref-link", "See [guide][ref].\n\n[ref]: exists.md\n", root)
         expect_ok("valid-angle-ref-link", "See [guide][ref].\n\n[ref]: <guide with spaces.md>\n", root)
         expect_ok("valid-html-img", '<img src="pic.png" alt="ok" />\n', root)
+        expect_ok("valid-spaced-html-img", '<img src="pic with spaces.png" alt="ok" />\n', root)
         expect_fail("broken-ref-link", "See [guide][ref].\n\n[ref]: missing.md\n", root, "missing.md")
         expect_fail("broken-html-img", '<img src="missing.png" alt="bad" />\n', root, "missing.png")
+        expect_fail(
+            "broken-multiline-html-img",
+            '<img\n  alt="multiline"\n  src="missing-multiline.png" />\n',
+            root,
+            "missing-multiline.png",
+        )
 
         # YAML duplicate-key & YAML 1.2 GitHub-compatible passing controls
         try:
