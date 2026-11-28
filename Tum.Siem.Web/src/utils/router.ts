@@ -12,8 +12,10 @@ export const TAB_ROUTES: Record<ActiveTab, string> = {
   decoders: '/decoders',
   posture: '/posture',
   agents: '/agents',
+  fim: '/fim',
   ai: '/ai',
   compliance: '/compliance',
+  audit: '/audit',
   deployment: '/deployment',
   settings: '/settings',
 };
@@ -28,8 +30,10 @@ const ROUTE_TO_TAB: Record<string, ActiveTab> = {
   '/decoders': 'decoders',
   '/posture': 'posture',
   '/agents': 'agents',
+  '/fim': 'fim',
   '/ai': 'ai',
   '/compliance': 'compliance',
+  '/audit': 'audit',
   '/deployment': 'deployment',
   '/settings': 'settings',
 };

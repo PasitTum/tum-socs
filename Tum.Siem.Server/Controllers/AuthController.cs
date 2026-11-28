@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Middleware;
 using Tum.Siem.Server.Services;
 
 namespace Tum.Siem.Server.Controllers;
@@ -45,6 +46,11 @@ public sealed class AuthController : ControllerBase
             });
         }
 
+        if (HttpContext != null && !string.IsNullOrWhiteSpace(request.Username))
+        {
+            HttpContext.Items[WebAuditMiddleware.AuditActorUsernameKey] = request.Username.Trim();
+        }
+
         var response = _authService.Authenticate(request);
         if (response == null)
         {
@@ -54,6 +60,12 @@ public sealed class AuthController : ControllerBase
                 Detail = "Invalid username or password credentials provided.",
                 Status = StatusCodes.Status401Unauthorized
             });
+        }
+
+        if (HttpContext != null)
+        {
+            HttpContext.Items[WebAuditMiddleware.AuditActorUsernameKey] = response.User.Username;
+            HttpContext.Items[WebAuditMiddleware.AuditActorRoleKey] = response.User.Role;
         }
 
         return Ok(response);

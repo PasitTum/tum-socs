@@ -1,0 +1,224 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Siem.Server.Configuration;
+using Tum.Siem.Server.Controllers;
+using Tum.Siem.Server.DTOs.Requests;
+using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Extensions;
+using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Services;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests;
+
+public sealed class WebAuditTests
+{
+    private static string CreateTempDir(string prefix)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"{prefix}_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void CleanupDir(string dir)
+    {
+        if (Directory.Exists(dir))
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task WebAuditService_Should_Chain_Sha256_DetectTampering_MirrorToWorm_And_ExportCsv()
+    {
+        string dir = CreateTempDir("web_audit_chain");
+        try
+        {
+            var worm = new TamperProofLogChain(new TumLogOptions { StorageDirectory = dir });
+            var svc = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance,
+                worm);
+
+            var r1 = await svc.RecordAsync(new WebAuditEventRecord
+            {
+                EventType = "AUTH_LOGIN",
+                Username = "admin",
+                UserRole = "Administrator",
+                HttpMethod = "POST",
+                RequestPath = "/api/auth/login",
+                StatusCode = 200,
+                DurationMs = 12.5,
+                ClientIp = "127.0.0.1",
+                Outcome = WebAuditOutcomes.Success,
+                ActionSummary = "POST /api/auth/login -> HTTP 200"
+            });
+
+            var r2 = await svc.RecordAsync(new WebAuditEventRecord
+            {
+                EventType = "WEB_API_MUTATION",
+                Username = "=CMD|'/C calc'!A0", // Test CSV formula defense
+                UserRole = "SOCAnalyst",
+                HttpMethod = "POST",
+                RequestPath = "/api/users",
+                StatusCode = 403,
+                DurationMs = 3.2,
+                ClientIp = "10.0.0.5",
+                Outcome = WebAuditOutcomes.Denied,
+                ActionSummary = "POST /api/users -> HTTP 403"
+            });
+
+            Assert.Equal(new string('0', 64), r1.PreviousHashSha256);
+            Assert.Equal(r1.IntegrityHashSha256, r2.PreviousHashSha256);
+            Assert.True(r1.WormMirrored);
+            Assert.True(r2.WormMirrored);
+
+            var query = svc.Query(new WebAuditQueryFilter { Limit = 50 });
+            Assert.True(query.Summary.HashChainValid);
+            Assert.Equal(2, query.TotalMatched);
+            Assert.Equal(1, query.Summary.DeniedCount);
+            Assert.Equal(2, query.Summary.WormMirroredCount);
+
+            // Verify mirrored WORM entries exist on disk
+            var wormEntries = await worm.GetRecentEntriesAsync(50);
+            Assert.True(wormEntries.Count >= 2);
+            Assert.Contains(wormEntries, e => e.EventName == "WEB.AUDIT.AUTH_LOGIN" && e.UserId == "admin");
+
+            // Export CSV must sanitize formula-prefixed username
+            byte[] csvBytes = svc.Export(new WebAuditQueryFilter(), "csv");
+            string csv = Encoding.UTF8.GetString(csvBytes);
+            Assert.Contains("\"'=CMD", csv, StringComparison.Ordinal);
+
+            // Reload from disk -> hash chain remains valid
+            var reloaded = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance,
+                worm);
+            Assert.True(reloaded.Query(new WebAuditQueryFilter()).Summary.HashChainValid);
+
+            // Tamper with JSONL file -> reload detects invalid hash chain
+            string jsonlPath = Path.Combine(dir, "web_audit_logs.jsonl");
+            string tampered = File.ReadAllText(jsonlPath, Encoding.UTF8).Replace("\"127.0.0.1\"", "\"8.8.8.8\"");
+            File.WriteAllText(jsonlPath, tampered, Encoding.UTF8);
+
+            var tamperedSvc = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance);
+            Assert.False(tamperedSvc.Query(new WebAuditQueryFilter()).Summary.HashChainValid);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task WebAuditMiddleware_And_Controller_Should_Capture_Actions_RedactSecrets_And_EnforceRbac()
+    {
+        string dir = CreateTempDir("web_audit_http");
+        WebApplication? app = null;
+        try
+        {
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Siem:StorageDirectory"] = dir,
+                ["Siem:RulesDirectory"] = "nonexistent_rules_dir_audit_test",
+                ["Auth:SigningKey"] = "audit-integration-test-signing-key-32-bytes-min!!",
+                ["Auth:AdminPassword"] = "AuditAdmin!2026",
+                ["Auth:AnalystPassword"] = "AuditAnalyst!2026",
+                ["Auth:AuditorPassword"] = "AuditAuditor!2026"
+            });
+
+            builder.Services.AddSiemInfrastructure(builder.Configuration);
+            builder.Services.AddMvcCore().AddApplicationPart(typeof(AuditController).Assembly);
+
+            app = builder.Build();
+            app.UseSiemPipeline();
+            await app.StartAsync();
+
+            using var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+
+            // 1. Login as analyst (captured with username=analyst)
+            var analystLogin = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest
+            {
+                Username = "analyst",
+                Password = "AuditAnalyst!2026"
+            });
+            Assert.Equal(HttpStatusCode.OK, analystLogin.StatusCode);
+            var analystTokens = await analystLogin.Content.ReadFromJsonAsync<LoginResponse>();
+
+            // 2. Analyst hits forbidden /api/users (403 Denied) + sensitive query redaction test
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", analystTokens!.Token);
+            var forbiddenUsers = await client.GetAsync("/api/users?token=super-secret-jwt&safe=1");
+            Assert.Equal(HttpStatusCode.Forbidden, forbiddenUsers.StatusCode);
+
+            // Analyst cannot read web audit logs (requires audit:read)
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/audit/web")).StatusCode);
+
+            // 3. ComplianceAuditor CAN read web audit logs and verify trail
+            client.DefaultRequestHeaders.Authorization = null;
+            var auditorLogin = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest
+            {
+                Username = "auditor",
+                Password = "AuditAuditor!2026"
+            });
+            var auditorTokens = await auditorLogin.Content.ReadFromJsonAsync<LoginResponse>();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auditorTokens!.Token);
+
+            var auditResp = await client.GetAsync("/api/audit/web?limit=50");
+            Assert.Equal(HttpStatusCode.OK, auditResp.StatusCode);
+            var auditData = await auditResp.Content.ReadFromJsonAsync<WebAuditQueryResponse>();
+            Assert.NotNull(auditData);
+            Assert.True(auditData!.Summary.HashChainValid);
+
+            var loginEvent = auditData.Events.FirstOrDefault(e => e.RequestPath == "/api/auth/login" && e.Username == "analyst");
+            Assert.NotNull(loginEvent);
+            Assert.Equal("AUTH_LOGIN", loginEvent!.EventType);
+
+            var deniedUsersEvent = auditData.Events.FirstOrDefault(e => e.RequestPath == "/api/users" && e.Username == "analyst");
+            Assert.NotNull(deniedUsersEvent);
+            Assert.Equal(403, deniedUsersEvent!.StatusCode);
+            Assert.Equal(WebAuditOutcomes.Denied, deniedUsersEvent.Outcome);
+            Assert.Contains("token=[REDACTED]", deniedUsersEvent.QueryStringMasked ?? string.Empty, StringComparison.Ordinal);
+            Assert.DoesNotContain("super-secret-jwt", deniedUsersEvent.QueryStringMasked ?? string.Empty, StringComparison.Ordinal);
+
+            // 4. Auditor can export CSV
+            var exportResp = await client.GetAsync("/api/audit/web/export?format=csv");
+            Assert.Equal(HttpStatusCode.OK, exportResp.StatusCode);
+            string csvText = await exportResp.Content.ReadAsStringAsync();
+            Assert.Contains("integrityHashSha256", csvText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
+}

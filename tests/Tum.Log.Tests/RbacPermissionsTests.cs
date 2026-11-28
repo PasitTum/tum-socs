@@ -127,15 +127,15 @@ public sealed class RbacPermissionsTests
     }
 
     [Fact]
-    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_22_Canonical_Permissions()
+    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_23_Canonical_Permissions()
     {
-        Assert.Equal(22, SiemPermissions.AllCodes.Count);
-        Assert.Equal(22, SiemPermissions.Catalog.Count);
-        Assert.Equal(22, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(23, SiemPermissions.AllCodes.Count);
+        Assert.Equal(23, SiemPermissions.Catalog.Count);
+        Assert.Equal(23, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
 
-        Assert.Equal(22, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
+        Assert.Equal(23, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
         Assert.Equal(12, SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Count);
-        Assert.Equal(6, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor].Count);
+        Assert.Equal(7, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor].Count);
 
         string[] expectedAuditor =
         [
@@ -144,7 +144,8 @@ public sealed class RbacPermissionsTests
             SiemPermissions.IncidentsRead,
             SiemPermissions.RulesRead,
             SiemPermissions.PostureRead,
-            SiemPermissions.ComplianceRead
+            SiemPermissions.ComplianceRead,
+            SiemPermissions.AuditRead
         ];
         Assert.Equal(expectedAuditor, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor]);
 
@@ -244,7 +245,7 @@ public sealed class RbacPermissionsTests
 
             var pgLegacyLogin = pgAuth.Authenticate(new LoginRequest { Username = "pg.legacy.admin", Password = "LegacyPass!2026" });
             Assert.NotNull(pgLegacyLogin);
-            Assert.Equal(22, pgLegacyLogin!.User.Permissions.Count);
+            Assert.Equal(23, pgLegacyLogin!.User.Permissions.Count);
 
             var (_, pgCreateErr) = pgAuth.CreateUser(new CreateUserRequest
             {
@@ -291,10 +292,11 @@ public sealed class RbacPermissionsTests
                 // 1. ComplianceAuditor: read-only audit scope; 403 on write/ingest/agents/ai/deployment/settings
                 // =============================================================
                 var auditorLogin = await LoginAsAsync(client, "auditor", "RbacAuditor!2026");
-                Assert.Equal(6, auditorLogin.User.Permissions.Count);
+                Assert.Equal(7, auditorLogin.User.Permissions.Count);
 
                 // Allowed (200 OK)
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/summary")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/attack-graph")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/compliance")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/live")).StatusCode);
@@ -366,6 +368,7 @@ public sealed class RbacPermissionsTests
 
                 // Forbidden (403)
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/audit/web")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users/permissions")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/settings/system", new UpdateSystemSettingsRequest { WormRetentionDays = 180 })).StatusCode);
@@ -412,14 +415,14 @@ public sealed class RbacPermissionsTests
             using (client)
             {
                 var adminLogin = await LoginAsAsync(client, "admin", "RbacAdmin!2026");
-                Assert.Equal(22, adminLogin.User.Permissions.Count);
+                Assert.Equal(23, adminLogin.User.Permissions.Count);
 
                 // 1. GET /api/users/permissions returns catalog + role templates
                 var catalogResp = await client.GetAsync("/api/users/permissions");
                 Assert.Equal(HttpStatusCode.OK, catalogResp.StatusCode);
                 var catalog = await catalogResp.Content.ReadFromJsonAsync<PermissionCatalogResponse>();
                 Assert.NotNull(catalog);
-                Assert.Equal(22, catalog!.Permissions.Count);
+                Assert.Equal(23, catalog!.Permissions.Count);
                 Assert.Equal(3, catalog.RoleTemplates.Count);
 
                 // 2. Creating a user with an invalid permission code fails closed with 400 Bad Request

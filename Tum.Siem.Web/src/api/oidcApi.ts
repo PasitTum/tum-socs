@@ -291,7 +291,11 @@ interface BackendExternalOidcConfigDto {
   providerName?: string;
   displayName?: string;
   providerType?: string;
+  authProtocol?: string;
   authority: string;
+  authorizationEndpoint?: string | null;
+  tokenEndpoint?: string | null;
+  userInfoEndpoint?: string | null;
   clientId: string;
   hasClientSecret: boolean;
   clientSecretMasked?: string | null;
@@ -322,7 +326,12 @@ function mapBackendConfigToUi(raw: BackendExternalOidcConfigDto): OidcConfig {
   return {
     enabled: Boolean(raw.enabled),
     displayName: raw.providerName || raw.displayName || 'Enterprise SSO',
+    providerType: raw.providerType || 'generic-oidc',
+    authProtocol: raw.authProtocol || 'auto',
     authority: raw.authority || '',
+    authorizationEndpoint: raw.authorizationEndpoint || '',
+    tokenEndpoint: raw.tokenEndpoint || '',
+    userInfoEndpoint: raw.userInfoEndpoint || '',
     clientId: raw.clientId || '',
     hasClientSecret: Boolean(raw.hasClientSecret),
     clientSecretMasked: raw.clientSecretMasked ?? null,
@@ -351,7 +360,12 @@ function mapUiConfigToBackend(payload: Partial<UpdateOidcConfigRequest>): Record
   return {
     enabled: payload.enabled ?? false,
     providerName: payload.displayName,
+    providerType: payload.providerType,
+    authProtocol: payload.authProtocol,
     authority: payload.authority,
+    authorizationEndpoint: payload.authorizationEndpoint,
+    tokenEndpoint: payload.tokenEndpoint,
+    userInfoEndpoint: payload.userInfoEndpoint,
     clientId: payload.clientId,
     clientSecret: payload.clientSecret,
     clearClientSecret: payload.clearClientSecret ?? false,
