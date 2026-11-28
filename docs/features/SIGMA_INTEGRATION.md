@@ -1,0 +1,27 @@
+# Sigma Rule Integration & Rule Lifecycle (`IMPLEMENTED`)
+
+- **Governance Baseline:** [RFC-DOCS-001](../RFC-DOCS-001.md) · **Code References:** [`SigmaController.cs`](../../Tum.Siem.Server/Controllers/SigmaController.cs), `SigmaRuleLoaderService.cs`, `SigmaRuleEngine.cs`, `rules/`
+
+---
+
+## 1. Built-In Rule Corpus (`20` Baseline Rules)
+
+The repository ships **20 baseline YAML rules** under `rules/`:
+- `rules/web/` — Web exploitation, SQLi, XSS, SSRF, Path Traversal
+- `rules/execution/` — Suspicious PowerShell remote download cradles, reverse shells, Office spawning cmd
+- `rules/credential_access/` — LSASS dumping / Mimikatz, Kerberoasting
+- `rules/identity/` — High-frequency brute-force authentication failures, AD trust enumeration
+- `rules/ransomware/` — Windows Security Event Log tampering/clearing (`wevtutil` / `vssadmin`)
+- `rules/exfiltration/` — DNS tunneling, AI prompt injection / credential exfiltration probes
+
+---
+
+## 2. Dynamic Custom Rules & Sandbox Testing (`SigmaController`)
+
+| Action | Route | Permission Policy | Persistence |
+| :--- | :--- | :--- | :--- |
+| **List Rules + MITRE Mapping** | `GET /api/sigma/rules` | `rules:read` | Returns built-in (`standard`) and custom rules with `enabled` state |
+| **Sandbox Dry-Run Test** | `POST /api/sigma/rules/test` | `rules:read` | Evaluates raw log or fields against compiled rules & computes risk **without persisting to WORM** |
+| **Create / Upload Custom Rule** | `POST` endpoints on `SigmaController` | `rules:write` | Persists validated YAML into `{StorageDirectory}/custom_rules/{id}.yml` and reloads engine |
+| **Enable / Disable Rule** | Toggle endpoints on `SigmaController` | `rules:write` | Persists toggle state in `{StorageDirectory}/rule_states.json` across restarts |
+| **Delete Custom Rule** | `DELETE` endpoint on `SigmaController` | `rules:delete` | Removes custom rule file cleanly |

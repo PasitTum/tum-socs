@@ -1,4 +1,9 @@
-# TUM OpenSIEM — Turnkey SIEM & SOC Appliance Quickstart Guide
+> [!WARNING]
+> **Status: `DEPRECATED` (Contains Unverified Target Paths & Performance Claims — [`RFC-DOCS-001`](RFC-DOCS-001.md))**  
+> เอกสารนี้อ้างอิงแพ็กเกจ `setup-product/tum-socs/`, `stress-test-report.json` และตัวเลข `50,000 – 100,000 EPS` ที่ยังไม่มีผลทดสอบ soak ระยะยาวรองรับตาม `EI-VS v2.0.0 Rule 5`  
+> กรุณาใช้ [Development Setup](development/DEVELOPMENT_SETUP.md), [Testing & Benchmarks](development/TESTING.md) และ [README](../README.md) เป็นแหล่งอ้างอิงหลักแทนครับ
+
+# TUM OpenSIEM — Turnkey SIEM & SOC Appliance Quickstart Guide (Historical)
 **Product**: TUM OpenSIEM Enterprise Suite v2.0.0  
 **Target Environment**: Windows 10/11 (Desktop App), Ubuntu 22.04 LTS / RHEL 9 (Docker Appliance), Kubernetes 1.28+ (Helm)  
 **Performance Tier**: 50,000 – 100,000 EPS High-Throughput Ingestion (ClickHouse columnar storage)

@@ -1,0 +1,40 @@
+# Incident Management (`IMPLEMENTED` Base / `PLANNED` SOAR)
+
+- **Governance Baseline:** [RFC-DOCS-001](../RFC-DOCS-001.md) · **Code References:** [`IncidentsController.cs`](../../Tum.Siem.Server/Controllers/IncidentsController.cs), [`IncidentManagementService.cs`](../../Tum.Siem.Infrastructure/Operations/IncidentManagementService.cs)
+
+---
+
+## 1. Incident Case Lifecycle (`IMPLEMENTED`)
+
+Operators create and triage security incident cases persisted atomically in `{StorageDirectory}/incidents.json` or PostgreSQL (`IControlPlaneStore`):
+
+```mermaid
+stateDiagram-v2
+    [*] --> open
+    open --> investigating: Analyst Assigned / Triage Started
+    investigating --> contained: Threat Isolated
+    investigating --> false_positive: Dismissed as Benign
+    contained --> resolved: Remediation Verified
+    open --> resolved: Direct Resolution
+    open --> false_positive: False Positive Confirmed
+```
+
+Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormalizeStatus`:
+- `open`, `investigating`, `contained`, `resolved`, `false_positive`
+
+---
+
+## 2. Capabilities & Permissions
+
+| Operation | Route (`api/incidents`) | Required Policy | Details |
+| :--- | :--- | :--- | :--- |
+| **List / Filter Incidents** | `GET /api/incidents?status=...` | `incidents:read` | Filters by status; invalid statuses return `400 Bad Request`. |
+| **Create Incident** | `POST /api/incidents` | `incidents:write` | Links severity, description, source IP, `RelatedLogIds`, and `MitreTechniques`. |
+| **Update / Assign / Append Note** | `PUT/POST` endpoints on `IncidentsController` | `incidents:write` | Tracks assignee, triage timeline notes (`IncidentNoteDto`), and timestamps via `TimeProvider`. |
+| **Delete Incident** | `DELETE /api/incidents/{id}` | `incidents:delete` | Administrator-only deletion. |
+
+---
+
+## 3. SOAR Playbooks & Future Extensions (`PLANNED`)
+
+Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine webhooks, SLA escalation timers, and multi-tenant case isolation) are **`PLANNED`** (`Phase 4` & `Phase 5` in [ROADMAP.md](../ROADMAP.md)) and not yet implemented in executable backend code.
