@@ -1,0 +1,18 @@
+{{- if .Values.persistence.enabled -}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "tum-opensiem.fullname" . }}-worm-pvc
+  labels:
+    {{- include "tum-opensiem.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    # ReadWriteOnce by default; for multi-replica HA deployments, use ReadWriteMany with an appropriate StorageClass (NFS/Ceph/EFS)
+    - {{ .Values.persistence.accessMode | quote }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size | quote }}
+  {{- if .Values.persistence.storageClass }}
+  storageClassName: {{ .Values.persistence.storageClass | quote }}
+  {{- end }}
+{{- end }}
