@@ -14,11 +14,6 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public PiiType Type { get; set; }
 
         /// <summary>
-        /// Gets or sets the original raw snippet identified.
-        /// </summary>
-        public string RawSnippet { get; set; } = string.Empty;
-
-        /// <summary>
         /// Gets or sets the safely masked replacement snippet.
         /// </summary>
         public string MaskedSnippet { get; set; } = string.Empty;

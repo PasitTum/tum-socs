@@ -77,7 +77,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 detections.Add(new PiiDetectionResult
                 {
                     Type = PiiType.BearerToken,
-                    RawSnippet = raw.Length > 16 ? raw.Substring(0, 16) + "..." : raw,
                     MaskedSnippet = masked,
                     ConfidenceScore = 1.0,
                     CharacterOffset = match.Index
@@ -93,7 +92,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 detections.Add(new PiiDetectionResult
                 {
                     Type = PiiType.SecretOrPassword,
-                    RawSnippet = "******",
                     MaskedSnippet = masked,
                     ConfidenceScore = 1.0,
                     CharacterOffset = match.Index
@@ -113,7 +111,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     detections.Add(new PiiDetectionResult
                     {
                         Type = PiiType.ThaiNationalId,
-                        RawSnippet = raw,
                         MaskedSnippet = masked,
                         ConfidenceScore = 0.99,
                         CharacterOffset = match.Index
@@ -137,7 +134,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     detections.Add(new PiiDetectionResult
                     {
                         Type = PiiType.CreditCardNumber,
-                        RawSnippet = raw,
                         MaskedSnippet = masked,
                         ConfidenceScore = 0.98,
                         CharacterOffset = match.Index
@@ -166,7 +162,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 detections.Add(new PiiDetectionResult
                 {
                     Type = PiiType.PhoneNumber,
-                    RawSnippet = raw,
                     MaskedSnippet = masked,
                     ConfidenceScore = 0.95,
                     CharacterOffset = match.Index
@@ -183,7 +178,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 detections.Add(new PiiDetectionResult
                 {
                     Type = PiiType.PassportNumber,
-                    RawSnippet = raw,
                     MaskedSnippet = masked,
                     ConfidenceScore = 0.85,
                     CharacterOffset = match.Index
@@ -207,7 +201,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     detections.Add(new PiiDetectionResult
                     {
                         Type = PiiType.EmailAddress,
-                        RawSnippet = raw,
                         MaskedSnippet = masked,
                         ConfidenceScore = 0.95,
                         CharacterOffset = match.Index
