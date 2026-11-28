@@ -56,7 +56,7 @@ RUN apt-get update && \
 
 # Create non-root system user and groups for security hardening
 RUN groupadd -r tumsiem && useradd -r -g tumsiem -d /app -s /sbin/nologin tumsiem && \
-    mkdir -p /app/tum_logs /app/rules && \
+    mkdir -p /app/tum_logs /app/rules /app/certs && \
     chown -R tumsiem:tumsiem /app
 
 COPY --from=dotnet-builder --chown=tumsiem:tumsiem /app/publish .
@@ -73,7 +73,7 @@ ENV SIEM_SYSLOG_TCP_PORT=5514
 ENV DOTNET_EnableDiagnostics=0
 ENV TZ=Asia/Bangkok
 
-HEALTHCHECK --interval=15s --timeout=4s --retries=3 --start-period=5s \
-  CMD wget -qO- http://localhost:5200/health || exit 1
+HEALTHCHECK --interval=15s --timeout=4s --retries=3 --start-period=10s \
+  CMD sh -c 'if [ -f /app/certs/root-ca.pem ]; then curl -fsS --cacert /app/certs/root-ca.pem https://localhost:5200/health >/dev/null; else curl -fsS http://localhost:5200/health >/dev/null; fi' || exit 1
 
 ENTRYPOINT ["dotnet", "Tum.Siem.Server.dll"]

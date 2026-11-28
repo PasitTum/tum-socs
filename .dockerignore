@@ -7,6 +7,7 @@
 **/obj
 **/tum_logs
 **/.env
+**/tum_ssl_certs
 graft
 .ignore
 *.user
