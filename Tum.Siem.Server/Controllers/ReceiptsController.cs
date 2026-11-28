@@ -1,0 +1,74 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Services;
+
+namespace Tum.Siem.Server.Controllers;
+
+/// <summary>
+/// Digital receipt ledger API — requires authentication on all endpoints.
+/// Addresses Sourcery CR-01 finding: untrusted callers could submit forged receipt data.
+/// </summary>
+[Authorize]
+[ApiController]
+[Route("api/v1/receipts")]
+public class ReceiptsController : ControllerBase
+{
+    private readonly IDigitalReceiptService _receiptService;
+
+    public ReceiptsController(IDigitalReceiptService receiptService)
+    {
+        _receiptService = receiptService;
+    }
+
+    [HttpPost("record")]
+    public async Task<IActionResult> RecordReceipt([FromBody] ReceiptSubmissionRequest request, CancellationToken ct)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.ReceiptId))
+        {
+            return BadRequest(new { error = "ReceiptId is required." });
+        }
+
+        var entry = await _receiptService.RecordReceiptAsync(request, ct);
+        return CreatedAtAction(nameof(GetReceipt), new { id = entry.ReceiptId }, entry);
+    }
+
+    [HttpPost("verify")]
+    public async Task<IActionResult> VerifyReceipt([FromBody] ReceiptVerificationRequest request, CancellationToken ct)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.ReceiptId))
+        {
+            return BadRequest(new { error = "ReceiptId is required." });
+        }
+
+        var response = await _receiptService.VerifyReceiptAsync(request, ct);
+        return Ok(response);
+    }
+
+    [HttpGet("{id}")]
+    public async Task<IActionResult> GetReceipt(string id, CancellationToken ct)
+    {
+        var entry = await _receiptService.GetReceiptAsync(id, ct);
+        if (entry == null)
+        {
+            return NotFound(new { error = $"Receipt {id} not found." });
+        }
+
+        return Ok(entry);
+    }
+
+    /// <summary>
+    /// Returns merkle root and ledger count from a single atomic snapshot — no root/count race.
+    /// </summary>
+    [HttpGet("root")]
+    public IActionResult GetLedgerRoot()
+    {
+        var (merkleRoot, totalReceipts) = _receiptService.GetLedgerSnapshot();
+        return Ok(new { merkleRoot, totalReceipts });
+    }
+}
