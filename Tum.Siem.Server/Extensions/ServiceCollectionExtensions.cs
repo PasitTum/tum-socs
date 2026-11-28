@@ -42,6 +42,7 @@ public static class ServiceCollectionExtensions
                 ? siemOptions.StorageDirectory
                 : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
             opts.NtpServerHost = siemOptions.NtpServerHost;
+            opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
         });
 
         // 3. Analytics & Query Engines

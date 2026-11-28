@@ -28,7 +28,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         private readonly TumLogOptions _options;
         private readonly SemaphoreSlim _lock = new(1, 1);
-        private readonly List<TumLogEntry> _memoryIndex = new();
+        private readonly int _recentCapacity;
+
+        // Bounded window of the newest entries (oldest first). The ledger files hold the full history;
+        // this only serves GetRecentEntriesAsync so memory stays flat no matter how long the server runs.
+        private readonly List<TumLogEntry> _recentEntries = new();
+
+        // Entries appended to (or loaded from) the ledger files, used to detect missing lines on disk.
+        private long _totalEntryCount;
         private string _lastBlockHash = GenesisHash;
         private string _currentMerkleRoot = GenesisHash;
 
@@ -39,6 +46,13 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         public TamperProofLogChain(TumLogOptions? options = null)
         {
             _options = options ?? new TumLogOptions();
+            if (_options.RecentEntryCacheSize < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), _options.RecentEntryCacheSize,
+                    "RecentEntryCacheSize must be at least 1.");
+            }
+
+            _recentCapacity = _options.RecentEntryCacheSize;
             EnsureStorageDirectoryExists();
             LoadPersistedLedgerFromDisk();
         }
@@ -66,7 +80,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
                 _currentMerkleRoot = nextMerkleRoot;
                 _lastBlockHash = entry.TamperProofHash;
-                _memoryIndex.Add(entry);
+                _totalEntryCount++;
+                AddToRecentWindow(entry);
 
                 return new TamperProofReceipt
                 {
@@ -117,7 +132,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     }
                 }
 
-                _memoryIndex.Clear();
+                _recentEntries.Clear();
+                _totalEntryCount = 0;
                 _lastBlockHash = GenesisHash;
                 _currentMerkleRoot = GenesisHash;
             }
@@ -133,13 +149,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (_memoryIndex.Count == 0)
+                int available = Math.Min(_recentEntries.Count, _recentCapacity);
+                int take = Math.Min(Math.Max(count, 0), available);
+                if (take == 0)
                 {
                     return Array.Empty<TumLogEntry>();
                 }
 
-                int take = Math.Min(count, _memoryIndex.Count);
-                var slice = _memoryIndex.GetRange(_memoryIndex.Count - take, take);
+                var slice = _recentEntries.GetRange(_recentEntries.Count - take, take);
                 slice.Reverse();
                 return slice.AsReadOnly();
             }
@@ -155,18 +172,21 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                bool chainIntact = await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
-
+                // One pass over the ledger files: verifies the whole chain and collects the requested range.
+                // Reading from disk (not the recent window) keeps the export complete for any period.
                 var filtered = new List<TumLogEntry>();
                 var entryHashes = new List<string>();
-                foreach (var e in _memoryIndex)
-                {
-                    if (e.TimestampUtc >= fromUtc && e.TimestampUtc <= toUtc)
+                bool chainIntact = await ScanLedgerAsync(
+                    e =>
                     {
-                        filtered.Add(e);
-                        entryHashes.Add(e.TamperProofHash);
-                    }
-                }
+                        if (e.TimestampUtc >= fromUtc && e.TimestampUtc <= toUtc)
+                        {
+                            filtered.Add(e);
+                            entryHashes.Add(e.TamperProofHash);
+                        }
+                    },
+                    stopOnFirstBreak: false,
+                    cancellationToken).ConfigureAwait(false);
 
                 string globalMerkleRoot = ComputeBinaryMerkleRoot(entryHashes);
 
@@ -191,27 +211,28 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
-        private async Task<bool> VerifyChainIntegrityCoreAsync(CancellationToken cancellationToken)
+        private Task<bool> VerifyChainIntegrityCoreAsync(CancellationToken cancellationToken)
+            => ScanLedgerAsync(onEntry: null, stopOnFirstBreak: true, cancellationToken);
+
+        /// <summary>
+        /// Streams every ledger file in order, re-deriving each entry hash, the previous-hash link and the
+        /// rolling Merkle root. Memory use is one line at a time regardless of ledger size.
+        /// </summary>
+        /// <param name="onEntry">Called for every entry that parses, whether or not the chain is intact at that point.</param>
+        /// <param name="stopOnFirstBreak">Return as soon as the chain is known to be broken (pure verification).</param>
+        /// <param name="cancellationToken">A cancellation token.</param>
+        /// <returns><c>true</c> if the chain on disk is unbroken and matches what this instance appended.</returns>
+        private async Task<bool> ScanLedgerAsync(
+            Action<TumLogEntry>? onEntry,
+            bool stopOnFirstBreak,
+            CancellationToken cancellationToken)
         {
-            if (!Directory.Exists(_options.StorageDirectory))
-            {
-                return _memoryIndex.Count == 0;
-            }
-
-            string[] ledgerFiles = Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
-                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            if (ledgerFiles.Length == 0)
-            {
-                return _memoryIndex.Count == 0;
-            }
-
             string expectedPrev = GenesisHash;
             string rollingMerkle = GenesisHash;
-            int diskEntryCount = 0;
+            long diskEntryCount = 0;
+            bool intact = true;
 
-            foreach (string file in ledgerFiles)
+            foreach (string file in GetLedgerFilesInOrder())
             {
                 using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 using var reader = new StreamReader(fs, Encoding.UTF8);
@@ -224,44 +245,36 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         continue;
                     }
 
-                    TumLogEntry? entry;
-                    try
-                    {
-                        entry = JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
-                    }
-                    catch (JsonException)
-                    {
-                        return false;
-                    }
-
+                    var entry = TryParse(line);
                     if (entry == null)
                     {
-                        return false;
+                        intact = false;
+                    }
+                    else
+                    {
+                        onEntry?.Invoke(entry);
+                        diskEntryCount++;
+
+                        rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
+                        if (!string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) ||
+                            !string.Equals(entry.TamperProofHash, ComputeEntryHash(entry), StringComparison.Ordinal) ||
+                            !string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
+                        {
+                            intact = false;
+                        }
+
+                        expectedPrev = entry.TamperProofHash;
                     }
 
-                    if (!string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal))
+                    if (!intact && stopOnFirstBreak)
                     {
                         return false;
                     }
-
-                    string recalculated = ComputeEntryHash(entry);
-                    if (!string.Equals(entry.TamperProofHash, recalculated, StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-
-                    rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
-                    if (!string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-
-                    expectedPrev = entry.TamperProofHash;
-                    diskEntryCount++;
                 }
             }
 
-            if (diskEntryCount != _memoryIndex.Count)
+            // Lines missing from disk (truncation or deleted files) show up as a count or head mismatch.
+            if (diskEntryCount != _totalEntryCount)
             {
                 return false;
             }
@@ -271,21 +284,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return false;
             }
 
-            return true;
+            return intact;
         }
 
+        /// <summary>
+        /// Restores the chain head and the recent window from disk. Streams the files so start-up memory
+        /// is bounded by <see cref="TumLogOptions.RecentEntryCacheSize"/>, not by ledger size. Does not verify;
+        /// corruption stays detectable through <see cref="VerifyChainIntegrityAsync"/>.
+        /// </summary>
         private void LoadPersistedLedgerFromDisk()
         {
-            if (!Directory.Exists(_options.StorageDirectory))
-            {
-                return;
-            }
-
-            string[] ledgerFiles = Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
-                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            foreach (string file in ledgerFiles)
+            foreach (string file in GetLedgerFilesInOrder())
             {
                 using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
                 using var reader = new StreamReader(fs, Encoding.UTF8);
@@ -298,21 +307,52 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         continue;
                     }
 
-                    try
+                    var entry = TryParse(line);
+                    if (entry != null)
                     {
-                        var entry = JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
-                        if (entry != null)
-                        {
-                            _memoryIndex.Add(entry);
-                            _lastBlockHash = entry.TamperProofHash;
-                            _currentMerkleRoot = entry.MerkleRoot;
-                        }
-                    }
-                    catch (JsonException)
-                    {
-                        // Leave partial/corrupted state detectable by VerifyChainIntegrityAsync
+                        _lastBlockHash = entry.TamperProofHash;
+                        _currentMerkleRoot = entry.MerkleRoot;
+                        _totalEntryCount++;
+                        AddToRecentWindow(entry);
                     }
                 }
+            }
+        }
+
+        private IEnumerable<string> GetLedgerFilesInOrder()
+        {
+            if (!Directory.Exists(_options.StorageDirectory))
+            {
+                return Array.Empty<string>();
+            }
+
+            return Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
+                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static TumLogEntry? TryParse(string line)
+        {
+            try
+            {
+                return JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Appends to the recent window, trimming in batches (25% slack) so the cost of shifting the
+        /// list is amortized O(1) per append instead of O(capacity).
+        /// </summary>
+        private void AddToRecentWindow(TumLogEntry entry)
+        {
+            _recentEntries.Add(entry);
+            int slack = Math.Max(1, _recentCapacity / 4);
+            if (_recentEntries.Count > _recentCapacity + slack)
+            {
+                _recentEntries.RemoveRange(0, _recentEntries.Count - _recentCapacity);
             }
         }
 
