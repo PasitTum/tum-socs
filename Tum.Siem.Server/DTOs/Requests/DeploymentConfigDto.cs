@@ -1,6 +1,8 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using System.ComponentModel.DataAnnotations;
+
 namespace Tum.Siem.Server.DTOs.Requests;
 
 public enum ArchitectureTier
@@ -18,7 +20,8 @@ public sealed class DeploymentConfigDto
     public int SyslogUdpPort { get; set; } = 514;
     public int SyslogTcpPort { get; set; } = 514;
     public int WormRetentionDays { get; set; } = 90;
-    public string ClickHousePassword { get; set; } = "tum_sovereign_2026";
+    [Required]
+    public string ClickHousePassword { get; set; } = string.Empty;
     public string ClickHouseMemoryLimit { get; set; } = "16Gi";
     public bool EnableRedpandaQueue { get; set; } = true;
     public bool EnableSmartSamplingSurge { get; set; } = true;

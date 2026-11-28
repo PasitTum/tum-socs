@@ -49,23 +49,24 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     {
         ArgumentNullException.ThrowIfNull(entry);
 
-        // 0. Smart In-Line Sampling Check (Protects from flash crowd saturation e.g. 100k-300k exam rush)
-        var sampling = _governor.Evaluate(entry);
+        // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
+        // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
+        var processed = await _engine.LogAsync(entry);
+
+        // 2. Smart In-Line Sampling Check for live analytics/alerting (Protects compute/memory from flash crowd saturation)
+        var sampling = _governor.Evaluate(processed);
         if (sampling.ShouldSampleOut)
         {
             return new IngestLogResponse
             {
-                LogId = entry.LogId,
+                LogId = processed.LogId,
                 SampledOut = true,
                 SampleWeight = sampling.SampleWeight,
-                TimestampUtc = entry.TimestampUtc,
+                TimestampUtc = processed.TimestampUtc,
                 SeverityBand = "SampledOut",
                 RiskScore = 0.0
             };
         }
-
-        // 1. Process log through TUMLog Core (PII masking, Inbound threat detection, WORM Merkle chaining)
-        var processed = await _engine.LogAsync(entry);
 
         // 2. Evaluate against compiled in-memory Sigma rules
         var sigmaMatches = _sigma.Evaluate(processed);

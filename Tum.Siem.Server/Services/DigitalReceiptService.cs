@@ -323,6 +323,14 @@ public class DigitalReceiptService : IDigitalReceiptService
         }
     }
 
+    public (string merkleRoot, int count) GetLedgerSnapshot()
+    {
+        lock (_chainLock)
+        {
+            return (_merkleRoot, _ledger.Count);
+        }
+    }
+
     public int GetLedgerCount()
     {
         return _ledger.Count;

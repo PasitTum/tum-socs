@@ -246,6 +246,15 @@ public static class SiemPermissions
         return true;
     }
 
+    private static readonly HashSet<string> Legacy22AdminCodes = new(new[]
+    {
+        RadarRead, LogsRead, LogsIngest, IncidentsRead, IncidentsWrite,
+        RulesRead, RulesWrite, DecodersRead, PostureRead, PostureScan,
+        AgentsRead, AgentsManage, AiAnalyze, AiConfigure, ComplianceRead,
+        ComplianceWrite, AuditRead, AuditExport, IntegrationsRead, IntegrationsOperate,
+        DeploymentRead, UsersManage
+    }, StringComparer.Ordinal);
+
     /// <summary>
     /// Resolves effective permissions for a persisted/legacy user record.
     /// Legacy records with null/empty permissions automatically inherit canonical defaults for their role.
@@ -272,13 +281,13 @@ public static class SiemPermissions
             return GetDefaultPermissionsForRole(role);
         }
 
-        // Seamless schema migration: if a persisted Administrator holds the complete legacy 23-code preset
+        // Seamless schema migration: only if a persisted Administrator holds the EXACT legacy 22-code preset
         // from before CRUD+Action split, promote it to the current Administrator template.
+        // Explicit set equality prevents escalating custom/restricted administrator sets (Sourcery CR-08).
         if (string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase) &&
-            validSet.Contains(UsersManage) &&
             !validSet.Contains(UsersRead) &&
             !validSet.Contains(GroupsManage) &&
-            validSet.Count >= 22)
+            validSet.SetEquals(Legacy22AdminCodes))
         {
             return GetDefaultPermissionsForRole(AdminUserRoles.Administrator);
         }

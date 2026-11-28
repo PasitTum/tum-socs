@@ -705,8 +705,31 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             entry = found;
         }
 
+        // Re-resolve permissions fresh from AuthService to enforce group revocations and account status
+        var freshUser = entry.User;
+        var managedUsers = _authService.GetUsers();
+        var currentAccount = managedUsers.FirstOrDefault(u => string.Equals(u.Username, entry.User.Username, StringComparison.OrdinalIgnoreCase));
+        if (currentAccount != null)
+        {
+            if (!currentAccount.IsActive)
+            {
+                return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
+                    "invalid_grant",
+                    "User account is disabled.");
+            }
+
+            freshUser = new OidcUserIdentity
+            {
+                Username = currentAccount.Username,
+                FullName = currentAccount.FullName,
+                Email = entry.User.Email,
+                Role = currentAccount.Role,
+                Permissions = currentAccount.Permissions
+            };
+        }
+
         var rotatedTokens = MintTokenBundle(
-            user: entry.User,
+            user: freshUser,
             clientId: entry.ClientId,
             issuerBaseUrl: issuerBaseUrl,
             scope: entry.Scope,
