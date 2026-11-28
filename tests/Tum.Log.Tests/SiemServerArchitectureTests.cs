@@ -371,10 +371,81 @@ detection:
             var emptyConfig = new ConfigurationBuilder().Build();
             var auth = new AuthService(NullLogger<AuthService>.Instance, emptyConfig);
 
+            Assert.Empty(auth.GetUsers());
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "admin" }));
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "admin123" }));
+            Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "TumAdmin2026!#" }));
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "analyst", Password = "analyst123" }));
+            Assert.Null(auth.Authenticate(new LoginRequest { Username = "analyst", Password = "TumAnalyst2026!#" }));
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "auditor", Password = "auditor123" }));
+            Assert.Null(auth.Authenticate(new LoginRequest { Username = "auditor", Password = "TumAuditor2026!#" }));
+        }
+
+        [Fact]
+        public async Task HttpPipeline_Should_RateLimit_Anonymous_Login_Attempts()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "rate_limit_test_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(testDir);
+
+            WebApplication? app = null;
+            try
+            {
+                var builder = WebApplication.CreateBuilder();
+                builder.WebHost.UseUrls("http://127.0.0.1:0");
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = testDir,
+                    ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_test",
+                    ["Auth:SigningKey"] = "integration-test-signing-key-32-bytes-minimum",
+                    ["Auth:AdminPassword"] = "IntegrationAdmin!2026",
+                    ["Auth:RateLimitPerMinute"] = "2"
+                });
+
+                builder.Services.AddSiemInfrastructure(builder.Configuration);
+                builder.Services.AddMvcCore().AddApplicationPart(typeof(AuthController).Assembly);
+
+                app = builder.Build();
+                app.UseSiemPipeline();
+
+                await app.StartAsync();
+
+                using var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+                var loginPayload = new StringContent(
+                    "{\"username\":\"admin\",\"password\":\"WrongPass\"}",
+                    Encoding.UTF8,
+                    "application/json");
+
+                var first = await client.PostAsync("/api/auth/login", loginPayload);
+                Assert.Equal(HttpStatusCode.Unauthorized, first.StatusCode);
+
+                var secondPayload = new StringContent(
+                    "{\"username\":\"admin\",\"password\":\"WrongPass\"}",
+                    Encoding.UTF8,
+                    "application/json");
+                var second = await client.PostAsync("/api/auth/login", secondPayload);
+                Assert.Equal(HttpStatusCode.Unauthorized, second.StatusCode);
+
+                var thirdPayload = new StringContent(
+                    "{\"username\":\"admin\",\"password\":\"WrongPass\"}",
+                    Encoding.UTF8,
+                    "application/json");
+                var third = await client.PostAsync("/api/auth/login", thirdPayload);
+                Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
+                Assert.Equal("application/problem+json", third.Content.Headers.ContentType?.MediaType);
+            }
+            finally
+            {
+                if (app != null)
+                {
+                    await app.StopAsync();
+                    await app.DisposeAsync();
+                }
+
+                if (Directory.Exists(testDir))
+                {
+                    Directory.Delete(testDir, recursive: true);
+                }
+            }
         }
 
         [Fact]
