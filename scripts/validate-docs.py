@@ -42,7 +42,7 @@ for sub in ("architecture", "development", "security", "features", "ai"):
         GOVERNED_LINK_FILES.extend(sorted(subdir.rglob("*.md")))
 
 INLINE_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-REF_DEF_RE = re.compile(r"^ {0,3}\[(?!\^)([^\]]+)\]:\s*(\S+)")
+REF_DEF_RE = re.compile(r"^ {0,3}\[(?!\^)([^\]]+)\]:\s*(<[^>\r\n]+>|\S+)")
 FULL_OR_COLLAPSED_REF_RE = re.compile(r"\[([^\]]*)\]\[([^\]]*)\]")
 SHORTCUT_REF_RE = re.compile(r"(?<![\\!])\[([^\[\]]+)\](?![\(\[:])")
 SHORTCUT_IMG_REF_RE = re.compile(r"!\[([^\[\]]+)\](?![\(\[:])")
@@ -127,9 +127,10 @@ def validate_link_target(
     target = raw_target.strip()
     if not target:
         return
-    if " " in target and not target.startswith("<"):
+    if target.startswith("<") and ">" in target:
+        target = target[1:target.index(">")]
+    elif " " in target:
         target = target.split(" ", 1)[0]
-    target = target.strip("<>")
 
     if not target or target.startswith(("http://", "https://", "mailto:", "#")):
         return
@@ -187,8 +188,18 @@ def check_links(
 def load_yaml_strict(yaml_text: str):
     import yaml  # type: ignore
 
-    class NoDuplicateKeysSafeLoader(yaml.SafeLoader):
-        pass
+    class Yaml12NoDupSafeLoader(yaml.SafeLoader):
+        yaml_implicit_resolvers = {
+            key: [(tag, pat) for tag, pat in entries if tag != "tag:yaml.org,2002:bool"]
+            for key, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+        }
+
+    # Align bool scalar resolution with YAML 1.2 (GitHub Actions workflow behavior) so ON/YES/OFF/NO remain strings.
+    Yaml12NoDupSafeLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool",
+        re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+        list("tTfF"),
+    )
 
     def construct_mapping_no_duplicates(loader, node, deep=False):
         mapping: dict = {}
@@ -207,11 +218,11 @@ def load_yaml_strict(yaml_text: str):
             mapping[key] = loader.construct_object(value_node, deep=deep)
         return mapping
 
-    NoDuplicateKeysSafeLoader.add_constructor(
+    Yaml12NoDupSafeLoader.add_constructor(
         yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
         construct_mapping_no_duplicates,
     )
-    return yaml.load(yaml_text, Loader=NoDuplicateKeysSafeLoader)
+    return yaml.load(yaml_text, Loader=Yaml12NoDupSafeLoader)
 
 
 def check_yaml_files(errors: list[str]) -> None:
@@ -278,16 +289,18 @@ def run_self_tests() -> int:
         expect_fail("stray-ff", "left\fright\n", root, "stray control character \\f")
 
         # Reference-style link controls
+        (root / "guide with spaces.md").write_text("# Spaced Target\n", encoding="utf-8")
         expect_ok("valid-ref-link", "See [guide][ref].\n\n[ref]: exists.md\n", root)
+        expect_ok("valid-angle-ref-link", "See [guide][ref].\n\n[ref]: <guide with spaces.md>\n", root)
         expect_fail("broken-ref-link", "See [guide][ref].\n\n[ref]: missing.md\n", root, "missing.md")
 
-        # YAML duplicate-key & passing controls
+        # YAML duplicate-key & YAML 1.2 GitHub-compatible passing controls
         try:
-            loaded = load_yaml_strict("reviews:\n  profile: chill\nother:\n  ok: true\n")
-            if loaded != {"reviews": {"profile": "chill"}, "other": {"ok": True}}:
+            loaded = load_yaml_strict("on: [push]\nenv:\n  ON: \"a\"\n  YES: \"b\"\nreviews:\n  profile: chill\n")
+            if loaded != {"on": ["push"], "env": {"ON": "a", "YES": "b"}, "reviews": {"profile": "chill"}}:
                 failures.append(f"Unexpected YAML load result: {loaded}")
         except Exception as exc:
-            failures.append(f"Expected valid YAML control to pass, raised: {exc}")
+            failures.append(f"Expected valid YAML 1.2 control to pass, raised: {exc}")
 
         try:
             load_yaml_strict("reviews: {}\nreviews: {}\n")
