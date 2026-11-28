@@ -1,113 +1,71 @@
-# Contributing to TUM-OpenSIEM
+# Contributing to TUM-OpenSIEM (`TUMOhm/tum-socs`)
 
-Thank you for your interest in contributing to **TUM-OpenSIEM**!  
-TUM-OpenSIEM is a high-performance, open-source SIEM engine designed to eliminate the "Ingestion Tax" and empower SecOps teams with zero-friction threat detection, Native .NET 8 AOT throughput, and cryptographically verified WORM custody.
+Thank you for contributing to **TUM-OpenSIEM**. Please read this guide together with [GIT_FLOW.md](GIT_FLOW.md), [CODING_STANDARDS.md](docs/development/CODING_STANDARDS.md), and [TESTING.md](docs/development/TESTING.md) before opening a Pull Request.
 
 ---
 
 ## Code of Conduct
 
-All contributors and community members are expected to adhere to our [Code of Conduct](CODE_OF_CONDUCT.md). Please report unacceptable behavior to `security@tum.trust` or project maintainers.
+All participants are expected to follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report unacceptable behavior privately to `security@tum.trust` or the repository maintainers.
 
 ---
 
-## How Can You Contribute?
+## Contribution Areas
 
-1. **SigmaHQ Detection Rules (`rules/`):** Submit new detection rules for emerging threats, CVEs, or attack techniques.
-2. **Columnar Storage & Log Parsers (`Tum.Log/`):** Optimize ClickHouse/DuckDB batch adapters, create new firewall or cloud parser plugins.
-3. **Core Engine Performance:** Enhance zero-allocation RingBuffer pipelines, eBPF sniffer throughput, or AOT serialization.
-4. **Web Console & Visualizers (`visualizers/`):** Improve the interactive threat explorer, WebGL attack map, or executive compliance reporting.
-5. **Documentation & Benchmarks:** Expand RFCs, test vectors, deployment recipes, or language localizations.
+1. **Sigma Detection Rules (`rules/`):** Add or refine YAML detection rules with MITRE ATT&CK tags and false-positive documentation.
+2. **Core Engine & Adapters (`Tum.Log/`):** Improve log decoders, PII sanitization rules, WORM verification, or columnar storage adapters (`ClickHouse` / `DuckDB`).
+3. **SIEM Application Layers (`Tum.Siem.*`):** Follow the strict 4-layer Clean Architecture (`Domain` -> `Application` -> `Infrastructure` -> `Server`).
+4. **Web Console (`Tum.Siem.Web/`):** Enhance React 19 / TypeScript HUD components using honest telemetry states (no synthetic fallbacks).
+5. **Documentation (`docs/`):** Follow [`RFC-DOCS-001`](docs/RFC-DOCS-001.md) and always tag feature status accurately (`IMPLEMENTED`, `PARTIAL`, `IN_PROGRESS`, `PLANNED`, `DEPRECATED`).
 
 ---
 
 ## Contributing Sigma Detection Rules
 
-Community Sigma rules reside under the `rules/` directory categorized by attack stage:
+Community Sigma rules reside under `rules/` categorized by attack tactic/stage:
+- `rules/web/` — SQLi, XSS, Path Traversal, SSRF
+- `rules/execution/` — Command execution, PowerShell cradles, reverse shells
+- `rules/credential_access/` — Credential dumping, LSASS, Kerberoasting
+- `rules/identity/` — Brute-force, privilege abuse
+- `rules/ransomware/` — Shadow copy tampering, security log clearing
+- `rules/exfiltration/` — Outbound leaks, DNS tunneling
 
-- `rules/web/`: Web application attacks (SQLi, XSS, Path Traversal, SSRF)
-- `rules/execution/`: Command execution, PowerShell cradles, reverse shells
-- `rules/credential_access/`: Mimikatz, LSASS dumping, credential harvesting
-- `rules/identity/`: Brute-force authentication, MFA fatigue, privilege abuse
-- `rules/ransomware/`: Canary tripwire tampering, bulk encryption indicators
-- `rules/exfiltration/`: Data staging, outbound leaks, DNS tunneling
-
-### Sigma Rule YAML Specification
-```yaml
-title: Detects Specific Attack Pattern
-id: 12345678-1234-1234-1234-123456789abc
-status: stable
-description: Detailed description of the threat vector and attacker intent
-level: high # low | medium | high | critical
-tags:
-    - attack.execution
-    - attack.t1059.001
-logsource:
-    category: process_creation
-    product: windows
-detection:
-    selection:
-        EventName: 'PROCESS.CREATE'
-        PayloadSanitized|contains:
-            - 'malicious_argument_1'
-            - 'malicious_argument_2'
-    filter:
-        UserId: 'authorized_service_account'
-    condition: selection and not filter
-falsepositives:
-    - Legitimate administrative tooling
-```
+Include `title`, unique `id`, `status`, `level`, `tags` (`attack.*`), `detection`, and `falsepositives`, plus positive and negative unit tests when modifying detection logic.
 
 ---
 
-## Development Setup
+## Quick Development Workflow
 
-### Prerequisites
-- [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
-- [Docker](https://www.docker.com/) & Docker Compose (optional for ClickHouse integration)
-- Git
-
-### Build and Run Tests
 ```bash
-# Clone the repository
-git clone https://github.com/PasitTum/tum-socs.git
+# 1. Clone from the Organization repository
+git clone https://github.com/TUMOhm/tum-socs.git
 cd tum-socs
 
-# Restore and build the solution
-dotnet build
+# 2. Checkout and branch from develop
+git checkout develop
+git pull origin develop
+git checkout -b feature/<short-description>
 
-# Run unit tests and high-throughput benchmarks
-dotnet test
+# 3. Build and run full .NET verification suite (412+ tests)
+dotnet build Tum.Socs.sln -c Release
+dotnet test Tum.Socs.sln --configuration Release --no-build
 
-# Run code style formatting check
-dotnet format --verify-no-changes
+# 4. If modifying frontend files (Tum.Siem.Web/)
+pushd Tum.Siem.Web
+npm ci
+npm run lint
+npx tsc -b --noEmit
+npm run build
+popd
 ```
 
-### Running the Live SIEM Server
-```bash
-# Launch ClickHouse columnar backend
-docker compose up -d clickhouse
-
-# Run the OpenSIEM Server & Web Console
-dotnet run --project Tum.Siem.Server
-```
-Open your browser at `http://localhost:5000` to access the interactive Executive HUD & Threat Explorer.
+For environment variables, Docker Compose / ClickHouse / PostgreSQL setup, see [DEVELOPMENT_SETUP.md](docs/development/DEVELOPMENT_SETUP.md).
 
 ---
 
-## Git Flow & Pull Request Workflow
+## Pull Request & Review Gates
 
-We strictly follow the **Git Flow** branching model documented in [GIT_FLOW.md](GIT_FLOW.md):
-
-1. **Base Branch:** Always branch off `develop`.
-2. **Branch Naming:** `feature/<ticket-key>-<short-description>` (e.g. `feature/SCRUM-42-add-cve-rules`).
-3. **Conventional Commits:**
-   - `feat(...)`: New feature or detection capability
-   - `fix(...)`: Bug fix
-   - `docs(...)`: Documentation updates
-   - `perf(...)`: Performance optimization
-   - `test(...)`: Unit/integration tests
-4. **Verification Loop:** All 50+ automated unit tests and `dotnet format` must pass before submitting a Pull Request.
-5. **Issue Reference:** Every PR must reference its corresponding Jira/GitHub Issue (e.g. `[SCRUM-6] (#2)`).
-
-Thank you for securing sovereign cyber ecosystems with TUM-OpenSIEM!
+- **Base Branch:** Target `develop` (never push directly to `main` or `develop`).
+- **Automated Checks:** PRs trigger `.NET 8.0 LTS` build & tests (`CleanArchitectureTests` included), Web lint/typecheck/build, Helm/script validation, `CodeQL`, `Trivy`, and `CodeRabbit` AI review.
+- **No Unapproved Security Bypasses:** Changes affecting auth, RBAC, cryptography, WORM ledger, or CI permissions must follow human approval requirements in [AI_APPROVAL_POLICY.md](docs/ai/AI_APPROVAL_POLICY.md).
+- **Zero-Mock Rule:** Never add fake telemetry generators or test stubs inside production projects (`Tum.Log`, `Tum.Siem.*`, `Tum.Siem.Agent`). All test doubles belong under `tests/`.
