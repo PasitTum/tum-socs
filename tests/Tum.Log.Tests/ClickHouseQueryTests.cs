@@ -328,6 +328,47 @@ namespace Tum.Trust.Security.Tests
             Assert.IsNotType<LogStoreUnavailableException>(ex);
         }
 
+        [Theory]
+        [InlineData("http://clickhouse.internal:8123", false)]
+        [InlineData("http://logs.example.com:8123", false)]
+        [InlineData("http://logs.example.com:8123", true)]
+        public void Adapter_Rejects_Cleartext_Credentials_Without_Private_OptIn(string endpoint, bool allowInsecure)
+        {
+            Assert.Throws<InvalidOperationException>(() => new ClickHouseSinkAdapter(new ClickHouseSinkOptions
+            {
+                EndpointUri = endpoint,
+                Username = "siem_reader",
+                Password = "secret",
+                AllowInsecureTransport = allowInsecure,
+                CustomHttpMessageHandler = new ScriptedHandler()
+            }));
+        }
+
+        [Fact]
+        public async Task Adapter_Allows_Credentials_Over_Https_For_Queries_And_Ingest()
+        {
+            var handler = new ScriptedHandler(
+                Respond("1\n"),
+                Respond(RowsBody.Split('\n')[0] + "\n"),
+                Respond("OK"));
+            var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions
+            {
+                EndpointUri = "https://logs.example.com:8443",
+                Database = "siem",
+                TableName = "events",
+                Username = "siem_reader",
+                Password = "secret",
+                CustomHttpMessageHandler = handler
+            });
+
+            var result = await adapter.QueryAsync(new EventQueryRequest { Query = "*" });
+            Assert.Single(result.Items);
+
+            int written = await adapter.IngestBatchAsync(new[] { new TumLogEntry { LogId = "x1", EventName = "TEST" } });
+            Assert.Equal(1, written);
+            Assert.Equal(3, handler.Requests.Count);
+        }
+
         private static Func<HttpRequestMessage, HttpResponseMessage> Respond(
             string body, HttpStatusCode status = HttpStatusCode.OK, string? summary = null) => _ =>
         {

@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -137,6 +138,11 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             ValidateIdentifier(_options.Database, nameof(_options.Database));
             ValidateIdentifier(_options.TableName, nameof(_options.TableName));
 
+            if (_options.IsEnabled)
+            {
+                ValidateTransportSecurity(_options);
+            }
+
             if (httpClient != null)
             {
                 _httpClient = httpClient;
@@ -182,6 +188,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
 
             try
             {
+                ValidateTransportSecurity(_options);
                 string endpoint = _options.EndpointUri.TrimEnd('/');
 
                 // 1. Ensure Database Exists
@@ -216,6 +223,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 return 0;
             }
 
+            ValidateTransportSecurity(_options);
             string payload = FormatJsonEachRowPayload(batch);
             string endpoint = _options.EndpointUri.TrimEnd('/');
             string insertQuery = $"INSERT INTO {_options.Database}.{_options.TableName} FORMAT JSONEachRow";
@@ -411,6 +419,7 @@ ORDER BY (timestamp, log_id);";
             IReadOnlyList<ClickHouseQueryParameter> parameters,
             CancellationToken cancellationToken)
         {
+            ValidateTransportSecurity(_options);
             var url = new StringBuilder(_options.EndpointUri.TrimEnd('/')).Append("/?readonly=1");
             foreach (var p in parameters)
             {
@@ -545,6 +554,75 @@ ORDER BY (timestamp, log_id);";
             DefenseModeApplied = Enum.TryParse<ThreatDefenseMode>(row.DefenseMode, out var mode) ? mode : ThreatDefenseMode.AuditOnly,
             ComplianceFlags = (ComplianceStandard)row.ComplianceFlags
         };
+
+        private static void ValidateTransportSecurity(ClickHouseSinkOptions options)
+        {
+            bool hasCredentials = !string.IsNullOrEmpty(options.Username) || !string.IsNullOrEmpty(options.Password);
+            if (!hasCredentials)
+            {
+                return;
+            }
+
+            if (!Uri.TryCreate(options.EndpointUri?.Trim(), UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                throw new InvalidOperationException("ClickHouse EndpointUri must be an absolute http(s) URL.");
+            }
+
+            if (uri.Scheme == Uri.UriSchemeHttps)
+            {
+                return;
+            }
+
+            bool isLoopback = uri.IsLoopback || (IPAddress.TryParse(uri.Host, out var ip) && IPAddress.IsLoopback(ip));
+            if (isLoopback)
+            {
+                return;
+            }
+
+            if (!IsPrivateOrInClusterHost(uri.Host) || !options.AllowInsecureTransport)
+            {
+                throw new InvalidOperationException(
+                    $"ClickHouse credentials cannot be sent over cleartext http:// to '{uri.Host}'. Use an https:// endpoint.");
+            }
+        }
+
+        private static bool IsPrivateOrInClusterHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                return false;
+            }
+
+            if (IPAddress.TryParse(host, out var ip))
+            {
+                if (IPAddress.IsLoopback(ip))
+                {
+                    return true;
+                }
+
+                byte[] bytes = ip.GetAddressBytes();
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && bytes.Length == 4)
+                {
+                    return bytes[0] == 10 ||
+                           (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+                           (bytes[0] == 192 && bytes[1] == 168) ||
+                           (bytes[0] == 169 && bytes[1] == 254);
+                }
+
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && bytes.Length == 16)
+                {
+                    return (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80);
+                }
+
+                return false;
+            }
+
+            return !host.Contains('.', StringComparison.Ordinal) ||
+                   host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".svc.cluster.local", StringComparison.OrdinalIgnoreCase);
+        }
 
         private static readonly Regex IdentifierRegex = new(
             @"^[A-Za-z_][A-Za-z0-9_]{0,127}$",

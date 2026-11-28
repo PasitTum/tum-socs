@@ -60,6 +60,7 @@ public static class ServiceCollectionExtensions
                 TableName = clickHouseOptions.Table,
                 Username = clickHouseOptions.Username,
                 Password = clickHouseOptions.Password,
+                AllowInsecureTransport = clickHouseOptions.AllowInsecureTransport,
                 BatchSize = clickHouseOptions.BatchSize,
                 IsEnabled = true
             });
