@@ -16,6 +16,16 @@ export default defineConfig({
         changeOrigin: true,
         secure: false,
       },
+      '/oauth2': {
+        target: 'https://localhost:5001',
+        changeOrigin: true,
+        secure: false,
+      },
+      '/.well-known': {
+        target: 'https://localhost:5001',
+        changeOrigin: true,
+        secure: false,
+      },
     },
   },
   build: {

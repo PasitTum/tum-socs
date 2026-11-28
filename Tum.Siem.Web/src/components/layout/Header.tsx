@@ -16,11 +16,14 @@ import {
 } from 'lucide-react';
 import type { ActiveTab } from './Sidebar';
 import type { SystemStatus } from '../../types/siem';
+import type { UserProfile } from '../../types/auth';
 import { translations, type Language } from '../../i18n/translations';
+import { hasAnyPermission, hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface HeaderProps {
   activeTab: ActiveTab;
   status: SystemStatus | null;
+  user: UserProfile | null;
   telemetryError?: string | null;
   onOpenSimulator: () => void;
   onOpenDatasets: () => void;
@@ -38,6 +41,7 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
   status,
+  user,
   telemetryError,
   onOpenSimulator,
   onOpenDatasets,
@@ -51,17 +55,23 @@ export const Header: React.FC<HeaderProps> = ({
   onLanguageChange,
   onToggleMobileMenu,
 }) => {
-  const [currentTime, setCurrentTime] = useState<string>('');
+  const [currentTime, setCurrentTime] = useState<string>(
+    () => new Date().toISOString().substring(11, 19) + ' UTC'
+  );
   const [toolsOpen, setToolsOpen] = useState<boolean>(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const t = translations[lang];
 
+  const canIngestLogs = hasPermission(user, PERMISSIONS.LOGS_INGEST);
+  const canOperateInfra = hasPermission(user, PERMISSIONS.INFRA_OPERATE);
+  const canReadCompliance = hasPermission(user, PERMISSIONS.COMPLIANCE_READ);
+  const canTriggerScan = hasAnyPermission(user, [PERMISSIONS.RADAR_READ, PERMISSIONS.COMPLIANCE_READ]);
+  const hasOperationsSection = canIngestLogs || canOperateInfra;
+
   useEffect(() => {
-    const update = () => {
+    const interval = setInterval(() => {
       setCurrentTime(new Date().toISOString().substring(11, 19) + ' UTC');
-    };
-    update();
-    const interval = setInterval(update, 1000);
+    }, 1000);
     return () => clearInterval(interval);
   }, []);
 
@@ -147,55 +157,65 @@ export const Header: React.FC<HeaderProps> = ({
               role="menu"
               className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-auto sm:mt-1.5 w-60 max-w-[calc(100vw-1.5rem)] bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] shadow-xl py-1 z-50"
             >
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setToolsOpen(false);
-                  onOpenSimulator();
-                }}
-                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 text-[var(--state-critical)]" />
-                <span>{t.btnSimulate}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setToolsOpen(false);
-                  onOpenDatasets();
-                }}
-                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
-              >
-                <Database className="w-3.5 h-3.5 text-[var(--ink-secondary)]" />
-                <span>{t.btnDatasets}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setToolsOpen(false);
-                  onOpenCyberRange();
-                }}
-                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5 text-[var(--state-info)]" />
-                <span>{t.btnCyberRange}</span>
-              </button>
-              <div className="my-1 border-t border-[var(--border-hairline)]" />
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setToolsOpen(false);
-                  onExportAudit();
-                }}
-                className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-                <span>{t.btnExport}</span>
-              </button>
+              {canIngestLogs && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    onOpenSimulator();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 text-[var(--state-critical)]" />
+                  <span>{t.btnSimulate}</span>
+                </button>
+              )}
+              {canIngestLogs && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    onOpenDatasets();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Database className="w-3.5 h-3.5 text-[var(--ink-secondary)]" />
+                  <span>{t.btnDatasets}</span>
+                </button>
+              )}
+              {canOperateInfra && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    onOpenCyberRange();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5 text-[var(--state-info)]" />
+                  <span>{t.btnCyberRange}</span>
+                </button>
+              )}
+              {hasOperationsSection && (
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+              )}
+              {canReadCompliance && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    onExportAudit();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                  <span>{t.btnExport}</span>
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
@@ -224,16 +244,18 @@ export const Header: React.FC<HeaderProps> = ({
         </button>
 
         {/* Primary Verification Action */}
-        <button
-          type="button"
-          onClick={onTriggerScan}
-          disabled={isScanning}
-          aria-label={isScanning ? t.btnScanning : t.btnScan}
-          className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors duration-150 cursor-pointer disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isScanning ? 'animate-spin' : ''}`} />
-          <span className="hidden sm:inline">{isScanning ? t.btnScanning : t.btnScan}</span>
-        </button>
+        {canTriggerScan && (
+          <button
+            type="button"
+            onClick={onTriggerScan}
+            disabled={isScanning}
+            aria-label={isScanning ? t.btnScanning : t.btnScan}
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-[3px] text-xs font-semibold bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] transition-colors duration-150 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isScanning ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">{isScanning ? t.btnScanning : t.btnScan}</span>
+          </button>
+        )}
 
         {/* Language Toggle */}
         <div className="flex items-center bg-[var(--bg-well)] border border-[var(--border-hairline)] rounded-[3px] p-0.5">

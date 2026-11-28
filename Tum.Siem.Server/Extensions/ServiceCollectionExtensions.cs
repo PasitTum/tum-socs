@@ -106,6 +106,19 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetService<ISmartSamplingGovernor>(),
             sp.GetRequiredService<ILogger<PostureAndCveService>>()));
+        services.AddSingleton<IOidcProviderService>(sp => new OidcProviderService(
+            sp.GetRequiredService<IAuthService>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<OidcProviderService>>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<IOidcFederationService>(sp => new OidcFederationService(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<IOidcProviderService>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<ILogger<OidcFederationService>>(),
+            sp.GetService<TimeProvider>()));
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 

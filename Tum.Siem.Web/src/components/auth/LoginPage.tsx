@@ -2,15 +2,53 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 import React, { useState, useEffect } from 'react';
-import { Shield, AlertCircle, ArrowRight, Eye, EyeOff } from 'lucide-react';
+import {
+  Shield,
+  AlertCircle,
+  ArrowRight,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Building2,
+  Lock,
+  Loader2,
+} from 'lucide-react';
 import { siemApi } from '../../api/siemApi';
-import type { UserProfile } from '../../types/auth';
+import {
+  exchangeAuthorizationCode,
+  getOidcProviders,
+  ID_TOKEN_STORAGE_KEY,
+  isWebCryptoPkceAvailable,
+  PKCE_STATE_SESSION_KEY,
+  PKCE_VERIFIER_SESSION_KEY,
+  REFRESH_TOKEN_STORAGE_KEY,
+  TOKEN_STORAGE_KEY,
+} from '../../api/oidcApi';
+import type { OidcProvidersResponse, UserProfile } from '../../types/auth';
 import { translations, type Language } from '../../i18n/translations';
 
 interface LoginPageProps {
   onLoginSuccess: (user: UserProfile) => void;
   lang: Language;
   onLanguageChange: (lang: Language) => void;
+}
+
+function formatUtcNow(): string {
+  return new Date().toISOString().replace('T', ' ').substring(0, 19) + ' UTC';
+}
+
+function parseCallbackParams(): URLSearchParams {
+  const combined = new URLSearchParams(window.location.search);
+  const hash = window.location.hash.replace(/^#/, '');
+  if (hash && hash.includes('=')) {
+    const hashParams = new URLSearchParams(hash);
+    hashParams.forEach((value, key) => {
+      if (!combined.has(key)) {
+        combined.set(key, value);
+      }
+    });
+  }
+  return combined;
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({
@@ -22,19 +60,124 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [password, setPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
+  const [ssoProcessing, setSsoProcessing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [currentTime, setCurrentTime] = useState<string>('');
+  const [currentTime, setCurrentTime] = useState<string>(() => formatUtcNow());
+  const [providers, setProviders] = useState<OidcProvidersResponse | null>(null);
 
   const t = translations[lang];
+  const isTh = lang === 'th';
+  const pkceSupported = isWebCryptoPkceAvailable();
 
   useEffect(() => {
-    const updateClock = () => {
-      setCurrentTime(new Date().toISOString().replace('T', ' ').substring(0, 19) + ' UTC');
-    };
-    updateClock();
-    const interval = setInterval(updateClock, 1000);
+    const interval = setInterval(() => {
+      setCurrentTime(formatUtcNow());
+    }, 1000);
     return () => clearInterval(interval);
   }, []);
+
+  // Load OIDC/OAuth2 provider discovery & handle OIDC callback params on mount
+  useEffect(() => {
+    let active = true;
+    const initTimer = setTimeout(() => {
+      void (async () => {
+        // 1. Inspect query/hash for OIDC callback tokens or authorization code
+        const params = parseCallbackParams();
+        const callbackError = params.get('error') ?? params.get('oidc_error');
+        const callbackErrorDesc = params.get('error_description') ?? params.get('message');
+        const accessToken = params.get('access_token') ?? params.get('token');
+        const idToken = params.get('id_token');
+        const refreshToken = params.get('refresh_token');
+        const authCode = params.get('code');
+        const stateParam = params.get('state');
+
+        if (callbackError) {
+          if (active) {
+            setError(
+              callbackErrorDesc
+                ? `SSO Error (${callbackError}): ${callbackErrorDesc}`
+                : `SSO Authentication failed: ${callbackError}`
+            );
+          }
+          window.history.replaceState({}, '', window.location.pathname === '/auth/callback' ? '/' : window.location.pathname);
+        } else if (accessToken) {
+          if (active) setSsoProcessing(true);
+          try {
+            localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
+            if (idToken) localStorage.setItem(ID_TOKEN_STORAGE_KEY, idToken);
+            if (refreshToken) localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken);
+            const profile = await siemApi.getCurrentUser();
+            window.history.replaceState({}, '', '/radar');
+            if (active) {
+              onLoginSuccess(profile);
+              return;
+            }
+          } catch (err: unknown) {
+            localStorage.removeItem(TOKEN_STORAGE_KEY);
+            localStorage.removeItem(ID_TOKEN_STORAGE_KEY);
+            localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+            if (active) {
+              setError(
+                err instanceof Error
+                  ? err.message
+                  : isTh
+                  ? 'ไม่สามารถยืนยันตัวตนจากเซสชัน OIDC SSO ได้'
+                  : 'Unable to validate OIDC SSO session token.'
+              );
+            }
+            window.history.replaceState({}, '', '/');
+          } finally {
+            if (active) setSsoProcessing(false);
+          }
+        } else if (authCode) {
+          const savedVerifier = sessionStorage.getItem(PKCE_VERIFIER_SESSION_KEY);
+          const savedState = sessionStorage.getItem(PKCE_STATE_SESSION_KEY);
+          if (savedVerifier && (!savedState || savedState === stateParam)) {
+            if (active) setSsoProcessing(true);
+            try {
+              const redirectUri = `${window.location.origin}/auth/callback`;
+              const tokenRes = await exchangeAuthorizationCode(authCode, savedVerifier, redirectUri);
+              sessionStorage.removeItem(PKCE_VERIFIER_SESSION_KEY);
+              sessionStorage.removeItem(PKCE_STATE_SESSION_KEY);
+              window.history.replaceState({}, '', '/radar');
+              if (active) {
+                onLoginSuccess(tokenRes.user);
+                return;
+              }
+            } catch (err: unknown) {
+              if (active) {
+                setError(
+                  err instanceof Error
+                    ? err.message
+                    : isTh
+                    ? 'แลกเปลี่ยนรหัส OAuth 2.0 PKCE ไม่สำเร็จ'
+                    : 'OAuth 2.0 PKCE authorization code exchange failed.'
+                );
+              }
+              window.history.replaceState({}, '', '/');
+            } finally {
+              if (active) setSsoProcessing(false);
+            }
+          }
+        }
+
+        // 2. Fetch available OAuth 2.0 / External OIDC SSO providers
+        try {
+          const info = await getOidcProviders();
+          if (active) {
+            setProviders(info);
+          }
+        } catch {
+          // Graceful degradation: local login remains usable if providers endpoint is unreachable
+        }
+      })();
+    }, 0);
+
+    return () => {
+      active = false;
+      clearTimeout(initTimer);
+    };
+  }, [isTh, onLoginSuccess]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,7 +191,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       const msg = err instanceof Error ? err.message : 'Authentication failed';
       if (msg.includes('502') || msg.includes('Failed to fetch')) {
         setError(
-          lang === 'th'
+          isTh
             ? 'ไม่สามารถเชื่อมต่อ TUM-OpenSIEM Server ได้ กรุณาตรวจสอบว่าเซิร์ฟเวอร์ทำงานอยู่แล้วลองใหม่'
             : 'Unable to reach TUM-OpenSIEM Server. Verify the service is running and try again.'
         );
@@ -59,6 +202,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setLoading(false);
     }
   };
+
+  const handleExternalSsoLogin = () => {
+    const loginUrl = providers?.externalProvider?.loginUrl;
+    if (!loginUrl) return;
+    setSsoProcessing(true);
+    window.location.assign(loginUrl);
+  };
+
+  const localLoginEnabled = providers ? providers.localLoginEnabled : true;
+  const externalProvider = providers?.externalProvider?.enabled ? providers.externalProvider : null;
 
   return (
     <div className="min-h-screen bg-[var(--bg-ground)] text-[var(--ink-primary)] grid grid-cols-1 lg:grid-cols-12">
@@ -99,6 +252,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         </div>
 
         <div className="space-y-4 max-w-md">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`stamp ${pkceSupported ? 'stamp-verified' : 'stamp-info'}`}>
+              <KeyRound className="w-3 h-3" />
+              {pkceSupported ? 'OAUTH 2.0 + PKCE (S256)' : 'STANDARD AUTH FALLBACK'}
+            </span>
+            {externalProvider && (
+              <span className="stamp stamp-info">OIDC SSO READY</span>
+            )}
+          </div>
           <h1 className="text-2xl lg:text-3xl font-semibold tracking-tight leading-snug text-[var(--ink-primary)]">
             {t.loginPortalTitle}
           </h1>
@@ -108,21 +270,29 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         </div>
 
         <dl className="hidden sm:block border-t border-[var(--border-hairline)] pt-5 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <dt className="text-[var(--ink-muted)]">
-              {lang === 'th' ? 'เวลาเครื่อง (Local UTC)' : 'Local System UTC'}
+              {isTh ? 'เวลาเครื่อง (Local UTC)' : 'Local System UTC'}
             </dt>
             <dd className="font-tabular text-[var(--ink-primary)]">{currentTime}</dd>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <dt className="text-[var(--ink-muted)]">
-              {lang === 'th' ? 'การบันทึกหลักฐาน' : 'Audit Storage'}
+              {isTh ? 'โปรโตคอลยืนยันตัวตน' : 'Identity Protocol'}
+            </dt>
+            <dd className="font-tabular text-[var(--state-verified)]">
+              {pkceSupported ? 'OAuth 2.0 Auth Code + PKCE S256' : 'HTTPS Required for WebCrypto PKCE'}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-[var(--ink-muted)]">
+              {isTh ? 'การบันทึกหลักฐาน' : 'Audit Storage'}
             </dt>
             <dd className="font-tabular text-[var(--ink-secondary)]">SHA-256 WORM JSONL</dd>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <dt className="text-[var(--ink-muted)]">
-              {lang === 'th' ? 'กรอบการกำกับดูแล' : 'Compliance Scope'}
+              {isTh ? 'กรอบการกำกับดูแล' : 'Compliance Scope'}
             </dt>
             <dd className="font-tabular text-[var(--ink-secondary)]">Thai CCA Sec. 26 / PDPA</dd>
           </div>
@@ -132,14 +302,31 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       {/* Right: Operator Authentication Form */}
       <main className="lg:col-span-7 flex items-center justify-center p-6 sm:p-12">
         <div className="w-full max-w-md space-y-6">
-          <div>
-            <h2 className="text-lg font-semibold text-[var(--ink-primary)]">
-              {lang === 'th' ? 'ลงชื่อเข้าใช้งานระบบ' : 'Operator Sign In'}
-            </h2>
-            <p className="text-xs text-[var(--ink-secondary)] mt-1">
-              {t.complianceNote}
-            </p>
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold text-[var(--ink-primary)]">
+                {isTh ? 'ลงชื่อเข้าใช้งานระบบ' : 'Operator Sign In'}
+              </h2>
+              <p className="text-xs text-[var(--ink-secondary)] mt-1">
+                {t.complianceNote}
+              </p>
+            </div>
+            <span className="stamp shrink-0">
+              <Lock className="w-3 h-3 text-[var(--accent-dispatch)]" />
+              RBAC
+            </span>
           </div>
+
+          {ssoProcessing && (
+            <div className="p-3.5 rounded-[3px] bg-[var(--state-info-tint)] border border-[var(--state-info-border)] text-[var(--state-info)] text-xs flex items-center gap-2.5 font-tabular">
+              <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+              <span>
+                {isTh
+                  ? 'กำลังยืนยันเซสชัน Enterprise SSO (OIDC)...'
+                  : 'Completing Enterprise OIDC SSO authentication...'}
+              </span>
+            </div>
+          )}
 
           {error && (
             <div
@@ -151,64 +338,122 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label
-                htmlFor="login-username"
-                className="block text-xs font-medium text-[var(--ink-secondary)] mb-1.5"
+          {externalProvider && (
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={handleExternalSsoLogin}
+                disabled={ssoProcessing || loading}
+                className="w-full py-2.5 px-4 rounded-[3px] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:border-[var(--accent-dispatch)] text-[var(--ink-primary)] font-semibold text-sm flex items-center justify-center gap-2.5 cursor-pointer transition-colors disabled:opacity-50"
               >
-                {t.lblUsername}
-              </label>
-              <input
-                id="login-username"
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-                autoComplete="username"
-                className="w-full px-3 py-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-sm focus:outline-none transition-colors placeholder:text-[var(--ink-muted)]"
-                placeholder={lang === 'th' ? 'ระบุชื่อผู้ใช้งาน' : 'Enter username'}
-              />
-            </div>
+                <Building2 className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
+                <span>
+                  {isTh
+                    ? `เข้าสู่ระบบด้วย Enterprise SSO (${externalProvider.displayName})`
+                    : `Enterprise SSO (OIDC) — ${externalProvider.displayName}`}
+                </span>
+              </button>
 
-            <div>
-              <label
-                htmlFor="login-password"
-                className="block text-xs font-medium text-[var(--ink-secondary)] mb-1.5"
-              >
-                {t.lblPassword}
-              </label>
-              <div className="relative">
-                <input
-                  id="login-password"
-                  type={showPassword ? 'text' : 'password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                  autoComplete="current-password"
-                  className="w-full pl-3 pr-10 py-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-sm focus:outline-none transition-colors placeholder:text-[var(--ink-muted)]"
-                  placeholder={lang === 'th' ? 'ระบุรหัสผ่าน' : 'Enter password'}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer p-1"
+              {localLoginEnabled && (
+                <div className="relative flex items-center py-1">
+                  <div className="flex-grow border-t border-[var(--border-hairline)]" />
+                  <span className="shrink-0 mx-3 text-[11px] font-tabular uppercase text-[var(--ink-muted)]">
+                    {isTh ? 'หรือใช้บัญชีภายในระบบ (PKCE)' : 'or local operator credentials'}
+                  </span>
+                  <div className="flex-grow border-t border-[var(--border-hairline)]" />
+                </div>
+              )}
+            </div>
+          )}
+
+          {localLoginEnabled ? (
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="login-username"
+                  className="block text-xs font-medium text-[var(--ink-secondary)] mb-1.5"
                 >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
+                  {t.lblUsername}
+                </label>
+                <input
+                  id="login-username"
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                  autoComplete="username"
+                  className="w-full px-3 py-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-sm focus:outline-none transition-colors placeholder:text-[var(--ink-muted)]"
+                  placeholder={isTh ? 'ระบุชื่อผู้ใช้งาน' : 'Enter username'}
+                />
               </div>
-            </div>
 
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full py-2.5 px-4 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors duration-150 disabled:opacity-50"
-            >
-              <span>{loading ? t.btnLoginning : t.btnLogin}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </form>
+              <div>
+                <label
+                  htmlFor="login-password"
+                  className="block text-xs font-medium text-[var(--ink-secondary)] mb-1.5"
+                >
+                  {t.lblPassword}
+                </label>
+                <div className="relative">
+                  <input
+                    id="login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                    autoComplete="current-password"
+                    className="w-full pl-3 pr-10 py-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-sm focus:outline-none transition-colors placeholder:text-[var(--ink-muted)]"
+                    placeholder={isTh ? 'ระบุรหัสผ่าน' : 'Enter password'}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer p-1"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading || ssoProcessing}
+                className="w-full py-2.5 px-4 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors duration-150 disabled:opacity-50"
+              >
+                <span>{loading ? t.btnLoginning : t.btnLogin}</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-tabular text-[var(--ink-muted)]">
+                <span>
+                  {pkceSupported
+                    ? isTh
+                      ? 'ป้องกันการดักจับรหัสด้วย WebCrypto SHA-256 PKCE'
+                      : 'Secured via WebCrypto SHA-256 PKCE (S256)'
+                    : isTh
+                    ? 'โหมด Fallback (เชื่อมต่อผ่าน HTTP ไม่มี WebCrypto Subtle)'
+                    : 'Fallback mode (WebCrypto Subtle requires HTTPS or localhost)'}
+                </span>
+                {providers?.oauth2DiscoveryUrl && (
+                  <a
+                    href={providers.oauth2DiscoveryUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[var(--ink-secondary)] hover:text-[var(--accent-dispatch)] underline"
+                  >
+                    OIDC Discovery
+                  </a>
+                )}
+              </div>
+            </form>
+          ) : (
+            <div className="p-4 rounded-[3px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs text-[var(--ink-secondary)] leading-relaxed">
+              {isTh
+                ? 'ผู้ดูแลระบบได้ปิดการเข้าสู่ระบบด้วยรหัสผ่านภายใน กรุณาใช้ปุ่ม Enterprise SSO (OIDC) ด้านบนเพื่อยืนยันตัวตน'
+                : 'Local password authentication is disabled by administrator policy. Use Enterprise SSO (OIDC) above to sign in.'}
+            </div>
+          )}
 
           <p className="text-[11px] text-[var(--ink-muted)] pt-4 border-t border-[var(--border-hairline)]">
             © 2026 TUM Trust Security Inc.
