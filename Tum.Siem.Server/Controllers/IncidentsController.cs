@@ -1,0 +1,181 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Services;
+
+namespace Tum.Siem.Server.Controllers;
+
+[Authorize]
+[ApiController]
+[Route("api/incidents")]
+[Produces("application/json")]
+public sealed class IncidentsController : ControllerBase
+{
+    private readonly IIncidentManagementService _incidents;
+
+    public IncidentsController(IIncidentManagementService incidents)
+    {
+        _incidents = incidents ?? throw new ArgumentNullException(nameof(incidents));
+    }
+
+    /// <summary>
+    /// Lists security incidents with optional status filtering (?status=open|investigating|contained|resolved|false_positive).
+    /// </summary>
+    [HttpGet]
+    [ProducesResponseType(typeof(IncidentListResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public IActionResult ListIncidents([FromQuery] string? status = null)
+    {
+        try
+        {
+            return Ok(_incidents.ListIncidents(status));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Status Filter",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Creates a new security incident case.
+    /// </summary>
+    [HttpPost]
+    [ProducesResponseType(typeof(SecurityIncidentDto), StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public IActionResult CreateIncident([FromBody] CreateIncidentRequest? request)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Incident Payload",
+                Detail = "Incident request body is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        try
+        {
+            string actor = ResolveActorUsername();
+            var created = _incidents.CreateIncident(request, actor);
+            return Created($"/api/incidents/{created.IncidentId}", created);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Incident Payload",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Updates an incident's status, assignee, severity, or appends a triage timeline note.
+    /// </summary>
+    [HttpPatch("{incidentId}")]
+    [ProducesResponseType(typeof(SecurityIncidentDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult UpdateIncident(string incidentId, [FromBody] UpdateIncidentRequest? request)
+    {
+        if (string.IsNullOrWhiteSpace(incidentId))
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Incident ID",
+                Detail = "An incidentId path parameter is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Update Payload",
+                Detail = "Incident update request body is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        try
+        {
+            string actor = ResolveActorUsername();
+            var updated = _incidents.UpdateIncident(incidentId, request, actor);
+            if (updated == null)
+            {
+                return NotFound(new ProblemDetails
+                {
+                    Title = "Incident Not Found",
+                    Detail = $"No security incident found with ID '{incidentId}'.",
+                    Status = StatusCodes.Status404NotFound
+                });
+            }
+
+            return Ok(updated);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Incident Update",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Deletes a security incident case (Administrator only).
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpDelete("{incidentId}")]
+    [ProducesResponseType(typeof(DeleteIncidentResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult DeleteIncident(string incidentId)
+    {
+        if (string.IsNullOrWhiteSpace(incidentId))
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Incident ID",
+                Detail = "An incidentId path parameter is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        if (!_incidents.DeleteIncident(incidentId))
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Incident Not Found",
+                Detail = $"No security incident found with ID '{incidentId}'.",
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(new DeleteIncidentResponse
+        {
+            Deleted = true,
+            IncidentId = incidentId.Trim()
+        });
+    }
+
+    private string ResolveActorUsername()
+    {
+        return User?.FindFirstValue(ClaimTypes.Name)
+            ?? User?.Identity?.Name
+            ?? "operator";
+    }
+}

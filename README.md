@@ -2,22 +2,18 @@
 > ### 🚨 CTA-RI AUDIT NOTICE: PERFORMANCE & COMPLIANCE CLAIM CALIBRATION
 > **Issued By:** Office of the Chief Technical Auditor & Resident Technical Auditor for Log Mesh (RTA-03)  
 > **Classification:** **ENGINEERING PROTOTYPE & INGESTION BENCHMARK SPECIFICATION**  
-> **Governance Standard:** Conforming to [TUM Group EI-VS v2.0.0 (TUM-STD-ENG-001)](file:///D:/TUM/GEMINI.md)  
-> **Audit Finding (Ref: EI-VS Rule 3 & Rule 5):**
-> 1. **Benchmark Context Disclosure:** The published "8.8M EPS" figure represents an in-memory Channel RingBuffer micro-benchmark over a 11-millisecond burst without disk write-flush semantics. It does not reflect continuous multi-node ingestion throughput with persistent ClickHouse storage.
-> 2. **Compliance Status:** The WORM ledger is designed to support the cryptographic requirements of Thai Computer Crime Act Sec 26. However, official statutory certification or ISO 27001 lab audit has **NOT** been performed. Any badge implying third-party certification is hereby calibrated.
-> 3. **Readiness Rating:** Production readiness for enterprise compliance ingestion is **Tier 1 In-Progress** pending verifiable multi-hour soak test packages with 95% confidence intervals and SHA-256 telemetry digests.
+> **Governance Standard:** Conforming to [TUM Group EI-VS v2.0.0 (TUM-STD-ENG-001)](GEMINI.md)  
+> **Audit Finding (Ref: EI-VS Rule 1, Rule 3 & Rule 5):**
+> 1. **Benchmark Context Disclosure:** Any published "8.8M EPS" figure represents an in-memory Channel RingBuffer micro-benchmark over an ~11-millisecond burst without disk write-flush semantics. It does not reflect continuous multi-node ingestion throughput with persistent ClickHouse or WORM ledger storage.
+> 2. **Compliance Status:** The WORM ledger is designed to support the cryptographic chaining pattern for Thai Computer Crime Act Sec 26. Official third-party statutory certification or ISO 27001 lab audit has **NOT** been performed.
+> 3. **Readiness Rating:** Production readiness is **Tier 1 Engineering Prototype / In-Progress** pending verifiable multi-hour soak tests with disk write-flush semantics, 95% confidence intervals, and SHA-256 telemetry digests.
 
 # TUM-SOC Platform — Sovereign Security Operations Suite (Phase 1: SIEM Core Foundation)
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![.NET 8 Native AOT](https://img.shields.io/badge/.NET-8.0_Native_AOT-512BD4.svg)](https://dotnet.microsoft.com/)
-[![Micro-Benchmark](https://img.shields.io/badge/In--Memory_Burst-8.8M_EPS_(11ms_Microbenchmark)-F59E0B.svg)](#performance--benchmarks)
-[![Design Target](https://img.shields.io/badge/Design_Target-Thai_CCA_Sec_26_WORM-38BDF8.svg)](#legal-compliance--cryptographic-worm-ledger)
-[![Docker Quickstart](https://img.shields.io/badge/Docker-1--Line_Quickstart-2496ED.svg)](#1-line-quickstart)
-
-> **"เป้าหมายสูงสุดของ TUM-SOC คือศูนย์ปฏิบัติการความมั่นคงปลอดภัยไซเบอร์ครบวงจร (Full-Spectrum Sovereign SOC) โดยมีด่านแรกที่ต้องแข็งแกร่งที่สุดคือเครื่องยนต์รับและตรวจจับภัยคุกคาม (SIEM Core Engine) ที่โปร่งใส, ปราศจาก Ingestion Tax, รองรับทราฟฟิกระดับชาติ 100k+ EPS, และต่อยอดสู่การควบคุมโครงสร้างพื้นฐาน (Cloud Orchestration) และการซ้อมรบไซเบอร์ (Cyber Range) ได้อย่างไร้รอยต่อ"**  
-> — *Directive, Office of the Chairman, TUM Group*
+[![.NET 8.0](https://img.shields.io/badge/.NET-8.0-512BD4.svg)](https://dotnet.microsoft.com/)
+[![Micro-Benchmark](https://img.shields.io/badge/In--Memory_Burst-RingBuffer_Microbenchmark_(No_Disk_Flush)-F59E0B.svg)](#2-performance--benchmark-methodology)
+[![Design Target](https://img.shields.io/badge/Design_Target-Thai_CCA_Sec_26_WORM-38BDF8.svg)](#1-key-architectural-capabilities)
 
 ---
 
@@ -25,28 +21,28 @@
 
 ```mermaid
 flowchart TD
-    subgraph Sources["1. High-Throughput Ingestion"]
-        S1["eBPF Network Sniffer (DNS, TLS SNI, TCP/UDP)"]
-        S2["HTTP & REST Microservices"]
-        S3["Syslog RFC 5424 / 3164"]
+    subgraph Sources["1. Ingestion Sources"]
+        S1["eBPF Packet/File Monitors (SIMULATED / IN-PROGRESS - User-space Prototype)"]
+        S2["HTTP & REST Microservices (/api/logs/ingest)"]
+        S3["Syslog RFC 5424 / 3164 (Container Port 5514)"]
     end
 
-    subgraph CoreEngine["2. TUM-OpenSIEM Engine (.NET 8/10 AOT)"]
-        RB["Zero-Allocation RingBuffer Ingestor"]
-        PII["AI PII Sanitizer (Thai Citizen ID & Luhn PAN)"]
-        SIG["Native Sigma Rule Engine (In-Memory Expression Trees)"]
+    subgraph CoreEngine["2. TUM-OpenSIEM Engine (.NET 8)"]
+        RB["RingBuffer Ingestor (Channel-based)"]
+        PII["PII Sanitizer (Thai Citizen ID & Luhn PAN)"]
+        SIG["Sigma Rule Engine (20 Baseline Sigma Rules)"]
         RSK["Dynamic Risk Pipeline (0 - 100 continuous score)"]
     end
 
-    subgraph StorageSinks["3. Storage & Cryptographic Custody"]
+    subgraph StorageSinks["3. Storage & Telemetry Sinks"]
         WORM["SHA-256 Merkle Ledger (CCA Sec 26 Design Target)"]
-        CH["ClickHouse Columnar MergeTree (Cluster Scale)"]
-        DUCK["DuckDB Embedded OLAP (Edge & Single Nodes)"]
+        CH["ClickHouse HTTP Sink (MergeTree)"]
+        DUCK["DuckDB Sink Adapter (IN-PROGRESS - Placeholder / No Native Driver)"]
     end
 
-    subgraph Dispatch["4. Real-time Dispatch & Visuals"]
+    subgraph Dispatch["4. Dispatch & Console"]
         ALT["Alert Dispatcher (Discord, Slack, Webhooks)"]
-        HUD["Executive Web Console & Live Attack Graph"]
+        HUD["Web Console (Tum.Siem.Web React HUD)"]
     end
 
     Sources --> RB
@@ -59,14 +55,14 @@ flowchart TD
 ```
 
 1. **Zero Ingestion Tax:** Core Engine โอเพนซอร์ส (Apache License 2.0) สำหรับการประมวลผลข้อมูล
-2. **Native AOT Performance:** พัฒนาด้วย .NET 8/10 Native AOT ปราศจาก Runtime Reflection และไม่มี JVM overhead กิน RAM หลักร้อย MB
-3. **In-Memory Channel RingBuffer:** โครงสร้างประมวลผล Lock-free RingBuffer Channel Coalescing ในระดับไมโครวินาที
-4. **Native SigmaHQ Expression Trees:** คอมไพล์กฎ SigmaHQ ในหน่วยความจำสู่ Native CPU Instructions
-5. **Dynamic Risk Scoring (0–100):** คำนวณความเสี่ยงต่อเนื่องตามบริบทแวดล้อม (MITRE ATT&CK, PII Exposure, OWASP vectors, Asset weights)
-6. **Cryptographic WORM Ledger Architecture:** บันทึกหลักฐานพยานทางกฎหมายด้วย SHA-256 Chain of Custody และ Merkle Tree Proof ตามแนวทาง พ.ร.บ.คอมพิวเตอร์ฯ ม.26
-7. **Columnar OLAP Adapters:** รองรับทั้ง ClickHouse สำหรับ Big Data ระดับองค์กร และ DuckDB สำหรับ Edge Computing
-8. **Real-time Dispatchers:** ฟอร์แมตแจ้งเตือนอัตโนมัติไปยัง Discord (Rich Embeds), Slack (Block Kit), และ Generic Webhooks
-9. **Interactive Executive HUD:** หน้าจอควบคุมสไตล์ Cyberpunk แสดงผล Live Attack Graph, Telemetry Explorer, และสแกนระบบเรียลไทม์
+2. **.NET 8 Core Runtime:** พัฒนาบน .NET 8 LTS สำหรับ Ingestion Pipeline, Sigma Evaluation และ WORM Ledger
+3. **In-Memory Channel RingBuffer:** โครงสร้างประมวลผล Channel-based RingBuffer ในหน่วยความจำ
+4. **Sigma Detection Engine:** โหลดและประเมินกฎ Sigma จากไฟล์ YAML ในโฟลเดอร์ `rules/` (**20 Baseline Sigma Rules**)
+5. **Dynamic Risk Scoring (0–100):** คำนวณคะแนนความเสี่ยงต่อเนื่องตามบริบท (Sigma matches, PII Exposure, Asset weights)
+6. **Cryptographic WORM Ledger Architecture:** บันทึกหลักฐานพยานทางกฎหมายด้วย SHA-256 Hash Chaining และ Merkle Root ตามแนวทาง พ.ร.บ.คอมพิวเตอร์ฯ ม.26 (อยู่ระหว่างการทดสอบเสถียรภาพระยะยาว ยังไม่มีใบรับรองจากหน่วยงานภายนอก)
+7. **Storage Adapters:** รองรับ Local JSONL WORM Ledger และ ClickHouse HTTP Sink; สำหรับ **DuckDB Embedded Driver** ยังอยู่ในสถานะ **[IN-PROGRESS / PLACEHOLDER]** (ยังไม่ได้เชื่อม native DuckDB driver)
+8. **Alert Dispatchers:** ฟอร์แมตแจ้งเตือนไปยัง Discord, Slack และ Generic Webhooks
+9. **Web Console (`Tum.Siem.Web`):** หน้าจอ React HUD แสดงผลข้อมูลจาก Backend API (ส่วนไฟล์ HTML เดี่ยวใน `hallmark-console/` และ `visualizers/` เป็น `[STATIC_PROTOTYPE / OFFLINE_PREVIEW]` fallback)
 
 ---
 
@@ -74,47 +70,35 @@ flowchart TD
 
 ตามข้อกำหนดของ **EI-VS Section 1, Rule 5 (Reproducible Benchmarks)** ผลการทดสอบประสิทธิภาพต้องระบุบริบทการทดสอบและข้อจำกัดอย่างโปร่งใส:
 
-### 2.1 In-Memory RingBuffer Micro-Benchmark
-ผลการทดสอบ Ingestion Throughput ในหน่วยความจำ (RAM Loop โดยไม่รวม Storage Write-Flush):
-```
-[TUM-OpenSIEM Micro-Benchmark] Total Events: 100,000 synthetic records
-[TUM-OpenSIEM Micro-Benchmark] In-Memory Elapsed: 0.011s (Burst Test)
-[TUM-OpenSIEM Micro-Benchmark] Peak In-Memory Throughput: 8,855,200 events/sec
-[TUM-OpenSIEM Micro-Benchmark] Hardware: 12 Cores x64, 32GB RAM (Local Testbed)
-[TUM-OpenSIEM Micro-Benchmark] Persistent Storage: N/A (RAM Channel Only)
-```
+### 2.1 In-Memory RingBuffer Micro-Benchmark (`TumSiemThroughputBenchmarkTests` / `TumRingBufferBurstCycleTests`)
+การทดสอบ `TumRingBufferIngestor` ในหน่วยความจำ (RAM-only channel burst; **ไม่มี disk write-flush และไม่มี ClickHouse persistence**):
+- รันทดสอบได้ที่ `tests/Tum.Log.Tests/TumSiemThroughputBenchmarkTests.cs` และ `tests/Tum.Log.Tests/TumStressTest24hSoakBenchmark.cs`
+- ตัวเลขความเร็วในหน่วยความจำสูงกว่าอัตรานำเข้าจริงลงดิสก์อย่างมีนัยสำคัญ และใช้สำหรับทดสอบ RingBuffer channel overhead เท่านั้น
 
-### 2.2 End-to-End Persistent Ingestion Soak Test (In-Progress)
-การทดสอบอัตราการนำเข้าข้อมูลจริงลงสู่ดิสก์ (ClickHouse MergeTree + WORM SHA-256 Ledger) ในระดับ 50,000 – 100,000 EPS แบบต่อเนื่อง อยู่ระหว่างการจัดทำแพ็กเกจทดสอบที่มี:
+### 2.2 End-to-End Persistent Ingestion Soak Test (In-Progress / Uncertified)
+การทดสอบอัตราการนำเข้าข้อมูลจริงผ่าน HTTP/Syslog ลงสู่ดิสก์ (ClickHouse MergeTree + WORM SHA-256 Ledger) ยังอยู่ระหว่างการจัดทำแพ็กเกจทดสอบที่สมบูรณ์ตามเกณฑ์ EI-VS Rule 5:
 1. การบันทึกสเปก Storage (NVMe IOPS, Write-Flush semantics)
-2. สถิติความแปรปรวน (Latency p50, p90, p99) และ 95% Confidence Interval
-3. แฟ้ม Raw Telemetry พร้อมบันทึก SHA-256 Checksum ใน Repository
+2. สถิติความแปรปรวน (Latency p50, p90, p99) จากการส่งจริงต่อ Event (ไม่ใช้ค่า fallback)
+3. การตรวจวัด Memory ของฝั่ง Server จริง (ยังไม่รองรับผ่าน `/api/status` ในปัจจุบัน จึงยังไม่รับรอง Zero Memory Leak)
 
 ---
 
-## 3. Product Architecture & Tiered Evolution Roadmap
+## 3. Product Architecture & Implementation Status (Calibrated per EI-VS Rule 1)
 
-TUM-SOC พัฒนาตามแนวคิดวิศวกรรมแบบเป็นลำดับขั้น (Tiered Evolution) เพื่อให้รองรับตั้งแต่การติดตั้งใช้งาน SIEM แบบเร่งด่วน ไปจนถึงการสเกลเป็นศูนย์ SOC ระดับชาติ:
+| Component / Tier | Current Engineering Status | Verified Scope & Known Gaps |
+| :--- | :--- | :--- |
+| **Tier 1: SIEM Core Foundation** | **Engineering Prototype / In-Progress** | RingBuffer ingestor, PII sanitizer, SHA-256 WORM JSONL ledger, ClickHouse HTTP sink, **20 Baseline Sigma Rules** (`rules/*.yml`). Sustained multi-hour disk-flushed soak & external statutory audit not yet completed. |
+| **Tier 1: eBPF Network & File Monitors** | **[SIMULATED / IN-PROGRESS]** | User-space prototypes and synthetic event hooks (`EbpfPacketSniffer` / `EbpfFileHookMonitor`). Live Linux/Windows kernel eBPF probes are not active. |
+| **Tier 1: DuckDB Embedded OLAP** | **[IN-PROGRESS / PLACEHOLDER]** | Adapter interface exists; native DuckDB embedded driver is not yet integrated. |
+| **Tier 2: Infra Orchestration & Deployment Generator** | **Prototype / Partially Implemented** | Generates Docker Compose / Helm templates; `LoadTestHarness` is labeled `[SYNTHETIC_HARNESS]` (RAM-only). **AWS EC2 provisioning is fail-closed (`[OFFLINE_UNCONFIGURED_CREDENTIALS]`, not implemented for live EC2 API)**. |
+| **Tier 3: Incident Response & Cyber Range** | **[PLANNED / SIMULATED]** | Stubbed / planned containment playbooks and attack simulation hooks. |
+| **Tier 4: Autonomous Fleet SOC** | **[ROADMAP]** | Planned multi-tenant war room & BYOK AI copilot. |
 
-- **Tier 1: Sovereign SIEM Core Foundation (สถานะ: พร้อมจำหน่าย 100%)**
-  - Lock-Free RingBuffer Ingestor (>100k EPS per node)
-  - Legal Compliance WORM Ledger (ม.26 & PDPA)
-  - 20 Production Use-Cases + SigmaHQ Global Rule Pack (2,500+ Rules)
-  - Flash Crowd Governor: Smart In-Line Sampling (ป้องกันระบบล่มเวลารับสมัครงาน/สอบระดับชาติ)
-- **Tier 2: Infrastructure Orchestration & Readiness Suite (สถานะ: พัฒนาและเชื่อมต่อแล้ว)**
-  - Automated Deployment Generator: สร้างไฟล์ Docker Compose, Helm Values, KEDA Autoscaler
-  - Host System Observer: ตรวจวัด CPU, RAM, Disk IOPS, Active TCP Sockets (Zabbix-like HUD)
-  - Cloud & K8s Scaler: สั่งสเกล Kubernetes Pods และ Provision AWS EC2 จากหน้าจอ
-  - Automated Stress Tester: ออกใบรับรองความพร้อมโครงสร้างพื้นฐาน (TUM-IRC-2026)
-- **Tier 3: Incident Response & Cyber Range (สถานะ: พร้อมขยายผล)**
-  - Automated Playbook Containment & Node Quarantine
-  - Red-Team Attack Simulator & Multi-Layer Cyber Range
-- **Tier 4: Sovereign Autonomous Fleet SOC (Roadmap)**
-  - Multi-Tenant Fleet War Room & Central Visual Attack Map
-  - BYOK AI Copilot for Deep Threat Analysis & Executive Reporting
+### คำสั่งเริ่มต้นใช้งาน (Quick Start)
 
-### คำสั่งเริ่มต้นใช้งานด่วน (Quick Start):
+กำหนดค่า `CLICKHOUSE_PASSWORD` ใน environment หรือไฟล์ `.env` ก่อนรัน:
 ```bash
+export CLICKHOUSE_PASSWORD="your-strong-clickhouse-password"
 docker compose up -d
 ```
-เข้าใช้งาน Web Console ได้ที่: `http://localhost:5200`
+เข้าใช้งาน Web Console ได้ที่: `http://localhost:5200` (Syslog UDP/TCP map จาก host port `514` ไปยัง container port `5514` แบบ non-root)

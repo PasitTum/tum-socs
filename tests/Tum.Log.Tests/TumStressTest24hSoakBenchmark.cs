@@ -13,26 +13,27 @@ using Xunit.Abstractions;
 namespace Tum.Trust.Security.Tests
 {
     /// <summary>
-    /// Long-duration soak test and Zero Memory Leak proof for TUM-OpenSIEM high-throughput Ingestion Engine.
-    /// Simulates sustained multi-cycle 50,000 - 100,000 EPS load bursts, validating non-leaking memory bounds.
+    /// [SYNTHETIC_BENCHMARK] Short-duration in-memory RingBuffer multi-cycle burst test.
+    /// NOT a 24-hour soak test: executes 5 bursts of 100,000 events in RAM only with no persistent disk flush.
+    /// Validates bounded managed heap growth across repeated RingBuffer drain cycles.
     /// </summary>
-    public class TumStressTest24hSoakBenchmark
+    public class TumRingBufferBurstCycleTests
     {
         private readonly ITestOutputHelper _output;
 
-        public TumStressTest24hSoakBenchmark(ITestOutputHelper output)
+        public TumRingBufferBurstCycleTests(ITestOutputHelper output)
         {
             _output = output;
         }
 
         [Fact]
-        public async Task IngestionEngine_SustainedBurst_DemonstratesZeroMemoryLeak()
+        public async Task RingBuffer_MultiCycleBurst_RAMOnly_NoDiskFlush_BoundedHeapGrowth()
         {
             const int cycles = 5;
             const int eventsPerCycle = 100_000;
             long totalProcessed = 0;
 
-            // Warm up GC
+            // Warm up GC before baseline measurement
             GC.Collect(2, GCCollectionMode.Forced, true);
             GC.WaitForPendingFinalizers();
             long initialMemory = GC.GetTotalMemory(true);
@@ -53,21 +54,20 @@ namespace Tum.Trust.Security.Tests
 
             var sample = new TumLogEntry
             {
-                LogId = "soak-entry",
-                EventName = "SOAK.BURST.TELEMETRY",
+                LogId = "burst-entry",
+                EventName = "BURST.CYCLE.TELEMETRY",
                 Category = LogCategory.AuditTrail,
                 Severity = "Information",
-                ApplicationName = "TUM-Soak-Engine",
-                Environment = "Production",
+                ApplicationName = "TUM-RingBuffer-BurstTest",
+                Environment = "SyntheticTest",
                 ClientIp = "10.0.0.99",
-                PayloadSanitized = "Sustained high-throughput 100k EPS telemetry event for memory leak detection"
+                PayloadSanitized = "Synthetic in-memory RingBuffer burst cycle test event"
             };
 
             var sw = Stopwatch.StartNew();
 
             for (int cycle = 1; cycle <= cycles; cycle++)
             {
-                long cycleStartProcessed = totalProcessed;
                 var cycleSw = Stopwatch.StartNew();
 
                 for (int i = 0; i < eventsPerCycle; i++)
@@ -75,21 +75,22 @@ namespace Tum.Trust.Security.Tests
                     ingestor.TryEnqueue(sample);
                 }
 
-                // Await drain
-                while (totalProcessed < cycle * eventsPerCycle)
+                // Await drain with timeout guard
+                var drainDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (Interlocked.Read(ref totalProcessed) < cycle * eventsPerCycle && DateTime.UtcNow < drainDeadline)
                 {
                     await Task.Delay(10);
                 }
                 cycleSw.Stop();
 
-                double cycleEps = eventsPerCycle / cycleSw.Elapsed.TotalSeconds;
-                _output.WriteLine($"[Cycle {cycle}/{cycles}] Processed {eventsPerCycle:N0} events in {cycleSw.Elapsed.TotalSeconds:F2}s ({cycleEps:N0} EPS)");
+                double cycleEps = eventsPerCycle / Math.Max(0.0001, cycleSw.Elapsed.TotalSeconds);
+                _output.WriteLine($"[Burst Cycle {cycle}/{cycles}] Processed {eventsPerCycle:N0} events in {cycleSw.Elapsed.TotalSeconds:F3}s ({cycleEps:N0} in-memory EPS)");
             }
 
             sw.Stop();
             await ingestor.FlushAsync();
 
-            // Settle GC and compare memory
+            // Settle GC and compare managed heap memory
             GC.Collect(2, GCCollectionMode.Forced, true);
             GC.WaitForPendingFinalizers();
             long finalMemory = GC.GetTotalMemory(true);
@@ -97,16 +98,20 @@ namespace Tum.Trust.Security.Tests
             long deltaBytes = finalMemory - initialMemory;
             double deltaMb = deltaBytes / (1024.0 * 1024.0);
 
-            _output.WriteLine($"=================================================");
-            _output.WriteLine($"[SOAK PROOF] Total Events Ingested : {totalProcessed:N0}");
-            _output.WriteLine($"[SOAK PROOF] Aggregate Throughput  : {(totalProcessed / sw.Elapsed.TotalSeconds):N0} EPS");
-            _output.WriteLine($"[SOAK PROOF] Initial Heap Memory   : {initialMemory / (1024 * 1024):N1} MB");
-            _output.WriteLine($"[SOAK PROOF] Final Heap Memory     : {finalMemory / (1024 * 1024):N1} MB");
-            _output.WriteLine($"[SOAK PROOF] Memory Delta          : {deltaMb:F2} MB");
-            _output.WriteLine($"=================================================");
+            _output.WriteLine("=================================================");
+            _output.WriteLine("[SYNTHETIC_BENCHMARK] Scope: 5-cycle in-memory RingBuffer burst (NOT a 24h soak)");
+            _output.WriteLine("[SYNTHETIC_BENCHMARK] Storage: RAM-only / no disk flush / no ClickHouse persistence");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Total Events Processed   : {totalProcessed:N0}");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Elapsed Duration         : {sw.Elapsed.TotalSeconds:F3}s");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Aggregate In-Memory EPS  : {(totalProcessed / Math.Max(0.0001, sw.Elapsed.TotalSeconds)):N0} EPS");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Processor Cores          : {Environment.ProcessorCount}");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Initial Managed Heap     : {initialMemory / (1024.0 * 1024.0):F2} MB");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Final Managed Heap       : {finalMemory / (1024.0 * 1024.0):F2} MB");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Managed Heap Delta       : {deltaMb:F2} MB");
+            _output.WriteLine("=================================================");
 
-            // Zero Memory Leak Proof: Memory delta after 500,000 events must be essentially zero (< 5.0 MB heap variance)
-            Assert.True(deltaMb < 5.0, $"Memory growth exceeded zero-leak threshold: observed {deltaMb:F2} MB growth");
+            // Bounded heap check across 500,000 in-memory events (< 5.0 MB managed heap growth)
+            Assert.True(deltaMb < 5.0, $"Managed heap growth exceeded 5.0 MB threshold: observed {deltaMb:F2} MB");
             Assert.Equal(cycles * eventsPerCycle, totalProcessed);
         }
     }

@@ -1,0 +1,108 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Controllers;
+using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Logging;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests
+{
+    public class ComplianceControllerTests
+    {
+        [Fact]
+        public async Task ComplianceController_Should_Manage_Pdpa_Policy_And_Test_Redaction()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "compliance_ctrl_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(testDir);
+
+            try
+            {
+                var options = new TumLogOptions { StorageDirectory = testDir };
+                var sanitizer = new TumPiiSanitizer(options);
+                var storage = new TamperProofLogChain(options);
+                var controller = new ComplianceController(options, sanitizer, storage);
+
+                // 1. Default policy has all 7 PDPA rules enabled and intact Genesis chain
+                var getOk = Assert.IsType<OkObjectResult>(await controller.GetPolicy(CancellationToken.None));
+                var policy = Assert.IsType<CompliancePolicyResponse>(getOk.Value);
+                Assert.True(policy.EnableAutoPiiMasking);
+                Assert.Equal(90, policy.WormRetentionDays);
+                Assert.Equal(7, policy.PdpaRules.Count);
+                Assert.True(policy.ChainIntegrityVerified);
+
+                // 2. Test live PDPA redaction masks Thai ID (Modulo-11 valid: 1100500123451) + Email
+                var testOk = Assert.IsType<OkObjectResult>(controller.TestPdpaRedaction(new PdpaTestRequest
+                {
+                    Text = "id=1100500123451 email=alice@example.co.th"
+                }));
+                var testRes = Assert.IsType<PdpaTestResponse>(testOk.Value);
+                Assert.Equal(2, testRes.RedactedCount);
+                Assert.Contains("1-XXXX-XXXXX-XX-1", testRes.SanitizedText);
+                Assert.DoesNotContain("1100500123451", testRes.SanitizedText);
+                Assert.DoesNotContain("alice@example.co.th", testRes.SanitizedText);
+
+                // 3. Rejects retention < 90 days (Thai CCA Sec 26 statutory minimum)
+                Assert.IsType<BadRequestObjectResult>(await controller.UpdatePolicy(new UpdateCompliancePolicyRequest
+                {
+                    EnableAutoPiiMasking = true,
+                    WormRetentionDays = 30
+                }, CancellationToken.None));
+
+                // 4. Disable Email masking only -> Thai ID still masked, email preserved
+                var updateOk = Assert.IsType<OkObjectResult>(await controller.UpdatePolicy(new UpdateCompliancePolicyRequest
+                {
+                    EnableAutoPiiMasking = true,
+                    WormRetentionDays = 180,
+                    NtpServerHost = "time.nist.gov",
+                    MaskThaiNationalId = true,
+                    MaskCreditCard = true,
+                    MaskPhoneNumber = true,
+                    MaskEmailAddress = false,
+                    MaskPassportNumber = true,
+                    MaskBearerToken = true,
+                    MaskSecretsAndPasswords = true
+                }, CancellationToken.None));
+                var updatedPolicy = Assert.IsType<CompliancePolicyResponse>(updateOk.Value);
+                Assert.Equal(180, updatedPolicy.WormRetentionDays);
+                Assert.Equal("time.nist.gov", updatedPolicy.NtpServerHost);
+
+                var testAfterOk = Assert.IsType<OkObjectResult>(controller.TestPdpaRedaction(new PdpaTestRequest
+                {
+                    Text = "id=1100500123451 email=alice@example.co.th"
+                }));
+                var testAfter = Assert.IsType<PdpaTestResponse>(testAfterOk.Value);
+                Assert.Equal(1, testAfter.RedactedCount);
+                Assert.Contains("1-XXXX-XXXXX-XX-1", testAfter.SanitizedText);
+                Assert.Contains("alice@example.co.th", testAfter.SanitizedText);
+
+                // 5. Verify WORM chain endpoint returns intact status
+                var verifyOk = Assert.IsType<OkObjectResult>(await controller.VerifyWormChain(CancellationToken.None));
+                var verifyRes = Assert.IsType<WormVerifyResponse>(verifyOk.Value);
+                Assert.True(verifyRes.ChainIntact);
+
+                // 6. Enforce RBAC attributes
+                Assert.NotNull(typeof(ComplianceController).GetCustomAttribute<AuthorizeAttribute>());
+                Assert.Contains(
+                    typeof(ComplianceController).GetMethod(nameof(ComplianceController.UpdatePolicy))!
+                        .GetCustomAttributes<AuthorizeAttribute>(),
+                    a => a.Roles == "Admin");
+            }
+            finally
+            {
+                if (Directory.Exists(testDir))
+                {
+                    try { Directory.Delete(testDir, true); } catch { }
+                }
+            }
+        }
+    }
+}
