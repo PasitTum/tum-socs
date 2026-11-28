@@ -358,7 +358,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         {
             _recentEntries.Add(entry);
             int slack = Math.Max(1, _recentCapacity / 4);
-            if (_recentEntries.Count > _recentCapacity + slack)
+
+            // Compare the excess instead of computing capacity + slack, which overflows for very large capacities.
+            if (_recentEntries.Count - _recentCapacity > slack)
             {
                 _recentEntries.RemoveRange(0, _recentEntries.Count - _recentCapacity);
             }

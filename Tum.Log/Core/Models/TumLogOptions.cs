@@ -72,8 +72,12 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public string StorageDirectory { get; set; } = "./tum_logs";
 
         /// <summary>
-        /// Gets or sets how many of the most recent ledger entries are kept in memory for live feeds and
-        /// dashboards. The ledger files on disk always hold the full history; this only bounds RAM.
+        /// Gets or sets how many of the most recent ledger entries are returned to live feeds and dashboards.
+        /// The ledger files on disk always hold the full history; this only bounds RAM.
+        /// <para>
+        /// Memory sizing: the window is trimmed in batches, so up to 25% more entries (12,500 for the default
+        /// 10,000) are retained between trims. Reads never return more than this value.
+        /// </para>
         /// </summary>
         public int RecentEntryCacheSize { get; set; } = 10_000;
 
