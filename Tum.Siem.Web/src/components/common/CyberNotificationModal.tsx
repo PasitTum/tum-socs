@@ -26,54 +26,44 @@ export const CyberNotificationModal: React.FC<CyberNotificationModalProps> = ({
   const isSuccess = notification.type === 'success';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 select-none">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
       <div
-        className={`bg-[#161b22] border rounded w-full max-w-md overflow-hidden font-sans relative ${
+        role="alertdialog"
+        aria-modal="true"
+        className={`bg-[var(--bg-surface)] border rounded-[3px] w-full max-w-md overflow-hidden ${
           isError
-            ? 'border-[#f85149]/40'
+            ? 'border-[var(--state-critical-border)]'
             : isSuccess
-            ? 'border-[#2ea043]/40'
-            : 'border-[#30363d]'
+            ? 'border-[var(--state-verified-border)]'
+            : 'border-[var(--border-strong)]'
         }`}
       >
-        <div className="p-4">
-          <div className="flex items-start justify-between mb-3">
+        <div className="p-5">
+          <div className="flex items-start justify-between gap-3 mb-3">
             <div className="flex items-center gap-2.5">
-              <div
-                className={`w-7 h-7 rounded flex items-center justify-center ${
-                  isError
-                    ? 'bg-[#3c1e1e] text-[#f85149]'
-                    : isSuccess
-                    ? 'bg-[#132a1c] text-[#2ea043]'
-                    : 'bg-[#21262d] text-[#58a6ff]'
-                }`}
-              >
-                {isError ? (
-                  <AlertCircle className="w-4 h-4" />
-                ) : isSuccess ? (
-                  <CheckCircle2 className="w-4 h-4" />
-                ) : (
-                  <Info className="w-4 h-4" />
-                )}
-              </div>
-              <div>
-                <h4 className="text-xs font-bold text-[#f0f6fc]">{notification.title}</h4>
-                <span className="text-[9px] font-mono text-[#8b949e] uppercase tracking-wider">
-                  SYSTEM NOTIFICATION
-                </span>
-              </div>
+              {isError ? (
+                <AlertCircle className="w-4 h-4 text-[var(--state-critical)] shrink-0" />
+              ) : isSuccess ? (
+                <CheckCircle2 className="w-4 h-4 text-[var(--state-verified)] shrink-0" />
+              ) : (
+                <Info className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
+              )}
+              <h4 className="text-sm font-semibold text-[var(--ink-primary)]">
+                {notification.title}
+              </h4>
             </div>
 
             <button
               type="button"
               onClick={onClose}
-              className="text-[#8b949e] hover:text-white p-1 rounded bg-[#21262d] border border-[#30363d] cursor-pointer"
+              aria-label="Close notification"
+              className="text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] p-0.5 cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
 
-          <p className="text-xs text-[#c9d1d9] leading-relaxed font-sans mb-4">
+          <p className="text-xs text-[var(--ink-secondary)] leading-relaxed mb-5">
             {notification.message}
           </p>
 
@@ -81,10 +71,10 @@ export const CyberNotificationModal: React.FC<CyberNotificationModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors ${
+              className={`px-3.5 py-1.5 rounded-[3px] text-xs font-semibold cursor-pointer transition-colors ${
                 isError
-                  ? 'bg-[#3c1e1e] hover:bg-[#4d2525] text-[#f85149] border border-[#f85149]/40'
-                  : 'bg-[#1f6feb] hover:bg-[#388bfd] text-white'
+                  ? 'bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-white text-[var(--state-critical)] border border-[var(--state-critical-border)]'
+                  : 'bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)]'
               }`}
             >
               Dismiss

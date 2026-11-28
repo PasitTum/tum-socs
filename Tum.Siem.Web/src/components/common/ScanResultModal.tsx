@@ -2,170 +2,133 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 import React from 'react';
-import {
-  ShieldCheck,
-  CheckCircle2,
-  Activity,
-  Layers,
-  Lock,
-  Clock,
-  X,
-  Radio,
-  FileCheck2,
-} from 'lucide-react';
+import { X } from 'lucide-react';
 import type { Language } from '../../i18n/translations';
+import type { ScanResultData } from '../../App';
 
 interface ScanResultModalProps {
   isOpen: boolean;
   onClose: () => void;
+  scanResult: ScanResultData | null;
   lang: Language;
 }
 
 export const ScanResultModal: React.FC<ScanResultModalProps> = ({
   isOpen,
   onClose,
+  scanResult,
   lang,
 }) => {
   if (!isOpen) return null;
 
+  const status = scanResult?.status ?? null;
+  const summary = scanResult?.summary ?? null;
+  const compliance = scanResult?.compliance ?? null;
+  const errors = scanResult?.errors ?? [];
+  const hasErrors = errors.length > 0;
+  const allUnavailable = !status && !summary && !compliance;
+
+  const chainVerified =
+    status?.chainIntact ??
+    compliance?.chainIntegrityCryptographicallyVerified ??
+    summary?.chainIntegrityVerified;
+  const activeRules = status?.activeSigmaRules ?? summary?.activeSigmaRulesCount;
+
+  const rows = [
+    {
+      label: 'Ingestion Telemetry',
+      detail: summary
+        ? `${summary.totalEventsIngested.toLocaleString()} events, ${summary.currentEventsPerSecond.toFixed(1)} EPS`
+        : 'Unavailable (/api/dashboard/summary)',
+      stamp: summary ? 'OBSERVED' : 'UNAVAILABLE',
+      cls: summary ? 'stamp-verified' : '',
+    },
+    {
+      label: 'WORM SHA-256 Ledger',
+      detail: compliance
+        ? `CCA Sec. 26: ${compliance.computerCrimeActSec26Compliant ? 'Compliant' : 'Non-Compliant'}, Retention ${compliance.wormRetentionDaysEnforced}d`
+        : status
+        ? `Retention ${status.wormRetentionDays}d`
+        : 'Unavailable',
+      stamp: chainVerified === true ? 'INTACT' : chainVerified === false ? 'UNVERIFIED' : 'UNAVAILABLE',
+      cls: chainVerified === true ? 'stamp-verified' : chainVerified === false ? 'stamp-critical' : '',
+    },
+    {
+      label: 'Detection Rules Engine',
+      detail: activeRules != null ? `${activeRules} active rules compiled` : 'Unavailable',
+      stamp: activeRules != null ? 'REPORTED' : 'UNAVAILABLE',
+      cls: activeRules != null ? 'stamp-info' : '',
+    },
+    {
+      label: 'Time & Regulatory Checks',
+      detail: compliance
+        ? `NTP: ${compliance.ntpStratum1Synchronized ? 'Synced' : 'Unsynced'}, PDPA: ${compliance.thaiPdpaCompliant ? 'Active' : 'Inactive'}, ISO 27001: ${compliance.iso27001Compliant ? 'Certified' : 'Uncertified'}`
+        : 'Unavailable (/api/dashboard/compliance)',
+      stamp: compliance ? 'REPORTED' : 'UNAVAILABLE',
+      cls: compliance ? 'stamp-warning' : '',
+    },
+  ];
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 select-none">
-      <div className="bg-[#161b22] border border-[#30363d] rounded w-full max-w-xl overflow-hidden font-sans relative">
-        {/* Modal Header */}
-        <div className="p-4 border-b border-[#21262d] flex items-start justify-between bg-[#0d1117]">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded bg-[#21262d] flex items-center justify-center text-[#2ea043]">
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-
-            <div>
-              <h3 className="text-sm font-bold text-[#f0f6fc]">
-                {lang === 'th'
-                  ? 'การสแกนระบบความมั่นคงเสร็จสมบูรณ์'
-                  : 'Full-Spectrum Security Scan Complete'}
-              </h3>
-              <p className="text-[10px] text-[#2ea043] font-mono uppercase tracking-wider mt-0.5 flex items-center gap-1.5">
-                <Radio className="w-3 h-3" />
-                ALL SOVEREIGN DEFENSE LAYERS OPERATIONAL
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-[#8b949e] hover:text-white p-1 rounded bg-[#21262d] border border-[#30363d] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Modal Body / Inspection Results */}
-        <div className="p-4 space-y-2.5 text-xs font-mono">
-          {/* Tile 1: RingBuffer Mesh */}
-          <div className="p-3 rounded bg-[#0d1117] border border-[#21262d] flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded bg-[#21262d] text-[#58a6ff] flex items-center justify-center">
-                <Activity className="w-3.5 h-3.5" />
-              </div>
-              <div>
-                <span className="font-semibold text-[#f0f6fc] block text-xs font-sans">
-                  {lang === 'th' ? 'RingBuffer Ingestion Mesh' : 'RingBuffer Ingestion Mesh'}
-                </span>
-                <span className="text-[10px] text-[#8b949e]">
-                  {lang === 'th'
-                    ? 'สถาปัตยกรรม Non-blocking 8.8M EPS throughput'
-                    : 'Non-blocking lock-free 8.8M EPS throughput'}
-                </span>
-              </div>
-            </div>
-            <span className="px-2 py-0.5 rounded text-[9px] font-semibold bg-[#132a1c] text-[#2ea043] border border-[#2ea043]/30 flex items-center gap-1">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#2ea043]" />
-              NORMAL
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75">
+      <div className="w-full max-w-xl max-h-[90vh] flex flex-col bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] overflow-hidden">
+        <div className="px-4 sm:px-5 py-4 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] flex items-start sm:items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+              {lang === 'th' ? 'ผลการตรวจสอบสถานะระบบจาก API' : 'Live System Verification'}
+            </h3>
+            <span className="text-xs font-tabular text-[var(--ink-muted)] block mt-0.5 truncate">
+              {scanResult?.scannedAtUtc ?? ''}
             </span>
           </div>
-
-          {/* Tile 2: Merkle Ledger */}
-          <div className="p-3 rounded bg-[#0d1117] border border-[#21262d] flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded bg-[#21262d] text-[#2ea043] flex items-center justify-center">
-                <Lock className="w-3.5 h-3.5" />
-              </div>
-              <div>
-                <span className="font-semibold text-[#f0f6fc] block text-xs font-sans">
-                  {lang === 'th' ? 'WORM Cryptographic Merkle Ledger' : 'WORM Merkle Forensic Ledger'}
-                </span>
-                <span className="text-[10px] text-[#8b949e]">
-                  {lang === 'th'
-                    ? 'พยานหลักฐานตาม พ.ร.บ.คอมฯ ม.26 ครบถ้วน 100%'
-                    : '100% Intact Chain of Custody (Thai CCA Sec. 26)'}
-                </span>
-              </div>
-            </div>
-            <span className="px-2 py-0.5 rounded text-[9px] font-semibold bg-[#132a1c] text-[#2ea043] border border-[#2ea043]/30 flex items-center gap-1">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#2ea043]" />
-              INTACT
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`stamp ${
+                allUnavailable ? 'stamp-critical' : hasErrors ? 'stamp-warning' : 'stamp-verified'
+              }`}
+            >
+              {allUnavailable ? 'UNAVAILABLE' : hasErrors ? 'PARTIAL' : status?.status.toUpperCase() ?? 'OK'}
             </span>
-          </div>
-
-          {/* Tile 3: SigmaHQ Rule Engine */}
-          <div className="p-3 rounded bg-[#0d1117] border border-[#21262d] flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded bg-[#21262d] text-[#58a6ff] flex items-center justify-center">
-                <Layers className="w-3.5 h-3.5" />
-              </div>
-              <div>
-                <span className="font-semibold text-[#f0f6fc] block text-xs font-sans">
-                  {lang === 'th' ? 'SigmaHQ In-Memory Engine' : 'SigmaHQ In-Memory Rule Trees'}
-                </span>
-                <span className="text-[10px] text-[#8b949e]">
-                  {lang === 'th'
-                    ? 'กฎ Active ทั้งหมดคอมไพล์เป็น Expression Trees พร้อมสกัดกั้น'
-                    : 'All 6 active detection rules compiled into native AST'}
-                </span>
-              </div>
-            </div>
-            <span className="px-2 py-0.5 rounded text-[9px] font-semibold bg-[#162a3a] text-[#58a6ff] border border-[#58a6ff]/30 flex items-center gap-1">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#58a6ff]" />
-              ARMED
-            </span>
-          </div>
-
-          {/* Tile 4: Stratum-1 Time Sync */}
-          <div className="p-3 rounded bg-[#0d1117] border border-[#21262d] flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded bg-[#21262d] text-[#58a6ff] flex items-center justify-center">
-                <Clock className="w-3.5 h-3.5" />
-              </div>
-              <div>
-                <span className="font-semibold text-[#f0f6fc] block text-xs font-sans">
-                  {lang === 'th' ? 'NTP Stratum-1 Time Synchronization' : 'NTP Stratum-1 Time Source'}
-                </span>
-                <span className="text-[10px] text-[#8b949e] font-mono">
-                  time.navy.mi.th (Royal Thai Navy) // Jitter: 0.04ms
-                </span>
-              </div>
-            </div>
-            <span className="px-2 py-0.5 rounded text-[9px] font-semibold bg-[#162a3a] text-[#58a6ff] border border-[#58a6ff]/30 flex items-center gap-1">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#58a6ff]" />
-              LOCKED
-            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close scan results"
+              className="p-1 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
 
-        {/* Modal Footer */}
-        <div className="p-3.5 border-t border-[#21262d] bg-[#0d1117] flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-[10px] font-mono text-[#6e7681]">
-            <FileCheck2 className="w-3.5 h-3.5 text-[#2ea043]" />
-            <span>ISO/IEC 27001 & FIPS 204 Kyber-1024 Certified</span>
-          </div>
+        <div className="overflow-y-auto flex-1">
+          {hasErrors && (
+            <div className="mx-4 sm:mx-5 mt-4 p-3 rounded-[2px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular break-words">
+              {errors.join(' | ')}
+            </div>
+          )}
 
+          <div className="divide-y divide-[var(--border-hairline)] px-4 sm:px-5 py-2">
+            {rows.map((row) => (
+              <div key={row.label} className="py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2 sm:gap-4">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--ink-primary)]">{row.label}</div>
+                  <div className="text-xs font-tabular text-[var(--ink-secondary)] mt-0.5 break-words">
+                    {row.detail}
+                  </div>
+                </div>
+                <span className={`stamp shrink-0 self-start ${row.cls}`}>{row.stamp}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="px-4 sm:px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] flex justify-end shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="px-3.5 py-1.5 rounded bg-[#1f6feb] hover:bg-[#388bfd] text-white font-medium text-xs cursor-pointer transition-colors"
+            className="px-4 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] text-[var(--ink-primary)] border border-[var(--border-strong)] text-xs font-medium cursor-pointer"
           >
-            {lang === 'th' ? 'รับทราบผลการสแกน' : 'Acknowledge Scan'}
+            {lang === 'th' ? 'ปิด' : 'Close'}
           </button>
         </div>
       </div>
