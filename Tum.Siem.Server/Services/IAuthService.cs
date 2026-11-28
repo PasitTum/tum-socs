@@ -35,7 +35,7 @@ public interface IAuthService
     /// <summary>
     /// Validates, creates, and atomically persists a new user account.
     /// </summary>
-    (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request);
+    (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null);
 
     /// <summary>
     /// Updates an existing user's profile, role, permissions, active state, or password with last-admin fail-closed protection.

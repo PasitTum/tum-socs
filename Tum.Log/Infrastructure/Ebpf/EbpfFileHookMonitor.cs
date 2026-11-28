@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
@@ -45,6 +46,8 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     private readonly ITumRingBufferIngestor? _ringBuffer;
     private readonly ConcurrentDictionary<string, string> _baselines = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<EbpfFileEvent> _recentAlerts = new();
+    private readonly ConcurrentQueue<TumLogEntry> _deadLetterAlerts = new();
+    private readonly object _deadLetterGate = new();
     private readonly ConcurrentDictionary<string, SlidingWindowTracker> _processRecentModifications = new(StringComparer.OrdinalIgnoreCase);
 
     private long _totalFileEventsCaptured;
@@ -56,8 +59,10 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
 
     private bool _isRunning;
     private const int MaxRecentAlerts = 200;
+    private const int MaxDeadLetterAlerts = 1000;
 
     public bool IsRunning => _isRunning;
+    public int DeadLetterAlertCount => _deadLetterAlerts.Count;
 
     public EbpfFileHookMonitor(EbpfFileHookOptions? options = null, ITumRingBufferIngestor? ringBuffer = null)
     {
@@ -69,12 +74,14 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     public ValueTask StartAsync(CancellationToken cancellationToken = default)
     {
         _isRunning = true;
+        DrainDeadLetterAlerts();
         return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc />
     public ValueTask StopAsync(CancellationToken cancellationToken = default)
     {
+        DrainDeadLetterAlerts();
         _isRunning = false;
         return ValueTask.CompletedTask;
     }
@@ -251,9 +258,12 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
             _recentAlerts.Enqueue(fileEvent);
             while (_recentAlerts.Count > MaxRecentAlerts && _recentAlerts.TryDequeue(out _)) { }
 
-            // Stream to OpenSIEM RingBuffer
+            // Stream to OpenSIEM RingBuffer — wrap in try/catch so a sink failure
+            // does not silently discard already-detected tampering alerts (Sourcery CR-01).
             if (_options.AutoStreamToRingBuffer && _ringBuffer != null)
             {
+                DrainDeadLetterAlerts();
+
                 var logEntry = new TumLogEntry
                 {
                     TimestampUtc = fileEvent.Timestamp,
@@ -266,11 +276,67 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
                     ApplicationName = "TUMSocs-eBPF-FIM"
                 };
 
-                _ringBuffer.TryEnqueue(logEntry);
+                try
+                {
+                    if (!_ringBuffer.TryEnqueue(logEntry))
+                    {
+                        // Buffer full — enqueue to bounded dead-letter for downstream recovery.
+                        EnqueueDeadLetterAlert(logEntry);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Sink threw — preserve alert in bounded dead-letter; never swallow tampering evidence.
+                    EnqueueDeadLetterAlert(logEntry);
+                }
             }
         }
 
         return fileEvent;
+    }
+
+    /// <summary>
+    /// Attempts to replay queued dead-letter alerts to the RingBuffer in FIFO order.
+    /// </summary>
+    public int DrainDeadLetterAlerts()
+    {
+        if (_ringBuffer == null || _deadLetterAlerts.IsEmpty)
+        {
+            return 0;
+        }
+
+        int drained = 0;
+        lock (_deadLetterGate)
+        {
+            while (_deadLetterAlerts.TryPeek(out var pending))
+            {
+                try
+                {
+                    if (!_ringBuffer.TryEnqueue(pending))
+                    {
+                        break;
+                    }
+
+                    _deadLetterAlerts.TryDequeue(out _);
+                    drained++;
+                }
+                catch (Exception)
+                {
+                    break;
+                }
+            }
+        }
+
+        return drained;
+    }
+
+    private void EnqueueDeadLetterAlert(TumLogEntry entry)
+    {
+        lock (_deadLetterGate)
+        {
+            _deadLetterAlerts.Enqueue(entry);
+            while (_deadLetterAlerts.Count > MaxDeadLetterAlerts && _deadLetterAlerts.TryDequeue(out _)) { }
+        }
     }
 
     /// <inheritdoc />

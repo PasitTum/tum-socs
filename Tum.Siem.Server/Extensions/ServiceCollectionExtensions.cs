@@ -1,7 +1,10 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.OpenApi.Models;
 using Tum.Log;
 using Tum.Log.Core.Interfaces;
@@ -20,6 +23,8 @@ namespace Tum.Siem.Server.Extensions;
 
 public static class ServiceCollectionExtensions
 {
+    public const string AuthRateLimitPolicyName = "auth-endpoint-limit";
+
     public static IServiceCollection AddSiemInfrastructure(
         this IServiceCollection services,
         IConfiguration configuration)
@@ -243,6 +248,43 @@ public static class ServiceCollectionExtensions
                  .AllowAnyHeader()
                  .AllowAnyMethod()
                  .AllowCredentials();
+            });
+        });
+
+        // 8.5 Rate Limiting for anonymous authentication & SSO endpoints (brute-force protection)
+        int authPermitLimit = int.TryParse(configuration["Auth:RateLimitPerMinute"], out int configuredAuthLimit) && configuredAuthLimit > 0
+            ? configuredAuthLimit
+            : 60;
+
+        services.AddRateLimiter(options =>
+        {
+            options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.OnRejected = async (context, cancellationToken) =>
+            {
+                var problem = new ProblemDetails
+                {
+                    Title = "Too Many Requests",
+                    Detail = "Authentication rate limit exceeded. Please retry later.",
+                    Status = StatusCodes.Status429TooManyRequests
+                };
+                await context.HttpContext.Response.WriteAsJsonAsync(
+                    problem,
+                    options: null,
+                    contentType: "application/problem+json",
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            };
+            options.AddPolicy(AuthRateLimitPolicyName, httpContext =>
+            {
+                string partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                return RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey,
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = authPermitLimit,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0,
+                        AutoReplenishment = true
+                    });
             });
         });
 

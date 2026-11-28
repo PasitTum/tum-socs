@@ -49,6 +49,7 @@ public sealed record WebAuditEventRecord
     public string Outcome { get; init; } = WebAuditOutcomes.Success;
     public string? ExceptionType { get; init; }
     public bool WormMirrored { get; init; }
+    public int HashVersion { get; init; } = 1;
     public string PreviousHashSha256 { get; init; } = string.Empty;
     public string IntegrityHashSha256 { get; init; } = string.Empty;
 }
