@@ -60,6 +60,11 @@ async function handleResponse<T>(res: Response): Promise<T> {
 
 export type UserRole = 'Administrator' | 'SOCAnalyst' | 'ComplianceAuditor' | string;
 
+export interface UserGroupRef {
+  groupId: string;
+  name: string;
+}
+
 export interface UserAccountItem {
   username: string;
   fullName: string;
@@ -67,6 +72,8 @@ export interface UserAccountItem {
   department: string;
   isActive: boolean;
   permissions: string[];
+  directPermissions?: string[];
+  groups?: UserGroupRef[];
   createdAtUtc?: string | null;
   updatedAtUtc?: string | null;
 }
@@ -79,6 +86,7 @@ export interface CreateUserRequest {
   password: string;
   isActive?: boolean;
   permissions?: string[];
+  groupIds?: string[];
 }
 
 export interface UpdateUserRequest {
@@ -89,6 +97,25 @@ export interface UpdateUserRequest {
   password?: string;
   newPassword?: string;
   permissions?: string[];
+  groupIds?: string[];
+}
+
+export interface PermissionGroupItem {
+  groupId: string;
+  name: string;
+  description: string;
+  permissions: string[];
+  memberUsernames: string[];
+  createdAtUtc?: string | null;
+  updatedAtUtc?: string | null;
+}
+
+export interface UpsertPermissionGroupRequest {
+  groupId?: string;
+  name: string;
+  description?: string;
+  permissions: string[];
+  memberUsernames?: string[];
 }
 
 // ============================================================================
@@ -498,6 +525,64 @@ export const operationsApi = {
 
   async deleteUser(username: string): Promise<void> {
     const res = await fetch(`${API_BASE}/users/${encodeURIComponent(username)}`, {
+      method: 'DELETE',
+      headers: { ...getAuthHeader() },
+    });
+    await handleResponse<unknown>(res);
+  },
+
+  async getPermissionGroups(): Promise<PermissionGroupItem[]> {
+    const res = await fetch(`${API_BASE}/users/groups`, {
+      headers: { ...getAuthHeader() },
+    });
+    return handleResponse<PermissionGroupItem[]>(res);
+  },
+
+  async createPermissionGroup(payload: UpsertPermissionGroupRequest): Promise<PermissionGroupItem> {
+    const res = await fetch(`${API_BASE}/users/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse<PermissionGroupItem>(res);
+  },
+
+  async updatePermissionGroup(
+    groupId: string,
+    payload: UpsertPermissionGroupRequest
+  ): Promise<PermissionGroupItem> {
+    const res = await fetch(`${API_BASE}/users/groups/${encodeURIComponent(groupId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse<PermissionGroupItem>(res);
+  },
+
+  async addUserToPermissionGroup(groupId: string, username: string): Promise<PermissionGroupItem> {
+    const res = await fetch(
+      `${API_BASE}/users/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(username)}`,
+      {
+        method: 'POST',
+        headers: { ...getAuthHeader() },
+      }
+    );
+    return handleResponse<PermissionGroupItem>(res);
+  },
+
+  async removeUserFromPermissionGroup(groupId: string, username: string): Promise<PermissionGroupItem> {
+    const res = await fetch(
+      `${API_BASE}/users/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(username)}`,
+      {
+        method: 'DELETE',
+        headers: { ...getAuthHeader() },
+      }
+    );
+    return handleResponse<PermissionGroupItem>(res);
+  },
+
+  async deletePermissionGroup(groupId: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/users/groups/${encodeURIComponent(groupId)}`, {
       method: 'DELETE',
       headers: { ...getAuthHeader() },
     });

@@ -484,6 +484,12 @@ public sealed class WebAuditMiddleware
             return ($"{(method == "GET" ? "Viewed" : "Updated")} PDPA / CCA Sec.26 compliance policy", "compliance:policy");
         }
 
+        if (path.StartsWith("/api/users/groups", StringComparison.OrdinalIgnoreCase))
+        {
+            string? gid = ExtractThirdSegment(path, "/api/users/groups/");
+            return ($"{method} RBAC permission group {(gid ?? "directory")}", gid != null ? $"rbac-group:{gid}" : "rbac-groups");
+        }
+
         if (path.StartsWith("/api/users", StringComparison.OrdinalIgnoreCase))
         {
             string? targetUser = ExtractThirdSegment(path, "/api/users/");
