@@ -1,0 +1,42 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Threading;
+using System.Threading.Tasks;
+using Tum.Siem.Server.Models;
+
+namespace Tum.Siem.Server.Services;
+
+/// <summary>
+/// Model-agnostic Bring-Your-Own-Model (BYOM) AI threat analyzer service supporting
+/// local (Ollama, LM Studio, vLLM, LocalAI) and cloud (OpenAI-compatible, Gemini, Anthropic) providers.
+/// </summary>
+public interface IAiThreatAnalyzerService
+{
+    /// <summary>
+    /// Returns the current AI provider configuration with API keys masked.
+    /// </summary>
+    AiProviderConfigResponse GetConfig();
+
+    /// <summary>
+    /// Validates and atomically persists updated AI provider configuration.
+    /// </summary>
+    Task<AiProviderConfigResponse> UpdateConfigAsync(
+        UpdateAiProviderConfigRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Performs a live connectivity check against the submitted draft configuration or saved configuration.
+    /// </summary>
+    Task<AiConnectionTestResponse> TestConnectionAsync(
+        UpdateAiProviderConfigRequest? overrideRequest = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Analyzes a single event or recent batch of sanitized security events using the configured AI provider.
+    /// Fails closed when no AI provider is enabled/configured.
+    /// </summary>
+    Task<AiThreatAnalysisResponse> AnalyzeAsync(
+        AnalyzeAttackRequest request,
+        CancellationToken cancellationToken = default);
+}

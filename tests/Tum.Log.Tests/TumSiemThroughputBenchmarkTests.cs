@@ -12,6 +12,10 @@ using Xunit.Abstractions;
 
 namespace Tum.Trust.Security.Tests
 {
+    /// <summary>
+    /// [SYNTHETIC_BENCHMARK] In-memory RingBuffer channel micro-benchmark.
+    /// Measures RAM-only enqueue/drain throughput without persistent disk write-flush or external sinks.
+    /// </summary>
     public class TumSiemThroughputBenchmarkTests
     {
         private readonly ITestOutputHelper _output;
@@ -22,7 +26,7 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
-        public async Task IngestionEngine_Exceeds_50000_EPS_Benchmark()
+        public async Task RingBuffer_InMemoryBurst_NoDiskFlush_Exceeds_50000_EPS()
         {
             const int targetEvents = 100_000;
             var tcs = new TaskCompletionSource<bool>();
@@ -46,7 +50,7 @@ namespace Tum.Trust.Security.Tests
                     return Task.CompletedTask;
                 });
 
-            // Pre-create sample log entry to isolate engine channel throughput
+            // Pre-create sample log entry to isolate in-memory channel throughput
             var sample = new TumLogEntry
             {
                 LogId = "bench-entry",
@@ -56,7 +60,7 @@ namespace Tum.Trust.Security.Tests
                 ApplicationName = "TUM-Benchmark-Engine",
                 Environment = "Benchmark",
                 ClientIp = "127.0.0.1",
-                PayloadSanitized = "Telemetry ping payload for high throughput benchmark verification"
+                PayloadSanitized = "Synthetic telemetry ping payload for in-memory RingBuffer micro-benchmark"
             };
 
             var sw = Stopwatch.StartNew();
@@ -77,13 +81,14 @@ namespace Tum.Trust.Security.Tests
             int coreCount = Environment.ProcessorCount;
             double epsPerCore = eps / coreCount;
 
-            _output.WriteLine($"[TUM-OpenSIEM Benchmark] Total Events: {targetEvents:N0} in {seconds:F3}s");
-            _output.WriteLine($"[TUM-OpenSIEM Benchmark] Total EPS: {eps:N0} events/sec");
-            _output.WriteLine($"[TUM-OpenSIEM Benchmark] Processor Cores: {coreCount}");
-            _output.WriteLine($"[TUM-OpenSIEM Benchmark] EPS per Core: {epsPerCore:N0} events/sec/core");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Mode: RAM-only RingBuffer burst (no disk write-flush, no persistent sink)");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Total Events: {targetEvents:N0} in {seconds:F4}s");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] In-Memory Burst EPS: {eps:N0} events/sec");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] Processor Cores: {coreCount} ({Environment.OSVersion})");
+            _output.WriteLine($"[SYNTHETIC_BENCHMARK] In-Memory EPS per Core: {epsPerCore:N0} events/sec/core");
 
-            // RFC Sprint 1 Criterion: High throughput capable of > 50,000 EPS
-            Assert.True(eps >= 50_000, $"Expected at least 50,000 EPS, but observed {eps:N0} EPS");
+            // In-memory RingBuffer micro-benchmark floor (> 50,000 EPS RAM channel burst)
+            Assert.True(eps >= 50_000, $"Expected at least 50,000 in-memory EPS, but observed {eps:N0} EPS");
         }
     }
 }

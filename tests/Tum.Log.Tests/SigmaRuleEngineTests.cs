@@ -247,5 +247,255 @@ detection:
             var benignMatches = engine.Evaluate(benignEntry);
             Assert.Empty(benignMatches);
         }
+
+        [Fact]
+        public void SigmaRuleEngine_RejectsUnmappedField_FailClosed()
+        {
+            var engine = new SigmaRuleEngine();
+
+            var unmappedRule = new SigmaRule
+            {
+                Id = "rule-unmapped-field",
+                Title = "Rule With Unknown Field",
+                Level = SigmaRuleLevel.High,
+                Selections = new Dictionary<string, Dictionary<string, List<string>>>
+                {
+                    ["selection"] = new Dictionary<string, List<string>>
+                    {
+                        ["NonExistentKernelField|contains"] = new List<string> { "something" }
+                    }
+                },
+                Condition = "selection"
+            };
+
+            var negatedUnmappedRule = new SigmaRule
+            {
+                Id = "rule-unmapped-field-not",
+                Title = "Negated Rule With Unknown Field",
+                Level = SigmaRuleLevel.High,
+                Selections = new Dictionary<string, Dictionary<string, List<string>>>
+                {
+                    ["selection"] = new Dictionary<string, List<string>>
+                    {
+                        ["NonExistentKernelField"] = new List<string> { "something" }
+                    }
+                },
+                Condition = "not selection"
+            };
+
+            engine.RegisterRule(unmappedRule);
+            engine.RegisterRule(negatedUnmappedRule);
+
+            Assert.Equal(0, engine.ActiveRuleCount);
+
+            var anyLog = new TumLogEntry
+            {
+                EventName = "SYSTEM.PING",
+                PayloadSanitized = "Normal log message"
+            };
+
+            Assert.Empty(engine.Evaluate(anyLog));
+        }
+
+        [Fact]
+        public void SigmaRuleEngine_SupportsParenthesesAndMixedBooleanPrecedence()
+        {
+            var engine = new SigmaRuleEngine();
+
+            var rule = new SigmaRule
+            {
+                Id = "rule-parens-precedence",
+                Title = "Mixed Precedence And Parentheses",
+                Level = SigmaRuleLevel.High,
+                Selections = new Dictionary<string, Dictionary<string, List<string>>>
+                {
+                    ["selA"] = new Dictionary<string, List<string>>
+                    {
+                        ["EventName"] = new List<string> { "HTTP.REQUEST" }
+                    },
+                    ["selB"] = new Dictionary<string, List<string>>
+                    {
+                        ["PayloadSanitized|contains"] = new List<string> { "admin" }
+                    },
+                    ["filter"] = new Dictionary<string, List<string>>
+                    {
+                        ["ClientIp"] = new List<string> { "127.0.0.1" }
+                    }
+                },
+                Condition = "(selA or selB) and not filter"
+            };
+
+            engine.RegisterRule(rule);
+
+            Assert.Single(engine.Evaluate(new TumLogEntry { EventName = "HTTP.REQUEST", ClientIp = "10.0.0.5", PayloadSanitized = "home" }));
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "HTTP.REQUEST", ClientIp = "127.0.0.1", PayloadSanitized = "admin" }));
+
+            // Test AND binds tighter than OR: selA or selB and filter => selA or (selB and filter)
+            var precedenceRule = new SigmaRule
+            {
+                Id = "rule-and-over-or",
+                Title = "AND over OR precedence",
+                Level = SigmaRuleLevel.Medium,
+                Selections = new Dictionary<string, Dictionary<string, List<string>>>
+                {
+                    ["selA"] = new Dictionary<string, List<string>>
+                    {
+                        ["EventName"] = new List<string> { "AUTH.LOGIN" }
+                    },
+                    ["selB"] = new Dictionary<string, List<string>>
+                    {
+                        ["PayloadSanitized|contains"] = new List<string> { "secret" }
+                    },
+                    ["selC"] = new Dictionary<string, List<string>>
+                    {
+                        ["ClientIp"] = new List<string> { "192.168.1.50" }
+                    }
+                },
+                Condition = "selA or selB and selC"
+            };
+
+            engine.ClearRules();
+            engine.RegisterRule(precedenceRule);
+
+            // selA=true, selB=false, selC=false => true under selA or (selB and selC), would be false under (selA or selB) and selC
+            Assert.Single(engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN", PayloadSanitized = "ok", ClientIp = "10.0.0.1" }));
+            // selA=false, selB=true, selC=false => false
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "OTHER", PayloadSanitized = "secret", ClientIp = "10.0.0.1" }));
+        }
+
+        [Fact]
+        public void SigmaRuleParser_SupportsTwoSpaceYamlIndentation()
+        {
+            string yaml = @"
+title: Two Space Indent Rule
+id: 22222222-3333-4444-5555-666666666666
+level: medium
+detection:
+  selection:
+    EventName: 'AUTH.FAILED'
+    PayloadSanitized|contains:
+      - 'invalid password'
+  condition: selection
+";
+            var rule = SigmaRuleParser.ParseYaml(yaml);
+            Assert.Single(rule.Selections);
+            Assert.True(rule.Selections.ContainsKey("selection"));
+            Assert.Contains("EventName", rule.Selections["selection"].Keys);
+            Assert.Equal("selection", rule.Condition);
+        }
+
+        [Fact]
+        public void SigmaRuleEngine_GetRules_And_RemoveRule_UpdatesInventoryAndStopsMatching()
+        {
+            var engine = new SigmaRuleEngine();
+
+            var ruleA = new SigmaRule
+            {
+                Id = "rule-alpha",
+                Title = "Alpha Rule",
+                Level = SigmaRuleLevel.High,
+                Selections = new Dictionary<string, Dictionary<string, List<string>>>
+                {
+                    ["selection"] = new Dictionary<string, List<string>>
+                    {
+                        ["PayloadSanitized|contains"] = new List<string> { "ALPHA_TRIGGER" }
+                    }
+                },
+                Condition = "selection"
+            };
+
+            var ruleB = new SigmaRule
+            {
+                Id = "rule-beta",
+                Title = "Beta Rule",
+                Level = SigmaRuleLevel.Critical,
+                Selections = new Dictionary<string, Dictionary<string, List<string>>>
+                {
+                    ["selection"] = new Dictionary<string, List<string>>
+                    {
+                        ["PayloadSanitized|contains"] = new List<string> { "BETA_TRIGGER" }
+                    }
+                },
+                Condition = "selection"
+            };
+
+            engine.RegisterRule(ruleA);
+            engine.RegisterRule(ruleB);
+
+            var rules = engine.GetRules();
+            Assert.Equal(2, rules.Count);
+            Assert.Contains(rules, r => r.Id == "rule-alpha");
+            Assert.Contains(rules, r => r.Id == "rule-beta");
+
+            var alphaLog = new TumLogEntry { EventName = "TEST", PayloadSanitized = "contains ALPHA_TRIGGER here" };
+            var betaLog = new TumLogEntry { EventName = "TEST", PayloadSanitized = "contains BETA_TRIGGER here" };
+            Assert.Single(engine.Evaluate(alphaLog));
+            Assert.Single(engine.Evaluate(betaLog));
+
+            Assert.True(engine.RemoveRule("rule-alpha"));
+            Assert.False(engine.RemoveRule("rule-alpha"));
+            Assert.False(engine.RemoveRule("does-not-exist"));
+            Assert.False(engine.RemoveRule(""));
+
+            Assert.Equal(1, engine.ActiveRuleCount);
+            Assert.Single(engine.GetRules());
+            Assert.Equal("rule-beta", engine.GetRules()[0].Id);
+            Assert.Empty(engine.Evaluate(alphaLog));
+            Assert.Single(engine.Evaluate(betaLog));
+        }
+
+        [Fact]
+        public void SigmaRuleParser_ParsesMultiDocYaml_And_JsonRuleFormats()
+        {
+            string multiYaml = @"
+title: Rule One
+id: multi-001
+level: high
+detection:
+  selection:
+    PayloadSanitized|contains: 'MARKER_ONE'
+  condition: selection
+---
+title: Rule Two
+id: multi-002
+level: critical
+detection:
+  selection:
+    RequestPath|contains: '/secret-admin'
+  condition: selection
+";
+            var yamlRules = SigmaRuleParser.ParseYamlDocuments("\uFEFF" + multiYaml);
+            Assert.Equal(2, yamlRules.Count);
+            Assert.Equal("multi-001", yamlRules[0].Id);
+            Assert.Equal("multi-002", yamlRules[1].Id);
+
+            string jsonBundle = @"{
+  ""rules"": [
+    {
+      ""id"": ""json-001"",
+      ""title"": ""JSON SQLi Rule"",
+      ""level"": ""critical"",
+      ""tags"": [""attack.t1190""],
+      ""detection"": {
+        ""selection"": {
+          ""PayloadSanitized|contains"": [""UNION SELECT"", ""DROP TABLE""]
+        },
+        ""condition"": ""selection""
+      }
+    }
+  ]
+}";
+            var jsonRules = SigmaRuleParser.ParseJson(jsonBundle);
+            Assert.Single(jsonRules);
+            Assert.Equal("json-001", jsonRules[0].Id);
+            Assert.Equal(SigmaRuleLevel.Critical, jsonRules[0].Level);
+            Assert.Contains("T1190", jsonRules[0].GetMitreTechniques());
+
+            var engine = new SigmaRuleEngine();
+            engine.RegisterRules(yamlRules);
+            engine.RegisterRules(jsonRules);
+            Assert.Equal(3, engine.ActiveRuleCount);
+            Assert.Single(engine.Evaluate(new TumLogEntry { PayloadSanitized = "DROP TABLE users" }));
+        }
     }
 }
