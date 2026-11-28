@@ -6,7 +6,7 @@
 
 ## 1. Current State vs. Target Training Pipeline
 
-- **Data Sanitization & Scrubbing (`IMPLEMENTED`):** Before any SIEM telemetry leaves WORM storage or is exported for downstream analysis, [`TumPiiSanitizer`](../features/LOG_PARSING.md) redacts regulated PII and [`LedgerPiiScrubber`](../features/DATA_RETENTION.md) removes legacy `RawSnippet` leaks offline.
+- **Data Sanitization & Scrubbing (`IMPLEMENTED`):** When `EnableAutoPiiMasking` is `true` (default), [`TumPiiSanitizer`](../features/LOG_PARSING.md) redacts regulated PII from SIEM telemetry before storage or sink dispatch; when `false`, telemetry is stored and exported without automated redaction. Offline [`LedgerPiiScrubber`](../features/DATA_RETENTION.md) removes legacy `RawSnippet` leaks from stored ledger files.
 - **Automated Fine-Tuning / RL Feedback Loop (`PLANNED`):** There is **no** automated fine-tuning, weight update, or customer-log ingestion training job in this repository. Model updates for both runtime BYOM providers and coding assistants rely on external/managed model releases.
 
 ---

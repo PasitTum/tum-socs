@@ -163,7 +163,7 @@ See the live repository configuration at [`.coderabbit.yaml`](../.coderabbit.yam
 
 ## 6. Sourcery Configuration
 
-ติดตั้ง Sourcery GitHub Integration (optional secondary reviewer) สำหรับ Repository `TUMOhm/tum-socs` (หมายเหตุ: `.sourcery.yaml` ปิด automated PR branches ไว้และข้ามอัตโนมัติในโหมดปัจจุบัน)
+ติดตั้ง Sourcery GitHub Integration (optional secondary reviewer) สำหรับ Repository `TUMOhm/tum-socs` (หมายเหตุ: `.sourcery.yaml` ตั้งค่า `request_review: author` ส่วนการปิด automated PR creation ทำผ่าน Sourcery Dashboard ไม่ใช่ใน `.sourcery.yaml`)
 
 การตั้งค่าที่แนะนำ:
 

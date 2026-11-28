@@ -93,6 +93,6 @@ All developers and autonomous AI agents operating on `TUMOhm/tum-socs` MUST enfo
 2. Never silently alter REST API contracts or DTO schemas without updating tests and corresponding documentation.
 3. Never bypass Authentication, `SiemPermissions` authorization policies, or Tenant Isolation invariants.
 4. Always add or update automated tests (`tests/Tum.Log.Tests`) whenever modifying features or fixing bugs.
-5. Never commit directly to `main` or `develop`; open Pull Requests targeting `develop` and wait for CI (`Build & Test`, `CodeQL`, `Trivy`, `CodeRabbit`) + human approval.
+5. Never commit directly to `main` or `develop`; open Pull Requests targeting `develop`, or targeting `main` for `hotfix/*` branches as defined in `GIT_FLOW.md`, and wait for CI (`Build & Test`, `CodeQL`, `Trivy`, `CodeRabbit`) + human approval.
 6. Never claim a capability is `IMPLEMENTED` without verified source files and executed passing tests; classify capabilities strictly using `IMPLEMENTED`, `PARTIAL`, `IN_PROGRESS`, `PLANNED`, or `DEPRECATED` per [`docs/RFC-DOCS-001.md`](docs/RFC-DOCS-001.md).
 7. Validate documentation edits with `python scripts/validate-docs.py` (see [`docs/ai/AI_DEVELOPMENT_WORKFLOW.md`](docs/ai/AI_DEVELOPMENT_WORKFLOW.md) and [`docs/ai/AI_APPROVAL_POLICY.md`](docs/ai/AI_APPROVAL_POLICY.md)).

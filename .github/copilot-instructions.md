@@ -13,4 +13,4 @@ Follow [`AGENTS.md`](../AGENTS.md), [`GEMINI.md`](../GEMINI.md) (`EI-VS v2.0.0`)
 6. **Pre-PR Verification Gate:**
    - Backend: `dotnet build Tum.Socs.sln -c Release && dotnet test Tum.Socs.sln --configuration Release --no-build`
    - Frontend (`Tum.Siem.Web/`): `npm run lint`, `npx tsc -b --noEmit`, `npm run build`
-   - Docs: `python scripts/validate-docs.py`
+   - Docs: `python scripts/validate-docs.py` (requires PyYAML; run `python scripts/validate-docs.py --self-test` after modifying validator logic)

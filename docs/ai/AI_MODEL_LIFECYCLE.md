@@ -8,7 +8,7 @@
 
 Administrators (`ai:configure`) manage active model bindings through `AiController`:
 - **Bounded Inference Parameters:** Enforces safe runtime bounds (`TimeoutSeconds`: `5–180s`, `Temperature`: `0.0–1.5`, `MaxTokens`: `128–8192`).
-- **Live Connectivity Testing:** `AiConnectionTestResponse` probes the active or candidate model endpoint (`Local` vs external `HTTPS`), fails closed on unreachable/invalid configs, and logs sanitized connectivity telemetry.
+- **Live Connectivity Testing:** `AiConnectionTestResponse` probes the active or candidate model endpoint, reports `IsLocalEndpoint` (`localhost`/loopback/RFC 1918 vs remote endpoint; `ValidateBaseUrl` permits both `http` and `https` schemes and operators must configure `https://` explicitly for external providers), fails closed on unreachable/invalid configs, and logs sanitized connectivity telemetry.
 - **Zero Plaintext Leakage:** Existing keys can be retained across parameter edits or explicitly cleared via `ClearApiKey`, and responses return only `HasApiKey` + `ApiKeyMasked`.
 
 ---
