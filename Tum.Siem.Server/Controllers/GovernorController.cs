@@ -3,6 +3,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Services;
 
 namespace Tum.Siem.Server.Controllers;
@@ -30,6 +31,7 @@ public sealed class GovernorController : ControllerBase
     /// <summary>
     /// Gets real-time telemetry metrics and surge state of the Smart Sampling Governor.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.DeploymentRead)]
     [HttpGet("status")]
     [ProducesResponseType(typeof(GovernorStats), StatusCodes.Status200OK)]
     public IActionResult GetStatus()
@@ -41,6 +43,7 @@ public sealed class GovernorController : ControllerBase
     /// <summary>
     /// Updates configuration or activates manual surge mitigation mode.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.InfraOperate)]
     [HttpPost("configure")]
     [ProducesResponseType(typeof(GovernorStats), StatusCodes.Status200OK)]
     public IActionResult Configure([FromBody] ConfigureGovernorRequest request)

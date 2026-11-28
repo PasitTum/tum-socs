@@ -3,6 +3,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -26,6 +27,7 @@ public sealed class AgentsController : ControllerBase
     /// <summary>
     /// Lists all enrolled endpoint agents and real-time fleet health summary.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AgentsRead)]
     [HttpGet]
     [ProducesResponseType(typeof(AgentFleetSummaryResponse), StatusCodes.Status200OK)]
     public IActionResult GetFleet()
@@ -36,7 +38,7 @@ public sealed class AgentsController : ControllerBase
     /// <summary>
     /// Enrolls a new endpoint agent and returns a one-time CSPRNG enrollment token.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AgentsManage)]
     [HttpPost("enroll")]
     [ProducesResponseType(typeof(EnrollAgentResponse), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -122,7 +124,7 @@ public sealed class AgentsController : ControllerBase
     /// <summary>
     /// Revokes an endpoint agent's credentials and removes it from the fleet registry.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AgentsManage)]
     [HttpDelete("{agentId}")]
     [ProducesResponseType(typeof(DeleteAgentResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]

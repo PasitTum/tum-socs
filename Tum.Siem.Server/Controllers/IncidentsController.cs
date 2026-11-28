@@ -4,6 +4,7 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -25,6 +26,7 @@ public sealed class IncidentsController : ControllerBase
     /// <summary>
     /// Lists security incidents with optional status filtering (?status=open|investigating|contained|resolved|false_positive).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.IncidentsRead)]
     [HttpGet]
     [ProducesResponseType(typeof(IncidentListResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -48,6 +50,7 @@ public sealed class IncidentsController : ControllerBase
     /// <summary>
     /// Creates a new security incident case.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.IncidentsWrite)]
     [HttpPost]
     [ProducesResponseType(typeof(SecurityIncidentDto), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -83,6 +86,7 @@ public sealed class IncidentsController : ControllerBase
     /// <summary>
     /// Updates an incident's status, assignee, severity, or appends a triage timeline note.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.IncidentsWrite)]
     [HttpPatch("{incidentId}")]
     [ProducesResponseType(typeof(SecurityIncidentDto), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -137,9 +141,9 @@ public sealed class IncidentsController : ControllerBase
     }
 
     /// <summary>
-    /// Deletes a security incident case (Administrator only).
+    /// Deletes a security incident case.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.IncidentsDelete)]
     [HttpDelete("{incidentId}")]
     [ProducesResponseType(typeof(DeleteIncidentResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]

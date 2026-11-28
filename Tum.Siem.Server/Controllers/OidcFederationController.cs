@@ -1,0 +1,226 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Services;
+
+namespace Tum.Siem.Server.Controllers;
+
+/// <summary>
+/// External enterprise OIDC Identity Provider federation configuration, discovery testing,
+/// and SSO login/callback endpoints (Keycloak, Entra ID, Okta, Auth0, Google Workspace).
+/// </summary>
+[ApiController]
+[Route("api/auth/oidc")]
+[Produces("application/json")]
+public sealed class OidcFederationController : ControllerBase
+{
+    private readonly IOidcFederationService _federationService;
+
+    public OidcFederationController(IOidcFederationService federationService)
+    {
+        _federationService = federationService ?? throw new ArgumentNullException(nameof(federationService));
+    }
+
+    /// <summary>
+    /// Returns publicly visible SSO login provider descriptors for the login screen.
+    /// </summary>
+    [AllowAnonymous]
+    [HttpGet("providers")]
+    [ProducesResponseType(typeof(OidcPublicProvidersResponse), StatusCodes.Status200OK)]
+    public IActionResult GetProviders()
+    {
+        return Ok(_federationService.GetPublicProvidersInfo());
+    }
+
+    /// <summary>
+    /// Returns the sanitized external OIDC federation configuration (client secret is always masked).
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpGet("config")]
+    [ProducesResponseType(typeof(ExternalOidcConfigDto), StatusCodes.Status200OK)]
+    public IActionResult GetConfig()
+    {
+        return Ok(_federationService.GetConfig());
+    }
+
+    /// <summary>
+    /// Validates and atomically persists external OIDC federation settings.
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpPut("config")]
+    [ProducesResponseType(typeof(ExternalOidcConfigDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> UpdateConfig(
+        [FromBody] UpdateExternalOidcConfigRequest? request,
+        CancellationToken cancellationToken)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid OIDC Federation Configuration",
+                Detail = "Configuration payload is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        try
+        {
+            var updated = await _federationService.UpdateConfigAsync(request, cancellationToken).ConfigureAwait(false);
+            return Ok(updated);
+        }
+        catch (OidcFederationValidationException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "OIDC Federation Validation Failed",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Performs a live OIDC discovery and JWKS verification probe against the configured (or overridden) Authority.
+    /// </summary>
+    [Authorize(Roles = "Admin")]
+    [HttpPost("test")]
+    [ProducesResponseType(typeof(OidcDiscoveryTestResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> TestDiscovery(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] UpdateExternalOidcConfigRequest? overrideRequest,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await _federationService.TestDiscoveryAsync(overrideRequest, cancellationToken)
+                .ConfigureAwait(false);
+            return Ok(result);
+        }
+        catch (OidcFederationValidationException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "OIDC Discovery Validation Failed",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Initiates external OIDC Authorization Code + PKCE S256 login flow.
+    /// </summary>
+    [AllowAnonymous]
+    [HttpGet("login")]
+    [ProducesResponseType(StatusCodes.Status302Found)]
+    [ProducesResponseType(typeof(OidcFederationAuthorizationRedirect), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
+    public async Task<IActionResult> Login(
+        [FromQuery] string? returnUrl = null,
+        [FromQuery] bool redirect = true,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            string callbackUrl = ResolveCallbackUrl();
+            var authRedirect = await _federationService
+                .CreateAuthorizationRedirectAsync(callbackUrl, returnUrl, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (redirect)
+            {
+                return Redirect(authRedirect.AuthorizationUrl);
+            }
+
+            return Ok(authRedirect);
+        }
+        catch (OidcFederationUnavailableException ex)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+            {
+                Title = "External OIDC SSO Unavailable",
+                Detail = ex.Message,
+                Status = StatusCodes.Status503ServiceUnavailable
+            });
+        }
+        catch (OidcFederationValidationException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid OIDC Login Request",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
+    /// Handles external OIDC IdP authorization callback, validates state/nonce/JWKS signature,
+    /// maps SIEM roles, and issues local TUM-OpenSIEM RS256 OAuth 2.0 tokens.
+    /// </summary>
+    [AllowAnonymous]
+    [HttpGet("callback")]
+    [ProducesResponseType(typeof(OAuth2TokenResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> Callback(
+        [FromQuery] string? code = null,
+        [FromQuery] string? state = null,
+        [FromQuery] string? error = null,
+        [FromQuery(Name = "error_description")] string? errorDescription = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (Response != null)
+        {
+            Response.Headers.CacheControl = "no-store";
+            Response.Headers.Pragma = "no-cache";
+        }
+
+        if (!string.IsNullOrWhiteSpace(error))
+        {
+            return BadRequest(new OAuth2ErrorResponse
+            {
+                Error = error.Trim(),
+                ErrorDescription = string.IsNullOrWhiteSpace(errorDescription)
+                    ? "External Identity Provider returned an authentication error."
+                    : errorDescription.Trim()
+            });
+        }
+
+        string callbackUrl = ResolveCallbackUrl();
+        var result = await _federationService
+            .HandleCallbackAsync(code, state, callbackUrl, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!result.Succeeded)
+        {
+            return StatusCode(result.StatusCode, new OAuth2ErrorResponse
+            {
+                Error = result.Error ?? "authentication_failed",
+                ErrorDescription = result.ErrorDescription ?? "External OIDC authentication failed."
+            });
+        }
+
+        return Ok(result.Tokens);
+    }
+
+    private string ResolveCallbackUrl()
+    {
+        if (Request == null || !Request.Host.HasValue)
+        {
+            return "https://localhost/api/auth/oidc/callback";
+        }
+
+        string scheme = string.IsNullOrWhiteSpace(Request.Scheme) ? "https" : Request.Scheme;
+        return $"{scheme}://{Request.Host}/api/auth/oidc/callback";
+    }
+}
