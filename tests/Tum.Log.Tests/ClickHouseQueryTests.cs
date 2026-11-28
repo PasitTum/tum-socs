@@ -162,9 +162,9 @@ namespace Tum.Trust.Security.Tests
                 " AND timestamp >= {r_from:DateTime64(3, 'UTC')}" +
                 " AND timestamp <= {r_to:DateTime64(3, 'UTC')}" +
                 " AND category = {r_category:String}";
-            Assert.Equal($"SELECT count() FROM siem.events WHERE {expectedWhere} FORMAT TabSeparated", countSql);
+            Assert.Equal($"SELECT count() FROM siem.events FINAL WHERE {expectedWhere} FORMAT TabSeparated", countSql);
             Assert.StartsWith("SELECT log_id, timestamp,", rowsSql);
-            Assert.EndsWith($" FROM siem.events WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
+            Assert.EndsWith($" FROM siem.events FINAL WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
 
             string decoded = Uri.UnescapeDataString(rowsUrl);
             Assert.StartsWith("http://clickhouse:8123/?readonly=1&", decoded);
@@ -200,6 +200,32 @@ namespace Tum.Trust.Security.Tests
             string decoded = Uri.UnescapeDataString(handler.Requests[0].Url);
             Assert.Contains("param_r_from=2026-11-28 10:00:00.124", decoded); // a row at .123 is excluded, as in memory
             Assert.Contains("param_r_to=2026-11-28 11:00:00.456", decoded);
+        }
+
+        [Theory]
+        [InlineData("2026-11-28 10:15:30.123")]      // date_time_output_format=simple (default)
+        [InlineData("2026-11-28T10:15:30.123Z")]     // iso
+        [InlineData("1795860930.123")]               // unix_timestamp
+        public void Stored_Timestamp_Parses_In_Every_ClickHouse_Output_Format(string wire)
+            => Assert.Equal(new DateTimeOffset(2026, 11, 28, 10, 15, 30, 123, TimeSpan.Zero),
+                ClickHouseSinkAdapter.ParseStoredTimestamp(wire));
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("28/11/2026 10:15")]
+        [InlineData("not-a-time")]
+        public void Unparseable_Timestamp_Is_A_Store_Error_Not_Year_0001(string? wire)
+            => Assert.Throws<LogStoreUnavailableException>(() => ClickHouseSinkAdapter.ParseStoredTimestamp(wire));
+
+        [Fact]
+        public async Task Row_With_Unparseable_Timestamp_Fails_The_Query()
+        {
+            string badRow = RowsBody.Split('\n')[0].Replace("2026-11-28 10:15:30.123", "garbage", StringComparison.Ordinal);
+            var handler = new ScriptedHandler(Respond("1\n"), Respond(badRow + "\n"));
+
+            await Assert.ThrowsAsync<LogStoreUnavailableException>(
+                () => CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "*" }));
         }
 
         [Theory]

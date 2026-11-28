@@ -357,11 +357,13 @@ ORDER BY (timestamp, log_id);";
             int offset = Math.Max(0, request.Offset);
             string table = $"{_options.Database}.{_options.TableName}";
 
+            // FINAL: a batch re-sent by the replicator after a crash stays visible twice until ReplacingMergeTree
+            // merges it; FINAL collapses rows per (timestamp, log_id) so counts and pages never show duplicates.
             var (countBody, countSummaryRows) = await SendQueryAsync(
-                $"SELECT count() FROM {table} WHERE {where} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
+                $"SELECT count() FROM {table} FINAL WHERE {where} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
             // log_id breaks timestamp ties so pages are stable across separate queries.
             var (rowsBody, _) = await SendQueryAsync(
-                $"SELECT {SelectColumns} FROM {table} WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} FORMAT JSONEachRow",
+                $"SELECT {SelectColumns} FROM {table} FINAL WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} FORMAT JSONEachRow",
                 parameters, cancellationToken).ConfigureAwait(false);
 
             if (!long.TryParse(countBody.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long totalMatched))
@@ -488,11 +490,40 @@ ORDER BY (timestamp, log_id);";
         public static string EscapeParameterValue(string value)
             => value.Replace("\\", "\\\\").Replace("\t", "\\t").Replace("\n", "\\n").Replace("\r", "\\r");
 
+        /// <summary>
+        /// Parses a stored timestamp in any <c>date_time_output_format</c> ClickHouse can be configured with:
+        /// <c>simple</c> ("2026-11-28 10:15:30.123"), <c>iso</c> ("2026-11-28T10:15:30.123Z") or
+        /// <c>unix_timestamp</c> ("1764324930.123"). Anything else is a store error, never a made-up date.
+        /// </summary>
+        public static DateTimeOffset ParseStoredTimestamp(string? value)
+        {
+            const DateTimeStyles Utc = DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal;
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                if (DateTimeOffset.TryParseExact(value, ClickHouseTimestampFormat, CultureInfo.InvariantCulture, Utc, out var simple))
+                {
+                    return simple;
+                }
+
+                if (value.Contains('T') &&
+                    DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, Utc, out var iso))
+                {
+                    return iso;
+                }
+
+                if (decimal.TryParse(value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var seconds))
+                {
+                    return DateTimeOffset.FromUnixTimeMilliseconds((long)decimal.Round(seconds * 1000m));
+                }
+            }
+
+            throw new LogStoreUnavailableException("ClickHouse returned a timestamp in an unsupported format.");
+        }
+
         private static TumLogEntry ToEntry(ClickHouseLogRow row) => new()
         {
             LogId = row.LogId,
-            TimestampUtc = DateTimeOffset.TryParseExact(row.Timestamp, ClickHouseTimestampFormat, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var ts) ? ts : default,
+            TimestampUtc = ParseStoredTimestamp(row.Timestamp),
             EventName = row.EventName,
             Category = Enum.TryParse<LogCategory>(row.Category, out var category) ? category : LogCategory.AuditTrail,
             Severity = row.Severity,
