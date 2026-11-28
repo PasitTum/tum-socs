@@ -63,7 +63,7 @@ resources:
 persistence:
   enabled: true
   storageClass: ""
-  accessMode: ReadWriteOnce
+  accessMode: ReadWriteOnce # For multi-node HA use ReadWriteMany with a supported StorageClass
   size: 100Gi
   mountPath: /app/tum_logs
 
