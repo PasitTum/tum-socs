@@ -51,7 +51,7 @@
 
 ### Current Scope & Enforcement Model (`IMPLEMENTED`)
 Every permission above operates at **Single-Tenant Instance Scope**:
-- **Local HMAC Bearer Tokens:** Tokens do not embed static permission claims; `BearerTokenAuthenticationHandler` resolves effective permissions live from `AuthService` (role template + permission groups + user overrides) and materializes `permission` claims onto the `ClaimsPrincipal` checked by server-side `SiemPermissions` policies.
+- **Local HMAC Bearer Tokens:** Tokens do not embed static permission claims; `BearerTokenAuthenticationHandler` resolves effective permissions live from `AuthService` and materializes `permission` claims onto the `ClaimsPrincipal` checked by server-side `SiemPermissions` policies. *(Resolution semantics: if explicit per-user permissions are configured on an account, that list **replaces** the built-in role template rather than adding to it; Permission Group memberships are then **unioned/added** on top.)*
 - **RS256 OIDC Access Tokens:** Claims in validated OIDC JWTs are evaluated against the same ASP.NET Core authorization policies and mirrored in `Tum.Siem.Web` route guards.
 - **Agent Ingest Endpoints:** Anonymous ingestion routes (`AgentIngestController`, `AgentsController.Heartbeat`, `EndpointDepthController`) bypass user permission policies and authenticate instead via constant-time `X-Agent-Token` hash verification.
 
