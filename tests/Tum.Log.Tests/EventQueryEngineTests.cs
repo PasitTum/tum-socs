@@ -63,8 +63,8 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal(1, res.TotalMatched);
             Assert.Single(res.Items);
             Assert.Equal("log-002", res.Items[0].LogId);
-            Assert.Contains("category = 'SecurityThreat'", res.TranslatedSqlWhere);
-            Assert.Contains("severity = 'Critical'", res.TranslatedSqlWhere);
+            Assert.Contains("ilike(category, 'SecurityThreat')", res.TranslatedSqlWhere);
+            Assert.Contains("ilike(severity, 'Critical')", res.TranslatedSqlWhere);
         }
 
         [Fact]
@@ -79,7 +79,7 @@ namespace Tum.Trust.Security.Tests
 
             Assert.Equal(1, res.TotalMatched);
             Assert.Equal("log-002", res.Items[0].LogId);
-            Assert.Contains("payload_sanitized LIKE '%UNION SELECT%'", res.TranslatedSqlWhere);
+            Assert.Contains("ilike(payload_sanitized, '%UNION SELECT%')", res.TranslatedSqlWhere);
         }
 
         [Fact]

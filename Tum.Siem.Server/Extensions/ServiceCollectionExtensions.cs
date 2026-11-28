@@ -60,6 +60,7 @@ public static class ServiceCollectionExtensions
                 TableName = clickHouseOptions.Table,
                 Username = clickHouseOptions.Username,
                 Password = clickHouseOptions.Password,
+                AllowInsecureTransport = clickHouseOptions.AllowInsecureTransport,
                 BatchSize = clickHouseOptions.BatchSize,
                 IsEnabled = true
             });
@@ -99,6 +100,16 @@ public static class ServiceCollectionExtensions
 
         // 3. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
+
+        // Query store: full history in ClickHouse when configured, otherwise the recent in-memory ledger window.
+        if (clickHouseOptions.IsConfigured)
+        {
+            services.AddSingleton<ILogQueryStore>(sp => sp.GetRequiredService<ClickHouseSinkAdapter>());
+        }
+        else
+        {
+            services.AddSingleton<ILogQueryStore, InMemoryRecentLogQueryStore>();
+        }
         services.AddSingleton<IThreatAnalyticsEngine, ThreatAnalyticsEngine>();
 
         // 3.5 Durable PostgreSQL Control-Plane Store (registered ONLY when ConnectionStrings:AppDatabase is configured)

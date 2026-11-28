@@ -120,7 +120,7 @@ namespace Tum.Trust.Security.Tests
             var mockHandler = new MockHttpMessageHandler();
             var options = new ClickHouseSinkOptions
             {
-                EndpointUri = "http://clickhouse.internal:8123",
+                EndpointUri = "https://clickhouse.internal:8443",
                 Database = "siem_vault",
                 TableName = "security_events",
                 Username = "siem_admin",

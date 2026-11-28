@@ -3,8 +3,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -17,6 +19,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Core.Models.Query;
+using Tum.Trust.Security.Infrastructure.Query;
 using Tum.Trust.Security.Infrastructure.Serialization;
 
 namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
@@ -93,8 +97,16 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
     /// High-throughput Columnar Storage Adapter streaming audit and threat logs to ClickHouse MergeTree tables.
     /// Engineered for .NET 8/10 AOT, zero-allocation buffering, and high-EPS ingestion.
     /// </summary>
-    public class ClickHouseSinkAdapter : IColumnarSinkAdapter
+    public class ClickHouseSinkAdapter : IColumnarSinkAdapter, ILogQueryStore
     {
+        private const string SelectColumns =
+            "log_id, timestamp, event_name, category, severity, application_name, environment, user_id, client_ip, " +
+            "request_path, http_method, status_code, execution_duration_ms, payload_sanitized, pii_redacted_count, " +
+            "tamper_proof_hash, previous_entry_hash, merkle_root, correlation_id, standard_action, defense_mode, compliance_flags";
+
+        private const string ClickHouseTimestampFormat = "yyyy-MM-dd HH:mm:ss.fff";
+        private const string UtcTimestampType = "DateTime64(3, 'UTC')";
+
         private readonly ClickHouseSinkOptions _options;
         private readonly HttpClient _httpClient;
         private readonly bool _ownsHttpClient;
@@ -125,6 +137,11 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             // so reject anything that is not a plain identifier at construction time.
             ValidateIdentifier(_options.Database, nameof(_options.Database));
             ValidateIdentifier(_options.TableName, nameof(_options.TableName));
+
+            if (_options.IsEnabled)
+            {
+                ValidateTransportSecurity(_options);
+            }
 
             if (httpClient != null)
             {
@@ -171,6 +188,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
 
             try
             {
+                ValidateTransportSecurity(_options);
                 string endpoint = _options.EndpointUri.TrimEnd('/');
 
                 // 1. Ensure Database Exists
@@ -205,6 +223,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 return 0;
             }
 
+            ValidateTransportSecurity(_options);
             string payload = FormatJsonEachRowPayload(batch);
             string endpoint = _options.EndpointUri.TrimEnd('/');
             string insertQuery = $"INSERT INTO {_options.Database}.{_options.TableName} FORMAT JSONEachRow";
@@ -303,6 +322,308 @@ ORDER BY (timestamp, log_id);";
         }
 
         /// <inheritdoc />
+        /// <summary>
+        /// Executes an event query in ClickHouse. User input reaches the server only as bound
+        /// <c>param_*</c> values; the SQL text contains placeholders, validated identifiers and integers.
+        /// </summary>
+        /// <exception cref="LogStoreUnavailableException">ClickHouse is disabled, unreachable, or returned an error.</exception>
+        public async Task<EventQueryResult> QueryAsync(EventQueryRequest request, CancellationToken cancellationToken = default)
+        {
+            if (request == null) throw new ArgumentNullException(nameof(request));
+            if (!_options.IsEnabled)
+            {
+                throw new LogStoreUnavailableException("ClickHouse log store is disabled.");
+            }
+
+            var sw = Stopwatch.StartNew();
+            var filter = ClickHouseQueryTranslator.Translate(request.Query);
+            var parameters = new List<ClickHouseQueryParameter>(filter.Parameters);
+            var where = new StringBuilder(filter.Sql);
+
+            // Explicit 'UTC' type: an untyped DateTime64 parameter is parsed in the server's time zone.
+            // Stored timestamps have millisecond precision, so round the inclusive bounds inward
+            // (lower up, upper down) to match the in-memory comparison exactly.
+            if (request.FromUtc is { } from)
+            {
+                where.Append(" AND timestamp >= {r_from:" + UtcTimestampType + "}");
+                parameters.Add(new ClickHouseQueryParameter("r_from", UtcTimestampType, FormatTimestamp(CeilingToMillisecond(from))));
+            }
+
+            if (request.ToUtc is { } to)
+            {
+                where.Append(" AND timestamp <= {r_to:" + UtcTimestampType + "}");
+                parameters.Add(new ClickHouseQueryParameter("r_to", UtcTimestampType, FormatTimestamp(to)));
+            }
+
+            if (request.Category is { } category)
+            {
+                where.Append(" AND category = {r_category:String}");
+                parameters.Add(new ClickHouseQueryParameter("r_category", "String", category.ToString()));
+            }
+
+            int limit = Math.Clamp(request.Limit, 1, 10_000);
+            int offset = Math.Max(0, request.Offset);
+            string table = $"{_options.Database}.{_options.TableName}";
+
+            // FINAL: a batch re-sent by the replicator after a crash stays visible twice until ReplacingMergeTree
+            // merges it; FINAL collapses rows per (timestamp, log_id) so counts and pages never show duplicates.
+            var (countBody, countSummaryRows) = await SendQueryAsync(
+                $"SELECT count() FROM {table} FINAL WHERE {where} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
+            // log_id breaks timestamp ties so pages are stable across separate queries.
+            var (rowsBody, _) = await SendQueryAsync(
+                $"SELECT {SelectColumns} FROM {table} FINAL WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} FORMAT JSONEachRow",
+                parameters, cancellationToken).ConfigureAwait(false);
+
+            if (!long.TryParse(countBody.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long totalMatched))
+            {
+                throw new LogStoreUnavailableException("ClickHouse returned an unreadable count.");
+            }
+
+            var items = new List<TumLogEntry>();
+            foreach (var line in rowsBody.Split('\n'))
+            {
+                if (line.Length == 0)
+                {
+                    continue;
+                }
+
+                // ClickHouse can answer 200 and then append an exception to a streamed body.
+                ClickHouseLogRow? row;
+                try
+                {
+                    row = JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.ClickHouseLogRow);
+                }
+                catch (JsonException ex)
+                {
+                    throw new LogStoreUnavailableException("ClickHouse returned a malformed result page.", ex);
+                }
+
+                items.Add(ToEntry(row ?? throw new LogStoreUnavailableException("ClickHouse returned an empty row.")));
+            }
+
+            sw.Stop();
+            return new EventQueryResult
+            {
+                QueryExecuted = request.Query,
+                TotalScanned = countSummaryRows,
+                TotalMatched = totalMatched,
+                ExecutionDurationMs = sw.Elapsed.TotalMilliseconds,
+                Items = items,
+                TranslatedSqlWhere = filter.ToDisplayString(),
+                Backend = LogQueryBackends.ClickHouse
+            };
+        }
+
+        private async Task<(string Body, long? ReadRows)> SendQueryAsync(
+            string sql,
+            IReadOnlyList<ClickHouseQueryParameter> parameters,
+            CancellationToken cancellationToken)
+        {
+            ValidateTransportSecurity(_options);
+            var url = new StringBuilder(_options.EndpointUri.TrimEnd('/')).Append("/?readonly=1");
+            foreach (var p in parameters)
+            {
+                url.Append("&param_").Append(p.Name).Append('=').Append(Uri.EscapeDataString(EscapeParameterValue(p.Value)));
+            }
+
+            try
+            {
+                using var content = new StringContent(sql, Encoding.UTF8, "text/plain");
+                using var response = await _httpClient.PostAsync(url.ToString(), content, cancellationToken).ConfigureAwait(false);
+                string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    // The error body can echo parameter values (user search terms), so it is not logged;
+                    // ClickHouse's own system.query_log has the details for operators.
+                    _logger.LogError("ClickHouse query failed with status {StatusCode}.", (int)response.StatusCode);
+                    throw new LogStoreUnavailableException($"ClickHouse query failed ({(int)response.StatusCode}).");
+                }
+
+                return (body, ReadRowsFromSummary(response));
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new LogStoreUnavailableException("ClickHouse is unreachable.", ex);
+            }
+            catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new LogStoreUnavailableException("ClickHouse query timed out.", ex);
+            }
+        }
+
+        /// <summary>Reads <c>read_rows</c> from the X-ClickHouse-Summary header, if present.</summary>
+        private static long? ReadRowsFromSummary(HttpResponseMessage response)
+        {
+            if (!response.Headers.TryGetValues("X-ClickHouse-Summary", out var values))
+            {
+                return null;
+            }
+
+            foreach (var value in values)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(value);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                        doc.RootElement.TryGetProperty("read_rows", out var readRows) &&
+                        long.TryParse(readRows.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long rows))
+                    {
+                        return rows;
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Diagnostics header only; a malformed value must not fail the query.
+                }
+            }
+
+            return null;
+        }
+
+        private static string FormatTimestamp(DateTimeOffset value)
+            => value.UtcDateTime.ToString(ClickHouseTimestampFormat, CultureInfo.InvariantCulture);
+
+        /// <summary>Rounds up to the next whole millisecond (formatting already truncates, i.e. rounds down).</summary>
+        private static DateTimeOffset CeilingToMillisecond(DateTimeOffset value)
+        {
+            long remainder = value.UtcTicks % TimeSpan.TicksPerMillisecond;
+            return remainder == 0 ? value : value.AddTicks(TimeSpan.TicksPerMillisecond - remainder);
+        }
+
+        /// <summary>
+        /// ClickHouse URL-decodes <c>param_*</c> values and then parses them in Escaped (TSV) format,
+        /// where backslash starts an escape sequence and a raw tab/newline is invalid. Encode accordingly
+        /// so the value arrives byte-for-byte (including the LIKE escapes added by the translator).
+        /// </summary>
+        public static string EscapeParameterValue(string value)
+            => value.Replace("\\", "\\\\").Replace("\t", "\\t").Replace("\n", "\\n").Replace("\r", "\\r");
+
+        /// <summary>
+        /// Parses a stored timestamp in any <c>date_time_output_format</c> ClickHouse can be configured with:
+        /// <c>simple</c> ("2026-11-28 10:15:30.123"), <c>iso</c> ("2026-11-28T10:15:30.123Z") or
+        /// <c>unix_timestamp</c> ("1764324930.123"). Anything else is a store error, never a made-up date.
+        /// </summary>
+        public static DateTimeOffset ParseStoredTimestamp(string? value)
+        {
+            const DateTimeStyles Utc = DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal;
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                if (DateTimeOffset.TryParseExact(value, ClickHouseTimestampFormat, CultureInfo.InvariantCulture, Utc, out var simple))
+                {
+                    return simple;
+                }
+
+                if (value.Contains('T') &&
+                    DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, Utc, out var iso))
+                {
+                    return iso;
+                }
+
+                if (decimal.TryParse(value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var seconds))
+                {
+                    return DateTimeOffset.FromUnixTimeMilliseconds((long)decimal.Round(seconds * 1000m));
+                }
+            }
+
+            throw new LogStoreUnavailableException("ClickHouse returned a timestamp in an unsupported format.");
+        }
+
+        private static TumLogEntry ToEntry(ClickHouseLogRow row) => new()
+        {
+            LogId = row.LogId,
+            TimestampUtc = ParseStoredTimestamp(row.Timestamp),
+            EventName = row.EventName,
+            Category = Enum.TryParse<LogCategory>(row.Category, out var category) ? category : LogCategory.AuditTrail,
+            Severity = row.Severity,
+            ApplicationName = row.ApplicationName,
+            Environment = row.Environment,
+            UserId = row.UserId,
+            ClientIp = row.ClientIp,
+            RequestPath = row.RequestPath,
+            HttpMethod = row.HttpMethod,
+            StatusCode = row.StatusCode,
+            ExecutionDurationMs = row.ExecutionDurationMs,
+            PayloadSanitized = row.PayloadSanitized,
+            PiiRedactedCount = row.PiiRedactedCount,
+            TamperProofHash = row.TamperProofHash,
+            PreviousEntryHash = row.PreviousEntryHash,
+            MerkleRoot = row.MerkleRoot,
+            CorrelationId = row.CorrelationId,
+            StandardAction = row.StandardAction,
+            DefenseModeApplied = Enum.TryParse<ThreatDefenseMode>(row.DefenseMode, out var mode) ? mode : ThreatDefenseMode.AuditOnly,
+            ComplianceFlags = (ComplianceStandard)row.ComplianceFlags
+        };
+
+        private static void ValidateTransportSecurity(ClickHouseSinkOptions options)
+        {
+            bool hasCredentials = !string.IsNullOrEmpty(options.Username) || !string.IsNullOrEmpty(options.Password);
+            if (!hasCredentials)
+            {
+                return;
+            }
+
+            if (!Uri.TryCreate(options.EndpointUri?.Trim(), UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                throw new InvalidOperationException("ClickHouse EndpointUri must be an absolute http(s) URL.");
+            }
+
+            if (uri.Scheme == Uri.UriSchemeHttps)
+            {
+                return;
+            }
+
+            bool isLoopback = uri.IsLoopback || (IPAddress.TryParse(uri.Host, out var ip) && IPAddress.IsLoopback(ip));
+            if (isLoopback)
+            {
+                return;
+            }
+
+            if (!IsPrivateOrInClusterHost(uri.Host) || !options.AllowInsecureTransport)
+            {
+                throw new InvalidOperationException(
+                    $"ClickHouse credentials cannot be sent over cleartext http:// to '{uri.Host}'. Use an https:// endpoint.");
+            }
+        }
+
+        private static bool IsPrivateOrInClusterHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                return false;
+            }
+
+            if (IPAddress.TryParse(host, out var ip))
+            {
+                if (IPAddress.IsLoopback(ip))
+                {
+                    return true;
+                }
+
+                byte[] bytes = ip.GetAddressBytes();
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && bytes.Length == 4)
+                {
+                    return bytes[0] == 10 ||
+                           (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+                           (bytes[0] == 192 && bytes[1] == 168) ||
+                           (bytes[0] == 169 && bytes[1] == 254);
+                }
+
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && bytes.Length == 16)
+                {
+                    return (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80);
+                }
+
+                return false;
+            }
+
+            return !host.Contains('.', StringComparison.Ordinal) ||
+                   host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".svc.cluster.local", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static readonly Regex IdentifierRegex = new(
             @"^[A-Za-z_][A-Za-z0-9_]{0,127}$",
             RegexOptions.Compiled,
