@@ -19,6 +19,7 @@ export const TAB_ROUTES: Record<ActiveTab, string> = {
   compliance: '/compliance',
   audit: '/audit',
   deployment: '/deployment',
+  integrations: '/integrations',
   settings: '/settings',
 };
 
@@ -39,6 +40,7 @@ const ROUTE_TO_TAB: Record<string, ActiveTab> = {
   '/compliance': 'compliance',
   '/audit': 'audit',
   '/deployment': 'deployment',
+  '/integrations': 'integrations',
   '/settings': 'settings',
 };
 
