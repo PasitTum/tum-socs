@@ -482,7 +482,8 @@ public sealed class OAuth2OidcTests
                 Assert.Equal("SOC Tier 2 Analyst", userInfo.Name);
                 Assert.Equal("SOCAnalyst", userInfo.Role);
                 Assert.Equal("Threat Hunting", userInfo.Department);
-                Assert.Contains("siem:read", userInfo.Permissions);
+                Assert.Contains("radar:read", userInfo.Permissions);
+                Assert.Contains("incidents:write", userInfo.Permissions);
                 Assert.DoesNotContain("users:manage", userInfo.Permissions);
             }
         }
@@ -1168,7 +1169,8 @@ public sealed class OAuth2OidcTests
                     Assert.NotNull(localPrincipal);
                     Assert.Equal("somchai.secops", localPrincipal.Username);
                     Assert.Equal(AdminUserRoles.Administrator, localPrincipal.Role);
-                    Assert.Contains("oidc:manage", localPrincipal.Permissions);
+                    Assert.Contains("settings:manage", localPrincipal.Permissions);
+                    Assert.Contains("users:manage", localPrincipal.Permissions);
 
                     // Step 4: Replaying the same callback state MUST fail closed
                     var replayedCallback = await federation.HandleCallbackAsync("upstream-auth-code-777", redirect.State, callbackUrl);
@@ -1324,13 +1326,13 @@ public sealed class OAuth2OidcTests
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.GetProviders))!.GetCustomAttribute<AllowAnonymousAttribute>());
         Assert.Contains(
             typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.GetConfig))!.GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == "settings:manage");
         Assert.Contains(
             typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.UpdateConfig))!.GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == "settings:manage");
         Assert.Contains(
             typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.TestDiscovery))!.GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Roles == "Admin");
+            a => a.Policy == "settings:manage");
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.Login))!.GetCustomAttribute<AllowAnonymousAttribute>());
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.Callback))!.GetCustomAttribute<AllowAnonymousAttribute>());
     }
