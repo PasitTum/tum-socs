@@ -1,0 +1,20 @@
+# Sourcery configuration file
+# Reference: https://docs.sourcery.ai/Configuration/Project-Settings/
+
+version: "1"
+
+# Ignore generated, build, and vendor directories to respect character review limits
+ignore:
+  - "**/bin/**"
+  - "**/obj/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/wwwroot/assets/**"
+  - "artifacts/**"
+  - "deploy/docker-sandbox/**"
+
+github:
+  # Disable automatic pull request creation by Sourcery
+  sourcery_branch: false
+  # Request review only from author
+  request_review: author
