@@ -337,8 +337,10 @@ export const DEFAULT_ROLE_PRESETS: Record<string, PermissionCode[]> = {
 
 export const TAB_ORDER: readonly ActiveTab[] = [
   'radar',
+  'hunting',
   'explorer',
   'graph',
+  'mitre',
   'incidents',
   'rules',
   'decoders',
@@ -385,8 +387,11 @@ export function hasAnyPermission(
 export function getRequiredPermissionForTab(tab: ActiveTab): PermissionCode | readonly PermissionCode[] {
   switch (tab) {
     case 'radar':
+    case 'hunting':
     case 'graph':
       return PERMISSIONS.RADAR_READ;
+    case 'mitre':
+      return PERMISSIONS.RULES_READ;
     case 'explorer':
       return PERMISSIONS.LOGS_READ;
     case 'incidents':

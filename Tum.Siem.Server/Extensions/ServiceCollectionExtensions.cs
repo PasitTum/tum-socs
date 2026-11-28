@@ -133,6 +133,13 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<ILogger<EndpointDepthService>>(),
             sp.GetService<IEbpfFileTracingService>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IThreatHuntingService>(sp => new ThreatHuntingService(
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<ISigmaRuleEngine>(),
+            sp.GetRequiredService<IAgentFleetService>(),
+            sp.GetRequiredService<IEndpointDepthService>(),
+            sp.GetService<IEbpfFileTracingService>(),
+            sp.GetService<TimeProvider>()));
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 
