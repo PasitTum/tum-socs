@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "world": "metropolitan-dispatch-slate",
+  "mode": "operate",
+  "seedReference": "seed:e54be16c98af6687",
+  "tokens": {
+    "color": {
+      "bg-ground": "#141619",
+      "bg-rail": "#191c21",
+      "bg-surface": "#1d2127",
+      "bg-elevated": "#252a32",
+      "bg-well": "#101215",
+      "border-hairline": "#2b3038",
+      "border-strong": "#3b424d",
+      "ink-primary": "#edeae2",
+      "ink-secondary": "#a1a8b3",
+      "ink-muted": "#767e8b",
+      "accent-dispatch": "#d99b26",
+      "accent-dispatch-hover": "#e5ad3c",
+      "accent-dispatch-ink": "#141619",
+      "state-critical": "#e05246",
+      "state-warning": "#d99b26",
+      "state-verified": "#3ea87a",
+      "state-info": "#5b9bd5"
+    },
+    "font": {
+      "sans": "IBM Plex Sans Thai",
+      "mono": "JetBrains Mono"
+    },
+    "radius": {
+      "control": "3px",
+      "stamp": "2px"
+    }
+  }
+}

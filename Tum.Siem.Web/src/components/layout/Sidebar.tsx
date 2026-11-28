@@ -1,24 +1,36 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   Shield,
   Search,
   Network,
+  Briefcase,
   FileCode,
+  Server,
+  Cpu,
   Scale,
   Boxes,
-  CheckCircle2,
-  UserCheck,
-  Radio,
+  Settings,
   X,
 } from 'lucide-react';
 import type { SystemStatus } from '../../types/siem';
 import type { UserProfile } from '../../types/auth';
 import { translations, type Language } from '../../i18n/translations';
+import { TAB_ROUTES } from '../../utils/router';
 
-export type ActiveTab = 'radar' | 'explorer' | 'graph' | 'rules' | 'compliance' | 'deployment';
+export type ActiveTab =
+  | 'radar'
+  | 'explorer'
+  | 'graph'
+  | 'incidents'
+  | 'rules'
+  | 'agents'
+  | 'ai'
+  | 'compliance'
+  | 'deployment'
+  | 'settings';
 
 interface SidebarProps {
   activeTab: ActiveTab;
@@ -41,143 +53,157 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const t = translations[lang];
 
-  const navItems = [
-    { id: 'radar' as ActiveTab, label: t.navRadar, subtitle: t.navRadarSub, icon: Shield },
-    { id: 'explorer' as ActiveTab, label: t.navExplorer, subtitle: t.navExplorerSub, icon: Search },
-    { id: 'graph' as ActiveTab, label: t.navGraph, subtitle: t.navGraphSub, icon: Network },
-    { id: 'rules' as ActiveTab, label: t.navRules, subtitle: t.navRulesSub, icon: FileCode },
-    { id: 'compliance' as ActiveTab, label: t.navCompliance, subtitle: t.navComplianceSub, icon: Scale },
-    { id: 'deployment' as ActiveTab, label: t.navDeployment, subtitle: t.navDeploymentSub, icon: Boxes },
+  useEffect(() => {
+    if (!isMobileOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseMobile?.();
+    };
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [isMobileOpen, onCloseMobile]);
+
+  const navItems: { id: ActiveTab; label: string; icon: React.FC<{ className?: string }> }[] = [
+    { id: 'radar', label: t.navRadar, icon: Shield },
+    { id: 'explorer', label: t.navExplorer, icon: Search },
+    { id: 'graph', label: t.navGraph, icon: Network },
+    { id: 'incidents', label: t.navIncidents, icon: Briefcase },
+    { id: 'rules', label: t.navRules, icon: FileCode },
+    { id: 'agents', label: t.navAgents, icon: Server },
+    { id: 'ai', label: t.navAi, icon: Cpu },
+    { id: 'compliance', label: t.navCompliance, icon: Scale },
+    { id: 'deployment', label: t.navDeployment, icon: Boxes },
+    { id: 'settings', label: t.navSettings, icon: Settings },
   ];
 
+  const chainLabel = status
+    ? status.chainIntact
+      ? 'VERIFIED'
+      : 'UNVERIFIED'
+    : 'UNAVAILABLE';
+
   const sidebarContent = (
-    <div className="flex flex-col h-full p-4 select-none relative z-20">
+    <div className="flex flex-col h-full w-full select-none">
       {/* Brand Header */}
-      <div className="flex items-center justify-between pb-4 border-b border-[#21262d] mb-4">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded bg-[#1f6feb] flex items-center justify-center text-white shrink-0">
-            <Shield className="w-5 h-5 fill-current" />
+      <div className="h-14 px-5 flex items-center justify-between border-b border-[var(--border-hairline)] shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-6 h-6 rounded-[2px] bg-[var(--accent-dispatch)] text-[var(--accent-dispatch-ink)] flex items-center justify-center shrink-0">
+            <Shield className="w-3.5 h-3.5 stroke-[2.25]" />
           </div>
-          <div>
-            <h2 className="text-sm font-bold tracking-tight text-[#f0f6fc]">
-              {t.brandName}
-            </h2>
-            <span className="text-[10px] font-mono text-[#8b949e] uppercase tracking-wider block">
-              {t.brandSubtitle}
-            </span>
-          </div>
+          <span className="text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate">
+            {t.brandName}
+          </span>
         </div>
 
-        {/* Mobile Close Button */}
         {onCloseMobile && (
           <button
             type="button"
             onClick={onCloseMobile}
-            className="lg:hidden p-1.5 rounded bg-[#161b22] border border-[#30363d] text-[#8b949e] hover:text-white cursor-pointer"
+            aria-label="Close navigation menu"
+            className="lg:hidden p-1.5 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         )}
       </div>
 
-      {/* Navigation Items */}
-      <nav className="flex flex-col gap-1 flex-grow">
+      {/* Primary Route Navigation */}
+      <nav aria-label="Main navigation" className="flex-1 overflow-y-auto py-4 px-3 space-y-0.5">
         {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
           return (
-            <button
+            <a
               key={item.id}
-              type="button"
-              onClick={() => {
+              href={TAB_ROUTES[item.id]}
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                e.preventDefault();
                 onTabChange(item.id);
                 onCloseMobile?.();
               }}
-              className={`flex items-center gap-3 px-3 py-2.5 rounded text-left transition-colors cursor-pointer ${
+              aria-current={isActive ? 'page' : undefined}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-[3px] text-left text-[13px] transition-colors duration-150 cursor-pointer ${
                 isActive
-                  ? 'bg-[#161b22] text-[#f0f6fc] font-semibold border-l-2 border-[#1f6feb]'
-                  : 'text-[#8b949e] hover:text-[#f0f6fc] hover:bg-[#161b22]/50 border-l-2 border-transparent'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-surface)] font-normal'
               }`}
             >
-              <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#58a6ff]' : 'text-[#8b949e]'}`} />
-              <div className="flex flex-col overflow-hidden">
-                <span className="text-xs leading-tight truncate">{item.label}</span>
-                <span className="text-[10px] text-[#6e7681] font-mono truncate">{item.subtitle}</span>
-              </div>
-            </button>
+              <Icon
+                className={`w-4 h-4 shrink-0 ${
+                  isActive ? 'text-[var(--accent-dispatch)]' : 'text-[var(--ink-muted)]'
+                }`}
+              />
+              <span className="truncate">{item.label}</span>
+            </a>
           );
         })}
       </nav>
 
-      {/* Authenticated User & System Status Box */}
-      <div className="mt-auto pt-3 border-t border-[#21262d] space-y-2">
-        {/* User Card */}
-        {user && (
-          <div className="bg-[#161b22] border border-[#21262d] rounded p-2.5 flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded bg-[#21262d] text-[#8b949e] flex items-center justify-center shrink-0">
-              <UserCheck className="w-4 h-4" />
-            </div>
-            <div className="overflow-hidden">
-              <span className="text-xs font-semibold text-[#f0f6fc] block truncate">{user.fullName}</span>
-              <span className="text-[10px] text-[#8b949e] font-mono block truncate">
-                Role: {user.role}
+      {/* Bottom Custody & Operator Readout (flat hairline rows, no nested boxes) */}
+      <div className="mt-auto border-t border-[var(--border-hairline)] px-5 py-4 space-y-4">
+        <dl className="space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-[var(--ink-muted)]">{t.engineStatus}</dt>
+            <dd>
+              <span className={`stamp ${status?.chainIntact ? 'stamp-verified' : status ? 'stamp-warning' : 'stamp-critical'}`}>
+                {status ? status.status.toUpperCase() : 'OFFLINE'}
               </span>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-[var(--ink-muted)]">{t.wormSeal}</dt>
+            <dd
+              className={`font-tabular text-[11px] font-semibold ${
+                status?.chainIntact ? 'text-[var(--state-verified)]' : 'text-[var(--ink-secondary)]'
+              }`}
+            >
+              {chainLabel}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-[var(--ink-muted)]">{t.retention}</dt>
+            <dd className="font-tabular text-[11px] text-[var(--ink-primary)]">
+              {status?.wormRetentionDays != null ? `${status.wormRetentionDays} ${t.days}` : 'N/A'}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-[var(--ink-muted)]">{t.sigmaRules}</dt>
+            <dd className="font-tabular text-[11px] text-[var(--ink-primary)]">
+              {status?.activeSigmaRules != null ? `${status.activeSigmaRules}` : 'N/A'}
+            </dd>
+          </div>
+        </dl>
+
+        {user && (
+          <div className="pt-3 border-t border-[var(--border-hairline)]">
+            <div className="text-xs font-medium text-[var(--ink-primary)] truncate">{user.fullName}</div>
+            <div className="text-[11px] text-[var(--ink-muted)] font-tabular truncate mt-0.5">
+              {user.role}
             </div>
           </div>
         )}
-
-        {/* Engine Status Box */}
-        <div className="bg-[#161b22] border border-[#21262d] rounded p-3 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-[#8b949e] flex items-center gap-1.5 font-mono">
-              <Radio className="w-3 h-3 text-[#2ea043]" />
-              {t.engineStatus}
-            </span>
-            <span className="text-[9px] uppercase font-mono px-1.5 py-0.5 rounded bg-[#2ea043]/15 text-[#2ea043] font-semibold border border-[#2ea043]/30">
-              {status?.status ?? 'OPERATIONAL'}
-            </span>
-          </div>
-
-          <div className="text-[10px] text-[#8b949e] space-y-1 font-mono">
-            <div className="flex items-center justify-between">
-              <span className="text-[#6e7681]">{t.wormSeal}</span>
-              <span className="text-[#2ea043] font-semibold flex items-center gap-1">
-                <CheckCircle2 className="w-3 h-3" /> CCA Sec 26
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#6e7681]">{t.retention}</span>
-              <span className="text-[#c9d1d9] font-medium">
-                {status?.wormRetentionDays ?? 90} {t.days}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#6e7681]">{t.sigmaRules}</span>
-              <span className="text-[#c9d1d9] font-medium">
-                {status?.activeSigmaRules ?? 6} {t.loaded}
-              </span>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
   );
 
   return (
     <>
-      {/* Desktop Persistent Sidebar */}
-      <aside className="hidden lg:flex w-64 bg-[#0d1117] border-r border-[#21262d] shrink-0 min-h-screen">
+      <aside className="hidden lg:flex w-56 bg-[var(--bg-rail)] border-r border-[var(--border-hairline)] shrink-0 sticky top-0 h-screen">
         {sidebarContent}
       </aside>
 
-      {/* Mobile & Tablet Slide-out Drawer Overlay */}
       {isMobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden">
           <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-none transition-opacity"
+            className="fixed inset-0 bg-black/70"
             onClick={onCloseMobile}
           />
-          <div className="fixed inset-y-0 left-0 w-72 max-w-[85vw] bg-[#0d1117] border-r border-[#30363d] flex flex-col z-50">
+          <div className="fixed inset-y-0 left-0 w-64 max-w-[85vw] bg-[var(--bg-rail)] border-r border-[var(--border-strong)] flex flex-col z-50">
             {sidebarContent}
           </div>
         </div>

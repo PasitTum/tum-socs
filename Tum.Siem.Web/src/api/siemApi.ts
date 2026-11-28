@@ -2,6 +2,10 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 import type {
+  AiConnectionTestResult,
+  AiProviderConfig,
+  AiThreatAnalysisResult,
+  AnalyzeAttackRequest,
   AttackGraphData,
   ComplianceAuditSummary,
   EventQueryResult,
@@ -11,6 +15,7 @@ import type {
   SystemStatus,
   ThreatDashboardSummary,
   TumLogEntry,
+  UpdateAiProviderConfigRequest,
 } from '../types/siem';
 import type {
   DatasetCatalogResponse,
@@ -178,6 +183,45 @@ export const siemApi = {
     return handleResponse<RegisterSigmaRuleResult>(res);
   },
 
+  async deleteSigmaRule(ruleId: string): Promise<import('../types/siem').DeleteSigmaRuleResult> {
+    const res = await fetch(`${API_BASE}/sigma/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+      headers: { ...getAuthHeader() },
+    });
+    return handleResponse<import('../types/siem').DeleteSigmaRuleResult>(res);
+  },
+
+  async uploadSigmaRuleFiles(files: File[]): Promise<import('../types/siem').UploadSigmaRulesResult> {
+    const formData = new FormData();
+    for (const file of files) {
+      formData.append('files', file, file.name);
+    }
+
+    const res = await fetch(`${API_BASE}/sigma/rules/upload`, {
+      method: 'POST',
+      headers: { ...getAuthHeader() },
+      body: formData,
+    });
+
+    if (res.status === 401) {
+      localStorage.removeItem('tum_siem_token');
+      localStorage.removeItem('tum_siem_user');
+    }
+
+    if (res.status === 400) {
+      try {
+        const structured = (await res.json()) as import('../types/siem').UploadSigmaRulesResult;
+        if (structured && Array.isArray(structured.errors)) {
+          return structured;
+        }
+      } catch {
+        // fallback to standard error handling
+      }
+    }
+
+    return handleResponse<import('../types/siem').UploadSigmaRulesResult>(res);
+  },
+
   // Deployment Generator Endpoints
   async generateDeployment(config: Partial<import('../types/siem').DeploymentConfig>): Promise<import('../types/siem').DeploymentBundle> {
     const res = await fetch(`${API_BASE}/deployment/generate`, {
@@ -243,21 +287,44 @@ export const siemApi = {
     return handleResponse<import('../types/siem').HostCommandResult>(res);
   },
 
-  async runLoadTest(scenario: Partial<import('../types/siem').LoadTestScenario>): Promise<import('../types/siem').LoadTestRunResult> {
-    const res = await fetch(`${API_BASE}/infra/loadtest/start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
-      body: JSON.stringify(scenario),
+  // Model-Agnostic BYOM AI Threat Analyzer Endpoints
+  async getAiConfig(): Promise<AiProviderConfig> {
+    const res = await fetch(`${API_BASE}/ai/config`, {
+      headers: { ...getAuthHeader() },
     });
-    return handleResponse<import('../types/siem').LoadTestRunResult>(res);
+    return handleResponse<AiProviderConfig>(res);
   },
 
-  async generateReadinessCertificate(result?: Partial<import('../types/siem').LoadTestRunResult>): Promise<import('../types/siem').InfraReadinessCertificate> {
-    const res = await fetch(`${API_BASE}/infra/loadtest/certificate`, {
+  async updateAiConfig(request: UpdateAiProviderConfigRequest): Promise<AiProviderConfig> {
+    const res = await fetch(`${API_BASE}/ai/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify(request),
+    });
+    return handleResponse<AiProviderConfig>(res);
+  },
+
+  async testAiConnection(request?: UpdateAiProviderConfigRequest): Promise<AiConnectionTestResult> {
+    const headers: Record<string, string> = { ...getAuthHeader() };
+    let body: string | undefined;
+    if (request) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(request);
+    }
+    const res = await fetch(`${API_BASE}/ai/test`, {
+      method: 'POST',
+      headers,
+      body,
+    });
+    return handleResponse<AiConnectionTestResult>(res);
+  },
+
+  async analyzeThreatsWithAi(request: AnalyzeAttackRequest): Promise<AiThreatAnalysisResult> {
+    const res = await fetch(`${API_BASE}/ai/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
-      body: JSON.stringify(result ?? {}),
+      body: JSON.stringify(request),
     });
-    return handleResponse<import('../types/siem').InfraReadinessCertificate>(res);
+    return handleResponse<AiThreatAnalysisResult>(res);
   },
 };
