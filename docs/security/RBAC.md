@@ -9,11 +9,11 @@
 
 `AuthService` binds three built-in role templates (`Administrator`, `SOCAnalyst`, `ComplianceAuditor`), combines them with Permission Group grants (`groups:manage`), and allows explicit per-user overrides (`users_registry.json` or PostgreSQL `permissions_json`):
 
-| Role | Default Scope & Responsibilities | Notable Restrictions |
+| Role | Default Scope & Responsibilities | Default Restrictions (Before Overrides / Groups) |
 | :--- | :--- | :--- |
 | **`Administrator`** | Full grant of all **35** `SiemPermissions` across system configuration, user/group management, OIDC, AI setup, integrations, Sigma rules, and operations. | Protected against self-deletion and deletion/demotion of the last active Administrator (fail-closed `400`). |
-| **`SOCAnalyst`** | Operational monitoring, log ingestion/query, incident triage (`incidents:read/write`), Sigma read/sandbox (`rules:read`), posture scans, agents read, AI analysis (`ai:analyze`). | Cannot modify users/groups, alerts, system settings, OIDC, AI credentials, or delete rules/incidents/agents. |
-| **`ComplianceAuditor`** | Read-only radar/logs/incidents/rules/posture + Compliance read (`compliance:read`) + Web Activity Audit read & export (`audit:read`, `audit:export`). | Strictly cannot ingest logs, mutate rules/settings, operate infra/connectors, or manage accounts. |
+| **`SOCAnalyst`** | Operational monitoring, log ingestion/query, incident triage (`incidents:read/write`), Sigma read/sandbox (`rules:read`), posture scans, agents read, AI analysis (`ai:analyze`). | Default template omits user/group administration, alert channels, system settings, OIDC, AI config, and destructive deletions unless granted via groups/overrides. |
+| **`ComplianceAuditor`** | Read-only radar/logs/incidents/rules/posture + Compliance read (`compliance:read`) + Web Activity Audit read & export (`audit:read`, `audit:export`). | Default template omits log ingestion, settings/rule mutations, infra/connectors, and account management unless an administrator adds explicit overrides or group memberships. |
 
 ---
 
@@ -49,8 +49,11 @@
 
 ## 3. Permission Scope & Tenant Isolation
 
-### Current Scope Model (`IMPLEMENTED`)
-Every permission above operates at **Single-Tenant Instance Scope** (`permission` JWT claim verified via ASP.NET Core authorization policies on every endpoint and mirrored in `Tum.Siem.Web` route guards).
+### Current Scope & Enforcement Model (`IMPLEMENTED`)
+Every permission above operates at **Single-Tenant Instance Scope**:
+- **Local HMAC Bearer Tokens:** Tokens do not embed static permission claims; `BearerTokenAuthenticationHandler` resolves effective permissions live from `AuthService` (role template + permission groups + user overrides) and materializes `permission` claims onto the `ClaimsPrincipal` checked by server-side `SiemPermissions` policies.
+- **RS256 OIDC Access Tokens:** Claims in validated OIDC JWTs are evaluated against the same ASP.NET Core authorization policies and mirrored in `Tum.Siem.Web` route guards.
+- **Agent Ingest Endpoints:** Anonymous ingestion routes (`AgentIngestController`, `AgentsController.Heartbeat`, `EndpointDepthController`) bypass user permission policies and authenticate instead via constant-time `X-Agent-Token` hash verification.
 
 ### Multi-Tenant Isolation Model (`PLANNED`)
 A repository-wide search across `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, and `Tum.Log` confirms **no `TenantId` isolation layer is currently implemented in C# code** (`Phase 3` / `Phase 6` Commercial Enterprise milestone). Before supporting multi-tenant hosting:

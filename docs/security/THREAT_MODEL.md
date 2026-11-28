@@ -8,7 +8,7 @@
 
 | Asset | Sensitivity | Durability & Integrity Mechanism |
 | :--- | :--- | :--- |
-| **WORM Security Audit Ledger** (`tumlog_*.jsonl`) | High (Evidentiary / Legal) | Append-only SHA-256 v2 chaining + Binary Merkle Root (`TamperProofLogChain`). |
+| **WORM Security Audit Ledger** (`tumlog_*.jsonl`) | High (Evidentiary / Legal) | Append-only SHA-256 v2 chaining + Binary Merkle Root (`TamperProofLogChain`). *Retention boundary:* local JSONL files remain regular writable files while the process is stopped (tail truncation or file deletion before startup resets the loaded head/count unless backed by OS append-only flags, immutable snapshots, or external WORM/S3 Object Lock + independent head checkpoints). |
 | **Operator Credentials & Signing Keys** | Critical | PBKDF2-SHA256 (`120k` iter), JTI revocation table, RS256 OIDC keys, masked API responses. |
 | **Endpoint Agent Credentials** | High | Stored exclusively as SHA-256 digests (`TokenHashHex`), verified in constant time. |
 | **BYOM AI & Connector API Keys** | High | Persisted server-side in config stores (`ai_provider_config.json` / `cloud_connectors_config.json`); always returned masked to callers. |

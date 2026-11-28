@@ -8,7 +8,7 @@
 
 | Layer | Control | Implementation Reference | Status |
 | :--- | :--- | :--- | :--- |
-| **Transport (Edge / Kestrel)** | TLS 1.2 / TLS 1.3 minimum enforced; fail-closed startup guard when `TUM_REQUIRE_TLS=true` (`ASPNETCORE_URLS` must include `https://` + valid cert/key files). | `Tum.Siem.Server/Program.cs` | `IMPLEMENTED` |
+| **Transport (Edge / Kestrel)** | TLS 1.2 / TLS 1.3 minimum enforced; `TUM_REQUIRE_TLS=true` verifies `ASPNETCORE_URLS` contains `https://` and valid cert/key files. *(Limitation: `Program.cs` does not reject mixed `http://;https://` bindings, so operators must configure HTTPS-only URLs such as `https://+:5200` in Production.)* | `Tum.Siem.Server/Program.cs` | `IMPLEMENTED` |
 | **Downstream Columnar Transport** | Rejects cleartext `http://` ClickHouse credentials to external hosts (even with `AllowInsecureTransport=true`) and requires explicit private opt-in for non-loopback cluster `http://`. | `ClickHouseStorageOptions`, `ClickHouseSinkAdapter` (CWE-319) | `IMPLEMENTED` |
 | **CORS & Rate Limiting** | Wildcard `*` CORS explicitly stripped; `FixedWindow` rate limiter (`auth-endpoint-limit`, default `60/min`) protects anonymous auth/OIDC endpoints (`429 ProblemDetails`). | `Tum.Siem.Server/Extensions/ServiceCollectionExtensions.cs` | `IMPLEMENTED` |
 | **Exception Hygiene** | RFC 7807 Problem Details without internal stack-trace exposure in Production; upstream store outages return explicit `503 Service Unavailable`. | `GlobalExceptionMiddleware.cs` | `IMPLEMENTED` |

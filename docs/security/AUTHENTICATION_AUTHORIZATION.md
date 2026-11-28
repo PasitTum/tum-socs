@@ -24,20 +24,20 @@ flowchart LR
 | Mechanism | Details & Cryptographic Posture | Code Reference | Status |
 | :--- | :--- | :--- | :--- |
 | **Local Operator Auth** | Passwords hashed using PBKDF2-SHA256 (`120,000` iterations, 16-byte CSPRNG salt). Accounts persist in PostgreSQL (`app_users`) or atomic `users_registry.json`. Fails closed when unconfigured (`No Auth accounts configured`). | `Tum.Siem.Infrastructure/Identity/AuthService.cs`, `AuthController.cs` | `IMPLEMENTED` |
-| **Signing Key Strategy** | Reads `Auth:SigningKey` or `TUM_AUTH_SECRET`; generates an ephemeral CSPRNG 256-bit HMAC key per process if unset (with startup warning). Revoked JTIs persist in `auth_revoked_tokens`. | `AuthService.cs`, `PostgresControlPlaneStore.cs` | `IMPLEMENTED` |
+| **Signing Key Strategy & Revocation** | Reads `Auth:SigningKey` or `TUM_AUTH_SECRET`; generates an ephemeral CSPRNG 256-bit HMAC key per process if unset. Durable JTI revocation (`auth_revoked_tokens`) persists across restarts **only when PostgreSQL (`PostgresControlPlaneStore`) is configured**; local JSON mode keeps revoked JTIs in RAM only. | `AuthService.cs`, `PostgresControlPlaneStore.cs` | `IMPLEMENTED` |
 | **OAuth 2.0 PKCE + RS256 OIDC** | RFC 6749 Authorization Code + mandatory RFC 7636 S256 `code_verifier`, RS256 ID Tokens, `/.well-known/openid-configuration`, public JWKS (`/.well-known/jwks.json`), RFC 7009 token revocation. | `OidcProviderService.cs`, `OAuth2OidcController.cs` | `IMPLEMENTED` |
-| **External OIDC Federation** | Configurable External IdP SSO (`Google`, `Microsoft`, `GitHub`, custom OIDC) with discovery validation and claim-to-role mapping. | `OidcFederationService.cs`, `OidcFederationController.cs` | `IMPLEMENTED` |
+| **External IdP SSO / OIDC Federation** | Configurable External SSO: Google/Microsoft/Keycloak/Generic OIDC use OIDC discovery & ID-token verification, whereas **GitHub defaults to standard OAuth 2.0 endpoints (`Authorize` + `UserInfo`)** without OIDC discovery. | `OidcFederationService.cs`, `OidcFederationController.cs` | `IMPLEMENTED` |
 | **Endpoint Agent Auth** | Enrollment issues one-time CSPRNG token; server stores only SHA-256 hash (`TokenHashHex`) and verifies `X-Agent-Token` in constant time. | `AgentFleetService.cs`, `AgentIngestController.cs` | `IMPLEMENTED` |
 
 ---
 
 ## 3. `[AllowAnonymous]` Endpoint Surface
 
-Only explicitly public bootstrap/discovery/agent-token routes carry `[AllowAnonymous]`:
+Only explicitly public bootstrap, discovery, or agent-token routes carry `[AllowAnonymous]`:
 - `AuthController.Login` (rate-limited `auth-endpoint-limit`)
-- `OAuth2OidcController` (`openid-configuration`, `jwks.json`, `authorize`, `token`, `revoke`, `userinfo`)
-- `OidcFederationController` (`providers`, `login`, `callback`)
+- `OAuth2OidcController`: `openid-configuration`, `jwks.json`, `authorize`, `token`, `revoke` *(note: `userinfo` requires `[Authorize]`)*
+- `OidcFederationController`: `providers`, `login`, `callback`
 - `StatusController.GetStatus` (returns health/integrity summary; returns `NtpSynchronizedWith = null` rather than synthetic values)
-- Agent telemetry endpoints (`AgentIngestController`, `AgentsController.Heartbeat`, `FimController`/`EndpointDepthController` ingest paths) which verify `X-Agent-Token` directly and fail closed (`401`) on mismatch.
+- Agent telemetry ingestion routes (`AgentIngestController`, `AgentsController.Heartbeat`, and `EndpointDepthController` inventory/FIM snapshot ingest endpoints) which authenticate via `X-Agent-Token` hash verification and fail closed (`401`) on mismatch *(read routes in `FimController` require `[Authorize(Policy = "agents:read")]`)*.
 
 All operational, hunting, compliance, log query, user/group administration, alert channel, AI config, and settings endpoints enforce `[Authorize]` + server-side `SiemPermissions` policies.
