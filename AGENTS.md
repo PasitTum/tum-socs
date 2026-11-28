@@ -21,7 +21,12 @@ Every AI coding agent operating within `tum-socs` must strictly adhere to the fo
 3. **Zero-Persona & Direct Communication:**
    - Do not use performative filler or sycophancy. Output direct technical data, metrics, and actionable architectural trade-offs.
 
-4. **Verification Gate:**
+4. **Strict Segregation of Test & Mock Artifacts (Zero-Mock in Production Folders):**
+   - Absolutely NO mock classes, fake data generators, simulated harnesses, or test functions are permitted inside production project directories (`Tum.Log`, `Tum.Siem.Server`, `Tum.Siem.Web`).
+   - If testing, mocking, or simulation is required, it MUST be created in a completely separate test project or directory (e.g. `tests/`). Never mix test/mock code into the same folder as production code.
+   - Any telemetry metrics that cannot be read from authentic OS/kernel interfaces must return `null` or an explicit unsupported state, never fabricated or calculated from unrelated metrics.
+
+5. **Verification Gate:**
    - Before completing tasks, run:
      ```powershell
      dotnet build

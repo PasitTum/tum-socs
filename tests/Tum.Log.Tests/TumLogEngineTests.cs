@@ -191,5 +191,162 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal("High", attr.Severity);
             Assert.True(attr.CaptureParameters);
         }
+
+        [Fact]
+        public async Task TamperProofLogChain_SurvivesRestart_AndDetectsTamperingOnDisk()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "tumlog_restart_" + Guid.NewGuid().ToString("N"));
+            var options = new TumLogOptions { StorageDirectory = tempDir, WormRetentionDays = 90 };
+
+            try
+            {
+                var chain1 = new TamperProofLogChain(options);
+                var r1 = await chain1.AppendEntryAsync(new TumLogEntry
+                {
+                    EventName = "AUTH.LOGIN",
+                    PayloadSanitized = "Initial login",
+                    ClientIp = "10.0.0.1",
+                    UserId = "alice",
+                    StatusCode = 200
+                });
+                var r2 = await chain1.AppendEntryAsync(new TumLogEntry
+                {
+                    EventName = "DATA.READ",
+                    PayloadSanitized = "Read profile",
+                    ClientIp = "10.0.0.1",
+                    UserId = "alice",
+                    StatusCode = 200
+                });
+
+                // Simulate process restart with a fresh TamperProofLogChain instance
+                var chain2 = new TamperProofLogChain(options);
+                Assert.True(await chain2.VerifyChainIntegrityAsync());
+                var reloaded = await chain2.GetRecentEntriesAsync(10);
+                Assert.Equal(2, reloaded.Count);
+
+                // Appending after restart must link to r2's hash
+                var r3 = await chain2.AppendEntryAsync(new TumLogEntry
+                {
+                    EventName = "AUTH.LOGOUT",
+                    PayloadSanitized = "User logout",
+                    ClientIp = "10.0.0.1",
+                    UserId = "alice",
+                    StatusCode = 200
+                });
+                Assert.Equal(r2.EntryHashSha256, r3.PreviousEntryHashSha256);
+                Assert.True(await chain2.VerifyChainIntegrityAsync());
+
+                // Export audit bundle checks binary Merkle root and honest NTP flag
+                string exportJson = await chain2.ExportComplianceAuditLogAsync(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddHours(1));
+                Assert.Contains("UNSYNCHRONIZED (Local UTC)", exportJson);
+                Assert.Contains("\"ChainIntegrityVerified\": true", exportJson);
+
+                // Tamper with a material field (UserId) on disk
+                string jsonlFile = Directory.GetFiles(tempDir, "tumlog_*.jsonl")[0];
+                string rawDisk = await File.ReadAllTextAsync(jsonlFile);
+                await File.WriteAllTextAsync(jsonlFile, rawDisk.Replace("\"UserId\":\"alice\"", "\"UserId\":\"mallory\""));
+
+                Assert.False(await chain2.VerifyChainIntegrityAsync());
+
+                var chain3 = new TamperProofLogChain(options);
+                Assert.False(await chain3.VerifyChainIntegrityAsync());
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    try { Directory.Delete(tempDir, true); } catch { }
+                }
+            }
+        }
+
+        [Fact]
+        public async Task TamperProofLogChain_DetectsDeletedEntryOrDeletedLedgerFile()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "tumlog_delete_" + Guid.NewGuid().ToString("N"));
+            var options = new TumLogOptions { StorageDirectory = tempDir };
+
+            try
+            {
+                var chain = new TamperProofLogChain(options);
+                await chain.AppendEntryAsync(new TumLogEntry { EventName = "E1", PayloadSanitized = "One" });
+                await chain.AppendEntryAsync(new TumLogEntry { EventName = "E2", PayloadSanitized = "Two" });
+                await chain.AppendEntryAsync(new TumLogEntry { EventName = "E3", PayloadSanitized = "Three" });
+
+                string jsonlFile = Directory.GetFiles(tempDir, "tumlog_*.jsonl")[0];
+                var lines = await File.ReadAllLinesAsync(jsonlFile);
+                Assert.Equal(3, lines.Length);
+
+                // Delete middle entry
+                await File.WriteAllLinesAsync(jsonlFile, new[] { lines[0], lines[2] });
+                Assert.False(await chain.VerifyChainIntegrityAsync());
+
+                // Delete entire file on live chain
+                File.Delete(jsonlFile);
+                Assert.False(await chain.VerifyChainIntegrityAsync());
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    try { Directory.Delete(tempDir, true); } catch { }
+                }
+            }
+        }
+
+        [Fact]
+        public void TumPiiSanitizer_Hardening_MasksPlus66Phone_Passport_AndPreservesSecretJsonKey()
+        {
+            string input = "Phone: +66 81 234 5678, Passport: AB1234567, Payload: {\"password\": \"password\", \"pin\": \"1234\"}";
+            var (sanitized, detections) = _sanitizer.SanitizeText(input);
+
+            Assert.DoesNotContain("+66 81 234 5678", sanitized);
+            Assert.DoesNotContain("AB1234567", sanitized);
+            Assert.Contains("\"password\": \"[REDACTED_SECRET]\"", sanitized);
+            Assert.Contains("\"pin\": \"[REDACTED_SECRET]\"", sanitized);
+            Assert.Contains(detections, d => d.Type == PiiType.PhoneNumber);
+            Assert.Contains(detections, d => d.Type == PiiType.PassportNumber);
+            Assert.Contains(detections, d => d.Type == PiiType.SecretOrPassword);
+        }
+
+        [Fact]
+        public async Task TumLogEngine_SanitizesRequestPathAndUserId_AndHonorsActiveBlockAndUrlEncodedThreats()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "tumlog_block_" + Guid.NewGuid().ToString("N"));
+            var options = new TumLogOptions
+            {
+                StorageDirectory = tempDir,
+                DefenseMode = ThreatDefenseMode.ActiveBlock
+            };
+            var engine = new TumLogEngine(options: options);
+
+            try
+            {
+                var entry = new TumLogEntry
+                {
+                    EventName = "HTTP.REQUEST",
+                    RequestPath = "/api/search?citizenId=1100701234561&q=%27%20OR%201%3D1%20--",
+                    HttpMethod = "GET",
+                    UserId = "1100701234561",
+                    ClientIp = "198.51.100.10",
+                    PayloadSanitized = "Lookup request"
+                };
+
+                var logged = await engine.LogAsync(entry);
+
+                Assert.DoesNotContain("1100701234561", logged.RequestPath);
+                Assert.DoesNotContain("1100701234561", logged.UserId);
+                Assert.True(logged.PiiRedactedCount >= 2);
+                Assert.NotEmpty(logged.SecurityThreats);
+                Assert.All(logged.SecurityThreats, t => Assert.Equal("Blocked403", t.MitigationAction));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    try { Directory.Delete(tempDir, true); } catch { }
+                }
+            }
+        }
     }
 }
