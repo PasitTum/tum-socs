@@ -149,10 +149,11 @@ services:
       TUM_AI_API_KEY: ${TUM_AI_API_KEY:-}
 
       # Optional External Log Store (only active when --profile log-store is enabled)
-      CLICKHOUSE_ENDPOINT: ${CLICKHOUSE_ENDPOINT:-}
-      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-tum_siem_logs}
-      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-tum_log_writer}
-      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      # Leave CLICKHOUSE_ENDPOINT empty to keep the columnar store disabled.
+      Siem__Storage__ClickHouse__Endpoint: ${CLICKHOUSE_ENDPOINT:-}
+      Siem__Storage__ClickHouse__Database: ${CLICKHOUSE_DATABASE:-tum_siem_logs}
+      Siem__Storage__ClickHouse__Username: ${CLICKHOUSE_USER:-tum_log_writer}
+      Siem__Storage__ClickHouse__Password: ${CLICKHOUSE_PASSWORD:-}
     volumes:
       - tum_worm_ledger:/app/tum_logs
       - ../../../rules:/app/rules:ro

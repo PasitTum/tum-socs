@@ -44,17 +44,17 @@ spec:
               value: {{ .Values.service.syslogContainerPort | quote }}
             - name: Siem__Syslog__TcpPort
               value: {{ .Values.service.syslogContainerPort | quote }}
-            - name: CLICKHOUSE_ENDPOINT
+            - name: Siem__Storage__ClickHouse__Endpoint
               {{- if .Values.clickhouse.enabled }}
               value: "http://{{ include "tum-opensiem.fullname" . }}-clickhouse:8123"
               {{- else }}
               value: {{ .Values.clickhouse.externalEndpoint | quote }}
               {{- end }}
-            - name: CLICKHOUSE_DATABASE
+            - name: Siem__Storage__ClickHouse__Database
               value: {{ .Values.clickhouse.database | quote }}
-            - name: CLICKHOUSE_USER
+            - name: Siem__Storage__ClickHouse__Username
               value: {{ .Values.clickhouse.user | quote }}
-            - name: CLICKHOUSE_PASSWORD
+            - name: Siem__Storage__ClickHouse__Password
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.clickhouse.existingSecret | default (printf "%s-secrets" (include "tum-opensiem.fullname" .)) }}

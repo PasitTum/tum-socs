@@ -10,6 +10,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -120,6 +121,11 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             _options = options ?? new ClickHouseSinkOptions();
             _logger = logger ?? NullLogger<ClickHouseSinkAdapter>.Instance;
 
+            // Database and table names are interpolated into SQL (identifiers cannot be bound as parameters),
+            // so reject anything that is not a plain identifier at construction time.
+            ValidateIdentifier(_options.Database, nameof(_options.Database));
+            ValidateIdentifier(_options.TableName, nameof(_options.TableName));
+
             if (httpClient != null)
             {
                 _httpClient = httpClient;
@@ -202,7 +208,11 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             string payload = FormatJsonEachRowPayload(batch);
             string endpoint = _options.EndpointUri.TrimEnd('/');
             string insertQuery = $"INSERT INTO {_options.Database}.{_options.TableName} FORMAT JSONEachRow";
-            string requestUrl = $"{endpoint}/?query={Uri.EscapeDataString(insertQuery)}";
+
+            // The dispatcher writes one entry per call. Synchronous single-row inserts each create a
+            // MergeTree part and trip ClickHouse's "too many parts" limit under load, so let the server
+            // buffer them (async_insert) while still acknowledging only after the flush (wait_for_async_insert).
+            string requestUrl = $"{endpoint}/?query={Uri.EscapeDataString(insertQuery)}&async_insert=1&wait_for_async_insert=1";
 
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
             var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken).ConfigureAwait(false);
@@ -293,6 +303,20 @@ ORDER BY (timestamp, category, severity, application_name);";
         }
 
         /// <inheritdoc />
+        private static readonly Regex IdentifierRegex = new(
+            @"^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+            RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(100));
+
+        private static void ValidateIdentifier(string? value, string name)
+        {
+            if (string.IsNullOrWhiteSpace(value) || !IdentifierRegex.IsMatch(value))
+            {
+                throw new ArgumentException(
+                    $"ClickHouse {name} '{value}' is invalid. Allowed format: ^[A-Za-z_][A-Za-z0-9_]{{0,127}}$.", name);
+            }
+        }
+
         public void Dispose()
         {
             if (_ownsHttpClient)

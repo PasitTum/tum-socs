@@ -17,6 +17,7 @@ using Tum.Siem.Server.Services;
 using Tum.Siem.Server.Services.Syslog;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 using Tum.Trust.Security.Infrastructure.Analytics;
 using Tum.Trust.Security.Infrastructure.Query;
 
@@ -35,9 +36,32 @@ public static class ServiceCollectionExtensions
         services.Configure<SiemServerOptions>(siemSection);
         var siemOptions = siemSection.Get<SiemServerOptions>() ?? new SiemServerOptions();
 
+        // 1.5 ClickHouse columnar log store (registered ONLY when Siem:Storage:ClickHouse:Endpoint is configured).
+        // Registered before AddTumLog so its TryAdd registration of ClickHouseSinkAdapter picks up these options.
+        var clickHouseOptions = configuration.GetSection(ClickHouseStorageOptions.SectionName).Get<ClickHouseStorageOptions>()
+            ?? new ClickHouseStorageOptions();
+        if (clickHouseOptions.IsConfigured)
+        {
+            services.AddSingleton(new ClickHouseSinkOptions
+            {
+                EndpointUri = clickHouseOptions.Endpoint!.Trim(),
+                Database = clickHouseOptions.Database,
+                TableName = clickHouseOptions.Table,
+                Username = clickHouseOptions.Username,
+                Password = clickHouseOptions.Password,
+                IsEnabled = true
+            });
+            services.AddHostedService<ColumnarStorageInitializer>();
+        }
+
         // 2. Add OpenSIEM / TumLog Core
         services.AddTumLog(opts =>
         {
+            if (clickHouseOptions.IsConfigured)
+            {
+                opts.AddClickHouseSink(clickHouseOptions.Endpoint!.Trim(), clickHouseOptions.Database, clickHouseOptions.Table);
+            }
+
             opts.ApplicationName = siemOptions.ApplicationName;
             opts.Environment = siemOptions.Environment;
             opts.EnableAutoPiiMasking = siemOptions.EnableAutoPiiMasking;
