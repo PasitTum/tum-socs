@@ -24,7 +24,7 @@ namespace Tum.Siem.Server.Controllers;
 /// Runtime SIEM system settings inspection and administrator update endpoints
 /// with Thai CCA Sec 26 retention invariants and atomic JSON persistence.
 /// </summary>
-[Authorize(Policy = SiemPermissions.SettingsManage)]
+[Authorize]
 [ApiController]
 [Route("api/settings")]
 [Produces("application/json")]
@@ -82,7 +82,7 @@ public sealed class SettingsController : ControllerBase
     /// <summary>
     /// Retrieves current runtime SIEM system configuration.
     /// </summary>
-    [Authorize(Policy = SiemPermissions.SettingsManage)]
+    [Authorize(Policy = SiemPermissions.SettingsRead)]
     [HttpGet("system")]
     [ProducesResponseType(typeof(SystemSettingsDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]

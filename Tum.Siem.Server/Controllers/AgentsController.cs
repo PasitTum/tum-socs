@@ -124,7 +124,7 @@ public sealed class AgentsController : ControllerBase
     /// <summary>
     /// Revokes an endpoint agent's credentials and removes it from the fleet registry.
     /// </summary>
-    [Authorize(Policy = SiemPermissions.AgentsManage)]
+    [Authorize(Policy = SiemPermissions.AgentsDelete)]
     [HttpDelete("{agentId}")]
     [ProducesResponseType(typeof(DeleteAgentResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]

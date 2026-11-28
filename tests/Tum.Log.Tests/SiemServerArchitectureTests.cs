@@ -513,7 +513,8 @@ detection:
             }
 
             Assert.Contains(
-                typeof(UsersController).GetCustomAttributes<AuthorizeAttribute>(),
+                typeof(UsersController).GetMethod(nameof(UsersController.CreateUser))!
+                    .GetCustomAttributes<AuthorizeAttribute>(),
                 a => a.Policy == SiemPermissions.UsersManage);
             Assert.Contains(
                 typeof(DatasetController).GetMethod(nameof(DatasetController.PurgeForProduction))!
@@ -534,7 +535,7 @@ detection:
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.DeleteRule))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Policy == SiemPermissions.RulesWrite);
+                a => a.Policy == SiemPermissions.RulesDelete);
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.UploadRules))!
                     .GetCustomAttributes<AuthorizeAttribute>(),

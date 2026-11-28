@@ -40,7 +40,7 @@ import { getQueryParam, setQueryParam } from '../../utils/router';
 import {
   ALL_PERMISSION_CODES,
   DEFAULT_ROLE_PRESETS,
-  hasPermission,
+  hasAnyPermission,
   PERMISSIONS,
 } from '../../utils/permissions';
 import { PermissionMatrixEditor } from './PermissionMatrixEditor';
@@ -98,9 +98,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const isTh = lang === 'th';
 
-  const canManageUsers = hasPermission(user, PERMISSIONS.USERS_MANAGE);
-  const canManageAlerts = hasPermission(user, PERMISSIONS.ALERTS_MANAGE);
-  const canManageSettings = hasPermission(user, PERMISSIONS.SETTINGS_MANAGE);
+  const canManageUsers = hasAnyPermission(user, [
+    PERMISSIONS.USERS_READ,
+    PERMISSIONS.USERS_MANAGE,
+    PERMISSIONS.USERS_DELETE,
+    PERMISSIONS.GROUPS_MANAGE,
+  ]);
+  const canManageAlerts = hasAnyPermission(user, [
+    PERMISSIONS.ALERTS_READ,
+    PERMISSIONS.ALERTS_MANAGE,
+    PERMISSIONS.ALERTS_DELETE,
+  ]);
+  const canManageSettings = hasAnyPermission(user, [
+    PERMISSIONS.SETTINGS_READ,
+    PERMISSIONS.SETTINGS_MANAGE,
+    PERMISSIONS.OIDC_MANAGE,
+  ]);
 
   const allowedTabs: SettingsTab[] = [];
   if (canManageUsers) allowedTabs.push('users');
@@ -1393,7 +1406,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl max-h-[90vh] flex flex-col dispatch-surface border-[var(--border-strong)] overflow-hidden"
+            className="w-full max-w-5xl max-h-[90vh] flex flex-col dispatch-surface border-[var(--border-strong)] overflow-hidden"
           >
             <div className="px-5 py-3.5 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">

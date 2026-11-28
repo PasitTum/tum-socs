@@ -17,7 +17,7 @@ namespace Tum.Siem.Server.Controllers;
 /// <summary>
 /// Outbound alert notification channel administration and live connectivity testing endpoints.
 /// </summary>
-[Authorize(Policy = SiemPermissions.AlertsManage)]
+[Authorize]
 [ApiController]
 [Route("api/alerts")]
 [Produces("application/json")]
@@ -33,7 +33,7 @@ public sealed class AlertsController : ControllerBase
     /// <summary>
     /// Lists all configured outbound alert channels with masked webhook endpoint URLs.
     /// </summary>
-    [Authorize(Policy = SiemPermissions.AlertsManage)]
+    [Authorize(Policy = SiemPermissions.AlertsRead)]
     [HttpGet("channels")]
     [ProducesResponseType(typeof(IReadOnlyList<AlertChannelDto>), StatusCodes.Status200OK)]
     public IActionResult GetChannels()
@@ -121,7 +121,7 @@ public sealed class AlertsController : ControllerBase
     /// <summary>
     /// Deletes a configured outbound alert notification channel (Admin only).
     /// </summary>
-    [Authorize(Policy = SiemPermissions.AlertsManage)]
+    [Authorize(Policy = SiemPermissions.AlertsDelete)]
     [HttpDelete("channels/{id}")]
     [ProducesResponseType(typeof(DeleteAlertChannelResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
