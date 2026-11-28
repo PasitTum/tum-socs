@@ -57,6 +57,7 @@ namespace Tum.Trust.Security.Infrastructure.Ingestion
 
         private long _totalEnqueued;
         private long _totalProcessed;
+        private long _totalFailed;
         private long _totalDropped;
 
         /// <inheritdoc />
@@ -137,7 +138,9 @@ namespace Tum.Trust.Security.Infrastructure.Ingestion
         public async Task FlushAsync(CancellationToken cancellationToken = default)
         {
             var spinWait = new SpinWait();
-            while ((_channel.Reader.Count > 0 || (!_options.DropOnOverflow && Interlocked.Read(ref _totalProcessed) < Interlocked.Read(ref _totalEnqueued))) && !cancellationToken.IsCancellationRequested)
+            while ((_channel.Reader.Count > 0 ||
+                    (Interlocked.Read(ref _totalProcessed) + Interlocked.Read(ref _totalFailed)) < Interlocked.Read(ref _totalEnqueued)) &&
+                   !cancellationToken.IsCancellationRequested)
             {
                 spinWait.SpinOnce();
                 if (spinWait.NextSpinWillYield)
@@ -197,12 +200,21 @@ namespace Tum.Trust.Security.Infrastructure.Ingestion
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    if (batch.Count > 0)
+                    {
+                        Interlocked.Add(ref _totalFailed, batch.Count);
+                        batch.Clear();
+                    }
                     break;
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Error processing ingestion ring buffer batch: {Message}", ex.Message);
-                    batch.Clear();
+                    if (batch.Count > 0)
+                    {
+                        Interlocked.Add(ref _totalFailed, batch.Count);
+                        batch.Clear();
+                    }
                 }
             }
 
@@ -213,17 +225,42 @@ namespace Tum.Trust.Security.Infrastructure.Ingestion
                 {
                     if (_batchHandler != null)
                     {
-                        try { await _batchHandler(batch, CancellationToken.None).ConfigureAwait(false); } catch { }
+                        try
+                        {
+                            await _batchHandler(batch, CancellationToken.None).ConfigureAwait(false);
+                            Interlocked.Add(ref _totalProcessed, batch.Count);
+                        }
+                        catch
+                        {
+                            Interlocked.Add(ref _totalFailed, batch.Count);
+                        }
                     }
-                    Interlocked.Add(ref _totalProcessed, batch.Count);
+                    else
+                    {
+                        Interlocked.Add(ref _totalProcessed, batch.Count);
+                    }
                     batch.Clear();
                 }
             }
 
-            if (batch.Count > 0 && _batchHandler != null)
+            if (batch.Count > 0)
             {
-                try { await _batchHandler(batch, CancellationToken.None).ConfigureAwait(false); } catch { }
-                Interlocked.Add(ref _totalProcessed, batch.Count);
+                if (_batchHandler != null)
+                {
+                    try
+                    {
+                        await _batchHandler(batch, CancellationToken.None).ConfigureAwait(false);
+                        Interlocked.Add(ref _totalProcessed, batch.Count);
+                    }
+                    catch
+                    {
+                        Interlocked.Add(ref _totalFailed, batch.Count);
+                    }
+                }
+                else
+                {
+                    Interlocked.Add(ref _totalProcessed, batch.Count);
+                }
                 batch.Clear();
             }
         }

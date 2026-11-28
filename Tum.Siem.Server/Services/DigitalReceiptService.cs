@@ -11,58 +11,209 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Models;
-using Tum.Trust.Security.Core.Models.Logging;
 
 namespace Tum.Siem.Server.Services;
 
 /// <summary>
-/// Durable, HMAC-signed, disk-persisted digital receipt ledger with SHA-256 Merkle chaining.
-/// Addresses Sourcery findings: (1) forged receipts, (2) in-memory loss on restart, (3) root/count race.
+/// Append-only disk-backed digital receipt ledger using HMAC-SHA256 signature verification
+/// and SHA-256 hash chaining with binary Merkle root computation.
 /// </summary>
 public class DigitalReceiptService : IDigitalReceiptService
 {
-    private readonly string _ledgerFilePath;
-    private readonly ILogger<DigitalReceiptService> _logger;
-    // HMAC-SHA256 signing key — derived from app secret; never exported via API.
-    private static readonly byte[] _signingKey =
-        HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes("TUM-Receipt-HMAC-Key-2026"),
-            Encoding.UTF8.GetBytes("tum-opensiem-receipt-signing-domain"));
+    public const string SupportedSignatureAlgorithm = "HMAC-SHA256";
+    private const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
+    private const string LedgerFileName = "digital_receipts.jsonl";
 
-    private readonly Dictionary<string, ReceiptLedgerEntry> _ledger = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ReceiptLedgerEntry> _ledger = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _orderedLeafHashes = new();
     private readonly object _chainLock = new();
-    private string _latestHash = "0000000000000000000000000000000000000000000000000000000000000000";
+    private readonly string _ledgerFilePath;
+    private readonly byte[] _hmacKey;
+    private readonly ILogger<DigitalReceiptService> _logger;
 
-    public DigitalReceiptService() : this(null, null)
+    private string _latestChainHash = GenesisHash;
+    private string _merkleRoot = GenesisHash;
+    private bool _persistedChainIntact = true;
+
+    public DigitalReceiptService(
+        IOptions<SiemServerOptions> options,
+        IConfiguration? configuration = null,
+        ILogger<DigitalReceiptService>? logger = null)
     {
+        _logger = logger ?? NullLogger<DigitalReceiptService>.Instance;
+        var siemOptions = options?.Value ?? new SiemServerOptions();
+
+        string baseDir = Path.IsPathRooted(siemOptions.StorageDirectory)
+            ? siemOptions.StorageDirectory
+            : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
+
+        string receiptsDir = Path.Combine(baseDir, "receipts");
+        Directory.CreateDirectory(receiptsDir);
+        _ledgerFilePath = Path.Combine(receiptsDir, LedgerFileName);
+        _hmacKey = ResolveHmacKey(configuration);
+
+        LoadFromDisk();
     }
 
-    public DigitalReceiptService(IOptions<TumLogOptions>? options, ILogger<DigitalReceiptService>? logger)
+    private DigitalReceiptService(
+        string storageDirectory,
+        byte[]? hmacKey,
+        ILogger<DigitalReceiptService>? logger)
     {
-        _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<DigitalReceiptService>.Instance;
-        var storageDir = options?.Value?.StorageDirectory;
-        if (string.IsNullOrWhiteSpace(storageDir))
+        if (string.IsNullOrWhiteSpace(storageDirectory))
         {
-            storageDir = Path.Combine(Path.GetTempPath(), "tum_receipts_" + Guid.NewGuid().ToString("N"));
+            throw new ArgumentException("Storage directory cannot be empty.", nameof(storageDirectory));
         }
-        Directory.CreateDirectory(storageDir);
-        _ledgerFilePath = Path.Combine(storageDir, "receipts-ledger.json");
-        LoadLedgerFromDisk();
+
+        _logger = logger ?? NullLogger<DigitalReceiptService>.Instance;
+        Directory.CreateDirectory(storageDirectory);
+        _ledgerFilePath = Path.Combine(storageDirectory, LedgerFileName);
+        _hmacKey = hmacKey is { Length: >= 32 }
+            ? hmacKey.ToArray()
+            : RandomNumberGenerator.GetBytes(32);
+
+        LoadFromDisk();
+    }
+
+    /// <summary>
+    /// Creates an isolated <see cref="DigitalReceiptService"/> instance backed by a specific directory and HMAC key.
+    /// </summary>
+    public static DigitalReceiptService CreateForDirectory(
+        string storageDirectory,
+        byte[]? hmacKey = null,
+        ILogger<DigitalReceiptService>? logger = null)
+        => new(storageDirectory, hmacKey, logger);
+
+    private byte[] ResolveHmacKey(IConfiguration? configuration)
+    {
+        string? configured = configuration?["Receipts:HmacKey"];
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            configured = Environment.GetEnvironmentVariable("TUM_RECEIPT_HMAC_KEY");
+        }
+
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return SHA256.HashData(Encoding.UTF8.GetBytes(configured));
+        }
+
+        _logger.LogWarning("No Receipts:HmacKey or TUM_RECEIPT_HMAC_KEY configured. Using ephemeral per-process CSPRNG HMAC key.");
+        return RandomNumberGenerator.GetBytes(32);
+    }
+
+    private void LoadFromDisk()
+    {
+        lock (_chainLock)
+        {
+            if (!File.Exists(_ledgerFilePath))
+            {
+                return;
+            }
+
+            string expectedPreviousHash = GenesisHash;
+
+            foreach (string line in File.ReadLines(_ledgerFilePath, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                ReceiptLedgerEntry? entry;
+                try
+                {
+                    entry = JsonSerializer.Deserialize<ReceiptLedgerEntry>(line);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Corrupted receipt ledger line encountered in {Path}. Marking chain compromised.", _ledgerFilePath);
+                    _persistedChainIntact = false;
+                    break;
+                }
+
+                if (entry == null)
+                {
+                    _persistedChainIntact = false;
+                    break;
+                }
+
+                string expectedLeaf = ComputeLeafHash(entry.ReceiptId, entry.PayloadHash, entry.FiscalAmountThb, expectedPreviousHash);
+                if (!string.Equals(entry.PreviousHash, expectedPreviousHash, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(entry.LeafHash, expectedLeaf, StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogError("Hash chain verification failed on startup at receipt {ReceiptId}.", entry.ReceiptId);
+                    _persistedChainIntact = false;
+                }
+
+                _ledger[entry.ReceiptId] = entry;
+                _orderedLeafHashes.Add(entry.LeafHash);
+                expectedPreviousHash = entry.LeafHash;
+                _latestChainHash = entry.LeafHash;
+            }
+
+            _merkleRoot = ComputeMerkleRoot(_orderedLeafHashes);
+        }
+    }
+
+    public string ComputeSignatureHex(ReceiptSubmissionRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return ComputeHmacHex(
+            request.ReceiptId,
+            request.TransactionRef,
+            request.IssuerDid,
+            request.PayloadHash,
+            request.FiscalAmountThb);
     }
 
     public Task<ReceiptLedgerEntry> RecordReceiptAsync(ReceiptSubmissionRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(request.ReceiptId))
+        {
+            throw new ArgumentException("ReceiptId is required.", nameof(request));
+        }
+
+        if (!string.Equals(request.SignatureAlgorithm, SupportedSignatureAlgorithm, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException(
+                $"Unsupported signature algorithm '{request.SignatureAlgorithm}'. Only '{SupportedSignatureAlgorithm}' is supported in this build.");
+        }
+
+        if (!VerifyHmacSignature(
+                request.ReceiptId,
+                request.TransactionRef,
+                request.IssuerDid,
+                request.PayloadHash,
+                request.FiscalAmountThb,
+                request.SignatureHex))
+        {
+            throw new CryptographicException("Receipt SignatureHex verification failed against HMAC-SHA256.");
+        }
 
         lock (_chainLock)
         {
-            var previousHash = _latestHash;
+            if (!_persistedChainIntact)
+            {
+                throw new InvalidOperationException("Receipt ledger chain integrity is compromised on disk; failing closed.");
+            }
+
+            if (_ledger.ContainsKey(request.ReceiptId))
+            {
+                throw new InvalidOperationException($"Receipt '{request.ReceiptId}' already exists in the append-only ledger.");
+            }
+
+            var previousHash = _latestChainHash;
             var leafHash = ComputeLeafHash(request.ReceiptId, request.PayloadHash, request.FiscalAmountThb, previousHash);
-            // Generate our own authoritative HMAC so the stored signature is server-controlled.
-            var authorativeSignature = ComputeHmacSignature(request.ReceiptId, request.PayloadHash, request.FiscalAmountThb);
 
             var entry = new ReceiptLedgerEntry
             {
@@ -71,16 +222,30 @@ public class DigitalReceiptService : IDigitalReceiptService
                 IssuerDid = request.IssuerDid,
                 PayloadHash = request.PayloadHash,
                 FiscalAmountThb = request.FiscalAmountThb,
-                SignatureHex = authorativeSignature,          // Server-generated, not caller-supplied.
-                PqcAlgorithm = request.PqcAlgorithm,
+                SignatureHex = request.SignatureHex.ToLowerInvariant(),
+                SignatureAlgorithm = SupportedSignatureAlgorithm,
                 PreviousHash = previousHash,
                 LeafHash = leafHash,
                 RecordedAt = DateTimeOffset.UtcNow
             };
 
+            byte[] serializedLine = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entry) + "\n");
+            using (var fs = new FileStream(
+                       _ledgerFilePath,
+                       FileMode.Append,
+                       FileAccess.Write,
+                       FileShare.Read,
+                       bufferSize: 4096,
+                       options: FileOptions.WriteThrough))
+            {
+                fs.Write(serializedLine, 0, serializedLine.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
             _ledger[request.ReceiptId] = entry;
-            _latestHash = leafHash;
-            SaveLedgerToDisk();
+            _orderedLeafHashes.Add(leafHash);
+            _latestChainHash = leafHash;
+            _merkleRoot = ComputeMerkleRoot(_orderedLeafHashes);
 
             return Task.FromResult(entry);
         }
@@ -89,136 +254,125 @@ public class DigitalReceiptService : IDigitalReceiptService
     public Task<ReceiptVerificationResponse> VerifyReceiptAsync(ReceiptVerificationRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ct.ThrowIfCancellationRequested();
+
         var sw = Stopwatch.StartNew();
 
-        lock (_chainLock)
+        if (!_ledger.TryGetValue(request.ReceiptId, out var entry))
         {
-            if (!_ledger.TryGetValue(request.ReceiptId, out var entry))
-            {
-                sw.Stop();
-                return Task.FromResult(new ReceiptVerificationResponse
-                {
-                    ReceiptId = request.ReceiptId,
-                    IsValid = false,
-                    IsMerkleChained = false,
-                    IsTamperProof = false,
-                    VerificationLatencyMs = sw.Elapsed.TotalMilliseconds,
-                    StatusMessage = "Receipt not found in immutable audit ledger."
-                });
-            }
-
-            // 1. Verify server-generated HMAC signature
-            var expectedSignature = ComputeHmacSignature(entry.ReceiptId, entry.PayloadHash, entry.FiscalAmountThb);
-            var isSignatureValid = CryptographicOperations.FixedTimeEquals(
-                Convert.FromHexString(expectedSignature),
-                Convert.FromHexString(entry.SignatureHex));
-
-            // 2. Verify Merkle leaf hash against expected payload hash
-            var recomputedLeaf = ComputeLeafHash(entry.ReceiptId, request.ExpectedPayloadHash, entry.FiscalAmountThb, entry.PreviousHash);
-            var isPayloadMatch = string.Equals(entry.PayloadHash, request.ExpectedPayloadHash, StringComparison.OrdinalIgnoreCase);
-            var isTamperProof = isSignatureValid && string.Equals(recomputedLeaf, entry.LeafHash, StringComparison.OrdinalIgnoreCase) && isPayloadMatch;
-
             sw.Stop();
             return Task.FromResult(new ReceiptVerificationResponse
             {
-                ReceiptId = entry.ReceiptId,
-                IsValid = isTamperProof,
-                IsMerkleChained = true,
-                IsTamperProof = isTamperProof,
-                MerkleRootHash = _latestHash,
-                AuditProofHex = entry.LeafHash,
+                ReceiptId = request.ReceiptId,
+                IsValid = false,
+                IsMerkleChained = false,
+                IsTamperProof = false,
                 VerificationLatencyMs = sw.Elapsed.TotalMilliseconds,
-                StatusMessage = isTamperProof
-                    ? "Receipt verified authentic and tamper-proof."
-                    : "Receipt signature or payload hash mismatch — tampering detected."
+                StatusMessage = "Receipt not found in durable audit ledger."
             });
         }
+
+        string recomputedLeaf = ComputeLeafHash(entry.ReceiptId, request.ExpectedPayloadHash, entry.FiscalAmountThb, entry.PreviousHash);
+        bool isPayloadMatch = string.Equals(entry.PayloadHash, request.ExpectedPayloadHash, StringComparison.OrdinalIgnoreCase);
+        bool isLeafValid = string.Equals(recomputedLeaf, entry.LeafHash, StringComparison.OrdinalIgnoreCase);
+        bool isAlgorithmSupported = string.Equals(entry.SignatureAlgorithm, SupportedSignatureAlgorithm, StringComparison.OrdinalIgnoreCase);
+        bool isSignatureValid = isAlgorithmSupported && VerifyHmacSignature(
+            entry.ReceiptId,
+            entry.TransactionRef,
+            entry.IssuerDid,
+            request.ExpectedPayloadHash,
+            entry.FiscalAmountThb,
+            entry.SignatureHex);
+
+        bool isTamperProof = _persistedChainIntact && isPayloadMatch && isLeafValid && isSignatureValid;
+
+        string currentRoot;
+        lock (_chainLock)
+        {
+            currentRoot = _merkleRoot;
+        }
+
+        sw.Stop();
+        return Task.FromResult(new ReceiptVerificationResponse
+        {
+            ReceiptId = entry.ReceiptId,
+            IsValid = isTamperProof,
+            IsMerkleChained = _persistedChainIntact,
+            IsTamperProof = isTamperProof,
+            MerkleRootHash = currentRoot,
+            AuditProofHex = entry.LeafHash,
+            SignatureAlgorithm = entry.SignatureAlgorithm,
+            VerificationLatencyMs = sw.Elapsed.TotalMilliseconds,
+            StatusMessage = isTamperProof
+                ? "Receipt verified authentic via HMAC-SHA256 signature and SHA-256 Merkle chain."
+                : "Receipt verification failed: payload hash, HMAC-SHA256 signature, or ledger chain integrity mismatch."
+        });
     }
 
     public Task<ReceiptLedgerEntry?> GetReceiptAsync(string receiptId, CancellationToken ct = default)
     {
-        lock (_chainLock)
-        {
-            _ledger.TryGetValue(receiptId, out var entry);
-            return Task.FromResult(entry);
-        }
+        _ledger.TryGetValue(receiptId, out var entry);
+        return Task.FromResult(entry);
     }
 
     public string GetCurrentMerkleRoot()
     {
         lock (_chainLock)
         {
-            return _latestHash;
+            return _merkleRoot;
+        }
+    }
+
+    public (string merkleRoot, int count) GetLedgerSnapshot()
+    {
+        lock (_chainLock)
+        {
+            return (_merkleRoot, _ledger.Count);
         }
     }
 
     public int GetLedgerCount()
     {
-        lock (_chainLock)
-        {
-            return _ledger.Count;
-        }
+        return _ledger.Count;
     }
 
-    /// <summary>Returns root and count atomically to prevent race between two separate reads.</summary>
-    public (string merkleRoot, int count) GetLedgerSnapshot()
+    private string ComputeHmacHex(string receiptId, string transactionRef, string issuerDid, string payloadHash, decimal amount)
     {
-        lock (_chainLock)
-        {
-            return (_latestHash, _ledger.Count);
-        }
+        string canonical = $"{receiptId}:{transactionRef}:{issuerDid}:{payloadHash}:{amount:F2}";
+        using var hmac = new HMACSHA256(_hmacKey);
+        byte[] tag = hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexString(tag).ToLowerInvariant();
     }
 
-    // ── Persistence ──────────────────────────────────────────────────────────
-
-    private void LoadLedgerFromDisk()
+    private bool VerifyHmacSignature(
+        string receiptId,
+        string transactionRef,
+        string issuerDid,
+        string payloadHash,
+        decimal amount,
+        string? signatureHex)
     {
-        if (!File.Exists(_ledgerFilePath)) return;
+        if (string.IsNullOrWhiteSpace(signatureHex))
+        {
+            return false;
+        }
+
+        byte[] submittedBytes;
         try
         {
-            var json = File.ReadAllText(_ledgerFilePath);
-            var stored = JsonSerializer.Deserialize<LedgerStore>(json);
-            if (stored is null) return;
-            lock (_chainLock)
-            {
-                foreach (var entry in stored.Entries)
-                    _ledger[entry.ReceiptId] = entry;
-                _latestHash = stored.LatestHash;
-            }
-            _logger.LogInformation("Loaded {Count} receipts from disk ledger.", _ledger.Count);
+            submittedBytes = Convert.FromHexString(signatureHex.Trim());
         }
-        catch (Exception ex)
+        catch (FormatException)
         {
-            _logger.LogError(ex, "Failed to load receipt ledger from disk — starting with empty ledger.");
+            return false;
         }
-    }
 
-    private void SaveLedgerToDisk()
-    {
-        // Called under _chainLock
-        try
-        {
-            var store = new LedgerStore
-            {
-                LatestHash = _latestHash,
-                Entries = new List<ReceiptLedgerEntry>(_ledger.Values)
-            };
-            var json = JsonSerializer.Serialize(store, new JsonSerializerOptions { WriteIndented = false });
-            File.WriteAllText(_ledgerFilePath, json);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to persist receipt ledger to disk.");
-        }
-    }
+        string canonical = $"{receiptId}:{transactionRef}:{issuerDid}:{payloadHash}:{amount:F2}";
+        using var hmac = new HMACSHA256(_hmacKey);
+        byte[] expectedBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical));
 
-    // ── Cryptography ─────────────────────────────────────────────────────────
-
-    private static string ComputeHmacSignature(string receiptId, string payloadHash, decimal amount)
-    {
-        var message = Encoding.UTF8.GetBytes($"{receiptId}:{payloadHash}:{amount:F2}");
-        var mac = HMACSHA256.HashData(_signingKey, message);
-        return Convert.ToHexString(mac).ToLowerInvariant();
+        return submittedBytes.Length == expectedBytes.Length &&
+               CryptographicOperations.FixedTimeEquals(submittedBytes, expectedBytes);
     }
 
     private static string ComputeLeafHash(string receiptId, string payloadHash, decimal amount, string previousHash)
@@ -228,9 +382,27 @@ public class DigitalReceiptService : IDigitalReceiptService
         return Convert.ToHexString(hashBytes).ToLowerInvariant();
     }
 
-    private sealed class LedgerStore
+    private static string ComputeMerkleRoot(List<string> leaves)
     {
-        public string LatestHash { get; set; } = "0000000000000000000000000000000000000000000000000000000000000000";
-        public List<ReceiptLedgerEntry> Entries { get; set; } = [];
+        if (leaves.Count == 0)
+        {
+            return GenesisHash;
+        }
+
+        var level = new List<string>(leaves);
+        while (level.Count > 1)
+        {
+            var next = new List<string>((level.Count + 1) / 2);
+            for (int i = 0; i < level.Count; i += 2)
+            {
+                string left = level[i];
+                string right = (i + 1 < level.Count) ? level[i + 1] : left;
+                byte[] combined = SHA256.HashData(Encoding.UTF8.GetBytes($"{left}:{right}"));
+                next.Add(Convert.ToHexString(combined).ToLowerInvariant());
+            }
+            level = next;
+        }
+
+        return level[0];
     }
 }

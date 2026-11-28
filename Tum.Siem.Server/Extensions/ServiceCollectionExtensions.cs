@@ -1,8 +1,10 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.OpenApi.Models;
 using Tum.Log;
+using Tum.Siem.Server.Authentication;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
@@ -49,20 +51,32 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
+        services.AddHttpClient();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
-        services.AddSingleton<ILoadTestHarnessService, LoadTestHarnessService>();
+        services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
+            sp.GetRequiredService<TumLogOptions>(),
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<ILogger<AlertChannelManagerService>>()));
+        services.AddSingleton<IAgentFleetService, AgentFleetService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 
-        // 5. Controllers & Web API
+        // 5. Authentication & Authorization (Bearer Token)
+        services.AddAuthentication(BearerAuthenticationDefaults.AuthenticationScheme)
+            .AddScheme<AuthenticationSchemeOptions, BearerTokenAuthenticationHandler>(
+                BearerAuthenticationDefaults.AuthenticationScheme,
+                _ => { });
+        services.AddAuthorization();
+
+        // 6. Controllers & Web API
         services.AddControllers()
             .AddJsonOptions(options =>
             {
                 options.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
             });
 
-        // 6. Swagger / OpenAPI Documentation
+        // 7. Swagger / OpenAPI Documentation
         services.AddEndpointsApiExplorer();
         services.AddSwaggerGen(c =>
         {
@@ -103,30 +117,30 @@ public static class ServiceCollectionExtensions
             });
         });
 
-        // 7. CORS
+        // 8. CORS (explicit configurable origins only; never wildcard AllowAnyOrigin by default)
+        string[] configuredOrigins = (siemOptions.CorsOrigins ?? Array.Empty<string>())
+            .Where(o => !string.IsNullOrWhiteSpace(o) && !string.Equals(o.Trim(), "*", StringComparison.Ordinal))
+            .Select(o => o.Trim().TrimEnd('/'))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (configuredOrigins.Length == 0)
+        {
+            configuredOrigins = ["http://localhost:5173", "http://localhost:5200"];
+        }
+
         services.AddCors(opts =>
         {
             opts.AddDefaultPolicy(p =>
             {
-                if (siemOptions.CorsOrigins != null && siemOptions.CorsOrigins.Contains("*"))
-                {
-                    p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
-                }
-                else if (siemOptions.CorsOrigins != null && siemOptions.CorsOrigins.Length > 0)
-                {
-                    p.WithOrigins(siemOptions.CorsOrigins)
-                     .AllowAnyHeader()
-                     .AllowAnyMethod()
-                     .AllowCredentials();
-                }
-                else
-                {
-                    p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
-                }
+                p.WithOrigins(configuredOrigins)
+                 .AllowAnyHeader()
+                 .AllowAnyMethod()
+                 .AllowCredentials();
             });
         });
 
-        // 8. Health Checks
+        // 9. Health Checks
         services.AddHealthChecks();
 
         return services;
