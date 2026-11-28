@@ -27,6 +27,7 @@ import {
 import type { TumLogEntry } from '../../types/siem';
 import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface IncidentsViewProps {
   lang: Language;
@@ -124,7 +125,8 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
   onAnalyzeEvent,
 }) => {
   const isTh = lang === 'th';
-  const isAdmin = user?.role === 'Administrator' || user?.role === 'Admin';
+  const canWrite = hasPermission(user, PERMISSIONS.INCIDENTS_WRITE);
+  const canDelete = hasPermission(user, PERMISSIONS.INCIDENTS_DELETE);
   const defaultAssignee = user?.username ?? '';
 
   const [data, setData] = useState<IncidentsListResult | null>(null);
@@ -140,7 +142,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Create form state
-  const [showCreateForm, setShowCreateForm] = useState<boolean>(() => Boolean(prefillEvent));
+  const [showCreateForm, setShowCreateForm] = useState<boolean>(() => Boolean(prefillEvent) && canWrite);
   const [title, setTitle] = useState<string>(() =>
     prefillEvent ? buildPrefillValues(prefillEvent, defaultAssignee).title : ''
   );
@@ -501,19 +503,21 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
             <span>{isTh ? 'รีเฟรช' : 'Refresh'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowCreateForm((v) => !v)}
-            className="px-3 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-          >
-            {showCreateForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-            <span>{showCreateForm ? (isTh ? 'ปิดฟอร์ม' : 'Close Form') : isTh ? 'สร้างเคสใหม่' : 'New Incident'}</span>
-          </button>
+          {canWrite && (
+            <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="px-3 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              {showCreateForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              <span>{showCreateForm ? (isTh ? 'ปิดฟอร์ม' : 'Close Form') : isTh ? 'สร้างเคสใหม่' : 'New Incident'}</span>
+            </button>
+          )}
         </div>
       </section>
 
       {/* Create Incident Form */}
-      {showCreateForm && (
+      {showCreateForm && canWrite && (
         <section className="dispatch-surface overflow-hidden">
           <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -818,67 +822,77 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
 
                       {/* Inline Triage Controls */}
                       <div className="p-3.5 rounded-[3px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] space-y-3">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
-                              {isTh ? 'อัปเดตสถานะเคส (Status)' : 'Update Status'}
-                            </label>
-                            <select
-                              value={currentStatusDraft}
-                              onChange={(e) =>
-                                setDraftStatus((prev) => ({
-                                  ...prev,
-                                  [inc.incidentId]: e.target.value as IncidentStatus,
-                                }))
-                              }
-                              className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
-                            >
-                              {STATUS_OPTIONS.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {formatStatusLabel(opt, isTh)}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
+                        {canWrite ? (
+                          <>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                                  {isTh ? 'อัปเดตสถานะเคส (Status)' : 'Update Status'}
+                                </label>
+                                <select
+                                  value={currentStatusDraft}
+                                  onChange={(e) =>
+                                    setDraftStatus((prev) => ({
+                                      ...prev,
+                                      [inc.incidentId]: e.target.value as IncidentStatus,
+                                    }))
+                                  }
+                                  className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
+                                >
+                                  {STATUS_OPTIONS.map((opt) => (
+                                    <option key={opt} value={opt}>
+                                      {formatStatusLabel(opt, isTh)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
 
-                          <div>
-                            <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
-                              {isTh ? 'ผู้รับผิดชอบ (Assignee)' : 'Assignee'}
-                            </label>
-                            <input
-                              type="text"
-                              value={currentAssigneeDraft}
-                              onChange={(e) =>
-                                setDraftAssignee((prev) => ({
-                                  ...prev,
-                                  [inc.incidentId]: e.target.value,
-                                }))
-                              }
-                              placeholder="analyst"
-                              className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
-                            />
-                          </div>
-                        </div>
+                              <div>
+                                <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                                  {isTh ? 'ผู้รับผิดชอบ (Assignee)' : 'Assignee'}
+                                </label>
+                                <input
+                                  type="text"
+                                  value={currentAssigneeDraft}
+                                  onChange={(e) =>
+                                    setDraftAssignee((prev) => ({
+                                      ...prev,
+                                      [inc.incidentId]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="analyst"
+                                  className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
+                                />
+                              </div>
+                            </div>
 
-                        <div>
-                          <label className="block text-[11px] text-[var(--ink-secondary)] mb-1 inline-flex items-center gap-1">
-                            <MessageSquarePlus className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-                            <span>{isTh ? 'เพิ่มบันทึกการสืบสวน (Append Note)' : 'Append Triage Note'}</span>
-                          </label>
-                          <textarea
-                            rows={2}
-                            value={currentNoteDraft}
-                            onChange={(e) =>
-                              setDraftNote((prev) => ({ ...prev, [inc.incidentId]: e.target.value }))
-                            }
-                            placeholder={
-                              isTh
-                                ? 'บันทึกผลการตรวจสอบ, การบล็อก IP หรือมาตรการแก้ไข...'
-                                : 'Add investigation findings, containment steps, or resolution note...'
-                            }
-                            className="w-full p-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
-                          />
-                        </div>
+                            <div>
+                              <label className="block text-[11px] text-[var(--ink-secondary)] mb-1 inline-flex items-center gap-1">
+                                <MessageSquarePlus className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                                <span>{isTh ? 'เพิ่มบันทึกการสืบสวน (Append Note)' : 'Append Triage Note'}</span>
+                              </label>
+                              <textarea
+                                rows={2}
+                                value={currentNoteDraft}
+                                onChange={(e) =>
+                                  setDraftNote((prev) => ({ ...prev, [inc.incidentId]: e.target.value }))
+                                }
+                                placeholder={
+                                  isTh
+                                    ? 'บันทึกผลการตรวจสอบ, การบล็อก IP หรือมาตรการแก้ไข...'
+                                    : 'Add investigation findings, containment steps, or resolution note...'
+                                }
+                                className="w-full p-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          <div className="text-[11px] font-tabular text-[var(--ink-muted)]">
+                            {isTh
+                              ? 'สิทธิ์อ่านอย่างเดียว (incidents:read) — ต้องมีสิทธิ์ incidents:write เพื่อแก้ไขสถานะหรือเพิ่มบันทึก'
+                              : 'Read-only access (incidents:read) — incidents:write permission required to modify triage state.'}
+                          </div>
+                        )}
 
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
                           <div className="flex flex-wrap items-center gap-2">
@@ -893,7 +907,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
                               </button>
                             )}
 
-                            {isAdmin && (
+                            {canDelete && (
                               <>
                                 {isConfirmDelete && (
                                   <button
@@ -929,23 +943,25 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
                             )}
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveTriage(inc)}
-                            disabled={savingId === inc.incidentId}
-                            className="px-4 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                          >
-                            <Save className="w-3.5 h-3.5" />
-                            <span>
-                              {savingId === inc.incidentId
-                                ? isTh
-                                  ? 'กำลังบันทึก...'
-                                  : 'Saving...'
-                                : isTh
-                                ? 'บันทึกการอัปเดตเคส'
-                                : 'Save Triage Update'}
-                            </span>
-                          </button>
+                          {canWrite && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveTriage(inc)}
+                              disabled={savingId === inc.incidentId}
+                              className="px-4 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <Save className="w-3.5 h-3.5" />
+                              <span>
+                                {savingId === inc.incidentId
+                                  ? isTh
+                                    ? 'กำลังบันทึก...'
+                                    : 'Saving...'
+                                  : isTh
+                                  ? 'บันทึกการอัปเดตเคส'
+                                  : 'Save Triage Update'}
+                              </span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
