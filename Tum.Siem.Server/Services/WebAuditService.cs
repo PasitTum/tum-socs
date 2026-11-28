@@ -82,10 +82,13 @@ public sealed class WebAuditService : IWebAuditService
     {
         ArgumentNullException.ThrowIfNull(entry);
 
-        string safeSummary = SanitizeText(entry.ActionSummary);
-        string? safeQuery = entry.QueryStringMasked != null ? SanitizeText(entry.QueryStringMasked) : null;
-        string safeUser = string.IsNullOrWhiteSpace(entry.Username) ? "anonymous" : entry.Username.Trim();
-        string safeIp = string.IsNullOrWhiteSpace(entry.ClientIp) ? "unknown" : entry.ClientIp.Trim();
+        string safeSummary = SanitizeText(Middleware.WebAuditMiddleware.StripControlChars(entry.ActionSummary) ?? string.Empty);
+        string? safeQuery = entry.QueryStringMasked != null ? SanitizeText(Middleware.WebAuditMiddleware.StripControlChars(entry.QueryStringMasked) ?? string.Empty) : null;
+        string safeUser = string.IsNullOrWhiteSpace(entry.Username) ? "anonymous" : (Middleware.WebAuditMiddleware.StripControlChars(entry.Username) ?? "anonymous").Trim();
+        string safeIp = string.IsNullOrWhiteSpace(entry.ClientIp) ? "unknown" : (Middleware.WebAuditMiddleware.StripControlChars(entry.ClientIp) ?? "unknown").Trim();
+        string? safeUa = entry.UserAgent != null ? Middleware.WebAuditMiddleware.StripControlChars(entry.UserAgent) : null;
+        string? safeTarget = entry.TargetResource != null ? Middleware.WebAuditMiddleware.StripControlChars(entry.TargetResource) : null;
+        string? safeDesc = entry.ActionDescription != null ? SanitizeText(Middleware.WebAuditMiddleware.StripControlChars(entry.ActionDescription) ?? string.Empty) : null;
         bool shouldMirrorToWorm = ShouldMirrorToWorm(entry);
 
         WebAuditEventRecord chained;
@@ -98,6 +101,9 @@ public sealed class WebAuditService : IWebAuditService
                 TimestampUtc = entry.TimestampUtc == default ? _timeProvider.GetUtcNow() : entry.TimestampUtc,
                 Username = safeUser,
                 ActionSummary = safeSummary,
+                ActionDescription = safeDesc,
+                TargetResource = safeTarget,
+                UserAgent = safeUa,
                 QueryStringMasked = safeQuery,
                 ClientIp = safeIp,
                 WormMirrored = shouldMirrorToWorm && _wormStorage != null,
@@ -179,6 +185,8 @@ public sealed class WebAuditService : IWebAuditService
             UniqueUsersCount = snapshot.Select(r => r.Username).Where(u => !string.IsNullOrWhiteSpace(u)).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
             UniqueIpsCount = snapshot.Select(r => r.ClientIp).Where(ip => !string.IsNullOrWhiteSpace(ip) && ip != "unknown").Distinct(StringComparer.OrdinalIgnoreCase).Count(),
             WormMirroredCount = snapshot.Count(r => r.WormMirrored),
+            HighSeverityCount = snapshot.Count(r => string.Equals(r.EventSeverity, "High", StringComparison.OrdinalIgnoreCase) || string.Equals(r.EventSeverity, "Critical", StringComparison.OrdinalIgnoreCase)),
+            PollingFilteredCount = snapshot.Count(r => r.IsNoisePolling),
             HashChainValid = chainValid,
             TopUsers = snapshot
                 .GroupBy(r => r.Username, StringComparer.OrdinalIgnoreCase)
@@ -233,22 +241,27 @@ public sealed class WebAuditService : IWebAuditService
         }
 
         var sb = new StringBuilder();
-        sb.AppendLine("timestampUtc,eventId,eventType,username,userRole,authScheme,httpMethod,requestPath,actionCategory,statusCode,outcome,durationMs,clientIp,wormMirrored,integrityHashSha256");
+        sb.AppendLine("timestampUtc,eventId,eventType,eventSeverity,username,userRole,authScheme,sessionId,httpMethod,requestPath,targetResource,actionDescription,actionCategory,statusCode,outcome,durationMs,clientIp,isNoisePolling,wormMirrored,integrityHashSha256");
         foreach (var r in rows)
         {
             sb.Append(CsvCell(r.TimestampUtc.ToString("O", CultureInfo.InvariantCulture))).Append(',');
             sb.Append(CsvCell(r.EventId)).Append(',');
             sb.Append(CsvCell(r.EventType)).Append(',');
+            sb.Append(CsvCell(r.EventSeverity)).Append(',');
             sb.Append(CsvCell(r.Username)).Append(',');
             sb.Append(CsvCell(r.UserRole ?? string.Empty)).Append(',');
             sb.Append(CsvCell(r.AuthScheme)).Append(',');
+            sb.Append(CsvCell(r.SessionId ?? string.Empty)).Append(',');
             sb.Append(CsvCell(r.HttpMethod)).Append(',');
             sb.Append(CsvCell(r.RequestPath)).Append(',');
+            sb.Append(CsvCell(r.TargetResource ?? string.Empty)).Append(',');
+            sb.Append(CsvCell(r.ActionDescription ?? r.ActionSummary)).Append(',');
             sb.Append(CsvCell(r.ActionCategory)).Append(',');
             sb.Append(r.StatusCode.ToString(CultureInfo.InvariantCulture)).Append(',');
             sb.Append(CsvCell(r.Outcome)).Append(',');
             sb.Append(r.DurationMs.ToString("F2", CultureInfo.InvariantCulture)).Append(',');
             sb.Append(CsvCell(r.ClientIp)).Append(',');
+            sb.Append(r.IsNoisePolling ? "true" : "false").Append(',');
             sb.Append(r.WormMirrored ? "true" : "false").Append(',');
             sb.AppendLine(CsvCell(r.IntegrityHashSha256));
         }
@@ -260,6 +273,17 @@ public sealed class WebAuditService : IWebAuditService
         IEnumerable<WebAuditEventRecord> source,
         WebAuditQueryFilter filter)
     {
+        if (!filter.IncludePolling)
+        {
+            source = source.Where(r => !r.IsNoisePolling);
+        }
+
+        if (!string.IsNullOrWhiteSpace(filter.EventSeverity))
+        {
+            string sev = filter.EventSeverity.Trim();
+            source = source.Where(r => string.Equals(r.EventSeverity, sev, StringComparison.OrdinalIgnoreCase));
+        }
+
         if (!string.IsNullOrWhiteSpace(filter.Username))
         {
             string u = filter.Username.Trim();
@@ -277,7 +301,9 @@ public sealed class WebAuditService : IWebAuditService
             string p = filter.PathContains.Trim();
             source = source.Where(r =>
                 r.RequestPath.Contains(p, StringComparison.OrdinalIgnoreCase) ||
-                r.ActionSummary.Contains(p, StringComparison.OrdinalIgnoreCase));
+                r.ActionSummary.Contains(p, StringComparison.OrdinalIgnoreCase) ||
+                (r.ActionDescription != null && r.ActionDescription.Contains(p, StringComparison.OrdinalIgnoreCase)) ||
+                (r.TargetResource != null && r.TargetResource.Contains(p, StringComparison.OrdinalIgnoreCase)));
         }
 
         if (!string.IsNullOrWhiteSpace(filter.ActionCategory))
@@ -402,6 +428,11 @@ public sealed class WebAuditService : IWebAuditService
                    entry.RequestPath.Contains("/callback", StringComparison.OrdinalIgnoreCase);
         }
 
+        if (entry.RequestPath.StartsWith("/api/audit/web/export", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
         bool isMutation = entry.HttpMethod is "POST" or "PUT" or "PATCH" or "DELETE";
         if (!isMutation)
         {
@@ -418,7 +449,8 @@ public sealed class WebAuditService : IWebAuditService
                entry.RequestPath.StartsWith("/api/alerts", StringComparison.OrdinalIgnoreCase) ||
                entry.RequestPath.StartsWith("/api/ai/config", StringComparison.OrdinalIgnoreCase) ||
                entry.RequestPath.StartsWith("/api/deployment", StringComparison.OrdinalIgnoreCase) ||
-               entry.RequestPath.StartsWith("/api/infra", StringComparison.OrdinalIgnoreCase);
+               entry.RequestPath.StartsWith("/api/infra", StringComparison.OrdinalIgnoreCase) ||
+               entry.RequestPath.StartsWith("/api/integrations", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ComputeRecordHash(WebAuditEventRecord record)
