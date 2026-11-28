@@ -5,12 +5,12 @@
 
 ## Context
 
-Enterprise SIEM deployments operate across both air-gapped on-premises networks and cloud-connected environments, while handling sensitive credentials, PII, and untrusted log payloads. Security components must never silently degrade into mock success states, nor transmit credentials/PII insecurely to external endpoints or LLM providers.
+Enterprise SIEM deployments operate across both air-gapped on-premises networks and cloud-connected environments, while handling sensitive credentials, PII, and untrusted log payloads. Security boundaries (auth, crypto, CWE-319 credential transport) must never silently degrade into mock success states, nor transmit configured credentials/PII insecurely to external endpoints or LLM providers.
 
 ## Decision
 
 1. **Strict Fail-Closed Boundaries:**
-   - Auth/RBAC (`AuthService`, `SiemPermissions`, `OidcProviderService`), WORM integrity verification (`TamperProofLogChain`), agent authentication (`X-Agent-Token`), ClickHouse credentials transport (`ClickHouseStorageOptions` & `ClickHouseSinkAdapter` CWE-319 TLS validation), and Production TLS (`TUM_REQUIRE_TLS`) reject invalid or unauthenticated configurations rather than falling back silently.
+   - Auth/RBAC (`AuthService`, `SiemPermissions`, `OidcProviderService`), WORM integrity verification (`TamperProofLogChain`), agent authentication (`X-Agent-Token`), ClickHouse **credentialed** transport (`ClickHouseStorageOptions` & `ClickHouseSinkAdapter` CWE-319 TLS checks), and Production TLS (`TUM_REQUIRE_TLS`) reject invalid or unauthenticated configurations rather than falling back silently. *(Note: credential-free `http://` ClickHouse endpoints are permitted by validation, so unauthenticated deployments still rely on network isolation or operator TLS.)*
 2. **Hybrid Local + Cloud BYOM AI (`AiThreatAnalyzerService`):**
    - Support local inference (`Ollama`) alongside cloud APIs (`OpenAiCompatible`, `Gemini`, `Anthropic`).
    - Re-sanitize telemetry via `ITumPiiSanitizer`, block cloud metadata IPs (`169.254.169.254`, etc.) via SSRF validation, isolate untrusted evidence inside `<untrusted_telemetry_evidence>` delimiters, and mask API keys in all API responses.
@@ -20,4 +20,4 @@ Enterprise SIEM deployments operate across both air-gapped on-premises networks 
 ## Consequences
 
 - **Positive:** Prevents accidental cleartext credential exposure (CWE-319), metadata SSRF (CWE-918), PII leakage to external LLMs, and deceptive "healthy" statuses when dependencies fail.
-- **Trade-off:** Operators deploying ClickHouse over non-loopback `http://` inside trusted private Docker/Kubernetes networks must explicitly opt in via `AllowInsecureTransport=true` (external public `http://` with credentials is always rejected).
+- **Trade-off & Classification Boundary:** Operators deploying credentialed ClickHouse over non-loopback `http://` inside trusted private Docker/Kubernetes networks must explicitly opt in via `AllowInsecureTransport=true`. `IsPrivateOrInClusterHost` classifies hosts syntactically (RFC1918/link-local/ULA IPs or single-label / `.local` / `.internal` / `.svc.cluster.local` names) without DNS resolution, so operators must reserve internal suffixes for truly isolated networks and prefer `https://`.

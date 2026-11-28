@@ -38,7 +38,7 @@ flowchart TB
     end
 
     WEB -->|HTTPS / JSON REST| CTRL
-    AGENT -->|X-Agent-Token HTTPS| CTRL
+    AGENT -->|X-Agent-Token HTTP or HTTPS| CTRL
     CTRL --> PORTS
     CTRL --> ENT
     CTRL --> DI
@@ -68,8 +68,9 @@ flowchart TB
 ## 3. Automated Architecture Guardrails (`IMPLEMENTED`)
 
 `CleanArchitectureTests` executes on every `dotnet test` locally and in GitHub Actions (`Build & Test (.NET 8.0 LTS)`):
-1. Verifies `DomainAssembly` has no references to outer layers, `AspNetCore`, `Npgsql`, `HttpClient`, JWT, or DI assemblies.
-2. Verifies `ApplicationAssembly` depends only on `Tum.Siem.Domain` (+ `Tum.Log`) and exposes only interfaces under `Tum.Siem.Application.Ports*`.
+1. Enforces a forbidden-prefix denylist on `DomainAssembly` (rejects outer layers, `AspNetCore`, `Npgsql`, `System.Net.Http`, JWT, and DI assembly prefixes).
+2. Enforces a forbidden-prefix denylist on `ApplicationAssembly` (`Infrastructure`, `Server`, `AspNetCore`, `Npgsql`, `System.Net.Http`, JWT, DI), verifies dependency on `Tum.Siem.Domain`, and requires all public types under `Tum.Siem.Application.Ports*` to be interfaces *(note: explicit denylist, not an exhaustive allowlist of third-party assemblies)*.
 3. Verifies `InfrastructureAssembly` never references `Tum.Siem.Server` or `Microsoft.AspNetCore*`.
 4. Inspects all `ControllerBase` subclasses, `Middleware`, and `Authentication` handlers to ensure constructors inject interfaces rather than `Tum.Siem.Infrastructure*` concrete classes.
 5. Scans `Tum.Siem.Server/{Services,Persistence,Models,Authorization,Configuration}` and fails CI immediately if any `.cs` file reappears in legacy flat directories.
+6. Transport note: `Tum.Siem.Agent/Configuration/AgentOptions.cs` defaults `ServerUrl` to `http://localhost:5000`; production agent deployments should configure `https://` to protect `X-Agent-Token` in transit.
