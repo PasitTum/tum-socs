@@ -79,6 +79,7 @@ public static class ServiceCollectionExtensions
             opts.WormRetentionDays = siemOptions.WormRetentionDays;
             opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
+            opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
         });
 
         // 3. Analytics & Query Engines
