@@ -1,6 +1,7 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Log.Core.Models.Ebpf;
 using Tum.Siem.Server.Services;
@@ -10,7 +11,10 @@ namespace Tum.Siem.Server.Controllers;
 /// <summary>
 /// REST API controller for kernel eBPF filesystem hook tracing,
 /// binary integrity baseline verification, and tampering alert management (Sprint 10).
+/// All endpoints require authentication — untrusted callers must not inject trace events
+/// or replace trusted baselines (Sourcery CR-01 finding: audit data integrity).
 /// </summary>
+[Authorize]
 [ApiController]
 [Route("api/ebpf/files")]
 public class FileTracingController : ControllerBase

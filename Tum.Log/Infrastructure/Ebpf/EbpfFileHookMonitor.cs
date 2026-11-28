@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
@@ -21,6 +22,7 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     private readonly ITumRingBufferIngestor? _ringBuffer;
     private readonly ConcurrentDictionary<string, string> _baselines = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<EbpfFileEvent> _recentAlerts = new();
+    private readonly ConcurrentQueue<TumLogEntry> _deadLetterAlerts = new();
     private readonly ConcurrentDictionary<string, int> _processRecentModifications = new();
 
     private long _totalFileEventsCaptured;
@@ -234,7 +236,8 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
             _recentAlerts.Enqueue(fileEvent);
             while (_recentAlerts.Count > MaxRecentAlerts && _recentAlerts.TryDequeue(out _)) { }
 
-            // Stream to OpenSIEM RingBuffer
+            // Stream to OpenSIEM RingBuffer — wrap in try/catch so a sink failure
+            // does not silently discard already-detected tampering alerts (Sourcery CR-01).
             if (_options.AutoStreamToRingBuffer && _ringBuffer != null)
             {
                 var logEntry = new TumLogEntry
@@ -249,7 +252,19 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
                     ApplicationName = "TUMSocs-eBPF-FIM"
                 };
 
-                _ringBuffer.TryEnqueue(logEntry);
+                try
+                {
+                    if (!_ringBuffer.TryEnqueue(logEntry))
+                    {
+                        // Buffer full — enqueue to dead-letter for downstream recovery.
+                        _deadLetterAlerts.Enqueue(logEntry);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Sink threw — preserve alert in dead-letter; never swallow tampering evidence.
+                    _deadLetterAlerts.Enqueue(logEntry);
+                }
             }
         }
 
