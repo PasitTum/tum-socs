@@ -23,10 +23,10 @@ This RFC establishes the single source-of-truth documentation architecture for *
 
 Every feature, module, or architecture claim across all documentation MUST declare exactly one of these five statuses:
 
-| Status Tag | Definition | Required Evidence |
+| Status Tag | Definition (Mutually Exclusive) | Required Evidence |
 | :--- | :--- | :--- |
-| **`IMPLEMENTED`** | Production logic and automated tests exist and run in CI (`dotnet test` / `Tum.Siem.Web` checks) on `develop`. | Exact C#/TS file paths + passing test suite or CI job. |
-| **`PARTIAL`** | Core code/driver compiles and passes unit tests, but default runtime wiring, multi-hour soak certification, or full E2E integration is incomplete. | Concrete boundary explaining what works vs. what is unverified/opt-in. |
+| **`IMPLEMENTED`** | Default runtime-wired (or explicit enabled core feature) **with** unit, integration/API, and automated CI verification on `develop` and no known functional or wiring gap blocking production API behavior (statutory third-party legal audits are tracked separately from functional readiness). | Exact C#/TS file paths + passing unit & integration/E2E tests in CI. |
+| **`PARTIAL`** | Compiles and passes unit/component tests, **but** is opt-in only, lacks default Server DI wiring, lacks live E2E integration against real dependencies, or lacks multi-hour soak certification. Precedence: if any `PARTIAL` gap exists, classify as `PARTIAL` rather than `IMPLEMENTED`. | Concrete boundary explaining what works vs. what is unverified/opt-in. |
 | **`IN_PROGRESS`** | User-space prototypes, stubs, or simulated hooks exist in code, but the real OS/kernel/external integration is not active. | Explicit `[SIMULATED / IN-PROGRESS]` disclosure and failing/stubbed surface. |
 | **`PLANNED`** | Target architecture or business roadmap item; no executable production implementation exists in C#/TS source yet. | Marked clearly as Roadmap / Target Design; never linked as active code. |
 | **`DEPRECATED`** | Legacy documentation, prototype UI, or superseded spec retained temporarily for historical traceability. | Banner pointing to the canonical replacement document. |
@@ -45,8 +45,8 @@ All repository documentation is organized into six cohesive domains (retaining m
 
 ### 02 — Architecture & Design
 - `docs/architecture/README.md` — Architecture index & Clean Architecture layer contract overview.
-- `docs/architecture/SYSTEM_ARCHITECTURE.md` — 4-layer Clean Architecture (`Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`) alongside standalone `Tum.Log`, `Tum.Siem.Agent`, and `Tum.Siem.Web`.
-- `docs/architecture/DATA_FLOW.md` — End-to-end event lifecycle: HTTP/Agent/Syslog ingestion → PII sanitization → Sigma evaluation & Risk scoring → SHA-256 WORM JSONL chain → `ColumnarLedgerReplicator` → ClickHouse + Parameterized Query Pushdown (`ILogQueryStore`).
+- `docs/architecture/SYSTEM_ARCHITECTURE.md` — 4-layer Clean Architecture (`IMPLEMENTED`: `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`) alongside standalone `Tum.Log` (`IMPLEMENTED`), `Tum.Siem.Agent` (`IMPLEMENTED`), and `Tum.Siem.Web` (`IMPLEMENTED`).
+- `docs/architecture/DATA_FLOW.md` — Verified event lifecycle (`IMPLEMENTED` core pipeline: HTTP/Agent/Syslog ingestion → PII sanitization → Sigma evaluation & Risk scoring → SHA-256 WORM JSONL chain → `ColumnarLedgerReplicator` → ClickHouse + Parameterized Query Pushdown (`PARTIAL` uncertified multi-hour disk soak); DuckDB `PARTIAL` opt-in; eBPF `IN_PROGRESS` simulated).
 - `docs/architecture/TECH_STACK.md` — Verified runtime, SDK, NuGet, npm, and infrastructure dependency baseline (`.NET 8.0`, React 19, Vite 8, PostgreSQL, ClickHouse, Docker, Helm).
 - `docs/architecture/ADRs/` — Architecture Decision Records (`ADR-001` Clean Architecture Split, `ADR-002` WORM Ledger vs Columnar Projection, `ADR-003` Fail-Closed Security & Multi-Model AI Governance).
 
