@@ -10,6 +10,7 @@ Documentation quality gate for TUM-SOCS (RFC-DOCS-001):
 from __future__ import annotations
 
 import argparse
+from html.parser import HTMLParser
 import pathlib
 import re
 import sys
@@ -42,7 +43,6 @@ for sub in ("architecture", "development", "security", "features", "ai"):
         GOVERNED_LINK_FILES.extend(sorted(subdir.rglob("*.md")))
 
 INLINE_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-HTML_IMG_SRC_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)')", re.IGNORECASE | re.DOTALL)
 REF_DEF_RE = re.compile(r"^ {0,3}\[(?!\^)([^\]]+)\]:\s*(<[^>\r\n]+>|\S+)")
 FULL_OR_COLLAPSED_REF_RE = re.compile(r"\[([^\]]*)\]\[([^\]]*)\]")
 SHORTCUT_REF_RE = re.compile(r"(?<![\\!])\[([^\[\]]+)\](?![\(\[:])")
@@ -124,8 +124,34 @@ def check_markdown_text(
     return scan_outside_fences(text, rel_label, errors)
 
 
+class _ImgSrcParser(HTMLParser):
+    def __init__(self, start_line: int) -> None:
+        super().__init__(convert_charrefs=True)
+        self.start_line = start_line
+        self.results: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "img":
+            return
+        line_no = self.start_line + self.getpos()[0] - 1
+        for attr_name, attr_val in attrs:
+            if attr_name.lower() == "src" and attr_val is not None:
+                self.results.append((line_no, attr_val))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+
+def extract_img_srcs(html_block: str, start_line: int) -> list[tuple[int, str]]:
+    parser = _ImgSrcParser(start_line)
+    parser.feed(html_block)
+    parser.close()
+    return parser.results
+
+
 def validate_link_target(
     base_dir: pathlib.Path,
+    repo_root: pathlib.Path,
     rel_label: str,
     line_no: int,
     raw_target: str,
@@ -150,7 +176,11 @@ def validate_link_target(
     if not rel_path:
         return
 
-    resolved = (base_dir / rel_path).resolve()
+    resolved = (
+        (repo_root / rel_path.lstrip("/")).resolve()
+        if rel_path.startswith("/")
+        else (base_dir / rel_path).resolve()
+    )
     if not resolved.exists():
         errors.append(f"{rel_label}:{line_no}: broken relative link '{target}'")
 
@@ -160,6 +190,8 @@ def check_links(
     outside_lines: list[tuple[int, str]],
     rel_label: str,
     errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
 ) -> None:
     ref_defs: dict[str, tuple[int, str]] = {}
     used_refs: list[tuple[int, str]] = []
@@ -178,7 +210,7 @@ def check_links(
             continue
 
         for match in INLINE_LINK_RE.finditer(line):
-            validate_link_target(path.parent, rel_label, line_no, match.group(1), errors)
+            validate_link_target(path.parent, repo_root, rel_label, line_no, match.group(1), errors)
 
         for match in FULL_OR_COLLAPSED_REF_RE.finditer(line):
             text_part = match.group(1)
@@ -196,17 +228,23 @@ def check_links(
     for block in contiguous_blocks:
         start_line = block[0][0]
         joined = "\n".join(text for _, text in block)
-        for match in HTML_IMG_SRC_RE.finditer(joined):
-            src_val = match.group(1) if match.group(1) is not None else (match.group(2) or "")
-            match_line = start_line + joined[: match.start()].count("\n")
-            validate_link_target(path.parent, rel_label, match_line, src_val, errors, is_html_attr=True)
+        for match_line, src_val in extract_img_srcs(joined, start_line):
+            validate_link_target(
+                path.parent,
+                repo_root,
+                rel_label,
+                match_line,
+                src_val,
+                errors,
+                is_html_attr=True,
+            )
 
     validated_ref_defs: set[str] = set()
     for _use_line, ref_id in used_refs:
         if ref_id in ref_defs and ref_id not in validated_ref_defs:
             validated_ref_defs.add(ref_id)
             def_line, def_target = ref_defs[ref_id]
-            validate_link_target(path.parent, rel_label, def_line, def_target, errors)
+            validate_link_target(path.parent, repo_root, rel_label, def_line, def_target, errors)
 
 
 def load_yaml_strict(yaml_text: str):
@@ -276,17 +314,17 @@ def check_yaml_files(errors: list[str]) -> None:
 def run_self_tests() -> int:
     failures: list[str] = []
 
-    def expect_ok(label: str, text: str, base_dir: pathlib.Path) -> None:
+    def expect_ok(label: str, text: str, base_dir: pathlib.Path, root_dir: pathlib.Path | None = None) -> None:
         errs: list[str] = []
         outside = check_markdown_text(text, label, errs)
-        check_links(base_dir / "doc.md", outside, label, errs)
+        check_links(base_dir / "doc.md", outside, label, errs, repo_root=root_dir or base_dir)
         if errs:
             failures.append(f"Expected PASS for '{label}', got: {errs}")
 
-    def expect_fail(label: str, text: str, base_dir: pathlib.Path, substr: str) -> None:
+    def expect_fail(label: str, text: str, base_dir: pathlib.Path, substr: str, root_dir: pathlib.Path | None = None) -> None:
         errs: list[str] = []
         outside = check_markdown_text(text, label, errs)
-        check_links(base_dir / "doc.md", outside, label, errs)
+        check_links(base_dir / "doc.md", outside, label, errs, repo_root=root_dir or base_dir)
         if not any(substr in e for e in errs):
             failures.append(f"Expected FAIL containing '{substr}' for '{label}', got: {errs}")
 
@@ -315,14 +353,23 @@ def run_self_tests() -> int:
         expect_fail("stray-ff", "left\fright\n", root, "stray control character \\f")
         expect_fail("thai-text", "English line\nภาษาไทย\n", root, "English-only governed documentation")
 
-        # Reference-style and HTML img link controls (including spaces & multiline tags)
+        # Reference-style and HTML img link controls (spaces, data-src vs src, repo-root, multiline)
         (root / "pic with spaces.png").write_bytes(b"PNG")
+        (root / "root-hero.png").write_bytes(b"PNG")
+        (root / "sub").mkdir()
         expect_ok("valid-ref-link", "See [guide][ref].\n\n[ref]: exists.md\n", root)
         expect_ok("valid-angle-ref-link", "See [guide][ref].\n\n[ref]: <guide with spaces.md>\n", root)
         expect_ok("valid-html-img", '<img src="pic.png" alt="ok" />\n', root)
         expect_ok("valid-spaced-html-img", '<img src="pic with spaces.png" alt="ok" />\n', root)
+        expect_ok("valid-root-html-img", '<img src="/root-hero.png" alt="ok" />\n', root / "sub", root)
         expect_fail("broken-ref-link", "See [guide][ref].\n\n[ref]: missing.md\n", root, "missing.md")
         expect_fail("broken-html-img", '<img src="missing.png" alt="bad" />\n', root, "missing.png")
+        expect_fail(
+            "broken-data-src-html-img",
+            '<img data-src="pic.png" src="missing-real-src.png" />\n',
+            root,
+            "missing-real-src.png",
+        )
         expect_fail(
             "broken-multiline-html-img",
             '<img\n  alt="multiline"\n  src="missing-multiline.png" />\n',
