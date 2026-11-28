@@ -1,0 +1,28 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using Tum.Siem.Server.Models;
+
+namespace Tum.Siem.Server.Services;
+
+/// <summary>
+/// Evaluates live Security Configuration Assessment (SCA) baseline controls and
+/// correlates software package coordinates against the upstream OSV.dev batch API.
+/// </summary>
+public interface IPostureAndCveService
+{
+    /// <summary>
+    /// Evaluates real runtime SIEM configuration, authentication posture, storage directory writability,
+    /// and governance thresholds against Thai CCA Sec. 26, PDPA, and EI-VS security controls.
+    /// </summary>
+    ScaBaselineReport EvaluateScaBaseline();
+
+    /// <summary>
+    /// Queries the pinned OSV.dev batch endpoint (<c>https://api.osv.dev/v1/querybatch</c>)
+    /// for vulnerabilities affecting the supplied package coordinates (max 100 per batch).
+    /// Fails closed with <see cref="OsvUpstreamUnavailableException"/> when OSV.dev is unreachable.
+    /// </summary>
+    Task<CveScanResponse> ScanPackagesForCvesAsync(
+        CveScanRequest request,
+        CancellationToken cancellationToken = default);
+}
