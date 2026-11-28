@@ -322,4 +322,51 @@ public sealed class WebAuditTests
             CleanupDir(dir);
         }
     }
+
+    [Fact]
+    public async Task WebAuditService_Should_Detect_Delimiter_Shift_Between_Summary_And_Description()
+    {
+        string dir = CreateTempDir("web_audit_delimiter_shift");
+        try
+        {
+            var svc = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance);
+
+            await svc.RecordAsync(new WebAuditEventRecord
+            {
+                EventId = "evt-v2-delim",
+                TimestampUtc = new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero),
+                EventType = "USER_UPDATED",
+                Username = "admin",
+                UserRole = "Administrator",
+                HttpMethod = "PUT",
+                RequestPath = "/api/users/analyst",
+                ActionCategory = "Identity",
+                ActionSummary = "Updated|user",
+                ActionDescription = "approved",
+                EventSeverity = "High",
+                StatusCode = 200,
+                ClientIp = "127.0.0.1",
+                Outcome = WebAuditOutcomes.Success
+            });
+
+            string jsonlPath = Path.Combine(dir, "web_audit_logs.jsonl");
+            string original = await File.ReadAllTextAsync(jsonlPath, Encoding.UTF8);
+            string mutated = original
+                .Replace("\"Updated|user\"", "\"Updated\"", StringComparison.Ordinal)
+                .Replace("\"approved\"", "\"user|approved\"", StringComparison.Ordinal);
+            Assert.NotEqual(original, mutated);
+            await File.WriteAllTextAsync(jsonlPath, mutated, Encoding.UTF8);
+
+            var reloaded = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance);
+            Assert.False(reloaded.Query(new WebAuditQueryFilter()).Summary.HashChainValid);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }

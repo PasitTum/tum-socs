@@ -40,6 +40,9 @@ public sealed class RbacPermissionsTests
     {
         private readonly Dictionary<string, ControlPlaneUserRecord> _users = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, ControlPlaneRevokedTokenRecord> _revoked = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, ControlPlaneSettingRecord> _settings = new(StringComparer.Ordinal);
+
+        public bool FailSettingWrite { get; set; }
 
         public string BackendName => ControlPlanePersistenceOptions.PostgresBackendName;
         public Task EnsureSchemaAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -54,8 +57,22 @@ public sealed class RbacPermissionsTests
         public void UpsertRevokedToken(ControlPlaneRevokedTokenRecord token) => _revoked[token.Jti] = token;
         public int PurgeExpiredRevokedTokens(DateTimeOffset nowUtc) => 0;
 
-        public ControlPlaneSettingRecord? LoadSettingJson(string settingKey) => null;
-        public void UpsertSettingJson(string settingKey, string jsonValue, string? updatedBy, DateTimeOffset updatedAtUtc) { }
+        public ControlPlaneSettingRecord? LoadSettingJson(string settingKey)
+            => _settings.TryGetValue(settingKey, out var value) ? value : null;
+        public void UpsertSettingJson(string settingKey, string jsonValue, string? updatedBy, DateTimeOffset updatedAtUtc)
+        {
+            if (FailSettingWrite)
+            {
+                throw new InvalidOperationException("Simulated group persistence failure.");
+            }
+            _settings[settingKey] = new ControlPlaneSettingRecord
+            {
+                SettingKey = settingKey,
+                SettingValueJson = jsonValue,
+                UpdatedBy = updatedBy,
+                UpdatedAtUtc = updatedAtUtc
+            };
+        }
         public ControlPlaneAiConfigRecord? LoadAiConfig(string configId = "default") => null;
         public void UpsertAiConfig(ControlPlaneAiConfigRecord config) { }
         public void AppendAiHistory(ControlPlaneAiHistoryRecord entry) { }
@@ -727,6 +744,79 @@ public sealed class RbacPermissionsTests
                 await app.DisposeAsync();
             }
 
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void AuthService_Should_Load_BomPrefixed_GroupsJson_And_Keep_DeleteUser_Retryable_On_GroupFailure()
+    {
+        string dir = CreateTempDir("rbac_bom_and_rollback");
+        try
+        {
+            // 1. UTF-8 BOM-prefixed permission_groups.json must deserialize cleanly without dropping group grants
+            var bootstrap = new[]
+            {
+                new AuthBootstrapUser { Username = "admin", Password = "AdminPassword#2026", Role = AdminUserRoles.Administrator },
+                new AuthBootstrapUser { Username = "analyst", Password = "AnalystPassword#2026", Role = AdminUserRoles.SocAnalyst }
+            };
+
+            string groupsJson = JsonSerializer.Serialize(new[]
+            {
+                new
+                {
+                    groupId = "bom-audit",
+                    name = "BOM Audit",
+                    description = "Loaded from UTF-8 BOM JSON",
+                    permissions = new[] { SiemPermissions.AuditRead },
+                    memberUsernames = new[] { "analyst" },
+                    createdAtUtc = DateTimeOffset.UtcNow,
+                    updatedAtUtc = DateTimeOffset.UtcNow
+                }
+            });
+            byte[] utf8WithBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true).GetPreamble()
+                .Concat(Encoding.UTF8.GetBytes(groupsJson))
+                .ToArray();
+            File.WriteAllBytes(Path.Combine(dir, "permission_groups.json"), utf8WithBom);
+
+            using var localAuth = AuthService.CreateWithUsers(
+                NullLogger<AuthService>.Instance,
+                bootstrap,
+                storageDirectory: dir);
+
+            var login = localAuth.Authenticate(new LoginRequest { Username = "analyst", Password = "AnalystPassword#2026" });
+            Assert.NotNull(login);
+            Assert.Contains(SiemPermissions.AuditRead, login!.User.Permissions);
+            Assert.NotNull(localAuth.ValidateToken(login.Token));
+
+            // 2. When group persistence fails on DeleteUser, account remains present and DeleteUser stays retryable
+            var harness = new InMemoryUsersControlPlaneHarness();
+            using var storeAuth = AuthService.CreateWithUsers(
+                NullLogger<AuthService>.Instance,
+                bootstrap,
+                controlPlaneStore: harness);
+
+            var (_, grpErr) = storeAuth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+            {
+                GroupId = "ops-group",
+                Name = "Ops Group",
+                Permissions = new[] { SiemPermissions.AlertsRead },
+                MemberUsernames = new[] { "analyst" }
+            }, "admin");
+            Assert.Null(grpErr);
+
+            harness.FailSettingWrite = true;
+            Assert.Throws<InvalidOperationException>(() => storeAuth.DeleteUser("analyst", "admin"));
+            Assert.Contains(storeAuth.GetUsers(), u => u.Username == "analyst");
+
+            harness.FailSettingWrite = false;
+            var (deleted, delErr) = storeAuth.DeleteUser("analyst", "admin");
+            Assert.True(deleted);
+            Assert.Null(delErr);
+            Assert.Empty(storeAuth.GetPermissionGroups().Single(g => g.GroupId == "ops-group").MemberUsernames);
+        }
+        finally
+        {
             CleanupDir(dir);
         }
     }

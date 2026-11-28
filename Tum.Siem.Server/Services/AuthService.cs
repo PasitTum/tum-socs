@@ -35,7 +35,7 @@ public sealed record AuthBootstrapUser
 /// per-user PBKDF2-SHA256 password hashing, token expiration/revocation enforcement,
 /// and durable atomic JSON registry persistence.
 /// </summary>
-public sealed class AuthService : IAuthService
+public sealed class AuthService : IAuthService, IDisposable
 {
     private const int Pbkdf2Iterations = 120_000;
     private const int SaltSizeBytes = 16;
@@ -331,7 +331,6 @@ public sealed class AuthService : IAuthService
         {
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
             LoadPersistedUsersLocked();
-            LoadPersistedGroupsLocked();
 
             foreach (var u in _pendingBootstrapUsers)
             {
@@ -359,6 +358,7 @@ public sealed class AuthService : IAuthService
                     isActive: true,
                     permissions: SiemPermissions.ResolveEffectivePermissions(role, u.Permissions));
             }
+            LoadPersistedGroupsLocked();
             if (_users.Count == 0)
             {
                 _logger.LogWarning("No authentication accounts configured via persisted registry, Auth:Users, or TUM_*_PASSWORD environment variables. Login will fail closed.");
@@ -367,6 +367,48 @@ public sealed class AuthService : IAuthService
     }
 
     private string? _lastGroupsFileSnapshotHash;
+    private FileSystemWatcher? _groupsWatcher;
+    private int _groupsSnapshotDirty;
+
+    private void EnsureGroupsWatcherLocked()
+    {
+        if (_groupsWatcher != null || _controlPlaneStore != null || string.IsNullOrWhiteSpace(_groupsFilePath))
+        {
+            return;
+        }
+
+        string? dir = Path.GetDirectoryName(_groupsFilePath);
+        string? fileName = Path.GetFileName(_groupsFilePath);
+        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(fileName) || !Directory.Exists(dir))
+        {
+            return;
+        }
+
+        try
+        {
+            var watcher = new FileSystemWatcher(dir, fileName)
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.CreationTime,
+                IncludeSubdirectories = false
+            };
+
+            FileSystemEventHandler markDirty = (_, _) => Interlocked.Exchange(ref _groupsSnapshotDirty, 1);
+            RenamedEventHandler markRenamed = (_, _) => Interlocked.Exchange(ref _groupsSnapshotDirty, 1);
+            ErrorEventHandler markError = (_, _) => Interlocked.Exchange(ref _groupsSnapshotDirty, 1);
+
+            watcher.Changed += markDirty;
+            watcher.Created += markDirty;
+            watcher.Deleted += markDirty;
+            watcher.Renamed += markRenamed;
+            watcher.Error += markError;
+            watcher.EnableRaisingEvents = true;
+            _groupsWatcher = watcher;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Unable to attach FileSystemWatcher for '{Path}'; falling back to snapshot polling.", _groupsFilePath);
+        }
+    }
 
     private static bool TryReadGroupsFileSnapshot(string path, out byte[] bytes, out string sha256Hex)
     {
@@ -403,13 +445,31 @@ public sealed class AuthService : IAuthService
     {
         try
         {
-            if (!string.IsNullOrWhiteSpace(_groupsFilePath) && File.Exists(_groupsFilePath))
+            if (_controlPlaneStore != null || string.IsNullOrWhiteSpace(_groupsFilePath))
             {
-                if (TryReadGroupsFileSnapshot(_groupsFilePath, out _, out string snapshotHash) &&
-                    !string.Equals(snapshotHash, _lastGroupsFileSnapshotHash, StringComparison.Ordinal))
+                return;
+            }
+
+            EnsureGroupsWatcherLocked();
+            if (_groupsWatcher != null && Interlocked.Exchange(ref _groupsSnapshotDirty, 0) == 0)
+            {
+                return;
+            }
+
+            if (!File.Exists(_groupsFilePath))
+            {
+                if (_groups.Count > 0 || _lastGroupsFileSnapshotHash != null)
                 {
-                    LoadPersistedGroupsLocked();
+                    _groups.Clear();
+                    _lastGroupsFileSnapshotHash = null;
                 }
+                return;
+            }
+
+            if (TryReadGroupsFileSnapshot(_groupsFilePath, out byte[] rawBytes, out string snapshotHash) &&
+                !string.Equals(snapshotHash, _lastGroupsFileSnapshotHash, StringComparison.Ordinal))
+            {
+                ApplyPersistedGroupsBytesLocked(rawBytes, snapshotHash);
             }
         }
         catch
@@ -589,6 +649,24 @@ public sealed class AuthService : IAuthService
         }
     }
 
+    private List<PersistedUserRecord> BuildUsersSnapshotLocked() => _users.Values
+        .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+        .Select(u => new PersistedUserRecord
+        {
+            SchemaVersion = 2,
+            Username = u.Username,
+            SaltBase64 = Convert.ToBase64String(u.Salt),
+            PasswordHashBase64 = Convert.ToBase64String(u.PasswordHash),
+            FullName = u.FullName,
+            Role = u.Role,
+            Department = u.Department,
+            IsActive = u.IsActive,
+            Permissions = u.Permissions.ToList(),
+            CreatedAtUtc = u.CreatedAtUtc,
+            UpdatedAtUtc = u.UpdatedAtUtc
+        })
+        .ToList();
+
     private void PersistUsersAtomicallyLocked()
     {
         if (string.IsNullOrWhiteSpace(_registryFilePath))
@@ -602,48 +680,130 @@ public sealed class AuthService : IAuthService
             Directory.CreateDirectory(dir);
         }
 
-        var snapshot = _users.Values
-            .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
-            .Select(u => new PersistedUserRecord
-            {
-                SchemaVersion = 2,
-                Username = u.Username,
-                SaltBase64 = Convert.ToBase64String(u.Salt),
-                PasswordHashBase64 = Convert.ToBase64String(u.PasswordHash),
-                FullName = u.FullName,
-                Role = u.Role,
-                Department = u.Department,
-                IsActive = u.IsActive,
-                Permissions = u.Permissions.ToList(),
-                CreatedAtUtc = u.CreatedAtUtc,
-                UpdatedAtUtc = u.UpdatedAtUtc
-            })
-            .ToList();
-
+        var snapshot = BuildUsersSnapshotLocked();
         string tempPath = $"{_registryFilePath}.{Guid.NewGuid():N}.tmp";
         try
         {
             byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(snapshot, RegistryJsonOptions));
-            using (var fs = new FileStream(
-                       tempPath,
-                       FileMode.CreateNew,
-                       FileAccess.Write,
-                       FileShare.None,
-                       bufferSize: 4096,
-                       options: FileOptions.WriteThrough))
-            {
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(flushToDisk: true);
-            }
-
+            WriteTempFileDurably(tempPath, bytes);
             File.Move(tempPath, _registryFilePath, overwrite: true);
         }
         finally
         {
-            if (File.Exists(tempPath))
+            TryDeleteTempFile(tempPath);
+        }
+    }
+
+    private void PersistUsersAndGroupsAtomicallyLocked()
+    {
+        if (string.IsNullOrWhiteSpace(_registryFilePath) && string.IsNullOrWhiteSpace(_groupsFilePath))
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_groupsFilePath))
+        {
+            PersistUsersAtomicallyLocked();
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_registryFilePath))
+        {
+            PersistGroupsLocked(null);
+            return;
+        }
+
+        EnsureParentDirectory(_registryFilePath);
+        EnsureParentDirectory(_groupsFilePath);
+
+        byte[] usersBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(BuildUsersSnapshotLocked(), RegistryJsonOptions));
+        byte[] groupsBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(BuildGroupsSnapshotLocked(), RegistryJsonOptions));
+        string writtenGroupsHash = Convert.ToHexString(SHA256.HashData(groupsBytes)).ToLowerInvariant();
+
+        string usersTemp = $"{_registryFilePath}.{Guid.NewGuid():N}.tmp";
+        string groupsTemp = $"{_groupsFilePath}.{Guid.NewGuid():N}.tmp";
+        byte[]? priorUsersBytes = File.Exists(_registryFilePath) ? File.ReadAllBytes(_registryFilePath) : null;
+        bool movedUsers = false;
+
+        try
+        {
+            // Flush both temp files before replacing either target so a pre-move I/O failure leaves both intact.
+            WriteTempFileDurably(usersTemp, usersBytes);
+            WriteTempFileDurably(groupsTemp, groupsBytes);
+
+            File.Move(usersTemp, _registryFilePath, overwrite: true);
+            movedUsers = true;
+            File.Move(groupsTemp, _groupsFilePath, overwrite: true);
+
+            _lastGroupsFileSnapshotHash = writtenGroupsHash;
+            Interlocked.Exchange(ref _groupsSnapshotDirty, 0);
+            EnsureGroupsWatcherLocked();
+        }
+        catch
+        {
+            if (movedUsers)
             {
-                try { File.Delete(tempPath); } catch { }
+                try
+                {
+                    if (priorUsersBytes != null)
+                    {
+                        string restoreTemp = $"{_registryFilePath}.{Guid.NewGuid():N}.restore.tmp";
+                        try
+                        {
+                            WriteTempFileDurably(restoreTemp, priorUsersBytes);
+                            File.Move(restoreTemp, _registryFilePath, overwrite: true);
+                        }
+                        finally
+                        {
+                            TryDeleteTempFile(restoreTemp);
+                        }
+                    }
+                    else if (File.Exists(_registryFilePath))
+                    {
+                        File.Delete(_registryFilePath);
+                    }
+                }
+                catch (Exception restoreEx)
+                {
+                    _logger.LogCritical(restoreEx, "Failed restoring users registry '{Path}' after atomic dual-file commit abort.", _registryFilePath);
+                }
             }
+            throw;
+        }
+        finally
+        {
+            TryDeleteTempFile(usersTemp);
+            TryDeleteTempFile(groupsTemp);
+        }
+    }
+
+    private static void EnsureParentDirectory(string filePath)
+    {
+        string? dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+    }
+
+    private static void WriteTempFileDurably(string tempPath, byte[] bytes)
+    {
+        using var fs = new FileStream(
+            tempPath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4096,
+            options: FileOptions.WriteThrough);
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush(flushToDisk: true);
+    }
+
+    private static void TryDeleteTempFile(string tempPath)
+    {
+        if (File.Exists(tempPath))
+        {
+            try { File.Delete(tempPath); } catch { }
         }
     }
 
@@ -932,30 +1092,59 @@ public sealed class AuthService : IAuthService
             {
                 _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(created));
                 _users[username] = created;
+                if (request.GroupIds != null)
+                {
+                    try
+                    {
+                        SyncUserGroupMembershipsLocked(created.Username, request.GroupIds, actorUsername ?? username);
+                    }
+                    catch
+                    {
+                        _users.Remove(username);
+                        try
+                        {
+                            _controlPlaneStore.DeleteUser(username);
+                        }
+                        catch (Exception rollbackEx)
+                        {
+                            _logger.LogCritical(rollbackEx, "Failed rolling back user '{Username}' after group sync failure.", username);
+                        }
+                        throw;
+                    }
+                }
             }
-            else
+            else if (request.GroupIds != null)
             {
+                var groupBackups = StageUserGroupMembershipsInMemoryLocked(created.Username, request.GroupIds);
                 _users[username] = created;
-                PersistUsersAtomicallyLocked();
-            }
-
-            if (request.GroupIds != null)
-            {
                 try
                 {
-                    SyncUserGroupMembershipsLocked(created.Username, request.GroupIds, actorUsername ?? username);
-                }
-                catch
-                {
-                    _users.Remove(username);
-                    if (_controlPlaneStore != null)
+                    if (groupBackups.Count > 0)
                     {
-                        _controlPlaneStore.DeleteUser(username);
+                        PersistUsersAndGroupsAtomicallyLocked();
                     }
                     else
                     {
                         PersistUsersAtomicallyLocked();
                     }
+                }
+                catch
+                {
+                    _users.Remove(username);
+                    RestoreGroupBackupsLocked(groupBackups);
+                    throw;
+                }
+            }
+            else
+            {
+                _users[username] = created;
+                try
+                {
+                    PersistUsersAtomicallyLocked();
+                }
+                catch
+                {
+                    _users.Remove(username);
                     throw;
                 }
             }
@@ -1154,30 +1343,59 @@ public sealed class AuthService : IAuthService
             {
                 _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(updated));
                 _users[existing.Username] = updated;
+                if (request.GroupIds != null)
+                {
+                    try
+                    {
+                        SyncUserGroupMembershipsLocked(updated.Username, request.GroupIds, actorUsername);
+                    }
+                    catch
+                    {
+                        _users[existing.Username] = existing;
+                        try
+                        {
+                            _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(existing));
+                        }
+                        catch (Exception rollbackEx)
+                        {
+                            _logger.LogCritical(rollbackEx, "Failed rolling back user '{Username}' after group sync failure.", existing.Username);
+                        }
+                        throw;
+                    }
+                }
             }
-            else
+            else if (request.GroupIds != null)
             {
+                var groupBackups = StageUserGroupMembershipsInMemoryLocked(updated.Username, request.GroupIds);
                 _users[existing.Username] = updated;
-                PersistUsersAtomicallyLocked();
-            }
-
-            if (request.GroupIds != null)
-            {
                 try
                 {
-                    SyncUserGroupMembershipsLocked(updated.Username, request.GroupIds, actorUsername);
-                }
-                catch
-                {
-                    _users[existing.Username] = existing;
-                    if (_controlPlaneStore != null)
+                    if (groupBackups.Count > 0)
                     {
-                        _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(existing));
+                        PersistUsersAndGroupsAtomicallyLocked();
                     }
                     else
                     {
                         PersistUsersAtomicallyLocked();
                     }
+                }
+                catch
+                {
+                    _users[existing.Username] = existing;
+                    RestoreGroupBackupsLocked(groupBackups);
+                    throw;
+                }
+            }
+            else
+            {
+                _users[existing.Username] = updated;
+                try
+                {
+                    PersistUsersAtomicallyLocked();
+                }
+                catch
+                {
+                    _users[existing.Username] = existing;
                     throw;
                 }
             }
@@ -1230,16 +1448,64 @@ public sealed class AuthService : IAuthService
 
             if (_controlPlaneStore != null)
             {
-                _controlPlaneStore.DeleteUser(existing.Username);
-                _users.Remove(existing.Username);
+                var groupBackups = StageUserRemovalFromAllGroupsInMemoryLocked(existing.Username);
+                if (groupBackups.Count > 0)
+                {
+                    try
+                    {
+                        PersistGroupsLocked(actorUsername);
+                    }
+                    catch
+                    {
+                        RestoreGroupBackupsLocked(groupBackups);
+                        throw;
+                    }
+                }
+
+                try
+                {
+                    _controlPlaneStore.DeleteUser(existing.Username);
+                    _users.Remove(existing.Username);
+                }
+                catch
+                {
+                    if (groupBackups.Count > 0)
+                    {
+                        RestoreGroupBackupsLocked(groupBackups);
+                        try
+                        {
+                            PersistGroupsLocked(actorUsername);
+                        }
+                        catch (Exception rollbackEx)
+                        {
+                            _logger.LogCritical(rollbackEx, "Failed restoring group memberships after user deletion failure for '{Username}'.", existing.Username);
+                        }
+                    }
+                    throw;
+                }
             }
             else
             {
+                var groupBackups = StageUserRemovalFromAllGroupsInMemoryLocked(existing.Username);
                 _users.Remove(existing.Username);
-                PersistUsersAtomicallyLocked();
+                try
+                {
+                    if (groupBackups.Count > 0)
+                    {
+                        PersistUsersAndGroupsAtomicallyLocked();
+                    }
+                    else
+                    {
+                        PersistUsersAtomicallyLocked();
+                    }
+                }
+                catch
+                {
+                    _users[existing.Username] = existing;
+                    RestoreGroupBackupsLocked(groupBackups);
+                    throw;
+                }
             }
-
-            RemoveUserFromAllGroupsLocked(existing.Username, actorUsername);
 
             _logger.LogInformation(
                 "Deleted user account '{Username}' by actor '{Actor}'",
@@ -1731,7 +1997,9 @@ public sealed class AuthService : IAuthService
             : null;
     }
 
-    private void SyncUserGroupMembershipsLocked(string canonicalUsername, IReadOnlyList<string> targetGroupIds, string? actorUsername)
+    private Dictionary<string, PermissionGroupRecord> StageUserGroupMembershipsInMemoryLocked(
+        string canonicalUsername,
+        IReadOnlyList<string> targetGroupIds)
     {
         var desired = new HashSet<string>(
             targetGroupIds.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()),
@@ -1761,24 +2029,10 @@ public sealed class AuthService : IAuthService
             }
         }
 
-        if (backups.Count > 0)
-        {
-            try
-            {
-                PersistGroupsLocked(actorUsername);
-            }
-            catch
-            {
-                foreach (var kvp in backups)
-                {
-                    _groups[kvp.Key] = kvp.Value;
-                }
-                throw;
-            }
-        }
+        return backups;
     }
 
-    private void RemoveUserFromAllGroupsLocked(string username, string? actorUsername)
+    private Dictionary<string, PermissionGroupRecord> StageUserRemovalFromAllGroupsInMemoryLocked(string username)
     {
         var backups = new Dictionary<string, PermissionGroupRecord>(StringComparer.OrdinalIgnoreCase);
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -1795,6 +2049,20 @@ public sealed class AuthService : IAuthService
             }
         }
 
+        return backups;
+    }
+
+    private void RestoreGroupBackupsLocked(Dictionary<string, PermissionGroupRecord> backups)
+    {
+        foreach (var kvp in backups)
+        {
+            _groups[kvp.Key] = kvp.Value;
+        }
+    }
+
+    private void SyncUserGroupMembershipsLocked(string canonicalUsername, IReadOnlyList<string> targetGroupIds, string? actorUsername)
+    {
+        var backups = StageUserGroupMembershipsInMemoryLocked(canonicalUsername, targetGroupIds);
         if (backups.Count > 0)
         {
             try
@@ -1803,10 +2071,7 @@ public sealed class AuthService : IAuthService
             }
             catch
             {
-                foreach (var kvp in backups)
-                {
-                    _groups[kvp.Key] = kvp.Value;
-                }
+                RestoreGroupBackupsLocked(backups);
                 throw;
             }
         }
@@ -1880,18 +2145,25 @@ public sealed class AuthService : IAuthService
         UpdatedAtUtc = g.UpdatedAtUtc
     };
 
+    private static string DecodeUtf8WithBom(byte[] rawBytes)
+    {
+        using var ms = new MemoryStream(rawBytes, writable: false);
+        using var reader = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
     private void LoadPersistedGroupsLocked()
     {
-        string? json = null;
-        string? snapshotHash = null;
-
         try
         {
             if (_controlPlaneStore != null)
             {
-                json = _controlPlaneStore.LoadSettingJson(GroupsSettingKey)?.SettingValueJson;
+                string? json = _controlPlaneStore.LoadSettingJson(GroupsSettingKey)?.SettingValueJson;
+                ApplyPersistedGroupsJsonLocked(json, snapshotHash: null);
+                return;
             }
-            else if (!string.IsNullOrWhiteSpace(_groupsFilePath) && File.Exists(_groupsFilePath))
+
+            if (!string.IsNullOrWhiteSpace(_groupsFilePath) && File.Exists(_groupsFilePath))
             {
                 if (!TryReadGroupsFileSnapshot(_groupsFilePath, out byte[] rawBytes, out string readHash))
                 {
@@ -1899,66 +2171,8 @@ public sealed class AuthService : IAuthService
                     return;
                 }
 
-                json = Encoding.UTF8.GetString(rawBytes);
-                snapshotHash = readHash;
-            }
-
-            if (string.IsNullOrWhiteSpace(json))
-            {
-                _groups.Clear();
-                if (snapshotHash != null)
-                {
-                    _lastGroupsFileSnapshotHash = snapshotHash;
-                }
-                return;
-            }
-
-            var persisted = JsonSerializer.Deserialize<List<PersistedGroupRecord>>(json, RegistryJsonOptions);
-            if (persisted == null)
-            {
-                return;
-            }
-
-            var stagedGroups = new Dictionary<string, PermissionGroupRecord>(StringComparer.OrdinalIgnoreCase);
-            foreach (var entry in persisted)
-            {
-                if (string.IsNullOrWhiteSpace(entry.GroupId) || string.IsNullOrWhiteSpace(entry.Name))
-                {
-                    continue;
-                }
-
-                string gid = entry.GroupId.Trim().ToLowerInvariant();
-                if (!SiemPermissions.TryNormalizePermissions(entry.Permissions, out var perms, out _))
-                {
-                    perms = Array.Empty<string>();
-                }
-
-                var members = (entry.MemberUsernames ?? new List<string>())
-                    .Where(m => !string.IsNullOrWhiteSpace(m) && _users.ContainsKey(m.Trim()))
-                    .Select(m => _users[m.Trim()].Username)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(m => m, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-
-                stagedGroups[gid] = new PermissionGroupRecord(
-                    gid,
-                    entry.Name.Trim(),
-                    (entry.Description ?? string.Empty).Trim(),
-                    perms,
-                    members,
-                    entry.CreatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.CreatedAtUtc,
-                    entry.UpdatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.UpdatedAtUtc);
-            }
-
-            _groups.Clear();
-            foreach (var kvp in stagedGroups)
-            {
-                _groups[kvp.Key] = kvp.Value;
-            }
-
-            if (snapshotHash != null)
-            {
-                _lastGroupsFileSnapshotHash = snapshotHash;
+                ApplyPersistedGroupsBytesLocked(rawBytes, readHash);
+                EnsureGroupsWatcherLocked();
             }
         }
         catch (Exception ex)
@@ -1967,23 +2181,97 @@ public sealed class AuthService : IAuthService
         }
     }
 
+    private void ApplyPersistedGroupsBytesLocked(byte[] rawBytes, string snapshotHash)
+    {
+        try
+        {
+            string json = DecodeUtf8WithBom(rawBytes);
+            ApplyPersistedGroupsJsonLocked(json, snapshotHash);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed loading persisted RBAC permission groups; retaining previous group snapshot.");
+        }
+    }
+
+    private void ApplyPersistedGroupsJsonLocked(string? json, string? snapshotHash)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            _groups.Clear();
+            if (snapshotHash != null)
+            {
+                _lastGroupsFileSnapshotHash = snapshotHash;
+            }
+            return;
+        }
+
+        var persisted = JsonSerializer.Deserialize<List<PersistedGroupRecord>>(json, RegistryJsonOptions);
+        if (persisted == null)
+        {
+            return;
+        }
+
+        var stagedGroups = new Dictionary<string, PermissionGroupRecord>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in persisted)
+        {
+            if (string.IsNullOrWhiteSpace(entry.GroupId) || string.IsNullOrWhiteSpace(entry.Name))
+            {
+                continue;
+            }
+
+            string gid = entry.GroupId.Trim().ToLowerInvariant();
+            if (!SiemPermissions.TryNormalizePermissions(entry.Permissions, out var perms, out _))
+            {
+                perms = Array.Empty<string>();
+            }
+
+            var members = (entry.MemberUsernames ?? new List<string>())
+                .Where(m => !string.IsNullOrWhiteSpace(m) && _users.ContainsKey(m.Trim()))
+                .Select(m => _users[m.Trim()].Username)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(m => m, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            stagedGroups[gid] = new PermissionGroupRecord(
+                gid,
+                entry.Name.Trim(),
+                (entry.Description ?? string.Empty).Trim(),
+                perms,
+                members,
+                entry.CreatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.CreatedAtUtc,
+                entry.UpdatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.UpdatedAtUtc);
+        }
+
+        _groups.Clear();
+        foreach (var kvp in stagedGroups)
+        {
+            _groups[kvp.Key] = kvp.Value;
+        }
+
+        if (snapshotHash != null)
+        {
+            _lastGroupsFileSnapshotHash = snapshotHash;
+        }
+    }
+
+    private List<PersistedGroupRecord> BuildGroupsSnapshotLocked() => _groups.Values
+        .OrderBy(g => g.GroupId, StringComparer.OrdinalIgnoreCase)
+        .Select(g => new PersistedGroupRecord
+        {
+            GroupId = g.GroupId,
+            Name = g.Name,
+            Description = g.Description,
+            Permissions = g.Permissions.ToList(),
+            MemberUsernames = g.MemberUsernames.ToList(),
+            CreatedAtUtc = g.CreatedAtUtc,
+            UpdatedAtUtc = g.UpdatedAtUtc
+        })
+        .ToList();
+
     private void PersistGroupsLocked(string? actorUsername)
     {
-        var snapshot = _groups.Values
-            .OrderBy(g => g.GroupId, StringComparer.OrdinalIgnoreCase)
-            .Select(g => new PersistedGroupRecord
-            {
-                GroupId = g.GroupId,
-                Name = g.Name,
-                Description = g.Description,
-                Permissions = g.Permissions.ToList(),
-                MemberUsernames = g.MemberUsernames.ToList(),
-                CreatedAtUtc = g.CreatedAtUtc,
-                UpdatedAtUtc = g.UpdatedAtUtc
-            })
-            .ToList();
-
-        string json = JsonSerializer.Serialize(snapshot, RegistryJsonOptions);
+        string json = JsonSerializer.Serialize(BuildGroupsSnapshotLocked(), RegistryJsonOptions);
 
         if (_controlPlaneStore != null)
         {
@@ -1996,38 +2284,22 @@ public sealed class AuthService : IAuthService
             return;
         }
 
-        string? dir = Path.GetDirectoryName(_groupsFilePath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
+        EnsureParentDirectory(_groupsFilePath);
 
         string tempPath = $"{_groupsFilePath}.{Guid.NewGuid():N}.tmp";
         try
         {
             byte[] bytes = Encoding.UTF8.GetBytes(json);
             string writtenHash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-            using (var fs = new FileStream(
-                       tempPath,
-                       FileMode.CreateNew,
-                       FileAccess.Write,
-                       FileShare.None,
-                       bufferSize: 4096,
-                       options: FileOptions.WriteThrough))
-            {
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(flushToDisk: true);
-            }
-
+            WriteTempFileDurably(tempPath, bytes);
             File.Move(tempPath, _groupsFilePath, overwrite: true);
             _lastGroupsFileSnapshotHash = writtenHash;
+            Interlocked.Exchange(ref _groupsSnapshotDirty, 0);
+            EnsureGroupsWatcherLocked();
         }
         finally
         {
-            if (File.Exists(tempPath))
-            {
-                try { File.Delete(tempPath); } catch { }
-            }
+            TryDeleteTempFile(tempPath);
         }
     }
 
@@ -2113,5 +2385,11 @@ public sealed class AuthService : IAuthService
             iterations: Pbkdf2Iterations,
             hashAlgorithm: HashAlgorithmName.SHA256,
             outputLength: HashSizeBytes);
+    }
+
+    public void Dispose()
+    {
+        _groupsWatcher?.Dispose();
+        _groupsWatcher = null;
     }
 }
