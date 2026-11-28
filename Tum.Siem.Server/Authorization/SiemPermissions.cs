@@ -34,21 +34,33 @@ public static class SiemPermissions
     public const string IncidentsDelete = "incidents:delete";
     public const string RulesRead = "rules:read";
     public const string RulesWrite = "rules:write";
+    public const string RulesDelete = "rules:delete";
     public const string DecodersRead = "decoders:read";
     public const string PostureRead = "posture:read";
     public const string PostureScan = "posture:scan";
     public const string AgentsRead = "agents:read";
     public const string AgentsManage = "agents:manage";
+    public const string AgentsDelete = "agents:delete";
     public const string AiAnalyze = "ai:analyze";
     public const string AiConfigure = "ai:configure";
     public const string ComplianceRead = "compliance:read";
     public const string ComplianceWrite = "compliance:write";
     public const string AuditRead = "audit:read";
+    public const string AuditExport = "audit:export";
+    public const string IntegrationsRead = "integrations:read";
+    public const string IntegrationsOperate = "integrations:operate";
     public const string DeploymentRead = "deployment:read";
     public const string InfraOperate = "infra:operate";
+    public const string UsersRead = "users:read";
     public const string UsersManage = "users:manage";
+    public const string UsersDelete = "users:delete";
+    public const string GroupsManage = "groups:manage";
+    public const string AlertsRead = "alerts:read";
     public const string AlertsManage = "alerts:manage";
+    public const string AlertsDelete = "alerts:delete";
+    public const string SettingsRead = "settings:read";
     public const string SettingsManage = "settings:manage";
+    public const string OidcManage = "oidc:manage";
 
     private static readonly string[] AllThreeRoles =
     [
@@ -90,8 +102,10 @@ public static class SiemPermissions
             "Permanently delete security incident records.", AdminOnlyRoles),
         new(RulesRead, "Detection Rules", "View & Sandbox-Test Sigma Rules",
             "Inspect loaded Sigma detection rules and run ephemeral sandbox rule evaluations.", AllThreeRoles),
-        new(RulesWrite, "Detection Rules", "Create, Upload, Toggle & Delete Sigma Rules",
-            "Register, upload, toggle active state, or delete Sigma detection rules.", AdminOnlyRoles),
+        new(RulesWrite, "Detection Rules", "Create, Upload & Toggle Sigma Rules",
+            "Register, upload, or toggle active state of Sigma detection rules.", AdminOnlyRoles),
+        new(RulesDelete, "Detection Rules", "Delete Sigma Rules",
+            "Permanently delete Sigma detection rules from the rule store.", AdminOnlyRoles),
         new(DecodersRead, "Log Decoders", "Inspect & Dry-Run Log Decoders",
             "View registered log decoders and run dry-run log parsing with PII preview.", AdminAndAnalystRoles),
         new(PostureRead, "Posture & CVE", "View SCA Posture Baselines",
@@ -100,28 +114,50 @@ public static class SiemPermissions
             "Correlate software package inventories against live OSV.dev vulnerability feeds.", AdminAndAnalystRoles),
         new(AgentsRead, "Endpoint Agents", "View Endpoint Agents & FIM Telemetry",
             "View enrolled endpoint agent fleet status, passive FIM status, and tampering alerts.", AdminAndAnalystRoles),
-        new(AgentsManage, "Endpoint Agents", "Enroll, Revoke & Baseline Endpoint Agents",
-            "Enroll or revoke endpoint agents, submit FIM trace events, and register binary SHA-256 baselines.", AdminOnlyRoles),
+        new(AgentsManage, "Endpoint Agents", "Enroll, Group & Baseline Endpoint Agents",
+            "Enroll endpoint agents, manage agent groups, submit FIM traces, and set binary baselines.", AdminOnlyRoles),
+        new(AgentsDelete, "Endpoint Agents", "Revoke & Delete Endpoint Agents",
+            "Revoke agent credentials and remove endpoint agent registrations.", AdminOnlyRoles),
         new(AiAnalyze, "AI Analyzer", "Run AI Threat Analysis",
             "View masked AI provider status and invoke AI-assisted threat triage.", AdminAndAnalystRoles),
         new(AiConfigure, "AI Analyzer", "Configure & Test AI Providers",
             "Configure BYOM AI provider settings, credentials, and run live connectivity tests.", AdminOnlyRoles),
         new(ComplianceRead, "Compliance", "View Compliance, PDPA & WORM Verification",
-            "Inspect compliance policies, PDPA redaction summaries, test redaction rules, and verify WORM chains.", AllThreeRoles),
+            "Inspect compliance policies, multi-framework scorecards, PDPA redaction, and verify WORM chains.", AllThreeRoles),
         new(ComplianceWrite, "Compliance", "Modify Compliance & PDPA Policies",
             "Modify WORM retention policies, auto-PII masking controls, and PDPA rule toggles.", AdminOnlyRoles),
         new(AuditRead, "Compliance", "Read Web Usage Audit Logs",
-            "Inspect hash-chained web activity audit logs, login events, and export audit reports.", AdminAndAuditorRoles),
+            "Inspect hash-chained web activity audit logs, login events, and OWASP forensic details.", AdminAndAuditorRoles),
+        new(AuditExport, "Compliance", "Export Web Usage Audit Logs",
+            "Download CSV and JSON forensic exports of the web activity audit trail.", AdminAndAuditorRoles),
+        new(IntegrationsRead, "Cloud & Docker", "View Cloud & Docker Connectors",
+            "Inspect configured Docker Engine, GitHub, Microsoft Graph, AWS CloudTrail, and GCP collectors.", AdminOnlyRoles),
+        new(IntegrationsOperate, "Cloud & Docker", "Configure, Test & Sync Connectors",
+            "Configure endpoints/tokens, test connectivity, and ingest cloud/container audit events into WORM.", AdminOnlyRoles),
         new(DeploymentRead, "Deployment & Infra", "View Deployment Presets, Nodes & Governor",
             "Generate/download deployment manifests, view cluster host metrics, and inspect sampling governor telemetry.", AdminOnlyRoles),
         new(InfraOperate, "Deployment & Infra", "Operate Infrastructure, Governor & Data Purge",
             "Register nodes, execute host orchestration commands/scaling, configure sampling governor, and purge datasets.", AdminOnlyRoles),
-        new(UsersManage, "Administration", "Manage Users & Granular RBAC Permissions",
-            "Create, update, deactivate, or delete SIEM operator accounts and assign granular permissions.", AdminOnlyRoles),
-        new(AlertsManage, "Administration", "Manage Outbound Alert Channels",
-            "View, create, update, delete, and test outbound Discord, Slack, and webhook alert channels.", AdminOnlyRoles),
-        new(SettingsManage, "Administration", "Manage System Settings",
-            "Inspect and persist runtime SIEM system settings, defense mode, and CORS origins.", AdminOnlyRoles)
+        new(UsersRead, "Administration", "View Users, Roles & Permission Groups",
+            "Read SIEM operator accounts, effective permission matrices, and RBAC group directories.", AdminOnlyRoles),
+        new(UsersManage, "Administration", "Create & Edit Users",
+            "Create operator accounts, edit profiles/roles, toggle active status, reset passwords, and set direct permissions.", AdminOnlyRoles),
+        new(UsersDelete, "Administration", "Delete User Accounts",
+            "Permanently delete operator user accounts.", AdminOnlyRoles),
+        new(GroupsManage, "Administration", "Manage Permission Groups & Memberships",
+            "Create, update, add/remove members, customize group permission matrices, and delete RBAC groups.", AdminOnlyRoles),
+        new(AlertsRead, "Administration", "View Outbound Alert Channels",
+            "Inspect configured Discord, Slack, and webhook notification channels (masked endpoints).", AdminOnlyRoles),
+        new(AlertsManage, "Administration", "Create, Edit & Test Alert Channels",
+            "Create, update, toggle, and run live connectivity tests on outbound alert channels.", AdminOnlyRoles),
+        new(AlertsDelete, "Administration", "Delete Outbound Alert Channels",
+            "Permanently delete outbound alert notification channels.", AdminOnlyRoles),
+        new(SettingsRead, "Administration", "View System Settings",
+            "Inspect runtime SIEM engine parameters, defense mode, and retention settings.", AdminOnlyRoles),
+        new(SettingsManage, "Administration", "Modify System Settings",
+            "Persist runtime SIEM engine configuration, defense mode, retention thresholds, and CORS origins.", AdminOnlyRoles),
+        new(OidcManage, "Administration", "Configure OAuth 2.0 / OIDC SSO",
+            "Configure External IdP endpoints (Google, Microsoft, GitHub, Keycloak) and test OIDC discovery.", AdminOnlyRoles)
     ];
 
     public static IReadOnlyList<string> AllCodes { get; } = Catalog
@@ -210,6 +246,15 @@ public static class SiemPermissions
         return true;
     }
 
+    private static readonly HashSet<string> Legacy22AdminCodes = new(new[]
+    {
+        RadarRead, LogsRead, LogsIngest, IncidentsRead, IncidentsWrite,
+        RulesRead, RulesWrite, DecodersRead, PostureRead, PostureScan,
+        AgentsRead, AgentsManage, AiAnalyze, AiConfigure, ComplianceRead,
+        ComplianceWrite, AuditRead, AuditExport, IntegrationsRead, IntegrationsOperate,
+        DeploymentRead, UsersManage
+    }, StringComparer.Ordinal);
+
     /// <summary>
     /// Resolves effective permissions for a persisted/legacy user record.
     /// Legacy records with null/empty permissions automatically inherit canonical defaults for their role.
@@ -234,6 +279,17 @@ public static class SiemPermissions
         if (validSet.Count == 0)
         {
             return GetDefaultPermissionsForRole(role);
+        }
+
+        // Seamless schema migration: only if a persisted Administrator holds the EXACT legacy 22-code preset
+        // from before CRUD+Action split, promote it to the current Administrator template.
+        // Explicit set equality prevents escalating custom/restricted administrator sets (Sourcery CR-08).
+        if (string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase) &&
+            !validSet.Contains(UsersRead) &&
+            !validSet.Contains(GroupsManage) &&
+            validSet.SetEquals(Legacy22AdminCodes))
+        {
+            return GetDefaultPermissionsForRole(AdminUserRoles.Administrator);
         }
 
         return validSet

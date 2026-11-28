@@ -21,11 +21,13 @@ import {
   X,
   ChevronDown,
   ChevronRight,
+  FolderLock,
 } from 'lucide-react';
 import {
   operationsApi,
   ApiError,
   type UserAccountItem,
+  type PermissionGroupItem,
   type AlertChannelItem,
   type TestAlertChannelResult,
   type SystemSettingsConfig,
@@ -38,10 +40,11 @@ import { getQueryParam, setQueryParam } from '../../utils/router';
 import {
   ALL_PERMISSION_CODES,
   DEFAULT_ROLE_PRESETS,
-  hasPermission,
+  hasAnyPermission,
   PERMISSIONS,
 } from '../../utils/permissions';
 import { PermissionMatrixEditor } from './PermissionMatrixEditor';
+import { PermissionGroupsPanel } from './PermissionGroupsPanel';
 import { OidcSsoSettingsTab } from './OidcSsoSettingsTab';
 
 type SettingsTab = 'users' | 'alerts' | 'system' | 'oidc';
@@ -95,9 +98,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const isTh = lang === 'th';
 
-  const canManageUsers = hasPermission(user, PERMISSIONS.USERS_MANAGE);
-  const canManageAlerts = hasPermission(user, PERMISSIONS.ALERTS_MANAGE);
-  const canManageSettings = hasPermission(user, PERMISSIONS.SETTINGS_MANAGE);
+  const canManageUsers = hasAnyPermission(user, [
+    PERMISSIONS.USERS_READ,
+    PERMISSIONS.USERS_MANAGE,
+    PERMISSIONS.USERS_DELETE,
+    PERMISSIONS.GROUPS_MANAGE,
+  ]);
+  const canManageAlerts = hasAnyPermission(user, [
+    PERMISSIONS.ALERTS_READ,
+    PERMISSIONS.ALERTS_MANAGE,
+    PERMISSIONS.ALERTS_DELETE,
+  ]);
+  const canManageSettings = hasAnyPermission(user, [
+    PERMISSIONS.SETTINGS_READ,
+    PERMISSIONS.SETTINGS_MANAGE,
+    PERMISSIONS.OIDC_MANAGE,
+  ]);
 
   const allowedTabs: SettingsTab[] = [];
   if (canManageUsers) allowedTabs.push('users');
@@ -120,9 +136,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   // ============================================================================
-  // Users & Granular RBAC Permission Matrix State
+  // Users, Groups & Granular RBAC Permission Matrix State
   // ============================================================================
+  const [usersSubTab, setUsersSubTab] = useState<'accounts' | 'groups'>('accounts');
   const [users, setUsers] = useState<UserAccountItem[]>([]);
+  const [permissionGroups, setPermissionGroups] = useState<PermissionGroupItem[]>([]);
   const [usersLoading, setUsersLoading] = useState<boolean>(false);
   const [usersError, setUsersError] = useState<string | null>(null);
   const [usersForbidden, setUsersForbidden] = useState<boolean>(false);
@@ -144,11 +162,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newPermissions, setNewPermissions] = useState<string[]>(() => [
     ...DEFAULT_ROLE_PRESETS.SOCAnalyst,
   ]);
+  const [newGroupIds, setNewGroupIds] = useState<string[]>([]);
   const [showCreateMatrix, setShowCreateMatrix] = useState<boolean>(false);
   const [showNewPassword, setShowNewPassword] = useState<boolean>(false);
   const [creatingUser, setCreatingUser] = useState<boolean>(false);
 
-  // Edit user modal state (includes interactive 22-permission matrix)
+  // Edit user modal state (includes interactive 22-permission matrix + group membership)
   const [editingUser, setEditingUser] = useState<UserAccountItem | null>(null);
   const [editFullName, setEditFullName] = useState<string>('');
   const [editRole, setEditRole] = useState<string>('SOCAnalyst');
@@ -156,6 +175,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [editIsActive, setEditIsActive] = useState<boolean>(true);
   const [editResetPassword, setEditResetPassword] = useState<string>('');
   const [editPermissions, setEditPermissions] = useState<string[]>([]);
+  const [editGroupIds, setEditGroupIds] = useState<string[]>([]);
   const [savingUser, setSavingUser] = useState<boolean>(false);
 
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<string | null>(null);
@@ -174,9 +194,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setUsersError(null);
     setUsersForbidden(false);
     try {
-      const [listRes, catalogRes] = await Promise.allSettled([
+      const [listRes, catalogRes, groupsRes] = await Promise.allSettled([
         operationsApi.getUsers(),
         oidcApi.getPermissionCatalog(),
+        operationsApi.getPermissionGroups(),
       ]);
 
       if (listRes.status === 'fulfilled') {
@@ -195,6 +216,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         if (catalogRes.value.roleTemplates && Object.keys(catalogRes.value.roleTemplates).length > 0) {
           setRoleTemplates(catalogRes.value.roleTemplates);
         }
+      }
+
+      if (groupsRes.status === 'fulfilled') {
+        setPermissionGroups(groupsRes.value);
       }
     } finally {
       setUsersLoading(false);
@@ -331,11 +356,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         password: newPassword,
         isActive: true,
         permissions: newPermissions,
+        groupIds: newGroupIds,
       });
       setNewUsername('');
       setNewFullName('');
       setNewPassword('');
       setNewPermissions(getPresetForRole(newRole));
+      setNewGroupIds([]);
       setShowCreateMatrix(false);
       setUserNotice({
         type: 'success',
@@ -391,11 +418,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setEditDepartment(target.department);
     setEditIsActive(target.isActive);
     setEditResetPassword('');
+    const basePerms =
+      target.directPermissions && target.directPermissions.length > 0
+        ? target.directPermissions
+        : target.permissions;
     setEditPermissions(
-      target.permissions && target.permissions.length > 0
-        ? [...target.permissions]
+      basePerms && basePerms.length > 0
+        ? [...basePerms]
         : getPresetForRole(target.role)
     );
+    setEditGroupIds((target.groups ?? []).map((g) => g.groupId));
     setConfirmDeleteUser(null);
   };
 
@@ -416,6 +448,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         department: string;
         isActive: boolean;
         permissions: string[];
+        groupIds: string[];
         password?: string;
         newPassword?: string;
       } = {
@@ -424,6 +457,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         department: editDepartment.trim(),
         isActive: editIsActive,
         permissions: editPermissions,
+        groupIds: editGroupIds,
       };
       if (editResetPassword.trim()) {
         payload.password = editResetPassword;
@@ -755,8 +789,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           ) : (
             <>
+              {/* Users vs Permission Groups Switcher */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1 bg-[var(--bg-well)] p-1 rounded-[3px] border border-[var(--border-hairline)]">
+                  <button
+                    type="button"
+                    onClick={() => setUsersSubTab('accounts')}
+                    className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      usersSubTab === 'accounts'
+                        ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                    <span>{isTh ? `บัญชีผู้ใช้งาน (${users.length})` : `User Accounts (${users.length})`}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUsersSubTab('groups')}
+                    className={`px-3 py-1.5 rounded-[2px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      usersSubTab === 'groups'
+                        ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <FolderLock className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                    <span>{isTh ? `กลุ่มสิทธิ์ (${permissionGroups.length})` : `Permission Groups (${permissionGroups.length})`}</span>
+                  </button>
+                </div>
+              </div>
+
               {/* Users KPI Strip */}
-              <section className="dispatch-surface overflow-hidden grid grid-cols-1 sm:grid-cols-3 gap-px bg-[var(--border-hairline)]">
+              <section className="dispatch-surface overflow-hidden grid grid-cols-2 sm:grid-cols-4 gap-px bg-[var(--border-hairline)]">
                 <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-3.5 min-w-0">
                   <span className="text-xs text-[var(--ink-secondary)]">
                     {isTh ? 'บัญชีผู้ใช้ทั้งหมด' : 'Total Accounts'}
@@ -771,6 +835,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="text-2xl font-semibold text-[var(--state-verified)] font-tabular mt-1">
                     {activeUsersCount}
+                  </div>
+                </div>
+                <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-3.5 min-w-0">
+                  <span className="text-xs text-[var(--ink-secondary)]">
+                    {isTh ? 'กลุ่มสิทธิ์ (RBAC Groups)' : 'Permission Groups'}
+                  </span>
+                  <div className="text-2xl font-semibold text-[var(--accent-dispatch)] font-tabular mt-1">
+                    {permissionGroups.length}
                   </div>
                 </div>
                 <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-3.5 min-w-0">
@@ -807,6 +879,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
+              {usersSubTab === 'groups' ? (
+                <PermissionGroupsPanel
+                  lang={lang}
+                  groups={permissionGroups}
+                  users={users}
+                  permissionCatalog={permissionCatalog}
+                  roleTemplates={roleTemplates}
+                  onGroupsChanged={loadUsersAndCatalog}
+                  onNotice={setUserNotice}
+                />
+              ) : (
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
                 {/* Users Directory */}
                 <section className="xl:col-span-8 dispatch-surface overflow-hidden min-w-0">
@@ -987,6 +1070,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 </td>
                                 <td className="py-2.5 px-3.5 whitespace-nowrap">
                                   <span className={`stamp ${getRoleStampClass(u.role)}`}>{u.role}</span>
+                                  {(u.groups ?? []).length > 0 && (
+                                    <div className="flex flex-wrap gap-1 mt-1">
+                                      {(u.groups ?? []).map((g) => (
+                                        <span
+                                          key={g.groupId}
+                                          className="px-1.5 py-0.5 rounded-[2px] bg-[var(--bg-elevated)] border border-[var(--accent-dispatch)]/40 font-tabular text-[10px] text-[var(--accent-dispatch)]"
+                                        >
+                                          {g.name}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="py-2.5 px-3.5">
                                   <div className="flex flex-wrap items-center gap-1 max-w-[260px]">
@@ -1161,6 +1256,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
 
+                    {permissionGroups.length > 0 && (
+                      <div className="pt-2 border-t border-[var(--border-hairline)]">
+                        <label className="block text-[11px] text-[var(--ink-secondary)] mb-1.5">
+                          {isTh ? 'กำหนดเข้ากลุ่มสิทธิ์ (Permission Groups)' : 'Assign Permission Groups'}
+                        </label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {permissionGroups.map((g) => {
+                            const checked = newGroupIds.includes(g.groupId);
+                            return (
+                              <label
+                                key={g.groupId}
+                                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-[3px] border cursor-pointer text-[11px] ${
+                                  checked
+                                    ? 'bg-[var(--bg-elevated)] border-[var(--accent-dispatch)] text-[var(--ink-primary)]'
+                                    : 'bg-[var(--bg-well)] border-[var(--border-hairline)] text-[var(--ink-secondary)]'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setNewGroupIds((prev) =>
+                                      prev.includes(g.groupId) ? prev.filter((x) => x !== g.groupId) : [...prev, g.groupId]
+                                    )
+                                  }
+                                  className="accent-[var(--accent-dispatch)]"
+                                />
+                                <span>{g.name}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Collapsible Granular Permission Matrix for New Account */}
                     <div className="pt-2 border-t border-[var(--border-hairline)]">
                       <button
@@ -1186,7 +1316,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                       {showCreateMatrix && (
                         <div className="mt-3">
-                          <PermissionMatrixEditor
+                          {permissionGroups.length > 0 && (
+                <div className="p-3 rounded-[3px] bg-[var(--bg-rail)] border border-[var(--border-hairline)]">
+                  <div className="text-[11px] font-semibold text-[var(--ink-primary)] mb-2">
+                    {isTh
+                      ? 'สังกัดกลุ่มสิทธิ์ (เพิ่ม/ลดกลุ่มที่ผู้ใช้นี้เป็นสมาชิก)'
+                      : 'Permission Group Memberships (Add / Remove)'}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {permissionGroups.map((g) => {
+                      const checked = editGroupIds.includes(g.groupId);
+                      return (
+                        <label
+                          key={g.groupId}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[3px] border cursor-pointer text-xs ${
+                            checked
+                              ? 'bg-[var(--bg-elevated)] border-[var(--accent-dispatch)] text-[var(--ink-primary)]'
+                              : 'bg-[var(--bg-well)] border-[var(--border-hairline)] text-[var(--ink-secondary)]'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setEditGroupIds((prev) =>
+                                prev.includes(g.groupId) ? prev.filter((x) => x !== g.groupId) : [...prev, g.groupId]
+                              )
+                            }
+                            className="accent-[var(--accent-dispatch)]"
+                          />
+                          <span>{g.name}</span>
+                          <span className="font-tabular text-[10px] text-[var(--ink-muted)]">
+                            (+{g.permissions.length} perms)
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <PermissionMatrixEditor
                             lang={lang}
                             selectedPermissions={newPermissions}
                             onChange={setNewPermissions}
@@ -1215,6 +1385,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </form>
                 </section>
               </div>
+              )}
             </>
           )}
         </div>
@@ -1235,7 +1406,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl max-h-[90vh] flex flex-col dispatch-surface border-[var(--border-strong)] overflow-hidden"
+            className="w-full max-w-5xl max-h-[90vh] flex flex-col dispatch-surface border-[var(--border-strong)] overflow-hidden"
           >
             <div className="px-5 py-3.5 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -1333,6 +1504,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                   <span>{isTh ? 'เปิดใช้งานบัญชีนี้ (Account Active)' : 'Account Active'}</span>
                 </label>
+              )}
+
+              {permissionGroups.length > 0 && (
+                <div className="p-3 rounded-[3px] bg-[var(--bg-rail)] border border-[var(--border-hairline)]">
+                  <div className="text-[11px] font-semibold text-[var(--ink-primary)] mb-2">
+                    {isTh
+                      ? 'สังกัดกลุ่มสิทธิ์ (เพิ่ม/ลดกลุ่มที่ผู้ใช้นี้เป็นสมาชิก)'
+                      : 'Permission Group Memberships (Add / Remove)'}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {permissionGroups.map((g) => {
+                      const checked = editGroupIds.includes(g.groupId);
+                      return (
+                        <label
+                          key={g.groupId}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[3px] border cursor-pointer text-xs ${
+                            checked
+                              ? 'bg-[var(--bg-elevated)] border-[var(--accent-dispatch)] text-[var(--ink-primary)]'
+                              : 'bg-[var(--bg-well)] border-[var(--border-hairline)] text-[var(--ink-secondary)]'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setEditGroupIds((prev) =>
+                                prev.includes(g.groupId) ? prev.filter((x) => x !== g.groupId) : [...prev, g.groupId]
+                              )
+                            }
+                            className="accent-[var(--accent-dispatch)]"
+                          />
+                          <span>{g.name}</span>
+                          <span className="font-tabular text-[10px] text-[var(--ink-muted)]">
+                            (+{g.permissions.length} perms)
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
 
               <PermissionMatrixEditor

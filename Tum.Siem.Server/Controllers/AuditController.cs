@@ -38,6 +38,8 @@ public sealed class AuditController : ControllerBase
         [FromQuery] string? pathContains = null,
         [FromQuery] string? actionCategory = null,
         [FromQuery] string? outcome = null,
+        [FromQuery] string? eventSeverity = null,
+        [FromQuery] bool includePolling = true,
         [FromQuery] int? minStatus = null,
         [FromQuery] int? maxStatus = null,
         [FromQuery] DateTimeOffset? fromUtc = null,
@@ -52,6 +54,8 @@ public sealed class AuditController : ControllerBase
             PathContains = pathContains,
             ActionCategory = actionCategory,
             Outcome = outcome,
+            EventSeverity = eventSeverity,
+            IncludePolling = includePolling,
             MinStatus = minStatus,
             MaxStatus = maxStatus,
             FromUtc = fromUtc,
@@ -66,6 +70,7 @@ public sealed class AuditController : ControllerBase
     /// <summary>
     /// Exports matching web audit records as CSV or JSON with RFC 4180 CSV formula injection protection.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.AuditExport)]
     [HttpGet("web/export")]
     public IActionResult ExportWebAudit(
         [FromQuery] string format = "csv",
@@ -74,6 +79,8 @@ public sealed class AuditController : ControllerBase
         [FromQuery] string? pathContains = null,
         [FromQuery] string? actionCategory = null,
         [FromQuery] string? outcome = null,
+        [FromQuery] string? eventSeverity = null,
+        [FromQuery] bool includePolling = true,
         [FromQuery] int? minStatus = null,
         [FromQuery] int? maxStatus = null,
         [FromQuery] DateTimeOffset? fromUtc = null,
@@ -91,6 +98,8 @@ public sealed class AuditController : ControllerBase
             PathContains = pathContains,
             ActionCategory = actionCategory,
             Outcome = outcome,
+            EventSeverity = eventSeverity,
+            IncludePolling = includePolling,
             MinStatus = minStatus,
             MaxStatus = maxStatus,
             FromUtc = fromUtc,

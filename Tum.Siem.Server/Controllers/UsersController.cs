@@ -17,7 +17,7 @@ namespace Tum.Siem.Server.Controllers;
 /// Administrator RBAC user management endpoints.
 /// Never serializes password hashes, salts, or plaintext credentials.
 /// </summary>
-[Authorize(Policy = SiemPermissions.UsersManage)]
+[Authorize]
 [ApiController]
 [Route("api/users")]
 [Produces("application/json")]
@@ -33,6 +33,7 @@ public sealed class UsersController : ControllerBase
     /// <summary>
     /// Lists all configured SIEM user accounts (sanitized metadata only).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.UsersRead)]
     [HttpGet]
     [ProducesResponseType(typeof(IReadOnlyList<ManagedUserDto>), StatusCodes.Status200OK)]
     public IActionResult GetUsers()
@@ -41,8 +42,9 @@ public sealed class UsersController : ControllerBase
     }
 
     /// <summary>
-    /// Returns the canonical 22-permission catalog and default role templates for RBAC assignment.
+    /// Returns the canonical granular RBAC permission catalog and default role templates.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.UsersRead)]
     [HttpGet("permissions")]
     [ProducesResponseType(typeof(PermissionCatalogResponse), StatusCodes.Status200OK)]
     public IActionResult GetPermissionCatalog()
@@ -53,6 +55,7 @@ public sealed class UsersController : ControllerBase
     /// <summary>
     /// Creates a new user account with PBKDF2-SHA256 password hashing and atomic persistence.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.UsersManage)]
     [HttpPost]
     [ProducesResponseType(typeof(ManagedUserDto), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -69,7 +72,8 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (user, error) = _authService.CreateUser(request);
+        string? actorUsername = ResolveActorUsername();
+        var (user, error) = _authService.CreateUser(request, actorUsername);
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -96,6 +100,7 @@ public sealed class UsersController : ControllerBase
     /// <summary>
     /// Updates an existing user's profile, role, active status, or password.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.UsersManage)]
     [HttpPut("{username}")]
     [ProducesResponseType(typeof(ManagedUserDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -140,6 +145,7 @@ public sealed class UsersController : ControllerBase
     /// <summary>
     /// Deletes a user account (guards against self-deletion and deleting the last active Administrator).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.UsersDelete)]
     [HttpDelete("{username}")]
     [ProducesResponseType(typeof(DeleteUserResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -172,6 +178,178 @@ public sealed class UsersController : ControllerBase
         {
             Deleted = true,
             Username = username.Trim()
+        });
+    }
+
+    /// <summary>
+    /// Lists all configured RBAC permission groups, assigned permissions, and member usernames.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.UsersRead)]
+    [HttpGet("groups")]
+    [ProducesResponseType(typeof(IReadOnlyList<PermissionGroupDto>), StatusCodes.Status200OK)]
+    public IActionResult GetPermissionGroups()
+    {
+        return Ok(_authService.GetPermissionGroups());
+    }
+
+    /// <summary>
+    /// Creates a new RBAC permission group with module permissions and member assignments.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.GroupsManage)]
+    [HttpPost("groups")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status201Created)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    public IActionResult CreatePermissionGroup([FromBody] UpsertPermissionGroupRequest? request)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Group Payload",
+                Detail = "Permission group payload is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActorUsername());
+        if (error != null)
+        {
+            if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
+            {
+                return Conflict(new ProblemDetails
+                {
+                    Title = "Permission Group Already Exists",
+                    Detail = error,
+                    Status = StatusCodes.Status409Conflict
+                });
+            }
+
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Permission Group Creation Failed",
+                Detail = error,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        return Created($"/api/users/groups/{Uri.EscapeDataString(group!.GroupId)}", group);
+    }
+
+    /// <summary>
+    /// Updates an RBAC permission group's name, description, permissions, and members.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.GroupsManage)]
+    [HttpPut("groups/{groupId}")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult UpdatePermissionGroup(string groupId, [FromBody] UpsertPermissionGroupRequest? request)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Group Update Payload",
+                Detail = "Permission group update payload is required.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActorUsername());
+        if (error != null)
+        {
+            if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
+            {
+                return NotFound(new ProblemDetails
+                {
+                    Title = "Permission Group Not Found",
+                    Detail = error,
+                    Status = StatusCodes.Status404NotFound
+                });
+            }
+
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Permission Group Update Failed",
+                Detail = error,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        return Ok(group);
+    }
+
+    /// <summary>
+    /// Adds a user to an existing RBAC permission group.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.GroupsManage)]
+    [HttpPost("groups/{groupId}/members/{username}")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult AddUserToGroup(string groupId, string username)
+    {
+        var (group, error) = _authService.AddUserToGroup(groupId, username, ResolveActorUsername());
+        if (error != null)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Group Membership Update Failed",
+                Detail = error,
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(group);
+    }
+
+    /// <summary>
+    /// Removes a user from an existing RBAC permission group.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.GroupsManage)]
+    [HttpDelete("groups/{groupId}/members/{username}")]
+    [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult RemoveUserFromGroup(string groupId, string username)
+    {
+        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername());
+        if (error != null)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Group Membership Update Failed",
+                Detail = error,
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(group);
+    }
+
+    /// <summary>
+    /// Deletes an RBAC permission group.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.GroupsManage)]
+    [HttpDelete("groups/{groupId}")]
+    [ProducesResponseType(typeof(DeletePermissionGroupResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public IActionResult DeletePermissionGroup(string groupId)
+    {
+        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername());
+        if (!deleted)
+        {
+            return NotFound(new ProblemDetails
+            {
+                Title = "Permission Group Not Found",
+                Detail = error ?? "Permission group not found.",
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        return Ok(new DeletePermissionGroupResponse
+        {
+            Deleted = true,
+            GroupId = groupId.Trim()
         });
     }
 

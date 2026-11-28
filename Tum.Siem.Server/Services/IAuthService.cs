@@ -35,7 +35,7 @@ public interface IAuthService
     /// <summary>
     /// Validates, creates, and atomically persists a new user account.
     /// </summary>
-    (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request);
+    (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null);
 
     /// <summary>
     /// Updates an existing user's profile, role, permissions, active state, or password with last-admin fail-closed protection.
@@ -46,4 +46,34 @@ public interface IAuthService
     /// Deletes a user account with self-delete and last-admin fail-closed protection.
     /// </summary>
     (bool Deleted, string? Error) DeleteUser(string username, string? actorUsername);
+
+    /// <summary>
+    /// Lists all configured RBAC permission groups and their members.
+    /// </summary>
+    IReadOnlyList<PermissionGroupDto> GetPermissionGroups();
+
+    /// <summary>
+    /// Creates a new RBAC permission group with validated permissions and optional member usernames.
+    /// </summary>
+    (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername);
+
+    /// <summary>
+    /// Updates an existing RBAC permission group (name, description, permissions, and member list).
+    /// </summary>
+    (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername);
+
+    /// <summary>
+    /// Adds a single user to an RBAC permission group.
+    /// </summary>
+    (PermissionGroupDto? Group, string? Error) AddUserToGroup(string groupId, string username, string? actorUsername);
+
+    /// <summary>
+    /// Removes a single user from an RBAC permission group.
+    /// </summary>
+    (PermissionGroupDto? Group, string? Error) RemoveUserFromGroup(string groupId, string username, string? actorUsername);
+
+    /// <summary>
+    /// Deletes an RBAC permission group and immediately removes group-inherited permissions from former members.
+    /// </summary>
+    (bool Deleted, string? Error) DeletePermissionGroup(string groupId, string? actorUsername);
 }

@@ -112,17 +112,19 @@ export const siemApi = {
     const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
     const authHeaders = getAuthHeader();
 
-    if (accessToken) {
-      void revokeOAuth2Token(accessToken);
-    }
-    if (refreshToken) {
-      void revokeOAuth2Token(refreshToken);
-    }
-
     fetch(`${API_BASE}/auth/logout`, {
       method: 'POST',
       headers: { ...authHeaders },
-    }).catch(() => {});
+    })
+      .catch(() => {})
+      .finally(() => {
+        if (accessToken) {
+          void revokeOAuth2Token(accessToken);
+        }
+        if (refreshToken) {
+          void revokeOAuth2Token(refreshToken);
+        }
+      });
 
     clearAuthSessionStorage();
   },
