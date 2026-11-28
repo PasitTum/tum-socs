@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Persistence;
 
 namespace Tum.Siem.Server.Services;
 
@@ -43,13 +44,16 @@ public sealed class IncidentManagementService : IIncidentManagementService
     private readonly string _incidentsFilePath;
     private readonly ILogger<IncidentManagementService> _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly object _lock = new();
     private readonly List<PersistedIncidentRecord> _incidents = new();
+    private bool _storeLoaded;
 
     public IncidentManagementService(
         IOptions<SiemServerOptions> options,
         ILogger<IncidentManagementService> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         var opts = options?.Value ?? new SiemServerOptions();
         string storageDir = Path.IsPathRooted(opts.StorageDirectory)
@@ -59,8 +63,12 @@ public sealed class IncidentManagementService : IIncidentManagementService
         _incidentsFilePath = Path.Combine(storageDir, IncidentsFileName);
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _controlPlaneStore = controlPlaneStore;
 
-        LoadFromDiskNoLock();
+        if (_controlPlaneStore == null)
+        {
+            LoadFromDiskNoLock();
+        }
     }
 
     public IncidentListResponse ListIncidents(string? statusFilter = null)
@@ -79,6 +87,7 @@ public sealed class IncidentManagementService : IIncidentManagementService
 
         lock (_lock)
         {
+            EnsureStoreLoadedNoLock();
             int totalCount = _incidents.Count;
             int openCount = _incidents.Count(i => string.Equals(i.Status, "open", StringComparison.OrdinalIgnoreCase));
             int investigatingCount = _incidents.Count(i => string.Equals(i.Status, "investigating", StringComparison.OrdinalIgnoreCase));
@@ -147,8 +156,17 @@ public sealed class IncidentManagementService : IIncidentManagementService
 
         lock (_lock)
         {
-            _incidents.Add(record);
-            SaveToDiskAtomicNoLock();
+            EnsureStoreLoadedNoLock();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertIncident(ToStoreRecord(record));
+                _incidents.Add(record);
+            }
+            else
+            {
+                _incidents.Add(record);
+                SaveToDiskAtomicNoLock();
+            }
         }
 
         _logger.LogInformation("Created security incident '{IncidentId}' ({Severity}): {Title}",
@@ -192,6 +210,7 @@ public sealed class IncidentManagementService : IIncidentManagementService
 
         lock (_lock)
         {
+            EnsureStoreLoadedNoLock();
             var record = _incidents.FirstOrDefault(i =>
                 string.Equals(i.IncidentId, incidentId.Trim(), StringComparison.OrdinalIgnoreCase));
             if (record == null)
@@ -200,34 +219,62 @@ public sealed class IncidentManagementService : IIncidentManagementService
             }
 
             DateTimeOffset now = _timeProvider.GetUtcNow();
-            if (normalizedStatus != null)
-            {
-                record.Status = normalizedStatus;
-            }
+            string nextStatus = normalizedStatus ?? record.Status;
+            string nextSeverity = normalizedSeverity ?? record.Severity;
+            string? nextAssignedTo = request.AssignedTo != null
+                ? (string.IsNullOrWhiteSpace(request.AssignedTo) ? null : request.AssignedTo.Trim())
+                : record.AssignedTo;
 
-            if (normalizedSeverity != null)
-            {
-                record.Severity = normalizedSeverity;
-            }
-
-            if (request.AssignedTo != null)
-            {
-                record.AssignedTo = string.IsNullOrWhiteSpace(request.AssignedTo) ? null : request.AssignedTo.Trim();
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.AppendNote))
-            {
-                record.Notes.Add(new IncidentNoteDto
+            IncidentNoteDto? appendedNote = !string.IsNullOrWhiteSpace(request.AppendNote)
+                ? new IncidentNoteDto
                 {
                     NoteId = $"note-{Guid.NewGuid().ToString("N")[..10]}",
                     Author = string.IsNullOrWhiteSpace(actor) ? "system" : actor.Trim(),
                     Content = request.AppendNote.Trim(),
                     CreatedAtUtc = now
-                });
+                }
+                : null;
+
+            if (_controlPlaneStore != null)
+            {
+                var nextNotes = new List<IncidentNoteDto>(record.Notes);
+                if (appendedNote != null)
+                {
+                    nextNotes.Add(appendedNote);
+                }
+
+                var candidate = new PersistedIncidentRecord
+                {
+                    IncidentId = record.IncidentId,
+                    Title = record.Title,
+                    Severity = nextSeverity,
+                    Status = nextStatus,
+                    Description = record.Description,
+                    AssignedTo = nextAssignedTo,
+                    CreatedBy = record.CreatedBy,
+                    SourceIp = record.SourceIp,
+                    RelatedLogIds = record.RelatedLogIds,
+                    MitreTechniques = record.MitreTechniques,
+                    Notes = nextNotes,
+                    CreatedAtUtc = record.CreatedAtUtc,
+                    UpdatedAtUtc = now
+                };
+                _controlPlaneStore.UpsertIncident(ToStoreRecord(candidate));
             }
 
+            record.Status = nextStatus;
+            record.Severity = nextSeverity;
+            record.AssignedTo = nextAssignedTo;
+            if (appendedNote != null)
+            {
+                record.Notes.Add(appendedNote);
+            }
             record.UpdatedAtUtc = now;
-            SaveToDiskAtomicNoLock();
+
+            if (_controlPlaneStore == null)
+            {
+                SaveToDiskAtomicNoLock();
+            }
 
             _logger.LogInformation("Updated security incident '{IncidentId}' (status={Status}, severity={Severity}, assignee={Assignee})",
                 record.IncidentId, record.Status, record.Severity, record.AssignedTo ?? "(unassigned)");
@@ -245,16 +292,28 @@ public sealed class IncidentManagementService : IIncidentManagementService
 
         lock (_lock)
         {
-            int removed = _incidents.RemoveAll(i =>
-                string.Equals(i.IncidentId, incidentId.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (removed > 0)
+            EnsureStoreLoadedNoLock();
+            string trimmedId = incidentId.Trim();
+            var existing = _incidents.FirstOrDefault(i =>
+                string.Equals(i.IncidentId, trimmedId, StringComparison.OrdinalIgnoreCase));
+            if (existing == null)
             {
-                SaveToDiskAtomicNoLock();
-                _logger.LogInformation("Deleted security incident '{IncidentId}'.", incidentId.Trim());
-                return true;
+                return false;
             }
 
-            return false;
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.DeleteIncident(existing.IncidentId);
+                _incidents.Remove(existing);
+            }
+            else
+            {
+                _incidents.Remove(existing);
+                SaveToDiskAtomicNoLock();
+            }
+
+            _logger.LogInformation("Deleted security incident '{IncidentId}'.", existing.IncidentId);
+            return true;
         }
     }
 
@@ -291,6 +350,60 @@ public sealed class IncidentManagementService : IIncidentManagementService
             UpdatedAtUtc = record.UpdatedAtUtc
         };
     }
+
+    private void EnsureStoreLoadedNoLock()
+    {
+        if (_controlPlaneStore == null || _storeLoaded)
+        {
+            return;
+        }
+
+        var loaded = _controlPlaneStore.LoadIncidents();
+        _incidents.Clear();
+        foreach (var item in loaded)
+        {
+            if (string.IsNullOrWhiteSpace(item.IncidentId))
+            {
+                continue;
+            }
+
+            _incidents.Add(new PersistedIncidentRecord
+            {
+                IncidentId = item.IncidentId.Trim(),
+                Title = item.Title,
+                Severity = item.Severity,
+                Status = item.Status,
+                Description = item.Description ?? string.Empty,
+                AssignedTo = item.AssignedTo,
+                CreatedBy = string.IsNullOrWhiteSpace(item.CreatedBy) ? "system" : item.CreatedBy,
+                SourceIp = item.SourceIp,
+                RelatedLogIds = item.RelatedLogIds?.ToList() ?? new List<string>(),
+                MitreTechniques = item.MitreTechniques?.ToList() ?? new List<string>(),
+                Notes = item.Notes?.ToList() ?? new List<IncidentNoteDto>(),
+                CreatedAtUtc = item.CreatedAtUtc,
+                UpdatedAtUtc = item.UpdatedAtUtc
+            });
+        }
+
+        _storeLoaded = true;
+    }
+
+    private static ControlPlaneIncidentRecord ToStoreRecord(PersistedIncidentRecord record) => new()
+    {
+        IncidentId = record.IncidentId,
+        Title = record.Title,
+        Severity = record.Severity,
+        Status = record.Status,
+        Description = record.Description,
+        AssignedTo = record.AssignedTo,
+        CreatedBy = record.CreatedBy,
+        SourceIp = record.SourceIp,
+        RelatedLogIds = record.RelatedLogIds.ToList().AsReadOnly(),
+        MitreTechniques = record.MitreTechniques.ToList().AsReadOnly(),
+        Notes = record.Notes.ToList().AsReadOnly(),
+        CreatedAtUtc = record.CreatedAtUtc,
+        UpdatedAtUtc = record.UpdatedAtUtc
+    };
 
     private void LoadFromDiskNoLock()
     {

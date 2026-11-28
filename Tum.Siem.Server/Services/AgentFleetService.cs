@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Persistence;
 
 namespace Tum.Siem.Server.Services;
 
@@ -46,13 +47,16 @@ public sealed class AgentFleetService : IAgentFleetService
     private readonly string _registryFilePath;
     private readonly ILogger<AgentFleetService> _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly object _lock = new();
     private readonly List<PersistedAgentRecord> _agents = new();
+    private bool _storeLoaded;
 
     public AgentFleetService(
         IOptions<SiemServerOptions> options,
         ILogger<AgentFleetService> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         var opts = options?.Value ?? new SiemServerOptions();
         string storageDir = Path.IsPathRooted(opts.StorageDirectory)
@@ -62,14 +66,19 @@ public sealed class AgentFleetService : IAgentFleetService
         _registryFilePath = Path.Combine(storageDir, RegistryFileName);
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _controlPlaneStore = controlPlaneStore;
 
-        LoadFromDiskNoLock();
+        if (_controlPlaneStore == null)
+        {
+            LoadFromDiskNoLock();
+        }
     }
 
     public AgentFleetSummaryResponse GetFleetSummary()
     {
         lock (_lock)
         {
+            EnsureStoreLoadedNoLock();
             DateTimeOffset now = _timeProvider.GetUtcNow();
             var dtos = _agents
                 .Select(a => ToSummaryDto(a, now))
@@ -123,8 +132,17 @@ public sealed class AgentFleetService : IAgentFleetService
 
         lock (_lock)
         {
-            _agents.Add(record);
-            SaveToDiskAtomicNoLock();
+            EnsureStoreLoadedNoLock();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertAgent(ToStoreRecord(record, now));
+                _agents.Add(record);
+            }
+            else
+            {
+                _agents.Add(record);
+                SaveToDiskAtomicNoLock();
+            }
         }
 
         _logger.LogInformation("Enrolled endpoint agent '{AgentId}' for host '{Hostname}' (group: {Group}, os: {Os})",
@@ -167,6 +185,7 @@ public sealed class AgentFleetService : IAgentFleetService
 
         lock (_lock)
         {
+            EnsureStoreLoadedNoLock();
             var record = _agents.FirstOrDefault(a =>
                 string.Equals(a.AgentId, agentId.Trim(), StringComparison.OrdinalIgnoreCase));
 
@@ -195,21 +214,46 @@ public sealed class AgentFleetService : IAgentFleetService
             }
 
             DateTimeOffset now = _timeProvider.GetUtcNow();
-            if (!string.IsNullOrWhiteSpace(request.IpAddress))
-                record.IpAddress = request.IpAddress.Trim();
-            if (!string.IsNullOrWhiteSpace(request.OsVersion))
-                record.OsVersion = request.OsVersion.Trim();
-            if (request.CpuUsagePercent.HasValue)
-                record.CpuUsagePercent = Math.Round(request.CpuUsagePercent.Value, 2);
-            if (request.MemoryUsagePercent.HasValue)
-                record.MemoryUsagePercent = Math.Round(request.MemoryUsagePercent.Value, 2);
-            if (request.DiskUsagePercent.HasValue)
-                record.DiskUsagePercent = Math.Round(request.DiskUsagePercent.Value, 2);
-            if (request.InstalledPackagesCount.HasValue)
-                record.InstalledPackagesCount = request.InstalledPackagesCount.Value;
+            string? nextIp = !string.IsNullOrWhiteSpace(request.IpAddress) ? request.IpAddress.Trim() : record.IpAddress;
+            string? nextOsVersion = !string.IsNullOrWhiteSpace(request.OsVersion) ? request.OsVersion.Trim() : record.OsVersion;
+            double? nextCpu = request.CpuUsagePercent.HasValue ? Math.Round(request.CpuUsagePercent.Value, 2) : record.CpuUsagePercent;
+            double? nextMem = request.MemoryUsagePercent.HasValue ? Math.Round(request.MemoryUsagePercent.Value, 2) : record.MemoryUsagePercent;
+            double? nextDisk = request.DiskUsagePercent.HasValue ? Math.Round(request.DiskUsagePercent.Value, 2) : record.DiskUsagePercent;
+            int? nextPackages = request.InstalledPackagesCount.HasValue ? request.InstalledPackagesCount.Value : record.InstalledPackagesCount;
 
+            if (_controlPlaneStore != null)
+            {
+                var candidate = new PersistedAgentRecord
+                {
+                    AgentId = record.AgentId,
+                    Hostname = record.Hostname,
+                    AgentGroup = record.AgentGroup,
+                    OsPlatform = record.OsPlatform,
+                    OsVersion = nextOsVersion,
+                    IpAddress = nextIp,
+                    CpuUsagePercent = nextCpu,
+                    MemoryUsagePercent = nextMem,
+                    DiskUsagePercent = nextDisk,
+                    InstalledPackagesCount = nextPackages,
+                    TokenHashHex = record.TokenHashHex,
+                    EnrolledAtUtc = record.EnrolledAtUtc,
+                    LastHeartbeatUtc = now
+                };
+                _controlPlaneStore.UpsertAgent(ToStoreRecord(candidate, now));
+            }
+
+            record.IpAddress = nextIp;
+            record.OsVersion = nextOsVersion;
+            record.CpuUsagePercent = nextCpu;
+            record.MemoryUsagePercent = nextMem;
+            record.DiskUsagePercent = nextDisk;
+            record.InstalledPackagesCount = nextPackages;
             record.LastHeartbeatUtc = now;
-            SaveToDiskAtomicNoLock();
+
+            if (_controlPlaneStore == null)
+            {
+                SaveToDiskAtomicNoLock();
+            }
 
             return ToSummaryDto(record, now);
         }
@@ -224,16 +268,28 @@ public sealed class AgentFleetService : IAgentFleetService
 
         lock (_lock)
         {
-            int removed = _agents.RemoveAll(a =>
-                string.Equals(a.AgentId, agentId.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (removed > 0)
+            EnsureStoreLoadedNoLock();
+            string trimmedId = agentId.Trim();
+            var existing = _agents.FirstOrDefault(a =>
+                string.Equals(a.AgentId, trimmedId, StringComparison.OrdinalIgnoreCase));
+            if (existing == null)
             {
-                SaveToDiskAtomicNoLock();
-                _logger.LogInformation("Revoked and deleted endpoint agent '{AgentId}'.", agentId.Trim());
-                return true;
+                return false;
             }
 
-            return false;
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.DeleteAgent(existing.AgentId);
+                _agents.Remove(existing);
+            }
+            else
+            {
+                _agents.Remove(existing);
+                SaveToDiskAtomicNoLock();
+            }
+
+            _logger.LogInformation("Revoked and deleted endpoint agent '{AgentId}'.", existing.AgentId);
+            return true;
         }
     }
 
@@ -295,6 +351,69 @@ public sealed class AgentFleetService : IAgentFleetService
     private static string ComputeSha256Hex(string value)
     {
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+    }
+
+    private void EnsureStoreLoadedNoLock()
+    {
+        if (_controlPlaneStore == null || _storeLoaded)
+        {
+            return;
+        }
+
+        var loaded = _controlPlaneStore.LoadAgents();
+        _agents.Clear();
+        foreach (var item in loaded)
+        {
+            if (string.IsNullOrWhiteSpace(item.AgentId))
+            {
+                continue;
+            }
+
+            _agents.Add(new PersistedAgentRecord
+            {
+                AgentId = item.AgentId.Trim(),
+                Hostname = item.Hostname,
+                AgentGroup = string.IsNullOrWhiteSpace(item.AgentGroup) ? "default" : item.AgentGroup,
+                OsPlatform = string.IsNullOrWhiteSpace(item.OsPlatform) ? "linux" : item.OsPlatform,
+                OsVersion = item.OsVersion,
+                IpAddress = item.IpAddress,
+                CpuUsagePercent = item.CpuUsagePercent,
+                MemoryUsagePercent = item.MemoryUsagePercent,
+                DiskUsagePercent = item.DiskUsagePercent,
+                InstalledPackagesCount = item.InstalledPackagesCount,
+                TokenHashHex = Convert.ToHexString(item.TokenHash ?? Array.Empty<byte>()).ToLowerInvariant(),
+                EnrolledAtUtc = item.EnrolledAtUtc,
+                LastHeartbeatUtc = item.LastHeartbeatUtc
+            });
+        }
+
+        _storeLoaded = true;
+    }
+
+    private static ControlPlaneAgentRecord ToStoreRecord(PersistedAgentRecord record, DateTimeOffset nowUtc)
+    {
+        var summary = ToSummaryDto(record, nowUtc);
+        byte[] tokenHashBytes = string.IsNullOrWhiteSpace(record.TokenHashHex)
+            ? Array.Empty<byte>()
+            : Convert.FromHexString(record.TokenHashHex);
+
+        return new ControlPlaneAgentRecord
+        {
+            AgentId = record.AgentId,
+            Hostname = record.Hostname,
+            IpAddress = record.IpAddress,
+            OsPlatform = record.OsPlatform,
+            OsVersion = record.OsVersion,
+            AgentGroup = record.AgentGroup,
+            Status = summary.Status,
+            TokenHash = tokenHashBytes,
+            CpuUsagePercent = record.CpuUsagePercent,
+            MemoryUsagePercent = record.MemoryUsagePercent,
+            DiskUsagePercent = record.DiskUsagePercent,
+            InstalledPackagesCount = record.InstalledPackagesCount,
+            LastHeartbeatUtc = record.LastHeartbeatUtc,
+            EnrolledAtUtc = record.EnrolledAtUtc
+        };
     }
 
     private void LoadFromDiskNoLock()
