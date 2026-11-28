@@ -15,14 +15,15 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Sigma;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Domain.Entities.Detection;
+using Tum.Siem.Domain.Entities.Endpoint;
+using Tum.Siem.Domain.Entities.Operations;
 
 namespace Tum.Trust.Security.Tests;
 

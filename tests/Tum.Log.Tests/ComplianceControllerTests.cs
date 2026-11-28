@@ -9,11 +9,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Controllers;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Xunit;
+using Tum.Siem.Domain.Authorization;
 
 namespace Tum.Trust.Security.Tests
 {

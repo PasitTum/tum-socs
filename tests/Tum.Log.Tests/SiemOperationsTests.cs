@@ -13,18 +13,20 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Responses;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Sigma;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Risk;
 using Tum.Trust.Security.Infrastructure.Sigma;
 using Xunit;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Siem.Infrastructure.Endpoint;
+using Tum.Siem.Infrastructure.Operations;
+using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Trust.Security.Tests
 {

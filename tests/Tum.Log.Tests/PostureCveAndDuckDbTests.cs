@@ -18,13 +18,14 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Tum.Log.Tests.Harnesses;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Models.Logging;
 using Xunit;
 using Xunit.Abstractions;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Endpoint;
+using Tum.Siem.Infrastructure.Endpoint;
+using Tum.Siem.Infrastructure.Ingestion;
 
 namespace Tum.Log.Tests;
 

@@ -14,8 +14,9 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Infrastructure.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 

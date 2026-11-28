@@ -19,11 +19,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Log.Core.Interfaces;
 using Tum.Log.Infrastructure.Decoders;
-using Tum.Siem.Server.Configuration;
-using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Operations.Syslog;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Services;
-using Tum.Siem.Server.Services.Syslog;
 using Tum.Trust.Security.Core.Models.Logging;
 using Xunit;
 

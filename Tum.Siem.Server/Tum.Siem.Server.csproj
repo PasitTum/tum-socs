@@ -10,12 +10,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Tum.Log\Tum.Log.csproj" />
+    <ProjectReference Include="..\Tum.Siem.Domain\Tum.Siem.Domain.csproj" />
+    <ProjectReference Include="..\Tum.Siem.Application\Tum.Siem.Application.csproj" />
+    <ProjectReference Include="..\Tum.Siem.Infrastructure\Tum.Siem.Infrastructure.csproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Npgsql" Version="8.0.6" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="6.6.2" />
-    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.1.2" />
   </ItemGroup>
 
 </Project>

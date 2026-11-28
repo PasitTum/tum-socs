@@ -54,35 +54,3 @@ public sealed record DeleteSigmaRuleResponse
     public string RuleId { get; init; } = string.Empty;
     public int ActiveRuleCount { get; init; }
 }
-
-/// <summary>
-/// Summary of a single imported rule from an uploaded rule file.
-/// </summary>
-public sealed record SigmaRuleImportedItemDto
-{
-    public string SourceFile { get; init; } = string.Empty;
-    public string RuleId { get; init; } = string.Empty;
-    public string Title { get; init; } = string.Empty;
-    public string Level { get; init; } = string.Empty;
-}
-
-/// <summary>
-/// Per-file or per-rule error encountered during rule file upload.
-/// </summary>
-public sealed record SigmaRuleImportErrorDto
-{
-    public string SourceFile { get; init; } = string.Empty;
-    public string Error { get; init; } = string.Empty;
-}
-
-/// <summary>
-/// Aggregated result returned when uploading one or more rule configuration files (.yml, .yaml, .json, .zip).
-/// </summary>
-public sealed record UploadSigmaRulesResponse
-{
-    public int ImportedCount { get; init; }
-    public int FailedCount { get; init; }
-    public int ActiveRuleCount { get; init; }
-    public IReadOnlyList<SigmaRuleImportedItemDto> Imported { get; init; } = Array.Empty<SigmaRuleImportedItemDto>();
-    public IReadOnlyList<SigmaRuleImportErrorDto> Errors { get; init; } = Array.Empty<SigmaRuleImportErrorDto>();
-}

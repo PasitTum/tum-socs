@@ -12,11 +12,11 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Configuration;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Persistence;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Application.Ports.Persistence;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 
