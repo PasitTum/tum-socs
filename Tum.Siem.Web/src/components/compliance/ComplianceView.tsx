@@ -1,24 +1,137 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-import React, { useState, useEffect } from 'react';
-import { Scale, CheckCircle2, ShieldCheck, Download, Check } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  AlertTriangle,
+  Download,
+  ShieldCheck,
+  Sliders,
+  FlaskConical,
+  RefreshCw,
+  CheckCircle2,
+  Lock,
+} from 'lucide-react';
 import { siemApi } from '../../api/siemApi';
+import {
+  complianceApi,
+  type CompliancePolicyState,
+  type PdpaTestResult,
+  type WormVerifyResult,
+  type RedactedEventSummary,
+  type UpdateCompliancePolicyPayload,
+} from '../../api/complianceApi';
 import type { ComplianceAuditSummary } from '../../types/siem';
+import { getQueryParam, setQueryParam } from '../../utils/router';
+
+type ComplianceTab = 'overview' | 'policy' | 'tester';
+
+const SAMPLE_PDPA_TEXT =
+  'POST /api/kyc/submit customer="Somchai" national_id=1100500123451 card=4532-0150-1234-5671 phone=081-234-5678 email=somchai.k@example.co.th {"password": "MySecretPassword99"}';
 
 export const ComplianceView: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<ComplianceTab>(() => {
+    const q = getQueryParam('section');
+    if (q === 'policy' || q === 'tester') return q;
+    return 'overview';
+  });
+
   const [report, setReport] = useState<ComplianceAuditSummary | null>(null);
+  const [policy, setPolicy] = useState<CompliancePolicyState | null>(null);
+  const [redactedEvents, setRedactedEvents] = useState<RedactedEventSummary[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Policy draft state
+  const [draft, setDraft] = useState<UpdateCompliancePolicyPayload>({
+    enableAutoPiiMasking: true,
+    wormRetentionDays: 90,
+    ntpServerHost: 'time.navy.mi.th',
+    maskThaiNationalId: true,
+    maskCreditCard: true,
+    maskPhoneNumber: true,
+    maskEmailAddress: true,
+    maskPassportNumber: true,
+    maskBearerToken: true,
+    maskSecretsAndPasswords: true,
+  });
+  const [savingPolicy, setSavingPolicy] = useState<boolean>(false);
+  const [policyNotice, setPolicyNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // WORM Verify state
+  const [verifyingWorm, setVerifyingWorm] = useState<boolean>(false);
+  const [wormVerifyResult, setWormVerifyResult] = useState<WormVerifyResult | null>(null);
+
+  // Live PDPA tester state
+  const [testInput, setTestInput] = useState<string>(SAMPLE_PDPA_TEXT);
+  const [testingPdpa, setTestingPdpa] = useState<boolean>(false);
+  const [testResult, setTestResult] = useState<PdpaTestResult | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  const handleTabChange = (tab: ComplianceTab) => {
+    setActiveTab(tab);
+    setQueryParam('section', tab === 'overview' ? null : tab);
+  };
+
+  const syncDraftFromPolicy = (p: CompliancePolicyState) => {
+    const ruleMap = new Map(p.pdpaRules.map((r) => [r.key, r.enabled]));
+    setDraft({
+      enableAutoPiiMasking: p.enableAutoPiiMasking,
+      wormRetentionDays: p.wormRetentionDays,
+      ntpServerHost: p.ntpServerHost,
+      maskThaiNationalId: ruleMap.get('maskThaiNationalId') ?? true,
+      maskCreditCard: ruleMap.get('maskCreditCard') ?? true,
+      maskPhoneNumber: ruleMap.get('maskPhoneNumber') ?? true,
+      maskEmailAddress: ruleMap.get('maskEmailAddress') ?? true,
+      maskPassportNumber: ruleMap.get('maskPassportNumber') ?? true,
+      maskBearerToken: ruleMap.get('maskBearerToken') ?? true,
+      maskSecretsAndPasswords: ruleMap.get('maskSecretsAndPasswords') ?? true,
+    });
+  };
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [repRes, polRes, evRes] = await Promise.allSettled([
+        siemApi.getComplianceReport(),
+        complianceApi.getPolicy(),
+        complianceApi.getRedactedEvents(25),
+      ]);
+
+      const errs: string[] = [];
+      if (repRes.status === 'fulfilled') setReport(repRes.value);
+      else errs.push(repRes.reason instanceof Error ? repRes.reason.message : 'Compliance report unavailable');
+
+      if (polRes.status === 'fulfilled') {
+        setPolicy(polRes.value);
+        syncDraftFromPolicy(polRes.value);
+      } else {
+        errs.push(polRes.reason instanceof Error ? polRes.reason.message : 'Compliance policy unavailable');
+      }
+
+      if (evRes.status === 'fulfilled') setRedactedEvents(evRes.value);
+
+      setError(errs.length > 0 ? errs.join(' | ') : null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    siemApi
-      .getComplianceReport()
-      .then((data) => setReport(data))
-      .catch((err) => console.error(err));
-  }, []);
+    const timer = setTimeout(() => {
+      void loadAll();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [loadAll]);
 
   const downloadAuditCertificate = () => {
     if (!report) return;
-    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const bundle = {
+      complianceReport: report,
+      activePolicy: policy,
+      exportedAtUtc: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -27,122 +140,609 @@ export const ComplianceView: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const complianceStandards = [
+  const handleVerifyWorm = async () => {
+    setVerifyingWorm(true);
+    try {
+      const res = await complianceApi.verifyWorm();
+      setWormVerifyResult(res);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'WORM verification failed');
+    } finally {
+      setVerifyingWorm(false);
+    }
+  };
+
+  const handleSavePolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPolicy(true);
+    setPolicyNotice(null);
+    try {
+      const updated = await complianceApi.updatePolicy(draft);
+      setPolicy(updated);
+      syncDraftFromPolicy(updated);
+      setPolicyNotice({
+        type: 'success',
+        text: 'บันทึกนโยบาย PDPA และ พ.ร.บ.คอมพิวเตอร์ฯ ม.26 เรียบร้อยแล้ว (มีผลทันทีกับ Log ใหม่ทั้งหมด)',
+      });
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to save policy';
+      setPolicyNotice({
+        type: 'error',
+        text: msg.includes('403')
+          ? 'ต้องใช้สิทธิ์ Administrator เพื่อแก้ไขนโยบาย PDPA / ม.26'
+          : `ไม่สามารถบันทึกนโยบายได้: ${msg}`,
+      });
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const handleRunPdpaTest = async () => {
+    if (!testInput.trim()) return;
+    setTestingPdpa(true);
+    setTestError(null);
+    try {
+      const res = await complianceApi.testPdpa(testInput);
+      setTestResult(res);
+    } catch (err) {
+      setTestError(err instanceof Error ? err.message : 'PDPA test failed');
+    } finally {
+      setTestingPdpa(false);
+    }
+  };
+
+  const enabledPdpaCount = policy?.pdpaRules.filter((r) => r.enabled).length ?? 0;
+  const totalPdpaCount = policy?.pdpaRules.length ?? 7;
+
+  const statusStamp = (value: boolean | undefined, okText: string, failText: string) => {
+    if (!report) return { label: 'UNAVAILABLE', cls: '' };
+    return value
+      ? { label: okText, cls: 'stamp-verified' }
+      : { label: failText, cls: 'stamp-critical' };
+  };
+
+  const pdpaMaskingActive = policy ? policy.enableAutoPiiMasking && enabledPdpaCount > 0 : report?.thaiPdpaCompliant;
+
+  const standards = [
     {
-      title: 'พ.ร.บ.ว่าด้วยการกระทำความผิดเกี่ยวกับคอมพิวเตอร์ พ.ศ. 2560 (มาตรา 26)',
-      desc: 'การเก็บรักษาข้อมูลจราจรทางคอมพิวเตอร์ (Traffic Data) ไม่น้อยกว่า 90 วัน ในรูปแบบที่ไม่สามารถแก้ไขหรือลบทำลายได้ (WORM) พร้อมเชื่อมโยงตัวตนผู้ใช้',
-      status: 'สมบูรณ์ 100% (Fully Compliant)',
-      badgeColor: 'bg-[#132a1c] text-[#2ea043] border-[#2ea043]/40',
+      name: 'พ.ร.บ.ว่าด้วยการกระทำความผิดเกี่ยวกับคอมพิวเตอร์ พ.ศ. 2560 (มาตรา 26)',
+      detail: 'จัดเก็บข้อมูลจราจรทางคอมพิวเตอร์ไม่น้อยกว่า 90 วัน ในรูปแบบ WORM พร้อมสายโซ่แฮช SHA-256',
+      badge: statusStamp(report?.computerCrimeActSec26Compliant, 'VERIFIED', 'UNVERIFIED CHAIN'),
+      evidence: policy
+        ? `${policy.storedEventsSampled.toLocaleString()} stored events | Retention ${policy.wormRetentionDays} วัน`
+        : report
+        ? `${report.totalAuditedEvents.toLocaleString()} audited events`
+        : 'Telemetry unavailable',
     },
     {
-      title: 'พระราชบัญญัติคุ้มครองข้อมูลส่วนบุคคล พ.ศ. 2562 (PDPA B.E. 2562)',
-      desc: 'การตัดกำบังข้อมูลระบุตัวตน (PII Masking) ทั้งเลขประจำตัวประชาชนไทย 13 หลัก และเลขบัตรเครดิต (Luhn Algorithm) ก่อนบันทึกลงดิสก์',
-      status: 'เปิดใช้งานอัตโนมัติ (Zero Leak)',
-      badgeColor: 'bg-[#132a1c] text-[#2ea043] border-[#2ea043]/40',
+      name: 'พ.ร.บ.คุ้มครองข้อมูลส่วนบุคคล พ.ศ. 2562 (PDPA B.E. 2562)',
+      detail: 'ตัดกำบังข้อมูลส่วนบุคคลอัตโนมัติ (บัตรประชาชน Modulo-11, บัตรเครดิต Luhn, มือถือ, อีเมล, พาสปอร์ต, JWT/Secrets) ก่อนบันทึกลงดิสก์',
+      badge: policy
+        ? pdpaMaskingActive
+          ? { label: `ACTIVE (${enabledPdpaCount}/${totalPdpaCount})`, cls: 'stamp-verified' }
+          : { label: 'MASKING DISABLED', cls: 'stamp-critical' }
+        : statusStamp(report?.thaiPdpaCompliant, 'ACTIVE', 'NON-COMPLIANT'),
+      evidence: policy
+        ? `ปิดบังแล้ว ${policy.redactedElementsTotal.toLocaleString()} รายการ ใน ${policy.redactedEventsCount.toLocaleString()} เหตุการณ์`
+        : report
+        ? `${report.totalPiiRedactedElements.toLocaleString()} PII elements redacted`
+        : 'Telemetry unavailable',
     },
     {
-      title: 'ISO/IEC 27001:2022 Control A.12.4 (Logging & Monitoring)',
-      desc: 'การป้องกันและตรวจสอบการแก้ไขข้อมูลบันทึกเหตุการณ์ (Tamper-evident Audit Trails) พร้อมการเก็บบันทึกเวลาที่ถูกต้องแม่นยำ (Clock Synchronization)',
-      status: 'ผ่านเกณฑ์ตรวจสอบสากล',
-      badgeColor: 'bg-[#162a3a] text-[#58a6ff] border-[#58a6ff]/30',
+      name: 'ISO/IEC 27001:2022 Control A.12.4 (Logging & Monitoring)',
+      detail: 'บันทึกเหตุการณ์แบบตรวจสอบการแก้ไขได้ พร้อมสถานะการเทียบเวลา NTP ตามจริง (ยังไม่ผ่านการรับรองจาก External Audit Lab)',
+      badge: statusStamp(report?.iso27001Compliant, 'CERTIFIED', 'SELF-ASSESSED'),
+      evidence: report
+        ? `NTP Stratum-1: ${report.ntpStratum1Synchronized ? 'SYNCHRONIZED' : 'UNSYNCHRONIZED (Local UTC)'}`
+        : 'Telemetry unavailable',
     },
   ];
 
+  const toggleDraftKey = (key: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      [key]: !prev[key as keyof UpdateCompliancePolicyPayload],
+    }));
+  };
+
   return (
-    <div className="space-y-4">
-      {/* Official Certificate Card */}
-      <div className="bg-[#161b22] border border-[#21262d] rounded p-5 relative">
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-3 pb-4 border-b border-[#21262d]">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded bg-[#21262d] flex items-center justify-center text-[#58a6ff]">
-              <Scale className="w-5 h-5" />
-            </div>
-            <div>
-              <span className="text-[10px] uppercase tracking-wider text-[#8b949e] font-bold block font-mono">
-                Official Certification of Custody
-              </span>
-              <h2 className="text-base md:text-lg font-bold text-[#f0f6fc]">
-                ใบรับรองพยานหลักฐานดิจิทัลและมาตรฐานความมั่นคงปลอดภัย
-              </h2>
-            </div>
+    <div className="space-y-5">
+      {error && (
+        <div className="px-4 py-3 rounded-[3px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular flex items-center gap-2 break-words">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>DEGRADED: {error}</span>
+        </div>
+      )}
+
+      {/* Top Header + Sub-Tab Navigation */}
+      <section data-tour="compliance-summary" className="dispatch-surface overflow-hidden">
+        <div className="px-4 sm:px-5 py-4 border-b border-[var(--border-hairline)] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-base font-semibold text-[var(--ink-primary)]">
+              ศูนย์จัดการพยานหลักฐานดิจิทัล ม.26 และคุ้มครองข้อมูลส่วนบุคคล (PDPA)
+            </h2>
+            <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+              ตรวจสอบสายโซ่ WORM SHA-256, ตั้งค่ากฎปิดบังข้อมูลส่วนบุคคล 7 ประเภท และทดสอบ PDPA Sanitizer แบบเรียลไทม์
+            </p>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleVerifyWorm}
+              disabled={verifyingWorm}
+              className="px-3 py-2 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] font-medium text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent-dispatch)] ${verifyingWorm ? 'animate-spin' : ''}`} />
+              <span>{verifyingWorm ? 'กำลังตรวจสอบ...' : 'ตรวจสอบสายโซ่ WORM'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={downloadAuditCertificate}
+              disabled={!report || loading}
+              className="px-3.5 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>ส่งออกหลักฐาน (JSON)</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Sub-Tabs */}
+        <div className="px-4 sm:px-5 py-2.5 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] flex flex-wrap items-center gap-1.5">
           <button
-            onClick={downloadAuditCertificate}
-            className="px-3.5 py-1.5 rounded bg-[#1f6feb] hover:bg-[#388bfd] text-white font-medium text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+            type="button"
+            onClick={() => handleTabChange('overview')}
+            className={`px-3 py-1.5 rounded-[3px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              activeTab === 'overview'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold border border-[var(--border-strong)]'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+            }`}
           >
-            <Download className="w-3.5 h-3.5" />
-            ดาวน์โหลดใบรับรอง (Cryptographic Audit JSON)
+            <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+            <span>ภาพรวม &amp; พยานหลักฐาน ม.26</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleTabChange('policy')}
+            className={`px-3 py-1.5 rounded-[3px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              activeTab === 'policy'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold border border-[var(--border-strong)]'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            <Sliders className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+            <span>จัดการนโยบาย PDPA ({enabledPdpaCount}/{totalPdpaCount})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleTabChange('tester')}
+            className={`px-3 py-1.5 rounded-[3px] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              activeTab === 'tester'
+                ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold border border-[var(--border-strong)]'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            <FlaskConical className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+            <span>ทดสอบตัดกำบัง PDPA &amp; ประวัติที่ปิดบัง</span>
           </button>
         </div>
 
-        {/* Certificate Metadata */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-4 font-mono text-xs">
-          <div className="bg-[#0d1117] p-3 rounded border border-[#21262d]">
-            <span className="text-[#6e7681] block text-[10px]">รหัสรับรอง (Cert ID):</span>
-            <span className="text-[#f0f6fc] font-bold truncate block">{report?.certificationId ?? 'TUM-CCA2560-SEC26'}</span>
+        {/* Clear Diagnostic Banner (explains WHY something is UNVERIFIED/DISABLED instead of confusing red labels) */}
+        {policy && (!policy.chainIntegrityVerified || !policy.enableAutoPiiMasking) && (
+          <div className="px-4 sm:px-5 py-3 bg-[var(--state-warning-tint)] border-b border-[var(--state-warning-border)] text-xs text-[var(--ink-primary)] flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-[var(--state-warning)] shrink-0 mt-0.5" />
+            <div className="leading-relaxed">
+              <strong className="text-[var(--state-warning)]">คำอธิบายสถานะปัจจุบัน: </strong>
+              {policy.diagnosticReason}
+            </div>
           </div>
+        )}
 
-          <div className="bg-[#0d1117] p-3 rounded border border-[#21262d]">
-            <span className="text-[#6e7681] block text-[10px]">NTP Stratum 1 Master:</span>
-            <span className="text-[#2ea043] font-bold block">{report?.ntpServerHost ?? 'time.navy.mi.th'}</span>
-          </div>
-
-          <div className="bg-[#0d1117] p-3 rounded border border-[#21262d]">
-            <span className="text-[#6e7681] block text-[10px]">ระยะเวลาจัดเก็บ (WORM):</span>
-            <span className="text-[#58a6ff] font-bold block">{report?.wormRetentionDaysEnforced ?? 90} วัน (พ.ร.บ. ม.26)</span>
-          </div>
-
-          <div className="bg-[#0d1117] p-3 rounded border border-[#21262d]">
-            <span className="text-[#6e7681] block text-[10px]">สถานะสายโซ่ Merkle:</span>
-            <span className="text-[#2ea043] font-bold flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" /> ไม่ถูกดัดแปลง (Intact)
-            </span>
-          </div>
-        </div>
-
-        {/* Cryptographic Seal Display */}
-        <div className="mt-3.5 p-3 rounded bg-[#0d1117] border border-[#21262d] font-mono text-xs space-y-1.5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between text-[#8b949e]">
-            <span className="text-[#6e7681]">Global Merkle Root (รากพยานหลักฐาน):</span>
-            <span className="text-[#58a6ff] font-bold break-all">
-              {report?.globalMerkleRoot || 'GENESIS_MERKLE_ROOT_CCA26_VERIFIED'}
-            </span>
-          </div>
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between text-[#8b949e]">
-            <span className="text-[#6e7681]">Immutable WORM Chain Head:</span>
-            <span className="text-[#c9d1d9] font-bold break-all">
-              {report?.immutableWormChainHead || 'SHA256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Compliance Standards Checklist */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        {complianceStandards.map((item, idx) => (
+        {wormVerifyResult && (
           <div
-            key={idx}
-            className="bg-[#161b22] border border-[#21262d] rounded p-4 flex flex-col justify-between"
+            className={`px-4 sm:px-5 py-3 border-b text-xs flex items-start gap-2.5 ${
+              wormVerifyResult.chainIntact
+                ? 'bg-[var(--state-verified-tint)] border-[var(--state-verified-border)] text-[var(--state-verified)]'
+                : 'bg-[var(--state-critical-tint)] border-[var(--state-critical-border)] text-[var(--state-critical)]'
+            }`}
           >
-            <div>
-              <div className="flex items-center justify-between mb-2.5">
-                <ShieldCheck className="w-4 h-4 text-[#2ea043]" />
-                <span className={`px-2 py-0.5 rounded text-[9px] font-semibold border ${item.badgeColor}`}>
-                  {item.status}
-                </span>
+            {wormVerifyResult.chainIntact ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
+            <div className="leading-relaxed">
+              <div>{wormVerifyResult.diagnosticMessage}</div>
+              <div className="font-tabular text-[11px] opacity-80 mt-0.5">
+                Verified at {wormVerifyResult.verifiedAtUtc} · Checked {wormVerifyResult.checkedEntries} entries
               </div>
-              <h3 className="text-xs font-bold text-[#f0f6fc] mb-1.5 leading-snug">{item.title}</h3>
-              <p className="text-[11px] text-[#8b949e] leading-relaxed">{item.desc}</p>
-            </div>
-
-            <div className="mt-3 pt-2.5 border-t border-[#21262d] flex items-center gap-1.5 text-[11px] text-[#2ea043] font-medium">
-              <Check className="w-3.5 h-3.5" />
-              <span>การรับรองโดยอัตโนมัติในระดับเคอร์เนล</span>
             </div>
           </div>
-        ))}
-      </div>
+        )}
+
+        {/* 4-Column Custody Summary Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px bg-[var(--border-hairline)]">
+          <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
+            <span className="text-xs text-[var(--ink-muted)] block mb-1">การตัดกำบังข้อมูล PDPA</span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className={`stamp ${pdpaMaskingActive ? 'stamp-verified' : 'stamp-critical'}`}>
+                {pdpaMaskingActive ? `ACTIVE (${enabledPdpaCount}/${totalPdpaCount})` : 'DISABLED'}
+              </span>
+            </div>
+            <span className="text-[11px] font-tabular text-[var(--ink-muted)] block mt-1">
+              ปิดบังแล้ว {policy?.redactedElementsTotal ?? report?.totalPiiRedactedElements ?? 0} จุด
+            </span>
+          </div>
+
+          <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
+            <span className="text-xs text-[var(--ink-muted)] block mb-1">สถานะสายโซ่ Merkle (ม.26)</span>
+            <span
+              className={`stamp ${
+                !report
+                  ? ''
+                  : report.chainIntegrityCryptographicallyVerified
+                  ? 'stamp-verified'
+                  : 'stamp-critical'
+              }`}
+            >
+              {!report
+                ? 'UNAVAILABLE'
+                : report.chainIntegrityCryptographicallyVerified
+                ? 'VERIFIED INTACT'
+                : 'UNVERIFIED'}
+            </span>
+            <span className="text-[11px] font-tabular text-[var(--ink-muted)] block mt-1">
+              {policy ? `${policy.storedEventsSampled} เหตุการณ์ในคลัง` : '—'}
+            </span>
+          </div>
+
+          <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
+            <span className="text-xs text-[var(--ink-muted)] block mb-1">ระยะเวลาจัดเก็บ WORM</span>
+            <span className="font-tabular text-sm font-semibold text-[var(--ink-primary)]">
+              {policy ? `${policy.wormRetentionDays} วัน` : report ? `${report.wormRetentionDaysEnforced} วัน` : 'N/A'}
+            </span>
+            <span className="text-[11px] font-tabular text-[var(--ink-muted)] block mt-1">
+              ขั้นต่ำกฎหมาย ม.26: 90 วัน
+            </span>
+          </div>
+
+          <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
+            <span className="text-xs text-[var(--ink-muted)] block mb-1">NTP Time Source</span>
+            <span
+              className={`font-tabular text-sm font-semibold break-words ${
+                report?.ntpStratum1Synchronized
+                  ? 'text-[var(--state-verified)]'
+                  : 'text-[var(--state-warning)]'
+              }`}
+            >
+              {report
+                ? `${report.ntpServerHost || 'Local UTC'} (${report.ntpStratum1Synchronized ? 'SYNCED' : 'LOCAL UTC'})`
+                : 'UNAVAILABLE'}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* ================================================================= */}
+      {/* TAB 1: OVERVIEW & REGULATORY CHECKLIST                            */}
+      {/* ================================================================= */}
+      {activeTab === 'overview' && (
+        <div className="space-y-5">
+          <section className="dispatch-surface overflow-hidden">
+            <div className="px-4 sm:px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]">
+              <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                รายการตรวจสอบตามข้อกำหนดกฎหมายและมาตรฐาน
+              </h3>
+            </div>
+            <div className="divide-y divide-[var(--border-hairline)]">
+              {standards.map((std) => (
+                <div
+                  key={std.name}
+                  className="px-4 sm:px-5 py-4 grid grid-cols-1 lg:grid-cols-12 gap-3 items-start"
+                >
+                  <div className="lg:col-span-6">
+                    <div className="text-sm font-medium text-[var(--ink-primary)]">{std.name}</div>
+                    <p className="text-xs text-[var(--ink-secondary)] mt-1 leading-relaxed">
+                      {std.detail}
+                    </p>
+                  </div>
+                  <div className="lg:col-span-4 font-tabular text-xs text-[var(--ink-secondary)] lg:pt-0.5">
+                    {std.evidence}
+                  </div>
+                  <div className="lg:col-span-2 lg:text-right">
+                    <span className={`stamp ${std.badge.cls}`}>{std.badge.label}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="dispatch-surface px-4 sm:px-5 py-4 bg-[var(--bg-well)] space-y-2 font-tabular text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+              <span className="text-[var(--ink-muted)]">Certification Reference</span>
+              <span className="text-[var(--ink-primary)] break-all">{report?.certificationId || 'N/A'}</span>
+            </div>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+              <span className="text-[var(--ink-muted)]">Global Merkle Root</span>
+              <span className="text-[var(--accent-dispatch)] break-all">
+                {report?.globalMerkleRoot || 'UNAVAILABLE'}
+              </span>
+            </div>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+              <span className="text-[var(--ink-muted)]">Immutable WORM Chain Head</span>
+              <span className="text-[var(--ink-primary)] break-all">
+                {report?.immutableWormChainHead || 'UNAVAILABLE'}
+              </span>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 2: PDPA & RETENTION POLICY MANAGER (ADMIN)                    */}
+      {/* ================================================================= */}
+      {activeTab === 'policy' && (
+        <form onSubmit={handleSavePolicy} className="space-y-5">
+          <section className="dispatch-surface overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                  กำหนดประเภทข้อมูลส่วนบุคคล (PDPA) ที่บังคับตัดกำบังอัตโนมัติ
+                </h3>
+                <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                  ข้อมูลที่เปิดใช้งานจะถูก Mask ก่อนบันทึกลงดิสก์ WORM และก่อนส่งเข้าโมเดล AI (ต้องใช้สิทธิ์ Admin เพื่อบันทึก)
+                </p>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--ink-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draft.enableAutoPiiMasking}
+                  onChange={(e) => setDraft((p) => ({ ...p, enableAutoPiiMasking: e.target.checked }))}
+                  className="accent-[var(--accent-dispatch)] w-4 h-4 cursor-pointer"
+                />
+                <span>เปิดระบบตัดกำบัง PII อัตโนมัติ (Master Switch)</span>
+              </label>
+            </div>
+
+            <div className="divide-y divide-[var(--border-hairline)]">
+              {(policy?.pdpaRules ?? []).map((rule) => {
+                const isChecked = Boolean(draft[rule.key as keyof UpdateCompliancePolicyPayload]);
+                return (
+                  <label
+                    key={rule.key}
+                    className={`px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-colors ${
+                      draft.enableAutoPiiMasking
+                        ? 'hover:bg-[var(--bg-elevated)]/50'
+                        : 'opacity-50'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        disabled={!draft.enableAutoPiiMasking}
+                        onChange={() => toggleDraftKey(rule.key)}
+                        className="accent-[var(--accent-dispatch)] w-4 h-4 mt-0.5 shrink-0 cursor-pointer"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[var(--ink-primary)]">
+                          {rule.nameTh}{' '}
+                          <span className="text-[var(--ink-muted)] font-normal">({rule.nameEn})</span>
+                        </div>
+                        <div className="text-[11px] font-tabular text-[var(--ink-secondary)] mt-0.5">
+                          อัลกอริทึม: {rule.algorithm}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pl-7 sm:pl-0 flex items-center gap-2 shrink-0">
+                      <code className="px-2 py-0.5 rounded-[2px] bg-[var(--bg-well)] border border-[var(--border-hairline)] font-tabular text-[11px] text-[var(--state-verified)]">
+                        {rule.maskExample}
+                      </code>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="dispatch-surface p-4 sm:p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+              นโยบายจัดเก็บหลักฐาน ม.26 และเวลาอ้างอิง (Retention &amp; NTP)
+            </h3>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-[var(--ink-secondary)] mb-1.5">
+                  ระยะเวลาจัดเก็บ WORM (วัน — ขั้นต่ำตามกฎหมาย 90 วัน)
+                </label>
+                <input
+                  type="number"
+                  min={90}
+                  max={3650}
+                  value={draft.wormRetentionDays}
+                  onChange={(e) =>
+                    setDraft((p) => ({ ...p, wormRetentionDays: Math.max(90, parseInt(e.target.value, 10) || 90) }))
+                  }
+                  className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-[var(--ink-secondary)] mb-1.5">
+                  เซิร์ฟเวอร์เทียบเวลา NTP (Stratum-1 Host)
+                </label>
+                <input
+                  type="text"
+                  value={draft.ntpServerHost}
+                  onChange={(e) => setDraft((p) => ({ ...p, ntpServerHost: e.target.value }))}
+                  className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {policyNotice && (
+              <div
+                className={`p-3 rounded-[3px] border text-xs font-tabular flex items-start gap-2 ${
+                  policyNotice.type === 'success'
+                    ? 'bg-[var(--state-verified-tint)] border-[var(--state-verified-border)] text-[var(--state-verified)]'
+                    : 'bg-[var(--state-critical-tint)] border-[var(--state-critical-border)] text-[var(--state-critical)]'
+                }`}
+              >
+                {policyNotice.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{policyNotice.text}</span>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingPolicy}
+                className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
+              >
+                {savingPolicy ? 'กำลังบันทึก...' : 'บันทึกนโยบาย PDPA & ม.26 (Admin)'}
+              </button>
+            </div>
+          </section>
+        </form>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 3: LIVE PDPA REDACTION TESTER & REDACTED EVENTS AUDIT         */}
+      {/* ================================================================= */}
+      {activeTab === 'tester' && (
+        <div className="space-y-5">
+          <section className="dispatch-surface overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                  ทดสอบการตรวจจับและตัดกำบังข้อมูลส่วนบุคคล (Live PDPA Sandbox)
+                </h3>
+                <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+                  พิมพ์หรือวางข้อความตัวอย่างที่มีข้อมูลส่วนบุคคลเพื่อทดสอบตามนโยบายที่เปิดอยู่ (ข้อมูลทดสอบจะไม่ถูกบันทึกลงดิสก์)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTestInput(SAMPLE_PDPA_TEXT)}
+                className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] text-xs cursor-pointer"
+              >
+                ใส่ข้อความตัวอย่าง
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-3">
+              <textarea
+                value={testInput}
+                onChange={(e) => setTestInput(e.target.value)}
+                rows={4}
+                placeholder="วางข้อความ Log ตัวอย่าง เช่น เลขบัตรประชาชน 13 หลัก, บัตรเครดิต, เบอร์มือถือ, อีเมล..."
+                className="w-full p-3 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none leading-relaxed"
+              />
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleRunPdpaTest}
+                  disabled={testingPdpa || !testInput.trim()}
+                  className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  <span>{testingPdpa ? 'กำลังทดสอบ...' : 'ทดสอบตัดกำบัง PII'}</span>
+                </button>
+              </div>
+
+              {testError && (
+                <div className="p-3 rounded-[3px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular">
+                  {testError}
+                </div>
+              )}
+
+              {testResult && (
+                <div className="space-y-3 pt-2 border-t border-[var(--border-hairline)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-[var(--ink-primary)]">
+                      ผลลัพธ์หลังผ่านตัวกรอง PDPA (ที่จะถูกเก็บลง Log จริง):
+                    </span>
+                    <span className={`stamp ${testResult.redactedCount > 0 ? 'stamp-verified' : 'stamp-info'}`}>
+                      ปิดบังไป {testResult.redactedCount} จุด
+                    </span>
+                  </div>
+
+                  <pre className="p-3 rounded-[3px] bg-[var(--bg-well)] border border-[var(--state-verified-border)] font-tabular text-xs text-[var(--state-verified)] whitespace-pre-wrap break-all">
+                    {testResult.sanitizedText}
+                  </pre>
+
+                  {testResult.detections.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {testResult.detections.map((d, idx) => (
+                        <span
+                          key={`${d.type}-${idx}`}
+                          className="px-2.5 py-1 rounded-[2px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] font-tabular text-[11px] text-[var(--ink-primary)]"
+                        >
+                          <strong className="text-[var(--accent-dispatch)]">{d.type}</strong> → {d.maskedSnippet}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Actual Redacted Events Audit Log */}
+          <section className="dispatch-surface overflow-hidden">
+            <div className="px-4 sm:px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[var(--state-verified)]" />
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                  เหตุการณ์จริงล่าสุดที่มีการตัดกำบัง PII ({redactedEvents.length} รายการ)
+                </h3>
+              </div>
+            </div>
+
+            {redactedEvents.length === 0 ? (
+              <div className="py-10 px-4 text-center text-xs text-[var(--ink-muted)]">
+                ยังไม่พบเหตุการณ์ที่มีข้อมูลส่วนบุคคลถูกตัดกำบังในคลัง Log ปัจจุบัน (สามารถยิงทดสอบได้จาก เครื่องมือปฏิบัติการ → จำลองการโจมตี → Baseline Web Request)
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border-hairline)]">
+                {redactedEvents.map((ev) => (
+                  <div key={ev.logId} className="px-4 sm:px-5 py-3 space-y-1.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-tabular">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[var(--ink-secondary)]">
+                          {new Date(ev.timestampUtc).toISOString().replace('T', ' ').slice(0, 19)} UTC
+                        </span>
+                        <span className="text-[var(--ink-primary)] font-medium">{ev.clientIp || '—'}</span>
+                        <span className="text-[var(--ink-muted)]">{ev.requestPath || ev.eventName}</span>
+                      </div>
+                      <span className="stamp stamp-verified">
+                        <Lock className="w-2.5 h-2.5" />
+                        {ev.piiRedactedCount} PII Masked
+                      </span>
+                    </div>
+                    <div className="font-tabular text-[11px] text-[var(--ink-secondary)] bg-[var(--bg-well)] p-2 rounded-[2px] border border-[var(--border-hairline)] break-all">
+                      {ev.payloadSanitized}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 };
