@@ -263,8 +263,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         diskEntryCount++;
 
                         rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
-                        if (!string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) ||
-                            !string.Equals(entry.TamperProofHash, ComputeEntryHash(entry), StringComparison.Ordinal) ||
+                        if (!TryComputeEntryHash(entry, out string expectedEntryHash) ||
+                            !string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) ||
+                            !string.Equals(entry.TamperProofHash, expectedEntryHash, StringComparison.Ordinal) ||
                             !string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
                         {
                             intact = false;
@@ -366,26 +367,38 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         /// <summary>
         /// Computes the entry hash under the format recorded in <see cref="TumLogEntry.HashVersion"/>.
-        /// An unknown version yields a value that can never equal a SHA-256 digest, so verification fails closed.
+        /// Fails closed for unsupported versions or malformed null elements.
         /// Downgrading an entry's version does not help an attacker: the v1 and v2 digests of an entry differ,
         /// so the stored hash, or the next entry's <c>PreviousEntryHash</c>, stops matching.
         /// </summary>
         private static string ComputeEntryHash(TumLogEntry entry)
         {
-            string payload = entry.HashVersion switch
+            if (!TryComputeEntryHash(entry, out string hash))
+            {
+                throw new InvalidOperationException($"Cannot hash ledger entry with unsupported version {entry.HashVersion} or null detection elements.");
+            }
+
+            return hash;
+        }
+
+        private static bool TryComputeEntryHash(TumLogEntry entry, out string computedHash)
+        {
+            string? payload = entry.HashVersion switch
             {
                 0 or 1 => HashPayloadV1(entry),
-                2 => HashPayloadV2(entry),
-                _ => string.Empty
+                2 => TryHashPayloadV2(entry),
+                _ => null
             };
 
-            if (payload.Length == 0)
+            if (string.IsNullOrEmpty(payload))
             {
-                return $"unsupported-hash-version-{entry.HashVersion}";
+                computedHash = string.Empty;
+                return false;
             }
 
             byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
-            return Convert.ToHexString(hash).ToLowerInvariant();
+            computedHash = Convert.ToHexString(hash).ToLowerInvariant();
+            return true;
         }
 
         /// <summary>Original format. Kept byte-for-byte so existing ledgers still verify.</summary>
@@ -421,7 +434,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// </list>
         /// Fields are length-prefixed and numbers use invariant, round-trippable formatting.
         /// </summary>
-        private static string HashPayloadV2(TumLogEntry entry)
+        private static string? TryHashPayloadV2(TumLogEntry entry)
         {
             var sb = new StringBuilder(512);
             void Field(string? value) => sb.Append(EscapeHashField(value)).Append('|');
@@ -452,6 +465,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             Number(pii.Count);
             foreach (var d in pii)
             {
+                if (d is null) return null;
                 Number((int)d.Type);
                 Field(d.MaskedSnippet);
                 Field(d.ConfidenceScore.ToString("R", CultureInfo.InvariantCulture));
@@ -462,6 +476,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             Number(threats.Count);
             foreach (var t in threats)
             {
+                if (t is null) return null;
                 Number((int)t.ThreatType);
                 Field(t.Severity);
                 Field(t.MatchedPattern);
@@ -475,6 +490,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             Number(leaks.Count);
             foreach (var l in leaks)
             {
+                if (l is null) return null;
                 Number((int)l.LeakType);
                 Field(l.MatchedPattern);
                 Field(l.RedactedSnippet);

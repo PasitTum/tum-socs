@@ -134,6 +134,35 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Unknown_Hash_Version_Fails_Closed_Even_If_Hash_Equals_Sentinel()
+        {
+            await Chain().AppendEntryAsync(RichEntry("e1"));
+
+            RewriteLine(0, e =>
+            {
+                e.HashVersion = 99;
+                e.TamperProofHash = "unsupported-hash-version-99";
+                e.MerkleRoot = Sha($"{Genesis}:unsupported-hash-version-99");
+            });
+
+            Assert.False(await Chain().VerifyChainIntegrityAsync());
+        }
+
+        [Fact]
+        public async Task Null_Detection_Element_Fails_Verification_Without_Throwing()
+        {
+            await Chain().AppendEntryAsync(RichEntry("e1"));
+
+            string file = Directory.GetFiles(_dir, "tumlog_*.jsonl").Single();
+            string raw = File.ReadAllText(file);
+            string mutated = raw.Replace("\"RedactedDetails\":[{", "\"RedactedDetails\":[null,{", StringComparison.Ordinal);
+            Assert.NotEqual(raw, mutated);
+            File.WriteAllText(file, mutated);
+
+            Assert.False(await Chain().VerifyChainIntegrityAsync());
+        }
+
+        [Fact]
         public async Task Legacy_V1_Ledger_Still_Verifies_And_Continues_With_V2_Entries()
         {
             // Two entries exactly as the previous release wrote them (no HashVersion property).
