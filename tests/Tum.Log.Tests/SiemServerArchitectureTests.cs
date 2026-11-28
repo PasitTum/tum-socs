@@ -25,6 +25,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Tum.Log.Core.Interfaces;
 using Tum.Siem.Server.Authentication;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
@@ -899,6 +900,57 @@ detection:
             Assert.Contains(result.Imported, r => r.RuleId == "upload-zip-1");
             Assert.Contains(result.Errors, e => e.SourceFile == "broken.yaml");
             Assert.Contains(result.Errors, e => e.SourceFile == "malware.exe");
+        }
+
+        [Fact]
+        public void AddSiemInfrastructure_Should_Resolve_Phase3To5_Services_And_Enforce_Controller_Auth()
+        {
+            string tempStorage = Path.Combine(Path.GetTempPath(), "siem_arch_di_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempStorage);
+
+            try
+            {
+                var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+                {
+                    EnvironmentName = "Development",
+                    ContentRootPath = tempStorage
+                });
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = tempStorage,
+                    ["Siem:Auth:SigningKey"] = "Test-Architecture-DI-Signing-Key-32Bytes!"
+                });
+                builder.WebHost.UseDefaultServiceProvider(opts =>
+                {
+                    opts.ValidateOnBuild = true;
+                    opts.ValidateScopes = true;
+                });
+                builder.Services.AddSiemInfrastructure(builder.Configuration);
+
+                using var app = builder.Build();
+                var provider = app.Services;
+
+                var decoderPipeline = provider.GetRequiredService<ILogDecoderPipeline>();
+                Assert.True(decoderPipeline.RegisteredDecoders.Count >= 5);
+
+                var postureService = provider.GetRequiredService<IPostureAndCveService>();
+                var scaReport = postureService.EvaluateScaBaseline();
+                Assert.True(scaReport.TotalControls >= 8);
+
+                Assert.NotNull(typeof(DecodersController).GetCustomAttribute<AuthorizeAttribute>());
+                Assert.NotNull(typeof(PostureController).GetCustomAttribute<AuthorizeAttribute>());
+                Assert.NotNull(typeof(AgentIngestController).GetCustomAttribute<AllowAnonymousAttribute>());
+
+                var ingestAction = typeof(AgentIngestController).GetMethod(nameof(AgentIngestController.IngestEvents));
+                Assert.NotNull(ingestAction);
+            }
+            finally
+            {
+                if (Directory.Exists(tempStorage))
+                {
+                    try { Directory.Delete(tempStorage, true); } catch { }
+                }
+            }
         }
     }
 }
