@@ -19,6 +19,8 @@ import { ComplianceView } from './components/compliance/ComplianceView';
 import { DeploymentView } from './components/deployment/DeploymentView';
 import { IncidentsView } from './components/incidents/IncidentsView';
 import { AgentsView } from './components/agents/AgentsView';
+import { FimView } from './components/fim/FimView';
+import { WebAuditView } from './components/audit/WebAuditView';
 import { SettingsView } from './components/settings/SettingsView';
 import { AttackSimulatorModal } from './components/simulation/AttackSimulatorModal';
 import { DatasetManagerModal } from './components/datasets/DatasetManagerModal';
@@ -222,8 +224,10 @@ export const App: React.FC = () => {
       decoders: t.navDecoders,
       posture: t.navPosture,
       agents: t.navAgents,
+      fim: t.navFim,
       ai: t.navAi,
       compliance: t.navCompliance,
+      audit: t.navAudit,
       deployment: t.navDeployment,
       settings: t.navSettings,
     };
@@ -597,6 +601,12 @@ export const App: React.FC = () => {
               {activeTab === 'posture' && <PostureCveView lang={lang} status={status} user={user} />}
 
               {activeTab === 'agents' && <AgentsView lang={lang} user={user} />}
+
+              {activeTab === 'fim' && (
+                <FimView lang={lang} user={user} onOpenAgents={() => handleTabChange('agents')} />
+              )}
+
+              {activeTab === 'audit' && <WebAuditView lang={lang} user={user} />}
 
               {activeTab === 'ai' && (
                 <AiThreatAnalyzerView

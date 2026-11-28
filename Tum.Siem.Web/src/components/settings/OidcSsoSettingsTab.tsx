@@ -34,16 +34,60 @@ interface OidcSsoSettingsTabProps {
 
 interface IdpPreset {
   id: string;
+  providerType: string;
+  authProtocol: 'auto' | 'oidc' | 'oauth2';
   label: string;
   displayName: string;
   authorityPlaceholder: string;
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  userInfoEndpoint?: string;
   roleClaimName: string;
   scopes: string[];
 }
 
 const IDP_PRESETS: readonly IdpPreset[] = [
   {
+    id: 'google',
+    providerType: 'google',
+    authProtocol: 'oidc',
+    label: 'Google SSO',
+    displayName: 'Google Workspace / Sign-In',
+    authorityPlaceholder: 'https://accounts.google.com',
+    authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+    tokenEndpoint: 'https://oauth2.googleapis.com/token',
+    userInfoEndpoint: 'https://www.googleapis.com/oauth2/v3/userinfo',
+    roleClaimName: 'groups',
+    scopes: ['openid', 'profile', 'email'],
+  },
+  {
+    id: 'entra-id',
+    providerType: 'entra-id',
+    authProtocol: 'oidc',
+    label: 'Microsoft Entra ID',
+    displayName: 'Microsoft Entra ID',
+    authorityPlaceholder: 'https://login.microsoftonline.com/<tenant-id>/v2.0',
+    userInfoEndpoint: 'https://graph.microsoft.com/v1.0/me',
+    roleClaimName: 'roles',
+    scopes: ['openid', 'profile', 'email', 'User.Read'],
+  },
+  {
+    id: 'github',
+    providerType: 'github',
+    authProtocol: 'oauth2',
+    label: 'GitHub OAuth2',
+    displayName: 'GitHub SSO (OAuth 2.0)',
+    authorityPlaceholder: 'https://github.com',
+    authorizationEndpoint: 'https://github.com/login/oauth/authorize',
+    tokenEndpoint: 'https://github.com/login/oauth/access_token',
+    userInfoEndpoint: 'https://api.github.com/user',
+    roleClaimName: 'roles',
+    scopes: ['read:user', 'user:email'],
+  },
+  {
     id: 'keycloak',
+    providerType: 'keycloak',
+    authProtocol: 'oidc',
     label: 'Keycloak',
     displayName: 'Keycloak Enterprise SSO',
     authorityPlaceholder: 'https://sso.corp.local/realms/tum-siem',
@@ -51,15 +95,9 @@ const IDP_PRESETS: readonly IdpPreset[] = [
     scopes: ['openid', 'profile', 'email', 'roles'],
   },
   {
-    id: 'entra',
-    label: 'Microsoft Entra ID',
-    displayName: 'Microsoft Entra ID',
-    authorityPlaceholder: 'https://login.microsoftonline.com/<tenant-id>/v2.0',
-    roleClaimName: 'roles',
-    scopes: ['openid', 'profile', 'email'],
-  },
-  {
     id: 'okta',
+    providerType: 'okta',
+    authProtocol: 'oidc',
     label: 'Okta Workforce',
     displayName: 'Okta SSO',
     authorityPlaceholder: 'https://your-org.okta.com/oauth2/default',
@@ -68,11 +106,26 @@ const IDP_PRESETS: readonly IdpPreset[] = [
   },
   {
     id: 'auth0',
+    providerType: 'auth0',
+    authProtocol: 'oidc',
     label: 'Auth0',
     displayName: 'Auth0 Enterprise',
     authorityPlaceholder: 'https://your-tenant.auth0.com',
     roleClaimName: 'https://tum-siem/roles',
     scopes: ['openid', 'profile', 'email'],
+  },
+  {
+    id: 'oauth2',
+    providerType: 'oauth2',
+    authProtocol: 'oauth2',
+    label: 'Custom OAuth 2.0',
+    displayName: 'Custom OAuth 2.0 IdP',
+    authorityPlaceholder: 'https://idp.corp.local',
+    authorizationEndpoint: 'https://idp.corp.local/oauth/authorize',
+    tokenEndpoint: 'https://idp.corp.local/oauth/token',
+    userInfoEndpoint: 'https://idp.corp.local/oauth/userinfo',
+    roleClaimName: 'roles',
+    scopes: ['profile', 'email'],
   },
 ];
 
@@ -112,7 +165,12 @@ export const OidcSsoSettingsTab: React.FC<OidcSsoSettingsTabProps> = ({
   // Editable form fields
   const [enabled, setEnabled] = useState<boolean>(false);
   const [displayName, setDisplayName] = useState<string>('Enterprise OIDC SSO');
+  const [providerType, setProviderType] = useState<string>('generic-oidc');
+  const [authProtocol, setAuthProtocol] = useState<string>('auto');
   const [authority, setAuthority] = useState<string>('');
+  const [authorizationEndpoint, setAuthorizationEndpoint] = useState<string>('');
+  const [tokenEndpoint, setTokenEndpoint] = useState<string>('');
+  const [userInfoEndpoint, setUserInfoEndpoint] = useState<string>('');
   const [clientId, setClientId] = useState<string>('');
   const [clientSecret, setClientSecret] = useState<string>('');
   const [showSecret, setShowSecret] = useState<boolean>(false);
@@ -134,7 +192,12 @@ export const OidcSsoSettingsTab: React.FC<OidcSsoSettingsTabProps> = ({
   const hydrateFromConfig = useCallback((cfg: OidcConfig) => {
     setEnabled(Boolean(cfg.enabled));
     setDisplayName(cfg.displayName || 'Enterprise OIDC SSO');
+    setProviderType(cfg.providerType || 'generic-oidc');
+    setAuthProtocol(cfg.authProtocol || 'auto');
     setAuthority(cfg.authority || '');
+    setAuthorizationEndpoint(cfg.authorizationEndpoint || '');
+    setTokenEndpoint(cfg.tokenEndpoint || '');
+    setUserInfoEndpoint(cfg.userInfoEndpoint || '');
     setClientId(cfg.clientId || '');
     setClientSecret('');
     setClearClientSecret(false);
@@ -206,7 +269,12 @@ export const OidcSsoSettingsTab: React.FC<OidcSsoSettingsTabProps> = ({
     const payload: UpdateOidcConfigRequest = {
       enabled,
       displayName: displayName.trim() || 'Enterprise OIDC SSO',
+      providerType,
+      authProtocol,
       authority: authority.trim(),
+      authorizationEndpoint: authorizationEndpoint.trim() || undefined,
+      tokenEndpoint: tokenEndpoint.trim() || undefined,
+      userInfoEndpoint: userInfoEndpoint.trim() || undefined,
       clientId: clientId.trim(),
       scopes: scopes.length > 0 ? scopes : ['openid', 'profile', 'email'],
       roleClaimName: roleClaimName.trim() || 'roles',
@@ -228,10 +296,13 @@ export const OidcSsoSettingsTab: React.FC<OidcSsoSettingsTabProps> = ({
 
   const handleApplyPreset = (preset: IdpPreset) => {
     if (!canManageSettings) return;
+    setProviderType(preset.providerType);
+    setAuthProtocol(preset.authProtocol);
     setDisplayName(preset.displayName);
-    if (!authority.trim()) {
-      setAuthority(preset.authorityPlaceholder);
-    }
+    setAuthority(preset.authorityPlaceholder);
+    setAuthorizationEndpoint(preset.authorizationEndpoint || '');
+    setTokenEndpoint(preset.tokenEndpoint || '');
+    setUserInfoEndpoint(preset.userInfoEndpoint || '');
     setRoleClaimName(preset.roleClaimName);
     setScopesText(preset.scopes.join(' '));
     setSaveNotice(null);
@@ -733,6 +804,78 @@ export const OidcSsoSettingsTab: React.FC<OidcSsoSettingsTabProps> = ({
                 </select>
               </div>
             </div>
+
+            <div>
+              <label htmlFor="oidc-auth-protocol" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                {isTh ? 'โปรโตคอลการยืนยันตัวตน (Protocol)' : 'Auth Protocol & Provider Type'}
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  id="oidc-auth-protocol"
+                  value={authProtocol}
+                  disabled={!canManageSettings}
+                  onChange={(e) => setAuthProtocol(e.target.value)}
+                  className="px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
+                >
+                  <option value="auto">Auto (OIDC / OAuth2)</option>
+                  <option value="oidc">OpenID Connect (JWKS + ID Token)</option>
+                  <option value="oauth2">OAuth 2.0 (Token + UserInfo API)</option>
+                </select>
+                <input
+                  type="text"
+                  value={providerType}
+                  disabled={!canManageSettings}
+                  onChange={(e) => setProviderType(e.target.value)}
+                  placeholder="google / entra-id / github / keycloak"
+                  className="px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="oidc-userinfo-endpoint" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                {isTh ? 'UserInfo / Graph Endpoint (ไม่บังคับ)' : 'UserInfo / Graph API Endpoint (Optional)'}
+              </label>
+              <input
+                id="oidc-userinfo-endpoint"
+                type="url"
+                value={userInfoEndpoint}
+                disabled={!canManageSettings}
+                onChange={(e) => setUserInfoEndpoint(e.target.value)}
+                placeholder="https://www.googleapis.com/oauth2/v3/userinfo"
+                className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="oidc-auth-endpoint" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                {isTh ? 'Authorization Endpoint Override (OAuth 2.0)' : 'Authorization Endpoint Override (Optional)'}
+              </label>
+              <input
+                id="oidc-auth-endpoint"
+                type="url"
+                value={authorizationEndpoint}
+                disabled={!canManageSettings}
+                onChange={(e) => setAuthorizationEndpoint(e.target.value)}
+                placeholder="https://github.com/login/oauth/authorize"
+                className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="oidc-token-endpoint" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                {isTh ? 'Token Endpoint Override (OAuth 2.0)' : 'Token Endpoint Override (Optional)'}
+              </label>
+              <input
+                id="oidc-token-endpoint"
+                type="url"
+                value={tokenEndpoint}
+                disabled={!canManageSettings}
+                onChange={(e) => setTokenEndpoint(e.target.value)}
+                placeholder="https://github.com/login/oauth/access_token"
+                className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)]"
+              />
+            </div>
           </div>
 
           {/* Role Claim Mappings */}
@@ -859,6 +1002,12 @@ export const OidcSsoSettingsTab: React.FC<OidcSsoSettingsTabProps> = ({
                     <dt className="text-[var(--ink-muted)]">Token Endpoint</dt>
                     <dd className="text-[var(--ink-primary)] break-all">{testResult.tokenEndpoint || '—'}</dd>
                   </div>
+                  {testResult.userInfoEndpoint && (
+                    <div className="md:col-span-2">
+                      <dt className="text-[var(--ink-muted)]">UserInfo / Profile Endpoint</dt>
+                      <dd className="text-[var(--ink-primary)] break-all">{testResult.userInfoEndpoint}</dd>
+                    </div>
+                  )}
                 </dl>
               )}
             </div>
@@ -869,7 +1018,7 @@ export const OidcSsoSettingsTab: React.FC<OidcSsoSettingsTabProps> = ({
             <button
               type="button"
               onClick={() => void handleTestDiscovery()}
-              disabled={!canManageSettings || testing || saving || !authority.trim()}
+              disabled={!canManageSettings || testing || saving || (!authority.trim() && !authorizationEndpoint.trim())}
               className="px-3.5 py-2 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs font-medium text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
             >
               <ShieldCheck className={`w-3.5 h-3.5 text-[var(--accent-dispatch)] ${testing ? 'animate-spin' : ''}`} />

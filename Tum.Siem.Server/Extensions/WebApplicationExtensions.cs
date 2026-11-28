@@ -31,6 +31,7 @@ public static class WebApplicationExtensions
         app.UseRouting();
         app.UseCors();
         app.UseAuthentication();
+        app.UseMiddleware<WebAuditMiddleware>();
         app.UseAuthorization();
 
         // 5. Health Checks

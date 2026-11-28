@@ -119,6 +119,20 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<IConfiguration>(),
             sp.GetRequiredService<ILogger<OidcFederationService>>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IWebAuditService>(sp => new WebAuditService(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<WebAuditService>>(),
+            sp.GetService<ITamperProofLogStorage>(),
+            sp.GetService<ITumPiiSanitizer>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<IEndpointDepthService>(sp => new EndpointDepthService(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IAgentFleetService>(),
+            sp.GetRequiredService<IPostureAndCveService>(),
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<ILogger<EndpointDepthService>>(),
+            sp.GetService<IEbpfFileTracingService>(),
+            sp.GetService<TimeProvider>()));
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 
