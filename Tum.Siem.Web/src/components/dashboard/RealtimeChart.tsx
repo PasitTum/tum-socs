@@ -1,8 +1,7 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-import React, { useEffect, useRef } from 'react';
-import { TrendingUp, Activity, AlertTriangle, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
 import { translations, type Language } from '../../i18n/translations';
 
 interface RealtimeChartProps {
@@ -11,180 +10,166 @@ interface RealtimeChartProps {
 }
 
 export const RealtimeChart: React.FC<RealtimeChartProps> = ({ dataPoints, lang = 'th' }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(0);
   const t = translations[lang];
 
-  const currentScore = dataPoints.length > 0 ? dataPoints[dataPoints.length - 1] : 20;
-  const isHighRisk = currentScore >= 70;
-  const isMediumRisk = currentScore >= 40 && currentScore < 70;
+  const hasData = dataPoints.length > 0;
+  const currentScore = hasData ? dataPoints[dataPoints.length - 1] : null;
+  const isHighRisk = currentScore !== null && currentScore >= 70;
+  const isMediumRisk = currentScore !== null && currentScore >= 40 && currentScore < 70;
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const updateWidth = () => {
+      const nextWidth = Math.floor(el.getBoundingClientRect().width);
+      if (nextWidth > 0) setContainerWidth(nextWidth);
+    };
+
+    updateWidth();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(() => updateWidth());
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || containerWidth <= 0) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const width = (canvas.width = canvas.parentElement?.clientWidth || 700);
-    const height = (canvas.height = 180);
+    const dpr = window.devicePixelRatio || 1;
+    const cssWidth = containerWidth;
+    const cssHeight = 168;
+    canvas.width = Math.floor(cssWidth * dpr);
+    canvas.height = Math.floor(cssHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    ctx.clearRect(0, 0, width, height);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
 
-    // 1. Draw Oscilloscope Grid Lines (Hairline)
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.03)';
+    const padTop = 14;
+    const padBottom = 18;
+    const plotHeight = cssHeight - padTop - padBottom;
+
+    // Horizontal reference lines (0, 50, 100)
+    ctx.strokeStyle = 'rgba(237, 234, 226, 0.07)';
     ctx.lineWidth = 1;
-    for (let y = 30; y < height; y += 35) {
+    [0, 50, 100].forEach((val) => {
+      const y = Math.round(padTop + plotHeight * (1 - val / 100)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
+      ctx.lineTo(cssWidth, y);
       ctx.stroke();
-    }
-    for (let x = 40; x < width; x += 60) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
+    });
 
-    // 2. Draw Threshold Danger Line (Score = 70)
-    const thresholdY = height - (70 / 100) * (height - 30) - 15;
+    // Critical threshold at 70
+    const thresholdY = Math.round(padTop + plotHeight * (1 - 70 / 100)) + 0.5;
     ctx.beginPath();
-    ctx.setLineDash([3, 3]);
-    ctx.strokeStyle = 'rgba(248, 81, 73, 0.4)';
-    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(224, 82, 70, 0.45)';
     ctx.moveTo(0, thresholdY);
-    ctx.lineTo(width, thresholdY);
+    ctx.lineTo(cssWidth, thresholdY);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Add threshold label
-    ctx.fillStyle = 'rgba(248, 81, 73, 0.7)';
+    ctx.fillStyle = 'rgba(224, 82, 70, 0.85)';
     ctx.font = '10px JetBrains Mono, monospace';
-    ctx.fillText('CRITICAL ALERT THRESHOLD (70)', width - 180, thresholdY - 4);
+    ctx.textAlign = 'right';
+    ctx.fillText('Threshold 70', cssWidth - 4, thresholdY - 5);
+    ctx.textAlign = 'left';
 
     if (dataPoints.length < 2) return;
 
-    const step = width / (dataPoints.length - 1);
+    const step = cssWidth / (dataPoints.length - 1);
+    const strokeHex = isHighRisk ? '#e05246' : '#d99b26';
+    const fillTop = isHighRisk ? 'rgba(224, 82, 70, 0.16)' : 'rgba(217, 155, 38, 0.14)';
 
-    // 3. Draw Clean Area
-    const gradient = ctx.createLinearGradient(0, 0, 0, height);
-    if (isHighRisk) {
-      gradient.addColorStop(0, 'rgba(248, 81, 73, 0.15)');
-      gradient.addColorStop(1, 'rgba(248, 81, 73, 0.0)');
-    } else {
-      gradient.addColorStop(0, 'rgba(31, 111, 235, 0.15)');
-      gradient.addColorStop(1, 'rgba(31, 111, 235, 0.0)');
-    }
+    const yFor = (v: number) =>
+      padTop + plotHeight * (1 - Math.min(100, Math.max(0, v)) / 100);
+
+    const gradient = ctx.createLinearGradient(0, padTop, 0, cssHeight - padBottom);
+    gradient.addColorStop(0, fillTop);
+    gradient.addColorStop(1, 'rgba(20, 22, 25, 0)');
 
     ctx.beginPath();
-    ctx.moveTo(0, height);
-
+    ctx.moveTo(0, cssHeight - padBottom);
     dataPoints.forEach((val, idx) => {
-      const x = idx * step;
-      const normalized = Math.min(100, Math.max(0, val));
-      const y = height - (normalized / 100) * (height - 30) - 15;
-      if (idx === 0) {
-        ctx.lineTo(x, y);
-      } else {
-        const prevX = (idx - 1) * step;
-        const prevNormalized = Math.min(100, Math.max(0, dataPoints[idx - 1]));
-        const prevY = height - (prevNormalized / 100) * (height - 30) - 15;
-        const cpX = (prevX + x) / 2;
-        ctx.bezierCurveTo(cpX, prevY, cpX, y, x, y);
-      }
+      ctx.lineTo(idx * step, yFor(val));
     });
-
-    ctx.lineTo(width, height);
+    ctx.lineTo((dataPoints.length - 1) * step, cssHeight - padBottom);
     ctx.closePath();
     ctx.fillStyle = gradient;
     ctx.fill();
 
-    // 4. Draw Crisp Line Stroke (No neon blur)
     ctx.beginPath();
     dataPoints.forEach((val, idx) => {
       const x = idx * step;
-      const normalized = Math.min(100, Math.max(0, val));
-      const y = height - (normalized / 100) * (height - 30) - 15;
-      if (idx === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        const prevX = (idx - 1) * step;
-        const prevNormalized = Math.min(100, Math.max(0, dataPoints[idx - 1]));
-        const prevY = height - (prevNormalized / 100) * (height - 30) - 15;
-        const cpX = (prevX + x) / 2;
-        ctx.bezierCurveTo(cpX, prevY, cpX, y, x, y);
-      }
+      const y = yFor(val);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
     });
-
-    ctx.strokeStyle = isHighRisk ? '#f85149' : '#388bfd';
+    ctx.strokeStyle = strokeHex;
     ctx.lineWidth = 1.75;
     ctx.stroke();
 
-    // 5. Draw Marker on Latest Value
     const lastIdx = dataPoints.length - 1;
-    const lastX = lastIdx * step;
-    const lastNormalized = Math.min(100, Math.max(0, dataPoints[lastIdx]));
-    const lastY = height - (lastNormalized / 100) * (height - 30) - 15;
-
     ctx.beginPath();
-    ctx.arc(lastX, lastY, 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = isHighRisk ? '#f85149' : '#388bfd';
+    ctx.arc(lastIdx * step, yFor(dataPoints[lastIdx]), 3, 0, Math.PI * 2);
+    ctx.fillStyle = strokeHex;
     ctx.fill();
-  }, [dataPoints, isHighRisk]);
+  }, [dataPoints, isHighRisk, containerWidth]);
 
   return (
-    <div className="bg-[#161b22] border border-[#21262d] rounded p-4 mb-4 relative">
-      {/* Top Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-[#21262d]">
-        <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded bg-[#21262d] flex items-center justify-center text-[#58a6ff]">
-            <TrendingUp className="w-3.5 h-3.5" />
-          </div>
-          <div>
-            <h3 className="text-xs font-semibold text-[#f0f6fc] uppercase tracking-wider font-mono">
-              {t.chartTitle}
-            </h3>
-            <p className="text-[10px] text-[#8b949e] font-mono">
-              ALGORITHMIC MULTI-FACTOR EVALUATOR // REAL-TIME SAMPLING
-            </p>
-          </div>
-        </div>
-
-        {/* Live Risk Posture Badge */}
-        <div className="flex items-center gap-2">
-          <div
-            className={`px-2.5 py-0.5 rounded border flex items-center gap-1.5 font-mono text-[11px] ${
-              isHighRisk
-                ? 'bg-[#3c1e1e] border-[#f85149]/40 text-[#f85149]'
+    <section className="dispatch-surface overflow-hidden">
+      <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
+          {t.chartTitle}
+        </h2>
+        <div className="flex items-center gap-2 shrink-0">
+          <span
+            className={`stamp ${
+              currentScore === null
+                ? ''
+                : isHighRisk
+                ? 'stamp-critical'
                 : isMediumRisk
-                ? 'bg-[#2b220c] border-[#d29922]/40 text-[#d29922]'
-                : 'bg-[#132a1c] border-[#2ea043]/40 text-[#2ea043]'
+                ? 'stamp-warning'
+                : 'stamp-verified'
             }`}
           >
-            {isHighRisk ? (
-              <AlertTriangle className="w-3 h-3 text-[#f85149]" />
-            ) : (
-              <ShieldCheck className="w-3 h-3 text-[#2ea043]" />
-            )}
-            <span className="font-semibold">
-              {lang === 'th' ? 'ระดับภัยคุกคาม:' : 'POSTURE:'}{' '}
-              {isHighRisk ? 'CRITICAL' : isMediumRisk ? 'ELEVATED' : 'NOMINAL'}
-            </span>
-            <span className="font-bold px-1 rounded bg-black/40 text-[#f0f6fc] font-tabular">
-              {currentScore.toFixed(0)} / 100
-            </span>
-          </div>
-
-          <div className="hidden sm:flex items-center gap-1 text-[10px] text-[#6e7681] font-mono">
-            <Activity className="w-3 h-3 text-[#58a6ff]" />
-            <span>1s INTERVAL</span>
-          </div>
+            {currentScore === null
+              ? 'NO DATA'
+              : isHighRisk
+              ? 'CRITICAL'
+              : isMediumRisk
+              ? 'ELEVATED'
+              : 'NOMINAL'}
+          </span>
+          <span className="font-tabular text-xs font-semibold text-[var(--ink-primary)]">
+            {currentScore !== null ? `${currentScore.toFixed(0)}/100` : 'N/A'}
+          </span>
         </div>
       </div>
 
-      {/* Realtime Canvas */}
-      <div className="w-full h-[180px] relative">
-        <canvas ref={canvasRef} className="w-full h-full block" />
+      <div className="p-4">
+        <div ref={containerRef} className="relative w-full h-[168px] overflow-hidden">
+          <canvas ref={canvasRef} className="block w-full h-full" />
+          {!hasData && (
+            <div className="absolute inset-0 flex items-center justify-center text-xs text-[var(--ink-muted)] font-tabular text-center px-2">
+              {lang === 'th' ? 'รอข้อมูลชุดแรกจากระบบ...' : 'Awaiting first telemetry sample...'}
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+    </section>
   );
 };

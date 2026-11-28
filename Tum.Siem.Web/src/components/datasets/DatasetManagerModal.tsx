@@ -30,10 +30,22 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
   const t = translations[lang];
 
   useEffect(() => {
-    if (isOpen) {
-      setModalError(null);
-      siemApi.getDatasetCatalog().then(setCatalog).catch(console.error);
-    }
+    if (!isOpen) return;
+    let active = true;
+    siemApi
+      .getDatasetCatalog()
+      .then((data) => {
+        if (!active) return;
+        setCatalog(data);
+        setModalError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setModalError(err instanceof Error ? err.message : 'Unable to load dataset catalog');
+      });
+    return () => {
+      active = false;
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -46,8 +58,8 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
       const res = await siemApi.loadDataset(datasetId, 50);
       setLastResult(res);
       onDatasetChanged();
-    } catch (err: any) {
-      setModalError(err.message || 'Error loading dataset');
+    } catch (err: unknown) {
+      setModalError(err instanceof Error ? err.message : 'Error loading dataset');
     } finally {
       setLoadingId(null);
     }
@@ -67,8 +79,8 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
       setLastResult(res);
       setConfirmPurge(false);
       onDatasetChanged();
-    } catch (err: any) {
-      setModalError(err.message || 'Error purging data');
+    } catch (err: unknown) {
+      setModalError(err instanceof Error ? err.message : 'Error purging data');
     } finally {
       setIsPurging(false);
     }
@@ -76,106 +88,94 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
-      <div className="bg-[#161b22] border border-[#30363d] rounded w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden font-sans">
-        {/* Modal Header */}
-        <div className="flex items-center justify-between p-4 border-b border-[#21262d] bg-[#0d1117]">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded bg-[#21262d] flex items-center justify-center text-[#58a6ff]">
-              <Database className="w-4 h-4" />
-            </div>
-            <div>
-              <h3 className="text-sm font-bold text-[#f0f6fc]">
-                {t.datasetModalTitle}
-              </h3>
-              <p className="text-[11px] text-[#8b949e]">
-                {t.datasetModalDesc}
-              </p>
-            </div>
+      <div className="bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[3px] w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]">
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+              {t.datasetModalTitle}
+            </h3>
+            <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
+              {t.datasetModalDesc}
+            </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-[#8b949e] hover:text-white p-1 rounded bg-[#21262d] border border-[#30363d] cursor-pointer"
+            aria-label="Close dataset manager"
+            className="text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] p-1 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Datasets Catalog List */}
-        <div className="p-4 overflow-y-auto space-y-3 flex-grow text-xs">
-          {/* Error Banner */}
+        <div className="overflow-y-auto flex-1">
           {modalError && (
-            <div className="p-3 rounded border border-[#f85149]/40 bg-[#3c1e1e] text-[#f85149] text-xs font-mono flex items-center justify-between gap-2">
+            <div className="mx-5 mt-4 p-3 rounded-[2px] border border-[var(--state-critical-border)] bg-[var(--state-critical-tint)] text-[var(--state-critical)] text-xs font-tabular flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 text-[#f85149]" />
-                <p className="font-semibold">{modalError}</p>
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{modalError}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setModalError(null)}
-                className="text-[#f85149] hover:text-white p-0.5 cursor-pointer"
+                aria-label="Dismiss error"
+                className="p-0.5 cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
 
-          {/* Success Banner */}
           {lastResult && (
             <div
-              className={`p-3 rounded border text-xs font-mono flex items-start gap-2 ${
+              className={`mx-5 mt-4 p-3 rounded-[2px] border text-xs font-tabular flex items-start gap-2 ${
                 lastResult.success
-                  ? 'bg-[#132a1c] border-[#2ea043]/30 text-[#2ea043]'
-                  : 'bg-[#3c1e1e] border-[#f85149]/40 text-[#f85149]'
+                  ? 'bg-[var(--state-verified-tint)] border-[var(--state-verified-border)] text-[var(--state-verified)]'
+                  : 'bg-[var(--state-critical-tint)] border-[var(--state-critical-border)] text-[var(--state-critical)]'
               }`}
             >
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#2ea043]" />
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
               <div>
-                <p className="font-bold">{lastResult.message}</p>
+                <p className="font-semibold">{lastResult.message}</p>
                 {lastResult.ingestedCount > 0 && (
-                  <div className="mt-1 space-y-0.5 text-[10px] text-[#8b949e]">
-                    <div>• Ingested Events: {lastResult.ingestedCount}</div>
-                    <div>• Sigma Matched Threats: {lastResult.threatMatchesCount}</div>
-                    <div>• Merkle Root: {lastResult.globalMerkleRoot}</div>
+                  <div className="mt-1 space-y-0.5 text-[11px] text-[var(--ink-secondary)]">
+                    <div>Ingested: {lastResult.ingestedCount} | Threats: {lastResult.threatMatchesCount}</div>
+                    <div className="break-all">Merkle Root: {lastResult.globalMerkleRoot}</div>
                   </div>
                 )}
               </div>
             </div>
           )}
 
-          {/* Catalog Items */}
-          <div className="space-y-2 font-mono">
+          <div className="divide-y divide-[var(--border-hairline)]">
             {catalog?.datasets.map((item) => {
               const isLoading = loadingId === item.id;
               return (
                 <div
                   key={item.id}
-                  className="bg-[#0d1117] border border-[#21262d] rounded p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:border-[#30363d] transition-colors"
+                  className="px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3"
                 >
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-[#f0f6fc] text-xs font-sans">{item.name}</span>
-                      <span className="px-1.5 py-0.2 rounded text-[9px] bg-[#162a3a] text-[#58a6ff] border border-[#58a6ff]/30">
-                        {item.category}
-                      </span>
-                      <span className="text-[10px] text-[#6e7681]">
-                        ({item.recordCount} {t.records})
+                      <span className="font-medium text-[var(--ink-primary)] text-xs">{item.name}</span>
+                      <span className="stamp stamp-info">{item.category}</span>
+                      <span className="text-[11px] font-tabular text-[var(--ink-muted)]">
+                        {item.recordCount} {t.records}
                       </span>
                     </div>
-
-                    <p className="text-[11px] text-[#8b949e] font-sans leading-relaxed">
+                    <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
                       {item.description}
                     </p>
-
-                    <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#6e7681]">
-                      <span>Source: <strong className="text-[#8b949e]">{item.source}</strong></span>
-                      <span>• MITRE: <strong className="text-[#58a6ff]">{item.mitreTechniques.join(', ')}</strong></span>
+                    <div className="text-[11px] font-tabular text-[var(--ink-muted)]">
+                      Source: {item.source} | MITRE: {item.mitreTechniques.join(', ')}
                     </div>
                   </div>
 
                   <button
+                    type="button"
                     onClick={() => handleLoad(item.id)}
                     disabled={isLoading}
-                    className="px-3 py-1.5 rounded bg-[#1f6feb] hover:bg-[#388bfd] text-white font-medium text-xs shrink-0 flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                    className="px-3.5 py-1.5 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs shrink-0 flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
                   >
                     <Play className={`w-3 h-3 ${isLoading ? 'animate-spin' : 'fill-current'}`} />
                     <span>{isLoading ? t.btnLoadingDataset : t.btnLoadDataset}</span>
@@ -185,48 +185,49 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
             })}
           </div>
 
-          {/* Quick Load All Button */}
-          <div className="flex justify-end pt-1">
+          <div className="px-5 py-3 border-t border-[var(--border-hairline)] flex justify-end">
             <button
+              type="button"
               onClick={() => handleLoad('all')}
               disabled={loadingId === 'all'}
-              className="px-3.5 py-1.5 rounded bg-[#21262d] hover:bg-[#30363d] border border-[#30363d] text-[#c9d1d9] font-medium text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+              className="px-3.5 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] font-medium text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
-              <Database className="w-3.5 h-3.5 text-[#58a6ff]" />
-              <span>{loadingId === 'all' ? t.btnLoadingDataset : 'โหลดชุดข้อมูลภัยคุกคามจริงทั้งหมด (Ingest All Real Datasets)'}</span>
+              <Database className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+              <span>{loadingId === 'all' ? t.btnLoadingDataset : 'โหลดชุดข้อมูลทั้งหมด'}</span>
             </button>
           </div>
         </div>
 
-        {/* Modal Footer: Production Clean Reset */}
-        <div className="p-3 border-t border-[#21262d] bg-[#0d1117] flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-[#f85149] text-xs font-mono">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span className="font-sans text-[11px] text-[#8b949e]">
-              {confirmPurge ? t.purgeConfirm : 'ล้างข้อมูลทดสอบทั้งหมดก่อนติดตั้งให้ลูกค้า (Production Clean State)'}
+        <div className="px-4 sm:px-5 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-rail)] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs">
+            <AlertTriangle className="w-4 h-4 text-[var(--state-critical)] shrink-0" />
+            <span className="text-[var(--ink-secondary)]">
+              {confirmPurge ? t.purgeConfirm : 'ล้างข้อมูลทดสอบทั้งหมดก่อนเริ่มใช้งานจริง (Admin Role)'}
             </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             {confirmPurge && (
               <button
+                type="button"
                 onClick={() => setConfirmPurge(false)}
-                className="px-3 py-1.5 rounded bg-[#21262d] text-[#c9d1d9] hover:text-white text-xs cursor-pointer border border-[#30363d]"
+                className="px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] text-[var(--ink-primary)] text-xs cursor-pointer border border-[var(--border-strong)]"
               >
                 ยกเลิก
               </button>
             )}
             <button
+              type="button"
               onClick={handlePurge}
               disabled={isPurging}
-              className={`px-3 py-1.5 rounded text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-[3px] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
                 confirmPurge
-                  ? 'bg-[#f85149] text-white hover:bg-[#da3633]'
-                  : 'bg-[#3c1e1e] hover:bg-[#4d2525] text-[#f85149] border border-[#f85149]/40'
+                  ? 'bg-[var(--state-critical)] text-white'
+                  : 'bg-[var(--state-critical-tint)] hover:bg-[var(--state-critical)] hover:text-white text-[var(--state-critical)] border border-[var(--state-critical-border)]'
               }`}
             >
-              <Trash2 className="w-3 h-3" />
-              <span>{confirmPurge ? 'ยืนยันการล้างข้อมูลทั้งหมด' : t.btnPurgeProd}</span>
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{confirmPurge ? 'ยืนยันการล้างข้อมูล' : t.btnPurgeProd}</span>
             </button>
           </div>
         </div>
