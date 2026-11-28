@@ -736,12 +736,36 @@ detection:
                     Assert.Equal(item.RecordCount, loadItemResult.IngestedCount);
                 }
 
-                // Fail closed when a file in storageDir is locked and cannot be deleted
+                // Fail closed when a file in storageDir cannot be deleted:
+                // - Windows: FileShare.None prevents File.Delete from unlinking the open file.
+                // - POSIX (Linux/macOS): unlink() succeeds on open files, so remove write bit on testDir
+                //   (effective for non-root users such as CI runners) to exercise UnauthorizedAccessException.
                 string lockedFile = Path.Combine(testDir, "locked_audit.tumlog");
-                await using (var lockStream = new FileStream(lockedFile, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                if (OperatingSystem.IsWindows())
                 {
-                    var failedPurge = await datasetService.PurgeAllDataAsync();
-                    Assert.False(failedPurge.Success);
+                    await using (var lockStream = new FileStream(lockedFile, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        var failedPurge = await datasetService.PurgeAllDataAsync();
+                        Assert.False(failedPurge.Success);
+                    }
+                }
+                else
+                {
+                    await File.WriteAllTextAsync(lockedFile, "locked");
+                    if (!Environment.IsPrivilegedProcess)
+                    {
+                        UnixFileMode originalMode = File.GetUnixFileMode(testDir);
+                        try
+                        {
+                            File.SetUnixFileMode(testDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                            var failedPurge = await datasetService.PurgeAllDataAsync();
+                            Assert.False(failedPurge.Success);
+                        }
+                        finally
+                        {
+                            File.SetUnixFileMode(testDir, originalMode);
+                        }
+                    }
                 }
 
                 // Once unlocked, purge succeeds
