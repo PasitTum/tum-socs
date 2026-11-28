@@ -201,14 +201,36 @@ public sealed class WebAuditTests
             Assert.NotNull(deniedUsersEvent);
             Assert.Equal(403, deniedUsersEvent!.StatusCode);
             Assert.Equal(WebAuditOutcomes.Denied, deniedUsersEvent.Outcome);
+            Assert.Equal("High", deniedUsersEvent.EventSeverity);
+            Assert.False(string.IsNullOrWhiteSpace(deniedUsersEvent.ActionDescription));
             Assert.Contains("token=[REDACTED]", deniedUsersEvent.QueryStringMasked ?? string.Empty, StringComparison.Ordinal);
             Assert.DoesNotContain("super-secret-jwt", deniedUsersEvent.QueryStringMasked ?? string.Empty, StringComparison.Ordinal);
 
-            // 4. Auditor can export CSV
+            // Control characters (CRLF log injection attempt) stripped from recorded UserAgent
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "TestAgent\r\nFAKE-LOG: forged");
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web?limit=10")).StatusCode);
+            client.DefaultRequestHeaders.Remove("User-Agent");
+
+            var afterUaData = await client.GetFromJsonAsync<WebAuditQueryResponse>("/api/audit/web?limit=20&includePolling=false");
+            Assert.NotNull(afterUaData);
+            var uaEvent = afterUaData!.Events.FirstOrDefault(e => e.RequestPath == "/api/audit/web" && (e.UserAgent?.Contains("TestAgent") ?? false));
+            Assert.NotNull(uaEvent);
+            Assert.DoesNotContain("\r", uaEvent!.UserAgent!, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n", uaEvent.UserAgent!, StringComparison.Ordinal);
+
+            // 4. Auditor can export CSV (and export event is WORM mirrored with OWASP fields)
             var exportResp = await client.GetAsync("/api/audit/web/export?format=csv");
             Assert.Equal(HttpStatusCode.OK, exportResp.StatusCode);
             string csvText = await exportResp.Content.ReadAsStringAsync();
             Assert.Contains("integrityHashSha256", csvText, StringComparison.Ordinal);
+            Assert.Contains("eventSeverity", csvText, StringComparison.Ordinal);
+            Assert.Contains("actionDescription", csvText, StringComparison.Ordinal);
+
+            var postExportData = await client.GetFromJsonAsync<WebAuditQueryResponse>("/api/audit/web?limit=20&includePolling=false");
+            var exportAudit = postExportData!.Events.FirstOrDefault(e => e.EventType == "AUDIT_LOG_EXPORTED");
+            Assert.NotNull(exportAudit);
+            Assert.True(exportAudit!.WormMirrored);
+            Assert.Equal("High", exportAudit.EventSeverity);
         }
         finally
         {
