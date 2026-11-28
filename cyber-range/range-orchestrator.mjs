@@ -12,7 +12,7 @@ const CONTROL_PORT = 5040;
 const GATEWAY_PORT = 5010;
 const BANKING_PORT = 5020;
 const VAULT_PORT = 5030;
-const SIEM_URL = process.env.SIEM_URL || 'http://localhost:5000';
+const SIEM_URL = process.env.SIEM_URL || 'http://localhost:5200';
 
 async function main() {
   console.log('\x1b[36m%s\x1b[0m', '==============================================================================');
@@ -24,9 +24,9 @@ async function main() {
   const forwarder = new TelemetryForwarder(SIEM_URL);
   const authed = await forwarder.authenticate();
   if (authed) {
-    console.log('\x1b[32m%s\x1b[0m', '  ✔ Connected to TUM-OpenSIEM Core. HMAC-SHA256 Token Acquired.');
+    console.log('\x1b[32m%s\x1b[0m', '  ✔ Connected to TUM-OpenSIEM Core. Authentication Token Acquired.');
   } else {
-    console.log('\x1b[31m%s\x1b[0m', '  ✖ Warning: TUM-OpenSIEM Core offline on port 5000. Will retry automatically.');
+    console.log('\x1b[31m%s\x1b[0m', `  ✖ Warning: Unable to authenticate with TUM-OpenSIEM Core at ${SIEM_URL}. Will retry automatically.`);
   }
 
   // 2. Start Layer 1: Gateway
