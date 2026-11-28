@@ -14,7 +14,5 @@ ignore:
   - "deploy/docker-sandbox/**"
 
 github:
-  # Disable automatic pull request creation by Sourcery
-  sourcery_branch: false
-  # Request review only from author
+  # Request review only from author (automated PR creation disabled via Sourcery Dashboard)
   request_review: author
