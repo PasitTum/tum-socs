@@ -6,6 +6,7 @@ using Microsoft.OpenApi.Models;
 using Tum.Log;
 using Tum.Siem.Server.Authentication;
 using Tum.Siem.Server.Configuration;
+using Tum.Siem.Server.Persistence;
 using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -44,8 +45,25 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
         services.AddSingleton<IThreatAnalyticsEngine, ThreatAnalyticsEngine>();
 
+        // 3.5 Durable PostgreSQL Control-Plane Store (registered ONLY when ConnectionStrings:AppDatabase is configured)
+        string? appDatabaseConnectionString = configuration.GetConnectionString(ControlPlanePersistenceOptions.ConnectionStringName);
+        if (!string.IsNullOrWhiteSpace(appDatabaseConnectionString))
+        {
+            string trimmedConnString = appDatabaseConnectionString.Trim();
+            services.Configure<ControlPlanePersistenceOptions>(opts =>
+            {
+                opts.ConnectionString = trimmedConnString;
+            });
+            services.AddSingleton<IControlPlaneStore>(sp => new PostgresControlPlaneStore(
+                trimmedConnString,
+                sp.GetRequiredService<ILogger<PostgresControlPlaneStore>>()));
+        }
+
         // 4. Server-level Domain Services
-        services.AddSingleton<IAuthService, AuthService>();
+        services.AddSingleton<IAuthService>(sp => new AuthService(
+            sp.GetRequiredService<ILogger<AuthService>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetService<IControlPlaneStore>()));
         services.AddSingleton<ISigmaRuleLoaderService, SigmaRuleLoaderService>();
         services.AddSingleton<IDigitalReceiptService, DigitalReceiptService>();
         services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
@@ -54,13 +72,29 @@ public static class ServiceCollectionExtensions
         services.AddHttpClient();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
-        services.AddSingleton<IAiThreatAnalyzerService, AiThreatAnalyzerService>();
+        services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<ITumPiiSanitizer>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
+            sp.GetService<IControlPlaneStore>()));
         services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
             sp.GetRequiredService<TumLogOptions>(),
             sp.GetRequiredService<IHttpClientFactory>(),
-            sp.GetRequiredService<ILogger<AlertChannelManagerService>>()));
-        services.AddSingleton<IAgentFleetService, AgentFleetService>();
-        services.AddSingleton<IIncidentManagementService, IncidentManagementService>();
+            sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
+            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<IAgentFleetService>(sp => new AgentFleetService(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<AgentFleetService>>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<IIncidentManagementService>(sp => new IncidentManagementService(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<IncidentManagementService>>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetService<IControlPlaneStore>()));
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 

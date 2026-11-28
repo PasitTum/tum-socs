@@ -11,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Models;
+using Tum.Siem.Server.Persistence;
 
 namespace Tum.Siem.Server.Services;
 
@@ -57,7 +58,10 @@ public sealed class AuthService : IAuthService
     private readonly TimeProvider _timeProvider;
     private readonly int _tokenLifetimeSeconds;
     private readonly string? _registryFilePath;
+    private readonly IControlPlaneStore? _controlPlaneStore;
+    private readonly List<AuthBootstrapUser> _pendingBootstrapUsers = new();
     private readonly object _usersLock = new();
+    private bool _storeLoaded;
 
     private sealed record UserRecord(
         string Username,
@@ -95,17 +99,27 @@ public sealed class AuthService : IAuthService
     private readonly Dictionary<string, UserRecord> _users = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedTokens = new(StringComparer.Ordinal);
 
-    public AuthService(ILogger<AuthService> logger, IConfiguration configuration)
+    public AuthService(
+        ILogger<AuthService> logger,
+        IConfiguration configuration,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         ArgumentNullException.ThrowIfNull(configuration);
 
+        _controlPlaneStore = controlPlaneStore;
         _timeProvider = TimeProvider.System;
         _tokenLifetimeSeconds = ResolveTokenLifetime(configuration);
         _tokenSigningSecret = ResolveSigningKey(configuration);
-        _registryFilePath = ResolveRegistryFilePath(configuration["Siem:StorageDirectory"]);
+        _registryFilePath = _controlPlaneStore != null
+            ? null
+            : ResolveRegistryFilePath(configuration["Siem:StorageDirectory"]);
 
-        InitializeConfiguredAccounts(configuration);
+        CollectConfiguredBootstrapUsers(configuration);
+        if (_controlPlaneStore == null)
+        {
+            InitializeLocalAccountsLocked();
+        }
     }
 
     private AuthService(
@@ -114,54 +128,40 @@ public sealed class AuthService : IAuthService
         byte[]? signingKey,
         TimeProvider? timeProvider,
         int tokenLifetimeSeconds,
-        string? storageDirectory)
+        string? storageDirectory,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         ArgumentNullException.ThrowIfNull(bootstrapUsers);
 
+        _controlPlaneStore = controlPlaneStore;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _tokenLifetimeSeconds = tokenLifetimeSeconds > 0 ? tokenLifetimeSeconds : DefaultTokenLifetimeSeconds;
         _tokenSigningSecret = signingKey is { Length: >= 32 }
             ? signingKey.ToArray()
             : RandomNumberGenerator.GetBytes(32);
 
-        _registryFilePath = string.IsNullOrWhiteSpace(storageDirectory)
+        _registryFilePath = _controlPlaneStore != null || string.IsNullOrWhiteSpace(storageDirectory)
             ? null
             : Path.Combine(storageDirectory.Trim(), RegistryFileName);
 
-        lock (_usersLock)
+        foreach (var user in bootstrapUsers)
         {
-            LoadPersistedUsersLocked();
-
-            foreach (var user in bootstrapUsers)
+            if (!string.IsNullOrWhiteSpace(user.Username) && !string.IsNullOrWhiteSpace(user.Password))
             {
-                if (!string.IsNullOrWhiteSpace(user.Username) && !string.IsNullOrWhiteSpace(user.Password))
-                {
-                    string username = user.Username.Trim();
-                    if (_users.ContainsKey(username))
-                    {
-                        continue;
-                    }
-
-                    string role = AdminUserRoles.TryNormalize(user.Role, out var normalizedRole)
-                        ? normalizedRole
-                        : AdminUserRoles.SocAnalyst;
-
-                    AddAccountLocked(
-                        username,
-                        user.Password,
-                        string.IsNullOrWhiteSpace(user.FullName) ? username : user.FullName.Trim(),
-                        role,
-                        (user.Department ?? string.Empty).Trim(),
-                        isActive: true);
-                }
+                _pendingBootstrapUsers.Add(user);
             }
+        }
+
+        if (_controlPlaneStore == null)
+        {
+            InitializeLocalAccountsLocked();
         }
     }
 
     /// <summary>
     /// Creates an isolated <see cref="AuthService"/> instance for unit tests with deterministic bootstrap credentials,
-    /// signing key, time provider, and optional persistence storage directory (null keeps storage in-memory only).
+    /// signing key, time provider, and optional persistence storage directory or control-plane store.
     /// </summary>
     public static AuthService CreateWithUsers(
         ILogger<AuthService> logger,
@@ -169,8 +169,9 @@ public sealed class AuthService : IAuthService
         byte[]? signingKey = null,
         TimeProvider? timeProvider = null,
         int tokenLifetimeSeconds = DefaultTokenLifetimeSeconds,
-        string? storageDirectory = null)
-        => new(logger, bootstrapUsers, signingKey, timeProvider, tokenLifetimeSeconds, storageDirectory);
+        string? storageDirectory = null,
+        IControlPlaneStore? controlPlaneStore = null)
+        => new(logger, bootstrapUsers, signingKey, timeProvider, tokenLifetimeSeconds, storageDirectory, controlPlaneStore);
 
     private static string ResolveRegistryFilePath(string? configuredStorageDirectory)
     {
@@ -217,61 +218,91 @@ public sealed class AuthService : IAuthService
         return RandomNumberGenerator.GetBytes(32);
     }
 
-    private void InitializeConfiguredAccounts(IConfiguration configuration)
+    private void CollectConfiguredBootstrapUsers(IConfiguration configuration)
+    {
+        var configuredUsers = configuration.GetSection("Auth:Users").Get<List<AuthBootstrapUser>>();
+        if (configuredUsers != null)
+        {
+            foreach (var u in configuredUsers)
+            {
+                if (!string.IsNullOrWhiteSpace(u.Username) && !string.IsNullOrWhiteSpace(u.Password))
+                {
+                    _pendingBootstrapUsers.Add(u);
+                }
+            }
+        }
+
+        AddEnvBootstrapCandidate(
+            "admin",
+            configuration["Auth:AdminPassword"] ?? Environment.GetEnvironmentVariable("TUM_ADMIN_PASSWORD"),
+            "Lead SecOps Director",
+            AdminUserRoles.Administrator,
+            "Global Security Operations");
+
+        AddEnvBootstrapCandidate(
+            "analyst",
+            configuration["Auth:AnalystPassword"] ?? Environment.GetEnvironmentVariable("TUM_ANALYST_PASSWORD"),
+            "Senior Incident Responder",
+            AdminUserRoles.SocAnalyst,
+            "Threat Hunting Team");
+
+        AddEnvBootstrapCandidate(
+            "auditor",
+            configuration["Auth:AuditorPassword"] ?? Environment.GetEnvironmentVariable("TUM_AUDITOR_PASSWORD"),
+            "Regulatory Compliance Auditor",
+            AdminUserRoles.ComplianceAuditor,
+            "Legal & Section 26 Office");
+    }
+
+    private void AddEnvBootstrapCandidate(string username, string? password, string fullName, string role, string department)
+    {
+        if (string.IsNullOrWhiteSpace(password))
+        {
+            return;
+        }
+
+        _pendingBootstrapUsers.Add(new AuthBootstrapUser
+        {
+            Username = username,
+            Password = password,
+            FullName = fullName,
+            Role = role,
+            Department = department
+        });
+    }
+
+    private void InitializeLocalAccountsLocked()
     {
         lock (_usersLock)
         {
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
             LoadPersistedUsersLocked();
 
-            var configuredUsers = configuration.GetSection("Auth:Users").Get<List<AuthBootstrapUser>>();
-            if (configuredUsers != null)
+            foreach (var u in _pendingBootstrapUsers)
             {
-                foreach (var u in configuredUsers)
+                if (string.IsNullOrWhiteSpace(u.Username) || string.IsNullOrWhiteSpace(u.Password))
                 {
-                    if (!string.IsNullOrWhiteSpace(u.Username) && !string.IsNullOrWhiteSpace(u.Password))
-                    {
-                        string username = u.Username.Trim();
-                        if (_users.ContainsKey(username))
-                        {
-                            continue;
-                        }
-
-                        string role = AdminUserRoles.TryNormalize(u.Role, out var normalizedRole)
-                            ? normalizedRole
-                            : AdminUserRoles.SocAnalyst;
-
-                        AddAccountLocked(
-                            username,
-                            u.Password,
-                            string.IsNullOrWhiteSpace(u.FullName) ? username : u.FullName.Trim(),
-                            role,
-                            (u.Department ?? string.Empty).Trim(),
-                            isActive: true);
-                    }
+                    continue;
                 }
+
+                string username = u.Username.Trim();
+                if (_users.ContainsKey(username))
+                {
+                    continue;
+                }
+
+                string role = AdminUserRoles.TryNormalize(u.Role, out var normalizedRole)
+                    ? normalizedRole
+                    : AdminUserRoles.SocAnalyst;
+
+                AddAccountLocked(
+                    username,
+                    u.Password,
+                    string.IsNullOrWhiteSpace(u.FullName) ? username : u.FullName.Trim(),
+                    role,
+                    (u.Department ?? string.Empty).Trim(),
+                    isActive: true);
             }
-
-            TryRegisterEnvAccountLocked(
-                "admin",
-                configuration["Auth:AdminPassword"] ?? Environment.GetEnvironmentVariable("TUM_ADMIN_PASSWORD"),
-                "Lead SecOps Director",
-                AdminUserRoles.Administrator,
-                "Global Security Operations");
-
-            TryRegisterEnvAccountLocked(
-                "analyst",
-                configuration["Auth:AnalystPassword"] ?? Environment.GetEnvironmentVariable("TUM_ANALYST_PASSWORD"),
-                "Senior Incident Responder",
-                AdminUserRoles.SocAnalyst,
-                "Threat Hunting Team");
-
-            TryRegisterEnvAccountLocked(
-                "auditor",
-                configuration["Auth:AuditorPassword"] ?? Environment.GetEnvironmentVariable("TUM_AUDITOR_PASSWORD"),
-                "Regulatory Compliance Auditor",
-                AdminUserRoles.ComplianceAuditor,
-                "Legal & Section 26 Office");
 
             if (_users.Count == 0)
             {
@@ -279,6 +310,102 @@ public sealed class AuthService : IAuthService
             }
         }
     }
+
+    private void EnsureStoreLoadedLocked()
+    {
+        if (_controlPlaneStore == null || _storeLoaded)
+        {
+            return;
+        }
+
+        var persistedUsers = _controlPlaneStore.LoadUsers();
+        var persistedRevoked = _controlPlaneStore.LoadRevokedTokens(_timeProvider.GetUtcNow());
+
+        _users.Clear();
+        foreach (var entry in persistedUsers)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Username) ||
+                entry.Salt.Length == 0 ||
+                entry.PasswordHash.Length == 0)
+            {
+                continue;
+            }
+
+            string username = entry.Username.Trim();
+            string role = AdminUserRoles.TryNormalize(entry.Role, out var normalizedRole)
+                ? normalizedRole
+                : AdminUserRoles.SocAnalyst;
+
+            _users[username] = new UserRecord(
+                Username: username,
+                Salt: entry.Salt.ToArray(),
+                PasswordHash: entry.PasswordHash.ToArray(),
+                FullName: string.IsNullOrWhiteSpace(entry.FullName) ? username : entry.FullName.Trim(),
+                Role: role,
+                Department: (entry.Department ?? string.Empty).Trim(),
+                IsActive: entry.IsActive,
+                CreatedAtUtc: entry.CreatedAtUtc,
+                UpdatedAtUtc: entry.UpdatedAtUtc);
+        }
+
+        _revokedTokens.Clear();
+        foreach (var revoked in persistedRevoked)
+        {
+            if (!string.IsNullOrWhiteSpace(revoked.Jti))
+            {
+                _revokedTokens[revoked.Jti] = revoked.ExpiresAtUtc;
+            }
+        }
+
+        foreach (var u in _pendingBootstrapUsers)
+        {
+            if (string.IsNullOrWhiteSpace(u.Username) || string.IsNullOrWhiteSpace(u.Password))
+            {
+                continue;
+            }
+
+            string username = u.Username.Trim();
+            if (_users.ContainsKey(username))
+            {
+                continue;
+            }
+
+            string role = AdminUserRoles.TryNormalize(u.Role, out var normalizedRole)
+                ? normalizedRole
+                : AdminUserRoles.SocAnalyst;
+
+            var record = BuildNewUserRecord(
+                username,
+                u.Password,
+                string.IsNullOrWhiteSpace(u.FullName) ? username : u.FullName.Trim(),
+                role,
+                (u.Department ?? string.Empty).Trim(),
+                isActive: true);
+
+            _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(record));
+            _users[username] = record;
+        }
+
+        if (_users.Count == 0)
+        {
+            _logger.LogWarning("No authentication accounts configured in control-plane store or bootstrap configuration. Login will fail closed.");
+        }
+
+        _storeLoaded = true;
+    }
+
+    private static ControlPlaneUserRecord ToControlPlaneUserRecord(UserRecord user) => new()
+    {
+        Username = user.Username,
+        Salt = user.Salt.ToArray(),
+        PasswordHash = user.PasswordHash.ToArray(),
+        FullName = user.FullName,
+        Role = user.Role,
+        Department = user.Department,
+        IsActive = user.IsActive,
+        CreatedAtUtc = user.CreatedAtUtc,
+        UpdatedAtUtc = user.UpdatedAtUtc
+    };
 
     private void LoadPersistedUsersLocked()
     {
@@ -405,17 +532,7 @@ public sealed class AuthService : IAuthService
         }
     }
 
-    private void TryRegisterEnvAccountLocked(string username, string? password, string fullName, string role, string department)
-    {
-        if (string.IsNullOrWhiteSpace(password) || _users.ContainsKey(username))
-        {
-            return;
-        }
-
-        AddAccountLocked(username, password, fullName, role, department, isActive: true);
-    }
-
-    private void AddAccountLocked(
+    private UserRecord BuildNewUserRecord(
         string username,
         string password,
         string fullName,
@@ -426,7 +543,7 @@ public sealed class AuthService : IAuthService
         DateTimeOffset now = _timeProvider.GetUtcNow();
         byte[] salt = RandomNumberGenerator.GetBytes(SaltSizeBytes);
         byte[] hash = HashPassword(password, salt);
-        _users[username] = new UserRecord(
+        return new UserRecord(
             Username: username,
             Salt: salt,
             PasswordHash: hash,
@@ -436,6 +553,17 @@ public sealed class AuthService : IAuthService
             IsActive: isActive,
             CreatedAtUtc: now,
             UpdatedAtUtc: now);
+    }
+
+    private void AddAccountLocked(
+        string username,
+        string password,
+        string fullName,
+        string role,
+        string department,
+        bool isActive)
+    {
+        _users[username] = BuildNewUserRecord(username, password, fullName, role, department, isActive);
     }
 
     public LoginResponse? Authenticate(LoginRequest request)
@@ -448,6 +576,7 @@ public sealed class AuthService : IAuthService
         UserRecord? user;
         lock (_usersLock)
         {
+            EnsureStoreLoadedLocked();
             _users.TryGetValue(request.Username.Trim(), out user);
         }
 
@@ -506,14 +635,15 @@ public sealed class AuthService : IAuthService
             return null;
         }
 
-        if (_revokedTokens.ContainsKey(payload.Jti))
-        {
-            return null;
-        }
-
         UserRecord? currentUser;
         lock (_usersLock)
         {
+            EnsureStoreLoadedLocked();
+            if (_revokedTokens.ContainsKey(payload.Jti))
+            {
+                return null;
+            }
+
             _users.TryGetValue(payload.Username, out currentUser);
         }
 
@@ -539,8 +669,29 @@ public sealed class AuthService : IAuthService
             return false;
         }
 
-        PruneExpiredRevocations();
-        _revokedTokens[payload.Jti] = DateTimeOffset.FromUnixTimeSeconds(payload.Exp);
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        DateTimeOffset expiresAtUtc = DateTimeOffset.FromUnixTimeSeconds(payload.Exp);
+
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            PruneExpiredRevocations();
+
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.PurgeExpiredRevokedTokens(now);
+                _controlPlaneStore.UpsertRevokedToken(new ControlPlaneRevokedTokenRecord
+                {
+                    Jti = payload.Jti,
+                    Username = payload.Username,
+                    RevokedAtUtc = now,
+                    ExpiresAtUtc = expiresAtUtc
+                });
+            }
+
+            _revokedTokens[payload.Jti] = expiresAtUtc;
+        }
+
         _logger.LogInformation("Revoked token jti '{Jti}' for user '{Username}'", payload.Jti, payload.Username);
         return true;
     }
@@ -549,6 +700,7 @@ public sealed class AuthService : IAuthService
     {
         lock (_usersLock)
         {
+            EnsureStoreLoadedLocked();
             return _users.Values
                 .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
                 .Select(ToManagedUserDto)
@@ -593,15 +745,24 @@ public sealed class AuthService : IAuthService
 
         lock (_usersLock)
         {
+            EnsureStoreLoadedLocked();
             if (_users.ContainsKey(username))
             {
                 return (null, $"Username '{username}' already exists.");
             }
 
-            AddAccountLocked(username, request.Password, fullName, canonicalRole, department, request.IsActive);
-            PersistUsersAtomicallyLocked();
+            var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive);
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(created));
+                _users[username] = created;
+            }
+            else
+            {
+                _users[username] = created;
+                PersistUsersAtomicallyLocked();
+            }
 
-            var created = _users[username];
             _logger.LogInformation("Created user account '{Username}' with role '{Role}' (active={IsActive})", created.Username, created.Role, created.IsActive);
             return (ToManagedUserDto(created), null);
         }
@@ -653,6 +814,7 @@ public sealed class AuthService : IAuthService
 
         lock (_usersLock)
         {
+            EnsureStoreLoadedLocked();
             if (!_users.TryGetValue(trimmedUsername, out var existing))
             {
                 return (null, $"User '{trimmedUsername}' not found.");
@@ -696,8 +858,16 @@ public sealed class AuthService : IAuthService
                 UpdatedAtUtc = _timeProvider.GetUtcNow()
             };
 
-            _users[existing.Username] = updated;
-            PersistUsersAtomicallyLocked();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(updated));
+                _users[existing.Username] = updated;
+            }
+            else
+            {
+                _users[existing.Username] = updated;
+                PersistUsersAtomicallyLocked();
+            }
 
             _logger.LogInformation(
                 "Updated user account '{Username}' (role={Role}, active={IsActive}) by actor '{Actor}'",
@@ -726,6 +896,7 @@ public sealed class AuthService : IAuthService
 
         lock (_usersLock)
         {
+            EnsureStoreLoadedLocked();
             if (!_users.TryGetValue(trimmedUsername, out var existing))
             {
                 return (false, $"User '{trimmedUsername}' not found.");
@@ -736,8 +907,16 @@ public sealed class AuthService : IAuthService
                 return (false, "Cannot delete the last active Administrator.");
             }
 
-            _users.Remove(existing.Username);
-            PersistUsersAtomicallyLocked();
+            if (_controlPlaneStore != null)
+            {
+                _controlPlaneStore.DeleteUser(existing.Username);
+                _users.Remove(existing.Username);
+            }
+            else
+            {
+                _users.Remove(existing.Username);
+                PersistUsersAtomicallyLocked();
+            }
 
             _logger.LogInformation(
                 "Deleted user account '{Username}' by actor '{Actor}'",
