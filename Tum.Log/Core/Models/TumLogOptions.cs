@@ -72,6 +72,12 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public string StorageDirectory { get; set; } = "./tum_logs";
 
         /// <summary>
+        /// Gets or sets how many of the most recent ledger entries are kept in memory for live feeds and
+        /// dashboards. The ledger files on disk always hold the full history; this only bounds RAM.
+        /// </summary>
+        public int RecentEntryCacheSize { get; set; } = 10_000;
+
+        /// <summary>
         /// Gets or sets the capacity of the high-speed lock-free ring buffer channel.
         /// </summary>
         public int ChannelBufferCapacity { get; set; } = 50000;

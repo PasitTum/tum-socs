@@ -46,7 +46,22 @@ namespace Tum.Trust.Security.Tests
 
             await engine.LogAsync(new TumLogEntry { EventName = "KYC.SUBMIT", PayloadSanitized = $"id={RawId}" });
             await engine.LogAsync(new TumLogEntry { EventName = "AUTH.LOGIN", PayloadSanitized = "no pii here" });
-            await engine.LogAsync(new TumLogEntry { EventName = "KYC.SUBMIT", PayloadSanitized = $"again id={RawId}" });
+            await engine.LogAsync(new TumLogEntry
+            {
+                EventName = "KYC.SUBMIT",
+                PayloadSanitized = $"again id={RawId}",
+                OutboundLeaks =
+                {
+                    new OutboundLeakDetection
+                    {
+                        LeakType = OutboundLeakType.PiiLeakagePrevented,
+                        MatchedPattern = "key",
+                        RedactedSnippet = "[REDACTED]",
+                        Severity = "High",
+                        TimestampUtc = new DateTimeOffset(2026, 11, 28, 0, 0, 0, TimeSpan.Zero)
+                    }
+                }
+            });
 
             string file = Directory.GetFiles(Ledger, "tumlog_*.jsonl").Single();
             var lines = File.ReadAllLines(file);
@@ -55,8 +70,8 @@ namespace Tum.Trust.Security.Tests
                 lines[i] = lines[i].Replace("\"MaskedSnippet\":", $"\"RawSnippet\":\"{RawId}\",\"MaskedSnippet\":", StringComparison.Ordinal);
             }
 
-            lines[2] = lines[2].Replace("\"OutboundLeaks\":[]",
-                $"\"OutboundLeaks\":[{{\"LeakType\":0,\"MatchedPattern\":\"key\",\"RawSnippet\":\"{RawKey}\",\"RedactedSnippet\":\"[REDACTED]\",\"Severity\":\"High\",\"TimestampUtc\":\"2026-11-28T00:00:00+00:00\"}}]",
+            lines[2] = lines[2].Replace("\"RedactedSnippet\":\"[REDACTED]\"",
+                $"\"RawSnippet\":\"{RawKey}\",\"RedactedSnippet\":\"[REDACTED]\"",
                 StringComparison.Ordinal);
             File.WriteAllText(file, string.Join("\n", lines) + "\n");
 
