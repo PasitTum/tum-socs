@@ -36,6 +36,15 @@ public static class AdminUserRoles
 }
 
 /// <summary>
+/// Compact reference to an RBAC permission group a user belongs to.
+/// </summary>
+public sealed record UserGroupRefDto
+{
+    public string GroupId { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+}
+
+/// <summary>
 /// Sanitized user account representation returned by administration endpoints.
 /// Never contains passwords, salts, or password hashes.
 /// </summary>
@@ -47,6 +56,8 @@ public sealed record ManagedUserDto
     public string Department { get; init; } = string.Empty;
     public bool IsActive { get; init; } = true;
     public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> DirectPermissions { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<UserGroupRefDto> Groups { get; init; } = Array.Empty<UserGroupRefDto>();
     public DateTimeOffset CreatedAtUtc { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; }
 }
@@ -63,6 +74,7 @@ public sealed record CreateUserRequest
     public string Department { get; init; } = string.Empty;
     public bool IsActive { get; init; } = true;
     public IReadOnlyList<string>? Permissions { get; init; }
+    public IReadOnlyList<string>? GroupIds { get; init; }
 }
 
 /// <summary>
@@ -77,6 +89,42 @@ public sealed record UpdateUserRequest
     public string? NewPassword { get; init; }
     public string? Password { get; init; }
     public IReadOnlyList<string>? Permissions { get; init; }
+    public IReadOnlyList<string>? GroupIds { get; init; }
+}
+
+/// <summary>
+/// Group-based RBAC definition containing assigned granular permissions and member usernames.
+/// </summary>
+public sealed record PermissionGroupDto
+{
+    public string GroupId { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> MemberUsernames { get; init; } = Array.Empty<string>();
+    public DateTimeOffset CreatedAtUtc { get; init; }
+    public DateTimeOffset UpdatedAtUtc { get; init; }
+}
+
+/// <summary>
+/// Admin request payload for creating or updating an RBAC permission group.
+/// </summary>
+public sealed record UpsertPermissionGroupRequest
+{
+    public string? GroupId { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public string? Description { get; init; }
+    public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string>? MemberUsernames { get; init; }
+}
+
+/// <summary>
+/// Response payload returned after deleting an RBAC permission group.
+/// </summary>
+public sealed record DeletePermissionGroupResponse
+{
+    public bool Deleted { get; init; }
+    public string GroupId { get; init; } = string.Empty;
 }
 
 /// <summary>

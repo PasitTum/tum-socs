@@ -568,7 +568,7 @@ detection:
             Assert.Contains(
                 typeof(AgentsController).GetMethod(nameof(AgentsController.DeleteAgent))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Policy == SiemPermissions.AgentsManage);
+                a => a.Policy == SiemPermissions.AgentsDelete);
             Assert.NotNull(
                 typeof(AgentsController).GetMethod(nameof(AgentsController.Heartbeat))!
                     .GetCustomAttribute<AllowAnonymousAttribute>());

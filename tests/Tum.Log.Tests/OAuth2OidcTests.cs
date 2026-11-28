@@ -1326,13 +1326,13 @@ public sealed class OAuth2OidcTests
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.GetProviders))!.GetCustomAttribute<AllowAnonymousAttribute>());
         Assert.Contains(
             typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.GetConfig))!.GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Policy == "settings:manage");
+            a => a.Policy == "oidc:manage");
         Assert.Contains(
             typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.UpdateConfig))!.GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Policy == "settings:manage");
+            a => a.Policy == "oidc:manage");
         Assert.Contains(
             typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.TestDiscovery))!.GetCustomAttributes<AuthorizeAttribute>(),
-            a => a.Policy == "settings:manage");
+            a => a.Policy == "oidc:manage");
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.Login))!.GetCustomAttribute<AllowAnonymousAttribute>());
         Assert.NotNull(typeof(OidcFederationController).GetMethod(nameof(OidcFederationController.Callback))!.GetCustomAttribute<AllowAnonymousAttribute>());
     }

@@ -127,15 +127,15 @@ public sealed class RbacPermissionsTests
     }
 
     [Fact]
-    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_23_Canonical_Permissions()
+    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_35_Canonical_Permissions()
     {
-        Assert.Equal(23, SiemPermissions.AllCodes.Count);
-        Assert.Equal(23, SiemPermissions.Catalog.Count);
-        Assert.Equal(23, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(35, SiemPermissions.AllCodes.Count);
+        Assert.Equal(35, SiemPermissions.Catalog.Count);
+        Assert.Equal(35, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
 
-        Assert.Equal(23, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
+        Assert.Equal(35, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
         Assert.Equal(12, SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Count);
-        Assert.Equal(7, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor].Count);
+        Assert.Equal(8, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor].Count);
 
         string[] expectedAuditor =
         [
@@ -145,7 +145,8 @@ public sealed class RbacPermissionsTests
             SiemPermissions.RulesRead,
             SiemPermissions.PostureRead,
             SiemPermissions.ComplianceRead,
-            SiemPermissions.AuditRead
+            SiemPermissions.AuditRead,
+            SiemPermissions.AuditExport
         ];
         Assert.Equal(expectedAuditor, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor]);
 
@@ -245,7 +246,7 @@ public sealed class RbacPermissionsTests
 
             var pgLegacyLogin = pgAuth.Authenticate(new LoginRequest { Username = "pg.legacy.admin", Password = "LegacyPass!2026" });
             Assert.NotNull(pgLegacyLogin);
-            Assert.Equal(23, pgLegacyLogin!.User.Permissions.Count);
+            Assert.Equal(35, pgLegacyLogin!.User.Permissions.Count);
 
             var (_, pgCreateErr) = pgAuth.CreateUser(new CreateUserRequest
             {
@@ -292,7 +293,7 @@ public sealed class RbacPermissionsTests
                 // 1. ComplianceAuditor: read-only audit scope; 403 on write/ingest/agents/ai/deployment/settings
                 // =============================================================
                 var auditorLogin = await LoginAsAsync(client, "auditor", "RbacAuditor!2026");
-                Assert.Equal(7, auditorLogin.User.Permissions.Count);
+                Assert.Equal(8, auditorLogin.User.Permissions.Count);
 
                 // Allowed (200 OK)
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/summary")).StatusCode);
@@ -415,14 +416,14 @@ public sealed class RbacPermissionsTests
             using (client)
             {
                 var adminLogin = await LoginAsAsync(client, "admin", "RbacAdmin!2026");
-                Assert.Equal(23, adminLogin.User.Permissions.Count);
+                Assert.Equal(35, adminLogin.User.Permissions.Count);
 
                 // 1. GET /api/users/permissions returns catalog + role templates
                 var catalogResp = await client.GetAsync("/api/users/permissions");
                 Assert.Equal(HttpStatusCode.OK, catalogResp.StatusCode);
                 var catalog = await catalogResp.Content.ReadFromJsonAsync<PermissionCatalogResponse>();
                 Assert.NotNull(catalog);
-                Assert.Equal(23, catalog!.Permissions.Count);
+                Assert.Equal(35, catalog!.Permissions.Count);
                 Assert.Equal(3, catalog.RoleTemplates.Count);
 
                 // 2. Creating a user with an invalid permission code fails closed with 400 Bad Request
@@ -455,7 +456,7 @@ public sealed class RbacPermissionsTests
                 // Admin still retains users:manage
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/users")).StatusCode);
 
-                // 5. Grant custom permission override: give ComplianceAuditor 'deployment:read' + 'settings:manage'
+                // 5. Grant custom permission override: give ComplianceAuditor 'deployment:read' + 'settings:read'
                 var createCustomResp = await client.PostAsJsonAsync("/api/users", new CreateUserRequest
                 {
                     Username = "custom.ops",
@@ -466,7 +467,7 @@ public sealed class RbacPermissionsTests
                     {
                         SiemPermissions.RadarRead,
                         SiemPermissions.DeploymentRead,
-                        SiemPermissions.SettingsManage
+                        SiemPermissions.SettingsRead
                     }
                 });
                 Assert.Equal(HttpStatusCode.Created, createCustomResp.StatusCode);
@@ -477,13 +478,15 @@ public sealed class RbacPermissionsTests
                 // Login as custom.ops -> immediate enforcement of granted & denied permissions
                 var customLogin = await LoginAsAsync(client, "custom.ops", "CustomOps!2026");
                 Assert.Equal(
-                    new[] { SiemPermissions.RadarRead, SiemPermissions.DeploymentRead, SiemPermissions.SettingsManage },
+                    new[] { SiemPermissions.RadarRead, SiemPermissions.DeploymentRead, SiemPermissions.SettingsRead },
                     customLogin.User.Permissions);
 
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/summary")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/deployment/presets")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/infra/nodes")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/settings/system")).StatusCode);
+                // Denied: has settings:read (not settings:manage), so PUT fails 403
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/settings/system", new UpdateSystemSettingsRequest { WormRetentionDays = 180 })).StatusCode);
                 // Denied because not in custom permissions (even though standard ComplianceAuditor has logs:read!)
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/logs/live")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/infra/orchestrate/command", new HostCommandRequest { Command = "uptime" })).StatusCode);
@@ -502,6 +505,113 @@ public sealed class RbacPermissionsTests
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/live")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/deployment/presets")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+            }
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task HttpPipeline_Should_Create_UpdatePermissions_ManageMembers_And_Delete_RbacPermissionGroups()
+    {
+        string dir = CreateTempDir("rbac_groups_http");
+        WebApplication? app = null;
+        try
+        {
+            var (startedApp, client) = await StartTestServerAsync(dir);
+            app = startedApp;
+            using (client)
+            {
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+
+                // 1. Create permission group assigning audit:read + deployment:read to analyst
+                var createResp = await client.PostAsJsonAsync("/api/users/groups", new UpsertPermissionGroupRequest
+                {
+                    Name = "SOC Tier-2 Audit",
+                    Description = "Extended audit and deployment view for tier-2 responders",
+                    Permissions = new[] { SiemPermissions.AuditRead, SiemPermissions.DeploymentRead },
+                    MemberUsernames = new[] { "analyst" }
+                });
+                Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
+                var created = await createResp.Content.ReadFromJsonAsync<PermissionGroupDto>();
+                Assert.NotNull(created);
+                Assert.Equal("soc-tier-2-audit", created!.GroupId);
+                Assert.Single(created.MemberUsernames, "analyst");
+
+                // Verify analyst immediately inherits group permissions on login & requests
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+
+                // 2. Admin edits group: remove deployment:read, add settings:read
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                var updateResp = await client.PutAsJsonAsync($"/api/users/groups/{created.GroupId}", new UpsertPermissionGroupRequest
+                {
+                    Name = "SOC Tier-2 Audit Updated",
+                    Description = "Auditing + System read-only view",
+                    Permissions = new[] { SiemPermissions.AuditRead, SiemPermissions.SettingsRead },
+                    MemberUsernames = new[] { "analyst" }
+                });
+                Assert.Equal(HttpStatusCode.OK, updateResp.StatusCode);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web")).StatusCode);
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/settings/system")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/deployment/presets")).StatusCode);
+
+                // 3. Admin removes analyst from group -> group-granted permissions revoked immediately
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                var removeMemberResp = await client.DeleteAsync($"/api/users/groups/{created.GroupId}/members/analyst");
+                Assert.Equal(HttpStatusCode.OK, removeMemberResp.StatusCode);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/audit/web")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings/system")).StatusCode);
+
+                // 4. Re-add analyst, verify restoration, then delete the entire group -> permissions revoked
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/users/groups/{created.GroupId}/members/analyst", null)).StatusCode);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/audit/web")).StatusCode);
+
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.DeleteAsync($"/api/users/groups/{created.GroupId}")).StatusCode);
+
+                // Verify custom.ops cannot delete user when lacking users:delete even if granted users:read
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                var userReadGroup = await client.PostAsJsonAsync("/api/users/groups", new UpsertPermissionGroupRequest
+                {
+                    Name = "User Directory ReadOnly",
+                    Permissions = new[] { SiemPermissions.UsersRead },
+                    MemberUsernames = new[] { "analyst" }
+                });
+                Assert.Equal(HttpStatusCode.Created, userReadGroup.StatusCode);
+                var readGrpDto = await userReadGroup.Content.ReadFromJsonAsync<PermissionGroupDto>();
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/users")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.DeleteAsync("/api/users/auditor")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/users/groups", new UpsertPermissionGroupRequest { Name = "Unauthorized Group" })).StatusCode);
+
+                await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+                Assert.Equal(HttpStatusCode.OK, (await client.DeleteAsync($"/api/users/groups/{readGrpDto!.GroupId}")).StatusCode);
+
+                var groupsAfter = await client.GetFromJsonAsync<List<PermissionGroupDto>>("/api/users/groups");
+                Assert.NotNull(groupsAfter);
+                Assert.Empty(groupsAfter!);
+
+                await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/audit/web")).StatusCode);
             }
         }
         finally

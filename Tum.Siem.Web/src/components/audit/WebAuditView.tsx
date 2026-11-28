@@ -10,13 +10,18 @@ import {
   ShieldCheck,
   ShieldAlert,
   AlertCircle,
+  Eye,
+  Filter,
+  X,
 } from 'lucide-react';
 import {
   auditApi,
+  type WebAuditEventItem,
   type WebAuditQueryResponse,
 } from '../../api/auditApi';
 import type { Language } from '../../i18n/translations';
 import type { UserProfile } from '../../types/auth';
+import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface WebAuditViewProps {
   lang: Language;
@@ -30,6 +35,20 @@ function getOutcomeStamp(outcome: string, status: number): string {
   return 'stamp-verified';
 }
 
+function getSeverityStamp(severity?: string | null): string {
+  switch ((severity ?? '').toLowerCase()) {
+    case 'critical':
+    case 'high':
+      return 'stamp-critical';
+    case 'medium':
+      return 'stamp-warning';
+    case 'low':
+      return 'stamp-info';
+    default:
+      return 'stamp-info';
+  }
+}
+
 function getMethodColor(method: string): string {
   switch (method.toUpperCase()) {
     case 'DELETE': return 'text-[var(--state-critical)]';
@@ -40,8 +59,15 @@ function getMethodColor(method: string): string {
   }
 }
 
-export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
+function formatLocalTimestamp(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString('sv-SE', { hour12: false });
+}
+
+export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang, user }) => {
   const isTh = lang === 'th';
+  const canExportAudit = hasPermission(user, PERMISSIONS.AUDIT_EXPORT);
   const [data, setData] = useState<WebAuditQueryResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +75,10 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
   const [usernameFilter, setUsernameFilter] = useState<string>('');
   const [methodFilter, setMethodFilter] = useState<string>('');
   const [outcomeFilter, setOutcomeFilter] = useState<string>('');
+  const [severityFilter, setSeverityFilter] = useState<string>('');
   const [pathFilter, setPathFilter] = useState<string>('');
+  const [includePolling, setIncludePolling] = useState<boolean>(false);
+  const [selectedEvent, setSelectedEvent] = useState<WebAuditEventItem | null>(null);
   const [exporting, setExporting] = useState<boolean>(false);
 
   const loadAudit = useCallback(async () => {
@@ -60,6 +89,8 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
         username: usernameFilter,
         method: methodFilter,
         outcome: outcomeFilter,
+        eventSeverity: severityFilter,
+        includePolling,
         pathContains: pathFilter,
         limit: 150,
       });
@@ -69,7 +100,7 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
     } finally {
       setLoading(false);
     }
-  }, [usernameFilter, methodFilter, outcomeFilter, pathFilter]);
+  }, [usernameFilter, methodFilter, outcomeFilter, severityFilter, includePolling, pathFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -85,6 +116,8 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
         username: usernameFilter,
         method: methodFilter,
         outcome: outcomeFilter,
+        eventSeverity: severityFilter,
+        includePolling,
         pathContains: pathFilter,
       });
     } catch (err) {
@@ -191,22 +224,52 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void handleExport('csv')}
-              disabled={exporting}
-              className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              onClick={() => setIncludePolling((prev) => !prev)}
+              className={`px-2.5 py-1 rounded-[3px] border text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                !includePolling
+                  ? 'bg-[var(--bg-elevated)] border-[var(--accent-dispatch)] text-[var(--ink-primary)] font-medium'
+                  : 'bg-[var(--bg-well)] border-[var(--border-hairline)] text-[var(--ink-secondary)]'
+              }`}
+              title={
+                isTh
+                  ? 'ซ่อนการรีเฟรชอัตโนมัติของหน้าจอ เพื่อโฟกัสเฉพาะเหตุการณ์ความปลอดภัยและคำสั่งผู้ใช้'
+                  : 'Hide background UI polling to focus on meaningful security and operator actions'
+              }
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>CSV</span>
+              <Filter className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+              <span>
+                {!includePolling
+                  ? isTh
+                    ? `ซ่อน Polling (${summary?.pollingFilteredCount ?? 0})`
+                    : `Polling Hidden (${summary?.pollingFilteredCount ?? 0})`
+                  : isTh
+                    ? 'แสดง Polling ทั้งหมด'
+                    : 'Showing All Polling'}
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={() => void handleExport('json')}
-              disabled={exporting}
-              className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>JSON</span>
-            </button>
+
+            {canExportAudit && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('csv')}
+                  disabled={exporting}
+                  className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('json')}
+                  disabled={exporting}
+                  className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>JSON</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => void loadAudit()}
@@ -220,7 +283,7 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
         </div>
 
         {/* Filter Bar */}
-        <div className="px-4 py-2.5 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+        <div className="px-4 py-2.5 bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
@@ -236,9 +299,21 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
             type="text"
             value={pathFilter}
             onChange={(e) => setPathFilter(e.target.value)}
-            placeholder={isTh ? 'ค้นหา Path หรือ Action...' : 'Filter endpoint path...'}
+            placeholder={isTh ? 'ค้นหากิจกรรม, Resource หรือ Path...' : 'Search description, resource or path...'}
             className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none focus:border-[var(--accent-dispatch)]"
           />
+
+          <select
+            value={severityFilter}
+            onChange={(e) => setSeverityFilter(e.target.value)}
+            className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
+          >
+            <option value="">{isTh ? 'ทุกระดับความสำคัญ (OWASP)' : 'All Severities'}</option>
+            <option value="High">High (401/403, Delete, Export)</option>
+            <option value="Medium">Medium (Security Config)</option>
+            <option value="Low">Low (Login, Action)</option>
+            <option value="Informational">Informational (Read)</option>
+          </select>
 
           <select
             value={methodFilter}
@@ -270,13 +345,13 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
           <table className="w-full text-left border-collapse text-xs">
             <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
               <tr>
-                <th className="py-2.5 px-3.5">Timestamp (UTC)</th>
-                <th className="py-2.5 px-3.5">{isTh ? 'ผู้ปฏิบัติงาน' : 'Actor / Role'}</th>
-                <th className="py-2.5 px-3.5">{isTh ? 'การกระทำ (HTTP / Endpoint)' : 'Action / Endpoint'}</th>
-                <th className="py-2.5 px-3.5">{isTh ? 'หมวดหมู่' : 'Category'}</th>
+                <th className="py-2.5 px-3.5">{isTh ? 'เวลา (Local / UTC)' : 'Timestamp'}</th>
+                <th className="py-2.5 px-3.5">{isTh ? 'ผู้ปฏิบัติงาน / Session' : 'Actor / Session'}</th>
+                <th className="py-2.5 px-3.5">{isTh ? 'เหตุการณ์ & เป้าหมาย (OWASP)' : 'Activity & Target'}</th>
+                <th className="py-2.5 px-3.5">{isTh ? 'ความรุนแรง' : 'Severity'}</th>
                 <th className="py-2.5 px-3.5">{isTh ? 'สถานะ / ผลลัพธ์' : 'Outcome'}</th>
-                <th className="py-2.5 px-3.5">{isTh ? 'ต้นทาง / เวลา' : 'Origin / Duration'}</th>
-                <th className="py-2.5 px-3.5">SHA-256 / WORM</th>
+                <th className="py-2.5 px-3.5">{isTh ? 'ต้นทาง / เวลา' : 'Origin / Latency'}</th>
+                <th className="py-2.5 px-3.5">WORM / Detail</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -290,31 +365,52 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
                 </tr>
               ) : (
                 data!.events.map((ev) => (
-                  <tr key={ev.eventId} className="hover:bg-[var(--bg-elevated)]/50">
+                  <tr
+                    key={ev.eventId}
+                    onClick={() => setSelectedEvent(ev)}
+                    className="hover:bg-[var(--bg-elevated)]/60 cursor-pointer transition-colors"
+                  >
                     <td className="py-2.5 px-3.5 font-tabular whitespace-nowrap text-[var(--ink-secondary)]">
-                      {new Date(ev.timestampUtc).toISOString().replace('T', ' ').slice(0, 19)}
+                      <div>{formatLocalTimestamp(ev.timestampUtc)}</div>
+                      <div className="text-[10px] text-[var(--ink-muted)]">
+                        {new Date(ev.timestampUtc).toISOString().slice(11, 19)} UTC
+                      </div>
                     </td>
                     <td className="py-2.5 px-3.5 font-tabular">
                       <div className="font-semibold text-[var(--ink-primary)]">{ev.username}</div>
                       <div className="text-[10px] text-[var(--ink-muted)]">
                         {ev.userRole || ev.authScheme}
+                        {ev.sessionId ? ` · sid:${ev.sessionId.slice(0, 8)}` : ''}
                       </div>
                     </td>
-                    <td className="py-2.5 px-3.5 font-tabular max-w-[320px] break-all">
-                      <div>
-                        <span className={`font-semibold mr-1.5 ${getMethodColor(ev.httpMethod)}`}>
+                    <td className="py-2.5 px-3.5 max-w-[380px]">
+                      <div className="font-medium text-[var(--ink-primary)] leading-snug">
+                        {ev.actionDescription || ev.actionSummary}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1 font-tabular text-[11px]">
+                        <span className={`font-semibold ${getMethodColor(ev.httpMethod)}`}>
                           {ev.httpMethod}
                         </span>
-                        <span className="text-[var(--ink-primary)]">{ev.requestPath}</span>
+                        <span className="text-[var(--ink-muted)] break-all">{ev.requestPath}</span>
+                        {ev.targetResource && (
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[10px] text-[var(--accent-dispatch)]">
+                            {ev.targetResource}
+                          </span>
+                        )}
                       </div>
                       {ev.queryStringMasked && (
-                        <div className="text-[10px] text-[var(--ink-muted)] truncate">
+                        <div className="text-[10px] font-tabular text-[var(--ink-muted)] truncate mt-0.5">
                           {ev.queryStringMasked}
                         </div>
                       )}
                     </td>
                     <td className="py-2.5 px-3.5 whitespace-nowrap">
-                      <span className="stamp stamp-info">{ev.actionCategory}</span>
+                      <span className={`stamp ${getSeverityStamp(ev.eventSeverity)}`}>
+                        {ev.eventSeverity || 'Informational'}
+                      </span>
+                      <div className="text-[10px] font-tabular text-[var(--ink-muted)] mt-0.5">
+                        {ev.eventType}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3.5 whitespace-nowrap">
                       <span className={`stamp ${getOutcomeStamp(ev.outcome, ev.statusCode)}`}>
@@ -328,9 +424,7 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
                     <td className="py-2.5 px-3.5 font-tabular whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
                         {ev.wormMirrored && <span className="stamp stamp-verified">WORM</span>}
-                        <span className="text-[10px] text-[var(--ink-muted)]">
-                          {ev.integrityHashSha256.slice(0, 12)}…
-                        </span>
+                        <Eye className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
                       </div>
                     </td>
                   </tr>
@@ -340,6 +434,57 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang }) => {
           </table>
         </div>
       </section>
+
+      {/* OWASP Audit Event Detail Drawer/Modal */}
+      {selectedEvent && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onClick={() => setSelectedEvent(null)}
+        >
+          <div
+            className="dispatch-surface w-full max-w-2xl max-h-[85vh] overflow-y-auto p-5 space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
+              <div>
+                <div className="text-[11px] font-tabular uppercase text-[var(--accent-dispatch)] font-semibold">
+                  OWASP ASVS V7 · Web Activity Forensic Record
+                </div>
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)] mt-1">
+                  {selectedEvent.actionDescription || selectedEvent.actionSummary}
+                </h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close detail"
+                onClick={() => setSelectedEvent(null)}
+                className="p-1.5 rounded-[3px] hover:bg-[var(--bg-elevated)] text-[var(--ink-secondary)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 font-tabular">
+              <div><span className="text-[var(--ink-muted)] block">Event ID</span>{selectedEvent.eventId}</div>
+              <div><span className="text-[var(--ink-muted)] block">Event Type / Severity</span>{selectedEvent.eventType} ({selectedEvent.eventSeverity || 'Informational'})</div>
+              <div><span className="text-[var(--ink-muted)] block">Timestamp (UTC)</span>{selectedEvent.timestampUtc}</div>
+              <div><span className="text-[var(--ink-muted)] block">Actor / Role / Auth</span>{selectedEvent.username} ({selectedEvent.userRole || 'none'}) · {selectedEvent.authScheme}</div>
+              <div><span className="text-[var(--ink-muted)] block">Session ID (JTI)</span>{selectedEvent.sessionId || '—'}</div>
+              <div><span className="text-[var(--ink-muted)] block">Target Resource</span>{selectedEvent.targetResource || '—'}</div>
+              <div className="sm:col-span-2"><span className="text-[var(--ink-muted)] block">Endpoint & Masked Query</span>{selectedEvent.httpMethod} {selectedEvent.requestPath}{selectedEvent.queryStringMasked || ''}</div>
+              <div><span className="text-[var(--ink-muted)] block">Controller / Action</span>{selectedEvent.controllerName || '—'}.{selectedEvent.actionName || '—'}</div>
+              <div><span className="text-[var(--ink-muted)] block">Client IP / Latency</span>{selectedEvent.clientIp} · {selectedEvent.durationMs.toFixed(2)} ms</div>
+              <div><span className="text-[var(--ink-muted)] block">Trace ID</span>{selectedEvent.traceId || '—'}</div>
+              <div><span className="text-[var(--ink-muted)] block">Outcome / Exception</span>{selectedEvent.statusCode} · {selectedEvent.outcome}{selectedEvent.exceptionType ? ` (${selectedEvent.exceptionType})` : ''}</div>
+              <div className="sm:col-span-2 break-all"><span className="text-[var(--ink-muted)] block">User-Agent (Sanitized)</span>{selectedEvent.userAgent || '—'}</div>
+              <div className="sm:col-span-2 break-all"><span className="text-[var(--ink-muted)] block">Previous Hash (SHA-256)</span>{selectedEvent.previousHashSha256}</div>
+              <div className="sm:col-span-2 break-all"><span className="text-[var(--ink-muted)] block">Integrity Hash (SHA-256)</span>{selectedEvent.integrityHashSha256}</div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

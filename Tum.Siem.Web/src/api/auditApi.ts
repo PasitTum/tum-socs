@@ -17,6 +17,11 @@ export interface WebAuditEventItem {
   actionName?: string | null;
   actionCategory: string;
   actionSummary: string;
+  actionDescription?: string | null;
+  targetResource?: string | null;
+  eventSeverity?: string | null;
+  sessionId?: string | null;
+  isNoisePolling?: boolean;
   statusCode: number;
   durationMs: number;
   clientIp: string;
@@ -42,6 +47,8 @@ export interface WebAuditSummaryStats {
   uniqueUsersCount: number;
   uniqueIpsCount: number;
   wormMirroredCount: number;
+  highSeverityCount?: number;
+  pollingFilteredCount?: number;
   hashChainValid: boolean;
   topUsers: WebAuditBucketCount[];
   topCategories: WebAuditBucketCount[];
@@ -61,6 +68,8 @@ export interface WebAuditQueryParams {
   pathContains?: string;
   actionCategory?: string;
   outcome?: string;
+  eventSeverity?: string;
+  includePolling?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -77,6 +86,8 @@ function buildQueryString(params: WebAuditQueryParams): string {
   if (params.pathContains?.trim()) sp.set('pathContains', params.pathContains.trim());
   if (params.actionCategory?.trim()) sp.set('actionCategory', params.actionCategory.trim());
   if (params.outcome?.trim()) sp.set('outcome', params.outcome.trim());
+  if (params.eventSeverity?.trim()) sp.set('eventSeverity', params.eventSeverity.trim());
+  if (typeof params.includePolling === 'boolean') sp.set('includePolling', String(params.includePolling));
   if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
   if (typeof params.offset === 'number') sp.set('offset', String(params.offset));
   const s = sp.toString();

@@ -513,7 +513,8 @@ detection:
             }
 
             Assert.Contains(
-                typeof(UsersController).GetCustomAttributes<AuthorizeAttribute>(),
+                typeof(UsersController).GetMethod(nameof(UsersController.CreateUser))!
+                    .GetCustomAttributes<AuthorizeAttribute>(),
                 a => a.Policy == SiemPermissions.UsersManage);
             Assert.Contains(
                 typeof(DatasetController).GetMethod(nameof(DatasetController.PurgeForProduction))!
@@ -534,7 +535,7 @@ detection:
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.DeleteRule))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Policy == SiemPermissions.RulesWrite);
+                a => a.Policy == SiemPermissions.RulesDelete);
             Assert.Contains(
                 typeof(SigmaController).GetMethod(nameof(SigmaController.UploadRules))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
@@ -702,30 +703,13 @@ detection:
         }
 
         [Fact]
-        public async Task DatasetIngestionService_Should_Align_Catalog_Counts_And_Fail_Closed_On_Locked_File_Purge()
+        public async Task DatasetIngestionService_Should_Align_Catalog_Counts_And_Purge_To_Genesis()
         {
-            string testDir = Path.Combine(Path.GetTempPath(), "dataset_test_" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(testDir);
+            string testDir = CreateTempStorageDirectory();
 
             try
             {
-                var tumOptions = new TumLogOptions { StorageDirectory = testDir };
-                var storage = new TamperProofLogChain(tumOptions);
-                var piiSanitizer = new TumPiiSanitizer();
-                var threatDetector = new TumThreatDetector();
-                var leakDetector = new OutboundLeakDetector(piiSanitizer, tumOptions);
-                var endpointRegistry = new EndpointRegistry();
-                var dispatcher = new LogSinkDispatcher(tumOptions, storage);
-                var engine = new TumLogEngine(piiSanitizer, threatDetector, leakDetector, storage, dispatcher, endpointRegistry, tumOptions);
-
-                var sigmaEngine = new SigmaRuleEngine();
-                var riskEngine = new DynamicRiskEngine();
-                var analytics = new ThreatAnalyticsEngine(storage, sigmaEngine, null, tumOptions);
-                var alertDispatcher = new AlertDispatcher(Array.Empty<AlertChannelConfig>());
-                var siemOptions = Options.Create(new SiemServerOptions { StorageDirectory = testDir });
-
-                var pipeline = new EventIngestionPipeline(engine, sigmaEngine, riskEngine, analytics, alertDispatcher, siemOptions, NullLogger<EventIngestionPipeline>.Instance);
-                var datasetService = new DatasetIngestionService(pipeline, storage, siemOptions, NullLogger<DatasetIngestionService>.Instance);
+                var datasetService = CreateDatasetIngestionService(testDir);
 
                 // Catalog RecordCount must match actual generated records
                 var catalog = datasetService.GetCatalog();
@@ -738,47 +722,148 @@ detection:
                     Assert.Equal(item.RecordCount, loadItemResult.IngestedCount);
                 }
 
-                // Fail closed when a file in storageDir cannot be deleted:
-                // - Windows: FileShare.None prevents File.Delete from unlinking the open file.
-                // - POSIX (Linux/macOS): unlink() succeeds on open files, so remove write bit on testDir
-                //   (effective for non-root users such as CI runners) to exercise UnauthorizedAccessException.
-                string lockedFile = Path.Combine(testDir, "locked_audit.tumlog");
-                if (OperatingSystem.IsWindows())
-                {
-                    await using (var lockStream = new FileStream(lockedFile, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
-                    {
-                        var failedPurge = await datasetService.PurgeAllDataAsync();
-                        Assert.False(failedPurge.Success);
-                    }
-                }
-                else
-                {
-                    await File.WriteAllTextAsync(lockedFile, "locked");
-                    if (!Environment.IsPrivilegedProcess)
-                    {
-                        UnixFileMode originalMode = File.GetUnixFileMode(testDir);
-                        try
-                        {
-                            File.SetUnixFileMode(testDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
-                            var failedPurge = await datasetService.PurgeAllDataAsync();
-                            Assert.False(failedPurge.Success);
-                        }
-                        finally
-                        {
-                            File.SetUnixFileMode(testDir, originalMode);
-                        }
-                    }
-                }
-
-                // Once unlocked, purge succeeds
                 var purgeResult = await datasetService.PurgeAllDataAsync();
                 Assert.True(purgeResult.Success);
+                Assert.Empty(Directory.GetFiles(testDir, "*.jsonl"));
             }
             finally
             {
-                if (Directory.Exists(testDir))
+                DeleteTempStorageDirectory(testDir);
+            }
+        }
+
+        [Fact]
+        public async Task DatasetIngestionService_Purge_Should_Fail_Closed_When_A_Storage_File_Cannot_Be_Deleted()
+        {
+            string testDir = CreateTempStorageDirectory();
+
+            try
+            {
+                var datasetService = CreateDatasetIngestionService(testDir);
+                string protectedFile = Path.Combine(testDir, "locked_audit.tumlog");
+                await File.WriteAllTextAsync(protectedFile, "audit");
+
+                using (var guard = UndeletableFileGuard.Acquire(protectedFile))
                 {
-                    try { Directory.Delete(testDir, true); } catch { }
+                    if (!guard.IsEnforced)
+                    {
+                        // Running as root on Unix: the OS cannot be made to refuse the delete,
+                        // so this scenario is not reproducible here.
+                        return;
+                    }
+
+                    var failedPurge = await datasetService.PurgeAllDataAsync();
+                    Assert.False(failedPurge.Success);
+                    Assert.True(File.Exists(protectedFile));
+                }
+
+                // Once the file is deletable again, purge succeeds.
+                var purgeResult = await datasetService.PurgeAllDataAsync();
+                Assert.True(purgeResult.Success);
+                Assert.False(File.Exists(protectedFile));
+            }
+            finally
+            {
+                DeleteTempStorageDirectory(testDir);
+            }
+        }
+
+        private static string CreateTempStorageDirectory()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "dataset_test_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static void DeleteTempStorageDirectory(string dir)
+        {
+            if (Directory.Exists(dir))
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        private static DatasetIngestionService CreateDatasetIngestionService(string storageDir)
+        {
+            var tumOptions = new TumLogOptions { StorageDirectory = storageDir };
+            var storage = new TamperProofLogChain(tumOptions);
+            var piiSanitizer = new TumPiiSanitizer();
+            var threatDetector = new TumThreatDetector();
+            var leakDetector = new OutboundLeakDetector(piiSanitizer, tumOptions);
+            var endpointRegistry = new EndpointRegistry();
+            var dispatcher = new LogSinkDispatcher(tumOptions, storage);
+            var engine = new TumLogEngine(piiSanitizer, threatDetector, leakDetector, storage, dispatcher, endpointRegistry, tumOptions);
+
+            var sigmaEngine = new SigmaRuleEngine();
+            var riskEngine = new DynamicRiskEngine();
+            var analytics = new ThreatAnalyticsEngine(storage, sigmaEngine, null, tumOptions);
+            var alertDispatcher = new AlertDispatcher(Array.Empty<AlertChannelConfig>());
+            var siemOptions = Options.Create(new SiemServerOptions { StorageDirectory = storageDir });
+
+            var pipeline = new EventIngestionPipeline(engine, sigmaEngine, riskEngine, analytics, alertDispatcher, siemOptions, NullLogger<EventIngestionPipeline>.Instance);
+            return new DatasetIngestionService(pipeline, storage, siemOptions, NullLogger<DatasetIngestionService>.Instance);
+        }
+
+        /// <summary>
+        /// Makes a file impossible to delete using the mechanism each OS actually honors:
+        /// an exclusive handle on Windows, a read-only parent directory on Unix
+        /// (Unix unlink ignores open handles).
+        /// </summary>
+        private sealed class UndeletableFileGuard : IDisposable
+        {
+            private readonly FileStream? _exclusiveHandle;
+            private readonly string? _directory;
+            private readonly UnixFileMode _originalMode;
+
+            public bool IsEnforced { get; }
+
+            private UndeletableFileGuard(FileStream handle)
+            {
+                _exclusiveHandle = handle;
+                IsEnforced = true;
+            }
+
+            private UndeletableFileGuard(string directory, UnixFileMode originalMode, bool isEnforced)
+            {
+                _directory = directory;
+                _originalMode = originalMode;
+                IsEnforced = isEnforced;
+            }
+
+            public static UndeletableFileGuard Acquire(string path)
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    return new UndeletableFileGuard(new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+                }
+
+                string directory = Path.GetDirectoryName(path)!;
+                UnixFileMode original = File.GetUnixFileMode(directory);
+                File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+                // root ignores directory permissions; probe instead of guessing from the user name.
+                string probe = Path.Combine(directory, ".probe_" + Guid.NewGuid().ToString("N"));
+                bool enforced;
+                try
+                {
+                    File.WriteAllText(probe, string.Empty);
+                    File.Delete(probe);
+                    enforced = false;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    enforced = true;
+                }
+
+                return new UndeletableFileGuard(directory, original, enforced);
+            }
+
+            public void Dispose()
+            {
+                _exclusiveHandle?.Dispose();
+                if (_directory != null && !OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(_directory, _originalMode);
                 }
             }
         }

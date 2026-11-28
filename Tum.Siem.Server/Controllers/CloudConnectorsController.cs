@@ -31,7 +31,7 @@ public sealed class CloudConnectorsController : ControllerBase
         _service = service ?? throw new ArgumentNullException(nameof(service));
     }
 
-    [Authorize(Policy = SiemPermissions.DeploymentRead)]
+    [Authorize(Policy = SiemPermissions.IntegrationsRead)]
     [HttpGet]
     [ProducesResponseType(typeof(IReadOnlyList<CloudConnectorDto>), StatusCodes.Status200OK)]
     public ActionResult<IReadOnlyList<CloudConnectorDto>> GetConnectors()
@@ -39,7 +39,7 @@ public sealed class CloudConnectorsController : ControllerBase
         return Ok(_service.GetConnectors());
     }
 
-    [Authorize(Policy = SiemPermissions.InfraOperate)]
+    [Authorize(Policy = SiemPermissions.IntegrationsOperate)]
     [HttpPut("{connectorId}")]
     public IActionResult UpdateConnector(string connectorId, [FromBody] UpdateCloudConnectorRequest? request)
     {
@@ -62,7 +62,7 @@ public sealed class CloudConnectorsController : ControllerBase
         }
     }
 
-    [Authorize(Policy = SiemPermissions.InfraOperate)]
+    [Authorize(Policy = SiemPermissions.IntegrationsOperate)]
     [HttpPost("{connectorId}/test")]
     public async Task<IActionResult> TestConnector(string connectorId, CancellationToken cancellationToken = default)
     {
@@ -81,7 +81,7 @@ public sealed class CloudConnectorsController : ControllerBase
         }
     }
 
-    [Authorize(Policy = SiemPermissions.InfraOperate)]
+    [Authorize(Policy = SiemPermissions.IntegrationsOperate)]
     [HttpPost("{connectorId}/sync")]
     public async Task<IActionResult> SyncConnector(string connectorId, CancellationToken cancellationToken = default)
     {
