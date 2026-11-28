@@ -1,0 +1,622 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using Tum.Siem.Agent.Models;
+
+namespace Tum.Siem.Agent.Services;
+
+/// <summary>
+/// Real-time cross-platform File Integrity Monitor (FIM) combining FileSystemWatcher events,
+/// streaming SHA-256 cryptographic hashing, max file size guards, and per-path debouncing.
+/// </summary>
+public sealed class FileIntegrityMonitor : IDisposable
+{
+    public sealed record FileBaselineEntry(string Sha256Hex, long SizeBytes, DateTime LastWriteTimeUtc);
+
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private readonly IReadOnlyList<string> _configuredPaths;
+    private readonly long _maxFileSizeBytes;
+    private readonly TimeSpan _debounceWindow;
+    private readonly bool _includeSubdirectories;
+
+    private readonly ConcurrentDictionary<string, FileBaselineEntry> _baseline = new(PathComparer);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _pendingDebounces = new(PathComparer);
+    private readonly ConcurrentQueue<FimChangeEvent> _eventQueue = new();
+    private readonly List<FileSystemWatcher> _watchers = new();
+    private readonly object _lifecycleLock = new();
+    private readonly object _baselineMutationLock = new();
+
+    private bool _started;
+    private bool _disposed;
+
+    public event Action<FimChangeEvent>? ChangeDetected;
+
+    public FileIntegrityMonitor(
+        IEnumerable<string> monitoredPaths,
+        long maxFileSizeBytes = 64L * 1024 * 1024,
+        int debounceMilliseconds = 250,
+        bool includeSubdirectories = true)
+    {
+        ArgumentNullException.ThrowIfNull(monitoredPaths);
+        if (maxFileSizeBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxFileSizeBytes), "Max file size must be positive.");
+        }
+
+        _configuredPaths = monitoredPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => Path.GetFullPath(p.Trim()))
+            .Distinct(PathComparer)
+            .ToList();
+
+        _maxFileSizeBytes = maxFileSizeBytes;
+        _debounceWindow = TimeSpan.FromMilliseconds(Math.Max(0, debounceMilliseconds));
+        _includeSubdirectories = includeSubdirectories;
+    }
+
+    public int BaselineFileCount => _baseline.Count;
+
+    public bool TryGetBaseline(string filePath, out FileBaselineEntry? entry)
+    {
+        string normalized = Path.GetFullPath(filePath);
+        return _baseline.TryGetValue(normalized, out entry);
+    }
+
+    /// <summary>
+    /// Walks all configured directories and files, computing streaming SHA-256 baseline digests.
+    /// </summary>
+    public int BuildBaseline()
+    {
+        ThrowIfDisposed();
+
+        lock (_baselineMutationLock)
+        {
+            _baseline.Clear();
+
+            foreach (string target in _configuredPaths)
+            {
+                if (File.Exists(target))
+                {
+                    IndexSingleFileNoLock(target);
+                }
+                else if (Directory.Exists(target))
+                {
+                    foreach (string file in EnumerateFilesSafely(target, _includeSubdirectories))
+                    {
+                        IndexSingleFileNoLock(file);
+                    }
+                }
+            }
+
+            return _baseline.Count;
+        }
+    }
+
+    /// <summary>
+    /// Starts OS-native FileSystemWatcher instances for all existing monitored targets.
+    /// </summary>
+    public void Start()
+    {
+        ThrowIfDisposed();
+
+        lock (_lifecycleLock)
+        {
+            if (_started)
+            {
+                return;
+            }
+
+            foreach (string target in _configuredPaths)
+            {
+                if (Directory.Exists(target))
+                {
+                    CreateWatcher(target, "*", _includeSubdirectories);
+                }
+                else
+                {
+                    string? parentDir = Path.GetDirectoryName(target);
+                    string fileName = Path.GetFileName(target);
+                    if (!string.IsNullOrWhiteSpace(parentDir) &&
+                        Directory.Exists(parentDir) &&
+                        !string.IsNullOrWhiteSpace(fileName))
+                    {
+                        CreateWatcher(parentDir, fileName, includeSubdirs: false);
+                    }
+                }
+            }
+
+            _started = true;
+        }
+    }
+
+    /// <summary>
+    /// Stops all FileSystemWatcher instances and cancels pending debounce timers.
+    /// </summary>
+    public void Stop()
+    {
+        lock (_lifecycleLock)
+        {
+            foreach (FileSystemWatcher watcher in _watchers)
+            {
+                try
+                {
+                    watcher.EnableRaisingEvents = false;
+                    watcher.Dispose();
+                }
+                catch
+                {
+                    // Ignore disposal errors during shutdown
+                }
+            }
+
+            _watchers.Clear();
+            _started = false;
+        }
+
+        foreach (KeyValuePair<string, CancellationTokenSource> kvp in _pendingDebounces)
+        {
+            if (_pendingDebounces.TryRemove(kvp.Key, out CancellationTokenSource? cts))
+            {
+                try
+                {
+                    cts.Cancel();
+                    cts.Dispose();
+                }
+                catch
+                {
+                    // Ignore cancellation errors during shutdown
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Performs a deterministic reconciliation scan against the in-memory SHA-256 baseline,
+    /// detecting any files created, modified, or deleted since the baseline was built.
+    /// </summary>
+    public IReadOnlyList<FimChangeEvent> ScanForChanges()
+    {
+        ThrowIfDisposed();
+
+        var detected = new List<FimChangeEvent>();
+        var observedPaths = new HashSet<string>(PathComparer);
+
+        lock (_baselineMutationLock)
+        {
+            foreach (string target in _configuredPaths)
+            {
+                if (File.Exists(target))
+                {
+                    string full = Path.GetFullPath(target);
+                    observedPaths.Add(full);
+                    EvaluateFileStateNoLock(full, detected);
+                }
+                else if (Directory.Exists(target))
+                {
+                    foreach (string file in EnumerateFilesSafely(target, _includeSubdirectories))
+                    {
+                        string full = Path.GetFullPath(file);
+                        observedPaths.Add(full);
+                        EvaluateFileStateNoLock(full, detected);
+                    }
+                }
+            }
+
+            foreach (string baselinedPath in _baseline.Keys.ToList())
+            {
+                if (!observedPaths.Contains(baselinedPath) && !File.Exists(baselinedPath))
+                {
+                    if (_baseline.TryRemove(baselinedPath, out FileBaselineEntry? removed))
+                    {
+                        var ev = new FimChangeEvent
+                        {
+                            ChangeType = FimChangeType.Deleted,
+                            FilePath = baselinedPath,
+                            OldHash = removed.Sha256Hex,
+                            NewHash = null,
+                            SizeBytes = null,
+                            DetectedAtUtc = DateTimeOffset.UtcNow
+                        };
+                        detected.Add(ev);
+                        PublishEvent(ev);
+                    }
+                }
+            }
+        }
+
+        return detected;
+    }
+
+    /// <summary>
+    /// Drains up to <paramref name="maxCount"/> pending FIM change events from the internal queue.
+    /// </summary>
+    public IReadOnlyList<FimChangeEvent> DrainEvents(int maxCount = 100)
+    {
+        int limit = Math.Max(1, maxCount);
+        var drained = new List<FimChangeEvent>();
+        while (drained.Count < limit && _eventQueue.TryDequeue(out FimChangeEvent? item))
+        {
+            drained.Add(item);
+        }
+
+        return drained;
+    }
+
+    /// <summary>
+    /// Computes an authentic streaming SHA-256 hex digest for a file, enforcing the configured max file size guard.
+    /// Returns null if the file does not exist, exceeds max size, or cannot be read.
+    /// </summary>
+    public (string Sha256Hex, long SizeBytes, DateTime LastWriteTimeUtc)? ComputeFileDigest(string filePath)
+    {
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                if (!File.Exists(filePath))
+                {
+                    return null;
+                }
+
+                var info = new FileInfo(filePath);
+                if (!info.Exists || info.Length > _maxFileSizeBytes)
+                {
+                    return null;
+                }
+
+                using var stream = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    bufferSize: 65536,
+                    FileOptions.SequentialScan);
+
+                if (stream.Length > _maxFileSizeBytes)
+                {
+                    return null;
+                }
+
+                byte[] hashBytes = SHA256.HashData(stream);
+                string hex = Convert.ToHexString(hashBytes).ToLowerInvariant();
+                return (hex, stream.Length, info.LastWriteTimeUtc);
+            }
+            catch (IOException) when (attempt < 3)
+            {
+                Thread.Sleep(35 * (attempt + 1));
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return null;
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private void CreateWatcher(string directory, string filter, bool includeSubdirs)
+    {
+        var watcher = new FileSystemWatcher(directory, filter)
+        {
+            IncludeSubdirectories = includeSubdirs,
+            NotifyFilter = NotifyFilters.FileName |
+                           NotifyFilters.LastWrite |
+                           NotifyFilters.Size |
+                           NotifyFilters.CreationTime |
+                           NotifyFilters.Security,
+            InternalBufferSize = 65536
+        };
+
+        watcher.Created += (_, e) => ScheduleDebouncedCheck(e.FullPath);
+        watcher.Changed += (_, e) => ScheduleDebouncedCheck(e.FullPath);
+        watcher.Deleted += (_, e) => ScheduleDebouncedCheck(e.FullPath);
+        watcher.Renamed += (_, e) => HandleRenamed(e.OldFullPath, e.FullPath);
+        watcher.Error += (_, _) =>
+        {
+            // If OS buffer overflowed, run an out-of-band reconciliation scan to avoid missed changes.
+            _ = Task.Run(() =>
+            {
+                if (!_disposed)
+                {
+                    ScanForChanges();
+                }
+            });
+        };
+
+        watcher.EnableRaisingEvents = true;
+        _watchers.Add(watcher);
+    }
+
+    private void ScheduleDebouncedCheck(string rawPath)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(rawPath))
+        {
+            return;
+        }
+
+        string fullPath = Path.GetFullPath(rawPath);
+
+        var nextCts = new CancellationTokenSource();
+        CancellationTokenSource? previous = _pendingDebounces.AddOrUpdate(
+            fullPath,
+            nextCts,
+            (_, existing) =>
+            {
+                try
+                {
+                    existing.Cancel();
+                    existing.Dispose();
+                }
+                catch
+                {
+                    // Ignore already-disposed token sources
+                }
+                return nextCts;
+            });
+
+        CancellationToken token = nextCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (_debounceWindow > TimeSpan.Zero)
+                {
+                    await Task.Delay(_debounceWindow, token).ConfigureAwait(false);
+                }
+
+                if (token.IsCancellationRequested || _disposed)
+                {
+                    return;
+                }
+
+                _pendingDebounces.TryRemove(new KeyValuePair<string, CancellationTokenSource>(fullPath, nextCts));
+                ProcessSinglePathEvent(fullPath);
+            }
+            catch (OperationCanceledException)
+            {
+                // Coalesced by a newer event within the debounce window
+            }
+            catch
+            {
+                // Keep watcher resilient against transient filesystem errors
+            }
+            finally
+            {
+                nextCts.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    private void ProcessSinglePathEvent(string fullPath)
+    {
+        lock (_baselineMutationLock)
+        {
+            if (Directory.Exists(fullPath))
+            {
+                return;
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                if (_baseline.TryRemove(fullPath, out FileBaselineEntry? removed))
+                {
+                    PublishEvent(new FimChangeEvent
+                    {
+                        ChangeType = FimChangeType.Deleted,
+                        FilePath = fullPath,
+                        OldHash = removed.Sha256Hex,
+                        NewHash = null,
+                        SizeBytes = null,
+                        DetectedAtUtc = DateTimeOffset.UtcNow
+                    });
+                }
+
+                return;
+            }
+
+            EvaluateFileStateNoLock(fullPath, null);
+        }
+    }
+
+    private void HandleRenamed(string rawOldPath, string rawNewPath)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        string oldPath = Path.GetFullPath(rawOldPath);
+        string newPath = Path.GetFullPath(rawNewPath);
+
+        // Cancel any pending debounce for the old path so we don't emit a spurious delete after rename.
+        if (_pendingDebounces.TryRemove(oldPath, out CancellationTokenSource? oldCts))
+        {
+            try
+            {
+                oldCts.Cancel();
+                oldCts.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        lock (_baselineMutationLock)
+        {
+            if (Directory.Exists(newPath))
+            {
+                return;
+            }
+
+            _baseline.TryRemove(oldPath, out FileBaselineEntry? oldEntry);
+
+            var digest = ComputeFileDigest(newPath);
+            if (digest.HasValue)
+            {
+                var newEntry = new FileBaselineEntry(digest.Value.Sha256Hex, digest.Value.SizeBytes, digest.Value.LastWriteTimeUtc);
+                _baseline[newPath] = newEntry;
+
+                PublishEvent(new FimChangeEvent
+                {
+                    ChangeType = FimChangeType.Renamed,
+                    OldFilePath = oldPath,
+                    FilePath = newPath,
+                    OldHash = oldEntry?.Sha256Hex,
+                    NewHash = newEntry.Sha256Hex,
+                    SizeBytes = newEntry.SizeBytes,
+                    DetectedAtUtc = DateTimeOffset.UtcNow
+                });
+            }
+            else if (oldEntry != null)
+            {
+                PublishEvent(new FimChangeEvent
+                {
+                    ChangeType = FimChangeType.Renamed,
+                    OldFilePath = oldPath,
+                    FilePath = newPath,
+                    OldHash = oldEntry.Sha256Hex,
+                    NewHash = null,
+                    SizeBytes = null,
+                    DetectedAtUtc = DateTimeOffset.UtcNow
+                });
+            }
+        }
+    }
+
+    private void EvaluateFileStateNoLock(string fullPath, List<FimChangeEvent>? collector)
+    {
+        var digest = ComputeFileDigest(fullPath);
+        if (!digest.HasValue)
+        {
+            return;
+        }
+
+        var current = new FileBaselineEntry(digest.Value.Sha256Hex, digest.Value.SizeBytes, digest.Value.LastWriteTimeUtc);
+
+        if (!_baseline.TryGetValue(fullPath, out FileBaselineEntry? previous))
+        {
+            _baseline[fullPath] = current;
+            var createdEvent = new FimChangeEvent
+            {
+                ChangeType = FimChangeType.Created,
+                FilePath = fullPath,
+                OldHash = null,
+                NewHash = current.Sha256Hex,
+                SizeBytes = current.SizeBytes,
+                DetectedAtUtc = DateTimeOffset.UtcNow
+            };
+            collector?.Add(createdEvent);
+            PublishEvent(createdEvent);
+            return;
+        }
+
+        if (!string.Equals(previous.Sha256Hex, current.Sha256Hex, StringComparison.Ordinal))
+        {
+            _baseline[fullPath] = current;
+            var modifiedEvent = new FimChangeEvent
+            {
+                ChangeType = FimChangeType.Modified,
+                FilePath = fullPath,
+                OldHash = previous.Sha256Hex,
+                NewHash = current.Sha256Hex,
+                SizeBytes = current.SizeBytes,
+                DetectedAtUtc = DateTimeOffset.UtcNow
+            };
+            collector?.Add(modifiedEvent);
+            PublishEvent(modifiedEvent);
+        }
+        else if (previous.SizeBytes != current.SizeBytes || previous.LastWriteTimeUtc != current.LastWriteTimeUtc)
+        {
+            _baseline[fullPath] = current;
+        }
+    }
+
+    private void IndexSingleFileNoLock(string filePath)
+    {
+        string fullPath = Path.GetFullPath(filePath);
+        var digest = ComputeFileDigest(fullPath);
+        if (digest.HasValue)
+        {
+            _baseline[fullPath] = new FileBaselineEntry(
+                digest.Value.Sha256Hex,
+                digest.Value.SizeBytes,
+                digest.Value.LastWriteTimeUtc);
+        }
+    }
+
+    private void PublishEvent(FimChangeEvent changeEvent)
+    {
+        _eventQueue.Enqueue(changeEvent);
+        ChangeDetected?.Invoke(changeEvent);
+    }
+
+    private static IEnumerable<string> EnumerateFilesSafely(string rootDirectory, bool includeSubdirectories)
+    {
+        var pendingDirs = new Stack<string>();
+        pendingDirs.Push(rootDirectory);
+
+        while (pendingDirs.Count > 0)
+        {
+            string current = pendingDirs.Pop();
+
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(current);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string file in files)
+            {
+                yield return file;
+            }
+
+            if (!includeSubdirectories)
+            {
+                continue;
+            }
+
+            try
+            {
+                foreach (string subDir in Directory.GetDirectories(current))
+                {
+                    pendingDirs.Push(subDir);
+                }
+            }
+            catch
+            {
+                // Skip inaccessible directories cleanly
+            }
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Stop();
+    }
+}
