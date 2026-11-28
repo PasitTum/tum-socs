@@ -625,4 +625,109 @@ public sealed class RbacPermissionsTests
             CleanupDir(dir);
         }
     }
+
+    [Fact]
+    public async Task AuthService_And_UsersController_Should_Enforce_Explicit22Perms_GroupEscalation_LastManager_And_409Conflict()
+    {
+        string dir = CreateTempDir("rbac_cr39_fixes");
+        WebApplication? app = null;
+        try
+        {
+            var (startedApp, client) = await StartTestServerAsync(dir);
+            app = startedApp;
+            var auth = app.Services.GetRequiredService<IAuthService>();
+
+            // 1. Explicit 22-code Admin created via CreateUser must NOT be promoted to 35 permissions
+            var legacy22 = new[]
+            {
+                SiemPermissions.RadarRead, SiemPermissions.LogsRead, SiemPermissions.LogsIngest,
+                SiemPermissions.IncidentsRead, SiemPermissions.IncidentsWrite, SiemPermissions.RulesRead,
+                SiemPermissions.RulesWrite, SiemPermissions.DecodersRead, SiemPermissions.PostureRead,
+                SiemPermissions.PostureScan, SiemPermissions.AgentsRead, SiemPermissions.AgentsManage,
+                SiemPermissions.AiAnalyze, SiemPermissions.AiConfigure, SiemPermissions.ComplianceRead,
+                SiemPermissions.ComplianceWrite, SiemPermissions.AuditRead, SiemPermissions.AuditExport,
+                SiemPermissions.IntegrationsRead, SiemPermissions.IntegrationsOperate,
+                SiemPermissions.DeploymentRead, SiemPermissions.UsersManage
+            };
+            var (restrictedAdmin, createErr) = auth.CreateUser(new CreateUserRequest
+            {
+                Username = "restricted.admin",
+                Password = "RestrictedAdmin!2026",
+                Role = AdminUserRoles.Administrator,
+                Permissions = legacy22
+            }, "admin");
+            Assert.Null(createErr);
+            Assert.NotNull(restrictedAdmin);
+            Assert.Equal(22, restrictedAdmin!.Permissions.Count);
+            Assert.DoesNotContain(SiemPermissions.GroupsManage, restrictedAdmin.Permissions);
+
+            // 2. Non-admin with users:manage + groups:manage cannot grant unheld permissions via role change or group membership
+            var (subManager, subErr) = auth.CreateUser(new CreateUserRequest
+            {
+                Username = "sub.mgr",
+                Password = "SubManager!2026",
+                Role = AdminUserRoles.SocAnalyst,
+                Permissions = new[] { SiemPermissions.UsersRead, SiemPermissions.UsersManage, SiemPermissions.GroupsManage, SiemPermissions.LogsRead }
+            }, "admin");
+            Assert.Null(subErr);
+            Assert.NotNull(subManager);
+
+            var (_, privErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+            {
+                GroupId = "high-priv",
+                Name = "High Priv",
+                Permissions = new[] { SiemPermissions.SettingsManage }
+            }, "admin");
+            Assert.Null(privErr);
+
+            var (_, roleEscErr) = auth.UpdateUser("auditor", new UpdateUserRequest { Role = AdminUserRoles.SocAnalyst }, "sub.mgr");
+            Assert.NotNull(roleEscErr);
+            Assert.Contains("Privilege escalation blocked", roleEscErr, StringComparison.OrdinalIgnoreCase);
+
+            var (_, grpEscErr) = auth.AddUserToGroup("high-priv", "auditor", "sub.mgr");
+            Assert.NotNull(grpEscErr);
+            Assert.Contains("Privilege escalation blocked", grpEscErr, StringComparison.OrdinalIgnoreCase);
+
+            // 3. Last-manager guard: create mgr-group first, then strip direct users:manage so mgr-group is the sole source
+            var (_, mgrGrpErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+            {
+                GroupId = "mgr-group",
+                Name = "Managers Group",
+                Permissions = new[] { SiemPermissions.UsersManage, SiemPermissions.GroupsManage, SiemPermissions.UsersRead },
+                MemberUsernames = new[] { "admin" }
+            }, "admin");
+            Assert.Null(mgrGrpErr);
+
+            Assert.Null(auth.UpdateUser("admin", new UpdateUserRequest { Permissions = new[] { SiemPermissions.LogsRead } }, "admin").Error);
+            Assert.Null(auth.UpdateUser("restricted.admin", new UpdateUserRequest { Permissions = new[] { SiemPermissions.LogsRead } }, "admin").Error);
+            Assert.Null(auth.UpdateUser("sub.mgr", new UpdateUserRequest { Permissions = new[] { SiemPermissions.LogsRead } }, "admin").Error);
+
+            // Retaining users:manage while clearing MemberUsernames must be rejected
+            var (_, retainedErr) = auth.UpdatePermissionGroup("mgr-group", new UpsertPermissionGroupRequest
+            {
+                Name = "Managers Group",
+                Permissions = new[] { SiemPermissions.UsersManage, SiemPermissions.GroupsManage, SiemPermissions.UsersRead },
+                MemberUsernames = Array.Empty<string>()
+            }, "admin");
+            Assert.NotNull(retainedErr);
+            Assert.Contains("users:manage", retainedErr, StringComparison.OrdinalIgnoreCase);
+
+            await LoginAsAsync(client, "admin", "RbacAdmin!2026");
+            var removeResp = await client.DeleteAsync("/api/users/groups/mgr-group/members/admin");
+            Assert.Equal(HttpStatusCode.Conflict, removeResp.StatusCode);
+
+            var deleteGrpResp = await client.DeleteAsync("/api/users/groups/mgr-group");
+            Assert.Equal(HttpStatusCode.Conflict, deleteGrpResp.StatusCode);
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
 }

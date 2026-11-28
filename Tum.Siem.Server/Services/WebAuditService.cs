@@ -107,6 +107,7 @@ public sealed class WebAuditService : IWebAuditService
                 QueryStringMasked = safeQuery,
                 ClientIp = safeIp,
                 WormMirrored = shouldMirrorToWorm && _wormStorage != null,
+                HashVersion = 2,
                 PreviousHashSha256 = prevHash,
                 IntegrityHashSha256 = string.Empty
             };
@@ -455,26 +456,41 @@ public sealed class WebAuditService : IWebAuditService
 
     private static string ComputeRecordHash(WebAuditEventRecord record)
     {
-        string canonical = string.Join("|",
-            record.EventId,
-            record.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-            record.EventType,
-            record.Username,
-            record.UserRole ?? string.Empty,
-            record.HttpMethod,
-            record.RequestPath,
-            record.QueryStringMasked ?? string.Empty,
-            record.ActionCategory ?? string.Empty,
-            record.ActionSummary ?? string.Empty,
-            record.ActionDescription ?? string.Empty,
-            record.TargetResource ?? string.Empty,
-            record.EventSeverity ?? string.Empty,
-            record.SessionId ?? string.Empty,
-            record.IsNoisePolling ? "1" : "0",
-            record.StatusCode.ToString(CultureInfo.InvariantCulture),
-            record.ClientIp,
-            record.Outcome,
-            record.PreviousHashSha256);
+        string canonical = record.HashVersion >= 2
+            ? string.Join("|",
+                "v2",
+                record.EventId,
+                record.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                record.EventType,
+                record.Username,
+                record.UserRole ?? string.Empty,
+                record.HttpMethod,
+                record.RequestPath,
+                record.QueryStringMasked ?? string.Empty,
+                record.ActionCategory ?? string.Empty,
+                record.ActionSummary ?? string.Empty,
+                record.ActionDescription ?? string.Empty,
+                record.TargetResource ?? string.Empty,
+                record.EventSeverity ?? string.Empty,
+                record.SessionId ?? string.Empty,
+                record.IsNoisePolling ? "1" : "0",
+                record.StatusCode.ToString(CultureInfo.InvariantCulture),
+                record.ClientIp,
+                record.Outcome,
+                record.PreviousHashSha256)
+            : string.Join("|",
+                record.EventId,
+                record.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                record.EventType,
+                record.Username,
+                record.UserRole ?? string.Empty,
+                record.HttpMethod,
+                record.RequestPath,
+                record.QueryStringMasked ?? string.Empty,
+                record.StatusCode.ToString(CultureInfo.InvariantCulture),
+                record.ClientIp,
+                record.Outcome,
+                record.PreviousHashSha256);
 
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         return Convert.ToHexString(hash).ToLowerInvariant();

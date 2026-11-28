@@ -88,6 +88,7 @@ public sealed class AuthService : IAuthService
 
     private sealed record PersistedUserRecord
     {
+        public int SchemaVersion { get; init; }
         public string Username { get; init; } = string.Empty;
         public string SaltBase64 { get; init; } = string.Empty;
         public string PasswordHashBase64 { get; init; } = string.Empty;
@@ -365,7 +366,38 @@ public sealed class AuthService : IAuthService
         }
     }
 
-    private DateTime _lastGroupsFileWriteTime = DateTime.MinValue;
+    private string? _lastGroupsFileSnapshotHash;
+
+    private static bool TryReadGroupsFileSnapshot(string path, out byte[] bytes, out string sha256Hex)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var infoBefore = new FileInfo(path);
+            if (!infoBefore.Exists)
+            {
+                break;
+            }
+
+            DateTime writeBefore = infoBefore.LastWriteTimeUtc;
+            long lengthBefore = infoBefore.Length;
+            byte[] readBytes = File.ReadAllBytes(path);
+
+            var infoAfter = new FileInfo(path);
+            if (infoAfter.Exists &&
+                infoAfter.LastWriteTimeUtc == writeBefore &&
+                infoAfter.Length == lengthBefore &&
+                readBytes.Length == lengthBefore)
+            {
+                bytes = readBytes;
+                sha256Hex = Convert.ToHexString(SHA256.HashData(readBytes)).ToLowerInvariant();
+                return true;
+            }
+        }
+
+        bytes = Array.Empty<byte>();
+        sha256Hex = string.Empty;
+        return false;
+    }
 
     private void RefreshGroupsIfModifiedLocked()
     {
@@ -373,8 +405,8 @@ public sealed class AuthService : IAuthService
         {
             if (!string.IsNullOrWhiteSpace(_groupsFilePath) && File.Exists(_groupsFilePath))
             {
-                var lastWrite = File.GetLastWriteTimeUtc(_groupsFilePath);
-                if (lastWrite > _lastGroupsFileWriteTime)
+                if (TryReadGroupsFileSnapshot(_groupsFilePath, out _, out string snapshotHash) &&
+                    !string.Equals(snapshotHash, _lastGroupsFileSnapshotHash, StringComparison.Ordinal))
                 {
                     LoadPersistedGroupsLocked();
                 }
@@ -546,7 +578,7 @@ public sealed class AuthService : IAuthService
                     Role: role,
                     Department: (entry.Department ?? string.Empty).Trim(),
                     IsActive: entry.IsActive,
-                    Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions),
+                    Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2),
                     CreatedAtUtc: created,
                     UpdatedAtUtc: updated);
             }
@@ -574,6 +606,7 @@ public sealed class AuthService : IAuthService
             .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
             .Select(u => new PersistedUserRecord
             {
+                SchemaVersion = 2,
                 Username = u.Username,
                 SaltBase64 = Convert.ToBase64String(u.Salt),
                 PasswordHashBase64 = Convert.ToBase64String(u.PasswordHash),
@@ -634,7 +667,7 @@ public sealed class AuthService : IAuthService
             Role: role,
             Department: department,
             IsActive: isActive,
-            Permissions: SiemPermissions.ResolveEffectivePermissions(role, permissions),
+            Permissions: SiemPermissions.ResolveEffectivePermissions(role, permissions, allowLegacyMigration: false),
             CreatedAtUtc: now,
             UpdatedAtUtc: now);
     }
@@ -880,9 +913,18 @@ public sealed class AuthService : IAuthService
                 }
             }
 
-            if (request.GroupIds != null && !ValidateGroupIdsExistLocked(request.GroupIds, out string? missingGroup))
+            if (request.GroupIds != null)
             {
-                return (null, $"Permission group '{missingGroup}' does not exist.");
+                if (!ValidateGroupIdsExistLocked(request.GroupIds, out string? missingGroup))
+                {
+                    return (null, $"Permission group '{missingGroup}' does not exist.");
+                }
+
+                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, request.GroupIds);
+                if (groupEscalationError != null)
+                {
+                    return (null, groupEscalationError);
+                }
             }
 
             var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive, resolvedPermissions);
@@ -901,7 +943,7 @@ public sealed class AuthService : IAuthService
             {
                 try
                 {
-                    SyncUserGroupMembershipsLocked(created.Username, request.GroupIds, username);
+                    SyncUserGroupMembershipsLocked(created.Username, request.GroupIds, actorUsername ?? username);
                 }
                 catch
                 {
@@ -1000,23 +1042,47 @@ public sealed class AuthService : IAuthService
 
             // Privilege escalation defense: non-admin callers cannot promote accounts to Admin or grant permissions they do not possess
             if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+                _users.TryGetValue(actorUsername.Trim(), out var actorUser) &&
+                !IsAdministrator(actorUser.Role))
             {
-                if (string.Equals(resolvedRole, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(existing.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+                if (IsAdministrator(resolvedRole) && !IsAdministrator(existing.Role))
                 {
                     return (null, "Privilege escalation blocked: Non-administrators cannot promote accounts to Administrator.");
                 }
 
-                if (explicitPermissions != null)
+                if (explicitPermissions != null || nextRole != null)
                 {
-                    var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                    var unheld = explicitPermissions.Where(p => !actorEffective.Contains(p)).ToList();
-                    if (unheld.Count > 0)
+                    var existingSet = new HashSet<string>(existing.Permissions, StringComparer.OrdinalIgnoreCase);
+                    var addedPermissions = resolvedPermissions.Where(p => !existingSet.Contains(p)).ToList();
+                    if (addedPermissions.Count > 0)
                     {
-                        return (null, $"Privilege escalation blocked: Caller cannot assign permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+                        var unheld = addedPermissions.Where(p => !actorEffective.Contains(p)).ToList();
+                        if (unheld.Count > 0)
+                        {
+                            return (null, $"Privilege escalation blocked: Caller cannot assign permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                        }
                     }
+                }
+            }
+
+            if (request.GroupIds != null)
+            {
+                if (!ValidateGroupIdsExistLocked(request.GroupIds, out string? missingGroup))
+                {
+                    return (null, $"Permission group '{missingGroup}' does not exist.");
+                }
+
+                var newlyAddedGroups = request.GroupIds
+                    .Where(g => !string.IsNullOrWhiteSpace(g))
+                    .Select(g => g.Trim())
+                    .Where(gid => !_groups.TryGetValue(gid, out var grp) ||
+                                  !grp.MemberUsernames.Contains(existing.Username, StringComparer.OrdinalIgnoreCase))
+                    .ToList();
+                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, newlyAddedGroups);
+                if (groupEscalationError != null)
+                {
+                    return (null, groupEscalationError);
                 }
             }
 
@@ -1028,8 +1094,28 @@ public sealed class AuthService : IAuthService
                 return (null, "Cannot deactivate or demote the last active Administrator.");
             }
 
-            bool currentlyHasUsersManage = existing.IsActive && HasPermission(existing.Permissions, SiemPermissions.UsersManage);
-            bool remainsHasUsersManage = resolvedIsActive && HasPermission(resolvedPermissions, SiemPermissions.UsersManage);
+            bool currentlyHasUsersManage = existing.IsActive &&
+                HasPermission(ResolveEffectivePermissionsForUserLocked(existing), SiemPermissions.UsersManage);
+
+            bool targetGroupsGrantUsersManage;
+            if (request.GroupIds != null)
+            {
+                var desiredGroups = new HashSet<string>(
+                    request.GroupIds.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()),
+                    StringComparer.OrdinalIgnoreCase);
+                targetGroupsGrantUsersManage = _groups.Values.Any(g =>
+                    desiredGroups.Contains(g.GroupId) &&
+                    HasPermission(g.Permissions, SiemPermissions.UsersManage));
+            }
+            else
+            {
+                targetGroupsGrantUsersManage = _groups.Values.Any(g =>
+                    g.MemberUsernames.Contains(existing.Username, StringComparer.OrdinalIgnoreCase) &&
+                    HasPermission(g.Permissions, SiemPermissions.UsersManage));
+            }
+
+            bool remainsHasUsersManage = resolvedIsActive &&
+                (HasPermission(resolvedPermissions, SiemPermissions.UsersManage) || targetGroupsGrantUsersManage);
 
             if (currentlyHasUsersManage && !remainsHasUsersManage && CountActiveUsersWithPermissionLocked(SiemPermissions.UsersManage) <= 1)
             {
@@ -1064,11 +1150,6 @@ public sealed class AuthService : IAuthService
                 UpdatedAtUtc = _timeProvider.GetUtcNow()
             };
 
-            if (request.GroupIds != null && !ValidateGroupIdsExistLocked(request.GroupIds, out string? missingGroup))
-            {
-                return (null, $"Permission group '{missingGroup}' does not exist.");
-            }
-
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(updated));
@@ -1082,7 +1163,23 @@ public sealed class AuthService : IAuthService
 
             if (request.GroupIds != null)
             {
-                SyncUserGroupMembershipsLocked(updated.Username, request.GroupIds, actorUsername);
+                try
+                {
+                    SyncUserGroupMembershipsLocked(updated.Username, request.GroupIds, actorUsername);
+                }
+                catch
+                {
+                    _users[existing.Username] = existing;
+                    if (_controlPlaneStore != null)
+                    {
+                        _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(existing));
+                    }
+                    else
+                    {
+                        PersistUsersAtomicallyLocked();
+                    }
+                    throw;
+                }
             }
 
             _logger.LogInformation(
@@ -1124,7 +1221,8 @@ public sealed class AuthService : IAuthService
                 return (false, "Cannot delete the last active Administrator.");
             }
 
-            if (existing.IsActive && HasPermission(existing.Permissions, SiemPermissions.UsersManage) &&
+            if (existing.IsActive &&
+                HasPermission(ResolveEffectivePermissionsForUserLocked(existing), SiemPermissions.UsersManage) &&
                 CountActiveUsersWithPermissionLocked(SiemPermissions.UsersManage) <= 1)
             {
                 return (false, "Cannot delete the last active account with 'users:manage' permission.");
@@ -1387,9 +1485,8 @@ public sealed class AuthService : IAuthService
                 }
             }
 
-            // Check if removing users:manage leaves no active manager
-            if (existing.Permissions.Contains(SiemPermissions.UsersManage) &&
-                !normalizedPerms.Contains(SiemPermissions.UsersManage))
+            // Check if updating permissions or members removes the last active manager
+            if (existing.Permissions.Contains(SiemPermissions.UsersManage))
             {
                 var temp = existing with { Permissions = normalizedPerms, MemberUsernames = members };
                 _groups[existing.GroupId] = temp;
@@ -1397,7 +1494,7 @@ public sealed class AuthService : IAuthService
                 _groups[existing.GroupId] = existing;
                 if (remaining < 1)
                 {
-                    return (null, "Cannot remove 'users:manage' from group: this would leave no active users with management permission.");
+                    return (null, "Cannot update group: this would leave no active users with 'users:manage' permission.");
                 }
             }
 
@@ -1448,20 +1545,30 @@ public sealed class AuthService : IAuthService
                 return (null, $"User '{username}' not found.");
             }
 
+            string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, new[] { group.GroupId });
+            if (groupEscalationError != null)
+            {
+                return (null, groupEscalationError);
+            }
+
             if (!group.MemberUsernames.Contains(user.Username, StringComparer.OrdinalIgnoreCase))
             {
-                var backup = group;
-                group.MemberUsernames.Add(user.Username);
-                group.MemberUsernames.Sort(StringComparer.OrdinalIgnoreCase);
-                group = group with { UpdatedAtUtc = _timeProvider.GetUtcNow() };
+                var nextMembers = new List<string>(group.MemberUsernames) { user.Username };
+                nextMembers.Sort(StringComparer.OrdinalIgnoreCase);
+                var updated = group with
+                {
+                    MemberUsernames = nextMembers,
+                    UpdatedAtUtc = _timeProvider.GetUtcNow()
+                };
                 try
                 {
-                    _groups[group.GroupId] = group;
+                    _groups[group.GroupId] = updated;
                     PersistGroupsLocked(actorUsername);
+                    group = updated;
                 }
                 catch
                 {
-                    _groups[group.GroupId] = backup;
+                    _groups[group.GroupId] = group;
                     throw;
                 }
             }
@@ -1485,30 +1592,39 @@ public sealed class AuthService : IAuthService
                 return (null, $"Permission group '{groupId}' not found.");
             }
 
-            int removed = group.MemberUsernames.RemoveAll(m => string.Equals(m, username.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (removed > 0)
+            string targetUser = username.Trim();
+            var nextMembers = group.MemberUsernames
+                .Where(m => !string.Equals(m, targetUser, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (nextMembers.Count < group.MemberUsernames.Count)
             {
+                var updated = group with
+                {
+                    MemberUsernames = nextMembers,
+                    UpdatedAtUtc = _timeProvider.GetUtcNow()
+                };
+
                 if (group.Permissions.Contains(SiemPermissions.UsersManage))
                 {
+                    _groups[group.GroupId] = updated;
                     int remaining = CountActiveUsersWithPermissionLocked(SiemPermissions.UsersManage);
+                    _groups[group.GroupId] = group;
                     if (remaining < 1)
                     {
-                        group.MemberUsernames.Add(username.Trim());
-                        group.MemberUsernames.Sort(StringComparer.OrdinalIgnoreCase);
                         return (null, "Cannot remove user from group: this would leave no active users with 'users:manage' permission.");
                     }
                 }
 
-                var backup = group;
-                group = group with { UpdatedAtUtc = _timeProvider.GetUtcNow() };
                 try
                 {
-                    _groups[group.GroupId] = group;
+                    _groups[group.GroupId] = updated;
                     PersistGroupsLocked(actorUsername);
+                    group = updated;
                 }
                 catch
                 {
-                    _groups[group.GroupId] = backup;
+                    _groups[group.GroupId] = group;
                     throw;
                 }
             }
@@ -1576,12 +1692,51 @@ public sealed class AuthService : IAuthService
         return true;
     }
 
+    private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
+    {
+        if (string.IsNullOrWhiteSpace(actorUsername))
+        {
+            return null;
+        }
+
+        if (!_users.TryGetValue(actorUsername.Trim(), out var actorUser) || IsAdministrator(actorUser.Role))
+        {
+            return null;
+        }
+
+        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+        var unheld = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string rawId in groupIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId))
+            {
+                continue;
+            }
+
+            if (_groups.TryGetValue(rawId.Trim(), out var group))
+            {
+                foreach (string perm in group.Permissions)
+                {
+                    if (!actorEffective.Contains(perm))
+                    {
+                        unheld.Add(perm);
+                    }
+                }
+            }
+        }
+
+        return unheld.Count > 0
+            ? $"Privilege escalation blocked: Caller cannot delegate group permission(s) they do not hold: {string.Join(", ", unheld.OrderBy(p => p, StringComparer.Ordinal))}."
+            : null;
+    }
+
     private void SyncUserGroupMembershipsLocked(string canonicalUsername, IReadOnlyList<string> targetGroupIds, string? actorUsername)
     {
         var desired = new HashSet<string>(
             targetGroupIds.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()),
             StringComparer.OrdinalIgnoreCase);
-        bool changed = false;
+        var backups = new Dictionary<string, PermissionGroupRecord>(StringComparer.OrdinalIgnoreCase);
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
         foreach (string gid in _groups.Keys.ToList())
@@ -1591,42 +1746,69 @@ public sealed class AuthService : IAuthService
             bool isMember = group.MemberUsernames.Contains(canonicalUsername, StringComparer.OrdinalIgnoreCase);
             if (shouldBeMember && !isMember)
             {
-                group.MemberUsernames.Add(canonicalUsername);
-                group.MemberUsernames.Sort(StringComparer.OrdinalIgnoreCase);
-                _groups[gid] = group with { UpdatedAtUtc = now };
-                changed = true;
+                backups[gid] = group;
+                var nextMembers = new List<string>(group.MemberUsernames) { canonicalUsername };
+                nextMembers.Sort(StringComparer.OrdinalIgnoreCase);
+                _groups[gid] = group with { MemberUsernames = nextMembers, UpdatedAtUtc = now };
             }
             else if (!shouldBeMember && isMember)
             {
-                group.MemberUsernames.RemoveAll(m => string.Equals(m, canonicalUsername, StringComparison.OrdinalIgnoreCase));
-                _groups[gid] = group with { UpdatedAtUtc = now };
-                changed = true;
+                backups[gid] = group;
+                var nextMembers = group.MemberUsernames
+                    .Where(m => !string.Equals(m, canonicalUsername, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                _groups[gid] = group with { MemberUsernames = nextMembers, UpdatedAtUtc = now };
             }
         }
 
-        if (changed)
+        if (backups.Count > 0)
         {
-            PersistGroupsLocked(actorUsername);
+            try
+            {
+                PersistGroupsLocked(actorUsername);
+            }
+            catch
+            {
+                foreach (var kvp in backups)
+                {
+                    _groups[kvp.Key] = kvp.Value;
+                }
+                throw;
+            }
         }
     }
 
     private void RemoveUserFromAllGroupsLocked(string username, string? actorUsername)
     {
-        bool changed = false;
+        var backups = new Dictionary<string, PermissionGroupRecord>(StringComparer.OrdinalIgnoreCase);
         DateTimeOffset now = _timeProvider.GetUtcNow();
         foreach (string gid in _groups.Keys.ToList())
         {
             var group = _groups[gid];
-            if (group.MemberUsernames.RemoveAll(m => string.Equals(m, username, StringComparison.OrdinalIgnoreCase)) > 0)
+            var nextMembers = group.MemberUsernames
+                .Where(m => !string.Equals(m, username, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (nextMembers.Count < group.MemberUsernames.Count)
             {
-                _groups[gid] = group with { UpdatedAtUtc = now };
-                changed = true;
+                backups[gid] = group;
+                _groups[gid] = group with { MemberUsernames = nextMembers, UpdatedAtUtc = now };
             }
         }
 
-        if (changed)
+        if (backups.Count > 0)
         {
-            PersistGroupsLocked(actorUsername);
+            try
+            {
+                PersistGroupsLocked(actorUsername);
+            }
+            catch
+            {
+                foreach (var kvp in backups)
+                {
+                    _groups[kvp.Key] = kvp.Value;
+                }
+                throw;
+            }
         }
     }
 
@@ -1700,8 +1882,8 @@ public sealed class AuthService : IAuthService
 
     private void LoadPersistedGroupsLocked()
     {
-        _groups.Clear();
         string? json = null;
+        string? snapshotHash = null;
 
         try
         {
@@ -1711,12 +1893,23 @@ public sealed class AuthService : IAuthService
             }
             else if (!string.IsNullOrWhiteSpace(_groupsFilePath) && File.Exists(_groupsFilePath))
             {
-                json = File.ReadAllText(_groupsFilePath, Encoding.UTF8);
-                _lastGroupsFileWriteTime = File.GetLastWriteTimeUtc(_groupsFilePath);
+                if (!TryReadGroupsFileSnapshot(_groupsFilePath, out byte[] rawBytes, out string readHash))
+                {
+                    _logger.LogWarning("Groups file '{Path}' changed concurrently during reload; deferring snapshot update.", _groupsFilePath);
+                    return;
+                }
+
+                json = Encoding.UTF8.GetString(rawBytes);
+                snapshotHash = readHash;
             }
 
             if (string.IsNullOrWhiteSpace(json))
             {
+                _groups.Clear();
+                if (snapshotHash != null)
+                {
+                    _lastGroupsFileSnapshotHash = snapshotHash;
+                }
                 return;
             }
 
@@ -1726,6 +1919,7 @@ public sealed class AuthService : IAuthService
                 return;
             }
 
+            var stagedGroups = new Dictionary<string, PermissionGroupRecord>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in persisted)
             {
                 if (string.IsNullOrWhiteSpace(entry.GroupId) || string.IsNullOrWhiteSpace(entry.Name))
@@ -1746,7 +1940,7 @@ public sealed class AuthService : IAuthService
                     .OrderBy(m => m, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                _groups[gid] = new PermissionGroupRecord(
+                stagedGroups[gid] = new PermissionGroupRecord(
                     gid,
                     entry.Name.Trim(),
                     (entry.Description ?? string.Empty).Trim(),
@@ -1755,10 +1949,21 @@ public sealed class AuthService : IAuthService
                     entry.CreatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.CreatedAtUtc,
                     entry.UpdatedAtUtc == default ? _timeProvider.GetUtcNow() : entry.UpdatedAtUtc);
             }
+
+            _groups.Clear();
+            foreach (var kvp in stagedGroups)
+            {
+                _groups[kvp.Key] = kvp.Value;
+            }
+
+            if (snapshotHash != null)
+            {
+                _lastGroupsFileSnapshotHash = snapshotHash;
+            }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed loading persisted RBAC permission groups.");
+            _logger.LogWarning(ex, "Failed loading persisted RBAC permission groups; retaining previous group snapshot.");
         }
     }
 
@@ -1801,6 +2006,7 @@ public sealed class AuthService : IAuthService
         try
         {
             byte[] bytes = Encoding.UTF8.GetBytes(json);
+            string writtenHash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
             using (var fs = new FileStream(
                        tempPath,
                        FileMode.CreateNew,
@@ -1814,7 +2020,7 @@ public sealed class AuthService : IAuthService
             }
 
             File.Move(tempPath, _groupsFilePath, overwrite: true);
-            _lastGroupsFileWriteTime = File.GetLastWriteTimeUtc(_groupsFilePath);
+            _lastGroupsFileSnapshotHash = writtenHash;
         }
         finally
         {

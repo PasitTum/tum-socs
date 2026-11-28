@@ -256,10 +256,14 @@ public static class SiemPermissions
     }, StringComparer.Ordinal);
 
     /// <summary>
-    /// Resolves effective permissions for a persisted/legacy user record.
-    /// Legacy records with null/empty permissions automatically inherit canonical defaults for their role.
+    /// Resolves effective permissions for a user record.
+    /// Legacy persisted records without explicit current schema provenance (<paramref name="allowLegacyMigration"/> = true)
+    /// holding the exact legacy 22-code preset are promoted to the current Administrator template.
     /// </summary>
-    public static IReadOnlyList<string> ResolveEffectivePermissions(string? role, IReadOnlyList<string>? storedPermissions)
+    public static IReadOnlyList<string> ResolveEffectivePermissions(
+        string? role,
+        IReadOnlyList<string>? storedPermissions,
+        bool allowLegacyMigration = false)
     {
         if (storedPermissions == null || storedPermissions.Count == 0)
         {
@@ -281,10 +285,11 @@ public static class SiemPermissions
             return GetDefaultPermissionsForRole(role);
         }
 
-        // Seamless schema migration: only if a persisted Administrator holds the EXACT legacy 22-code preset
-        // from before CRUD+Action split, promote it to the current Administrator template.
+        // Seamless schema migration: only for legacy persisted records (never newly created accounts)
+        // holding the EXACT legacy 22-code preset from before CRUD+Action split.
         // Explicit set equality prevents escalating custom/restricted administrator sets (Sourcery CR-08).
-        if (string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase) &&
+        if (allowLegacyMigration &&
+            string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase) &&
             !validSet.Contains(UsersRead) &&
             !validSet.Contains(GroupsManage) &&
             validSet.SetEquals(Legacy22AdminCodes))

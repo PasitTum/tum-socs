@@ -368,4 +368,68 @@ public class EbpfFileHookMonitorTests
         Assert.NotNull(ev);
         Assert.True(ev!.IsTampering);
     }
+
+    private sealed class ToggleRingBufferIngestor : Tum.Trust.Security.Core.Interfaces.Logging.ITumRingBufferIngestor
+    {
+        public bool ShouldFail { get; set; }
+        public List<TumLogEntry> Accepted { get; } = new();
+
+        public int CurrentQueueDepth => Accepted.Count;
+
+        public bool TryEnqueue(TumLogEntry entry)
+        {
+            if (ShouldFail)
+            {
+                return false;
+            }
+
+            Accepted.Add(entry);
+            return true;
+        }
+
+        public ValueTask<bool> EnqueueAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(TryEnqueue(entry));
+
+        public Task FlushAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public RingBufferIngestionStats GetStats() => new()
+        {
+            TotalEnqueued = Accepted.Count,
+            TotalProcessed = Accepted.Count
+        };
+
+        public void Dispose() { }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public void DeadLetterAlerts_Should_Be_Bounded_And_Replayed_When_RingBuffer_Recovers()
+    {
+        var ringBuffer = new ToggleRingBufferIngestor { ShouldFail = true };
+        var monitor = new EbpfFileHookMonitor(new EbpfFileHookOptions { AutoStreamToRingBuffer = true }, ringBuffer);
+
+        for (int i = 0; i < 1050; i++)
+        {
+            monitor.IngestFileSyscall(new EbpfFileTraceRaw
+            {
+                Pid = 1000 + i,
+                ProcessName = "attacker",
+                FilePath = $"/var/log/tum-siem/audit_{i}.jsonl",
+                Syscall = EbpfFileSyscall.UnlinkAt,
+                Timestamp = DateTime.UtcNow
+            });
+        }
+
+        Assert.Equal(1000, monitor.DeadLetterAlertCount);
+        Assert.Empty(ringBuffer.Accepted);
+
+        ringBuffer.ShouldFail = false;
+        int drained = monitor.DrainDeadLetterAlerts();
+
+        Assert.Equal(1000, drained);
+        Assert.Equal(0, monitor.DeadLetterAlertCount);
+        Assert.Equal(1000, ringBuffer.Accepted.Count);
+        Assert.Contains("/var/log/tum-siem/audit_50.jsonl", ringBuffer.Accepted[0].RequestPath);
+        Assert.Contains("/var/log/tum-siem/audit_1049.jsonl", ringBuffer.Accepted[^1].RequestPath);
+    }
 }
