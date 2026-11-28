@@ -4,6 +4,8 @@
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.OpenApi.Models;
 using Tum.Log;
+using Tum.Log.Core.Interfaces;
+using Tum.Log.Infrastructure.Decoders;
 using Tum.Siem.Server.Authentication;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Persistence;
@@ -95,6 +97,14 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<ILogger<IncidentManagementService>>(),
             sp.GetService<TimeProvider>(),
             sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<ILogDecoderPipeline>(_ => LogDecoderPipeline.CreateDefault());
+        services.AddSingleton<IPostureAndCveService>(sp => new PostureAndCveService(
+            sp.GetRequiredService<TumLogOptions>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetService<ISmartSamplingGovernor>(),
+            sp.GetRequiredService<ILogger<PostureAndCveService>>()));
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 
