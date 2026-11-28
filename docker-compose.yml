@@ -59,8 +59,8 @@ services:
     environment:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:5200
-      - SIEM_SYSLOG_UDP_PORT=5514
-      - SIEM_SYSLOG_TCP_PORT=5514
+      - Siem__Syslog__UdpPort=5514
+      - Siem__Syslog__TcpPort=5514
       - CLICKHOUSE_ENDPOINT=http://clickhouse:8123
       - CLICKHOUSE_DATABASE=tum_siem
       - CLICKHOUSE_USER=${CLICKHOUSE_USER:-tum_admin}

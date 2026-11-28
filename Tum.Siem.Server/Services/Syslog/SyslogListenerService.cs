@@ -1,0 +1,378 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.IO.Pipelines;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading.Channels;
+using Microsoft.Extensions.Options;
+using Tum.Log.Core.Interfaces;
+using Tum.Log.Infrastructure.Decoders;
+using Tum.Siem.Server.Configuration;
+
+namespace Tum.Siem.Server.Services.Syslog;
+
+/// <summary>
+/// Receives syslog over UDP (RFC 5426) and TCP (RFC 6587) and feeds each message through the same
+/// decode → <see cref="IEventIngestionPipeline"/> path as <c>POST /api/decoders/ingest</c>.
+/// Network receive and ingestion are decoupled by a bounded queue: UDP drops (and counts) on overflow,
+/// TCP applies backpressure. On shutdown, messages already accepted are drained into the ledger.
+/// </summary>
+public sealed class SyslogListenerService : BackgroundService
+{
+    private const int IngestBatchSize = 100;
+    private const string SourceHint = "syslog";
+    private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly SyslogListenerOptions _options;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly ILogDecoderPipeline _decoder;
+    private readonly ILogger<SyslogListenerService> _logger;
+    private readonly Channel<SyslogMessage> _queue;
+    private readonly SemaphoreSlim _connectionSlots;
+    private readonly ConcurrentDictionary<Guid, Task> _connections = new();
+    private readonly CancellationTokenSource _drainCts = new();
+
+    private UdpClient? _udp;
+    private TcpListener? _tcp;
+    private long _droppedMessages;
+    private long _ingestedMessages;
+
+    public SyslogListenerService(
+        IOptions<SyslogListenerOptions> options,
+        IServiceScopeFactory scopeFactory,
+        ILogDecoderPipeline decoder,
+        ILogger<SyslogListenerService> logger)
+    {
+        _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
+        _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
+        _decoder = decoder ?? throw new ArgumentNullException(nameof(decoder));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+
+        _queue = Channel.CreateBounded<SyslogMessage>(new BoundedChannelOptions(Math.Max(1, _options.QueueCapacity))
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.Wait
+        });
+        _connectionSlots = new SemaphoreSlim(Math.Max(1, _options.MaxTcpConnections));
+    }
+
+    /// <summary>Bound UDP endpoint, once started (useful when the configured port is 0).</summary>
+    public IPEndPoint? UdpEndpoint { get; private set; }
+
+    /// <summary>Bound TCP endpoint, once started.</summary>
+    public IPEndPoint? TcpEndpoint { get; private set; }
+
+    /// <summary>UDP messages discarded because the queue was full or the datagram was oversized.</summary>
+    public long DroppedMessages => Interlocked.Read(ref _droppedMessages);
+
+    /// <summary>Messages handed to the ingestion pipeline.</summary>
+    public long IngestedMessages => Interlocked.Read(ref _ingestedMessages);
+
+    /// <summary>Binds the sockets before the host reports started, so a port conflict fails start-up loudly.</summary>
+    public override Task StartAsync(CancellationToken cancellationToken)
+    {
+        var address = IPAddress.Parse(_options.BindAddress);
+
+        if (_options.UdpPort is { } udpPort)
+        {
+            _udp = new UdpClient(new IPEndPoint(address, udpPort));
+            UdpEndpoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
+            _logger.LogInformation("Syslog UDP listener bound to {Endpoint}.", UdpEndpoint);
+        }
+
+        if (_options.TcpPort is { } tcpPort)
+        {
+            _tcp = new TcpListener(address, tcpPort);
+            _tcp.Start();
+            TcpEndpoint = (IPEndPoint)_tcp.LocalEndpoint;
+            _logger.LogInformation("Syslog TCP listener bound to {Endpoint}.", TcpEndpoint);
+        }
+
+        return base.StartAsync(cancellationToken);
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var consumer = ConsumeAsync(_drainCts.Token);
+        try
+        {
+            await Task.WhenAll(ReceiveUdpAsync(stoppingToken), AcceptTcpAsync(stoppingToken)).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Bound shutdown drain so stalled storage cannot wedge connection handlers or host shutdown indefinitely.
+            _drainCts.CancelAfter(ShutdownDrainTimeout);
+            try
+            {
+                await Task.WhenAll(_connections.Values).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Bounded drain deadline expired while connections were waiting on queue capacity.
+            }
+
+            _queue.Writer.TryComplete();
+            try
+            {
+                await consumer.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogWarning("Syslog shutdown drain exceeded {Timeout}s; remaining queued messages were aborted.", ShutdownDrainTimeout.TotalSeconds);
+            }
+        }
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        // Cancel first: ReceiveAsync/AcceptSocketAsync/ReadAsync all observe the stopping token, so the
+        // loops exit through cancellation rather than racing a closed socket. Release the ports afterwards.
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        _udp?.Dispose();
+        _tcp?.Stop();
+    }
+
+    public override void Dispose()
+    {
+        _drainCts.Dispose();
+        _udp?.Dispose();
+        _tcp?.Stop();
+        _connectionSlots.Dispose();
+        base.Dispose();
+    }
+
+    private async Task ReceiveUdpAsync(CancellationToken stoppingToken)
+    {
+        if (_udp == null)
+        {
+            return;
+        }
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            UdpReceiveResult datagram;
+            try
+            {
+                datagram = await _udp.ReceiveAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (SocketException ex)
+            {
+                // e.g. ICMP port-unreachable surfaced on Windows; the socket remains usable.
+                _logger.LogDebug(ex, "Syslog UDP receive error.");
+                continue;
+            }
+
+            if (datagram.Buffer.Length > LogDecoderPipeline.MaxRawLogLength)
+            {
+                RecordDrop("oversized datagram");
+                continue;
+            }
+
+            string raw = SyslogFrameReader.Decode(new ReadOnlySequence<byte>(datagram.Buffer));
+            if (raw.Length > 0 && !_queue.Writer.TryWrite(new SyslogMessage(raw, datagram.RemoteEndPoint.Address)))
+            {
+                RecordDrop("queue full");
+            }
+        }
+    }
+
+    private async Task AcceptTcpAsync(CancellationToken stoppingToken)
+    {
+        if (_tcp == null)
+        {
+            return;
+        }
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            Socket socket;
+            try
+            {
+                socket = await _tcp.AcceptSocketAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException
+                                       || stoppingToken.IsCancellationRequested)
+            {
+                // InvalidOperationException: the listener was stopped (e.g. by Dispose) between accepts.
+                return;
+            }
+            catch (SocketException ex)
+            {
+                _logger.LogWarning(ex, "Syslog TCP accept failed.");
+                continue;
+            }
+
+            if (!_connectionSlots.Wait(0))
+            {
+                _logger.LogWarning("Syslog TCP connection from {Peer} rejected: {Max} concurrent connections reached.",
+                    socket.RemoteEndPoint, _options.MaxTcpConnections);
+                socket.Dispose();
+                continue;
+            }
+
+            // Register before attaching cleanup: if the handler has already finished, the continuation
+            // runs inline, and it must find the entry to remove or the dictionary would grow forever.
+            var id = Guid.NewGuid();
+            var handler = HandleConnectionAsync(socket, stoppingToken);
+            _connections[id] = handler;
+            _ = handler.ContinueWith(_ => ReleaseConnection(id), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    private void ReleaseConnection(Guid id)
+    {
+        _connections.TryRemove(id, out _);
+        try
+        {
+            _connectionSlots.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Service already disposed during shutdown.
+        }
+    }
+
+    /// <summary>Open TCP connections (for diagnostics and tests).</summary>
+    public int OpenTcpConnections => _connections.Count;
+
+    private async Task HandleConnectionAsync(Socket socket, CancellationToken stoppingToken)
+    {
+        var peer = (socket.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
+        var idleTimeout = TimeSpan.FromSeconds(Math.Max(1, _options.TcpIdleTimeoutSeconds));
+
+        await using var stream = new NetworkStream(socket, ownsSocket: true);
+        var reader = PipeReader.Create(stream);
+        try
+        {
+            while (true)
+            {
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                idle.CancelAfter(idleTimeout);
+
+                ReadResult result;
+                try
+                {
+                    result = await reader.ReadAsync(idle.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                {
+                    _logger.LogDebug("Syslog TCP connection from {Peer} closed after {Timeout} idle.", peer, idleTimeout);
+                    return;
+                }
+
+                var buffer = result.Buffer;
+                while (true)
+                {
+                    var status = SyslogFrameReader.TryReadFrame(ref buffer, LogDecoderPipeline.MaxRawLogLength, out string? message);
+                    if (status == SyslogFrameStatus.Incomplete)
+                    {
+                        break;
+                    }
+
+                    if (status == SyslogFrameStatus.Invalid)
+                    {
+                        _logger.LogWarning("Syslog TCP connection from {Peer} closed: malformed or oversized frame.", peer);
+                        return;
+                    }
+
+                    if (!string.IsNullOrEmpty(message))
+                    {
+                        // Backpressure: a slow pipeline slows the sender instead of dropping its messages.
+                        await _queue.Writer.WriteAsync(new SyslogMessage(message, peer), _drainCts.Token).ConfigureAwait(false);
+                    }
+                }
+
+                if (result.IsCompleted)
+                {
+                    // A final newline-framed message without trailing LF is still a message (common with
+                    // `logger --tcp`). A truncated octet-counted frame is not: its length says bytes are missing.
+                    if (!buffer.IsEmpty &&
+                        buffer.Length <= LogDecoderPipeline.MaxRawLogLength &&
+                        !SyslogFrameReader.StartsWithOctetCount(buffer))
+                    {
+                        string tail = SyslogFrameReader.Decode(buffer);
+                        if (tail.Length > 0)
+                        {
+                            await _queue.Writer.WriteAsync(new SyslogMessage(tail, peer), _drainCts.Token).ConfigureAwait(false);
+                        }
+                    }
+
+                    return;
+                }
+
+                reader.AdvanceTo(buffer.Start, buffer.End);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            // Peer reset or host shutdown.
+        }
+        finally
+        {
+            await reader.CompleteAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task ConsumeAsync(CancellationToken drainToken)
+    {
+        var batch = new List<SyslogMessage>(IngestBatchSize);
+        while (await _queue.Reader.WaitToReadAsync(drainToken).ConfigureAwait(false))
+        {
+            batch.Clear();
+            while (batch.Count < IngestBatchSize && _queue.Reader.TryRead(out var message))
+            {
+                batch.Add(message);
+            }
+
+            // IEventIngestionPipeline is scoped; one scope per batch.
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var pipeline = scope.ServiceProvider.GetRequiredService<IEventIngestionPipeline>();
+
+            foreach (var message in batch)
+            {
+                drainToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var decoded = _decoder.Decode(message.Raw);
+                    var entry = decoded.ToTumLogEntry(SourceHint);
+                    if (string.IsNullOrWhiteSpace(decoded.ClientIp))
+                    {
+                        // No address in the message itself: attribute it to the sending host.
+                        entry.ClientIp = message.Peer.ToString();
+                    }
+
+                    // Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
+                    await pipeline.IngestAsync(entry, drainToken).ConfigureAwait(false);
+                    Interlocked.Increment(ref _ingestedMessages);
+                }
+                catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to ingest syslog message from {Peer}.", message.Peer);
+                }
+            }
+        }
+    }
+
+    private void RecordDrop(string reason)
+    {
+        long dropped = Interlocked.Increment(ref _droppedMessages);
+        if (dropped == 1 || dropped % 1000 == 0)
+        {
+            _logger.LogWarning("Dropped syslog UDP message ({Reason}); {Dropped} dropped in total.", reason, dropped);
+        }
+    }
+
+    private readonly record struct SyslogMessage(string Raw, IPAddress Peer);
+}

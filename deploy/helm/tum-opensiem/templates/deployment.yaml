@@ -40,9 +40,9 @@ spec:
               value: {{ .Values.siemConfig.environment | quote }}
             - name: ASPNETCORE_URLS
               value: "http://+:5200"
-            - name: SIEM_SYSLOG_UDP_PORT
+            - name: Siem__Syslog__UdpPort
               value: {{ .Values.service.syslogContainerPort | quote }}
-            - name: SIEM_SYSLOG_TCP_PORT
+            - name: Siem__Syslog__TcpPort
               value: {{ .Values.service.syslogContainerPort | quote }}
             - name: CLICKHOUSE_ENDPOINT
               {{- if .Values.clickhouse.enabled }}
