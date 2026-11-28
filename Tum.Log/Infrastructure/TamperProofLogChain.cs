@@ -26,6 +26,12 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     {
         private const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
 
+        /// <summary>
+        /// Hash format applied to new entries. Older entries keep verifying under the format recorded in
+        /// <see cref="TumLogEntry.HashVersion"/>; see <see cref="ComputeEntryHash"/>.
+        /// </summary>
+        public const int CurrentHashVersion = 2;
+
         private readonly TumLogOptions _options;
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly int _recentCapacity;
@@ -70,6 +76,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             {
                 // Link previous block hash and compute chain hashes before persisting
                 entry.PreviousEntryHash = _lastBlockHash;
+                entry.HashVersion = CurrentHashVersion;
                 entry.TamperProofHash = ComputeEntryHash(entry);
 
                 string nextMerkleRoot = ComputeMerkleNode(_currentMerkleRoot, entry.TamperProofHash);
@@ -356,13 +363,39 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
+
+        /// <summary>
+        /// Computes the entry hash under the format recorded in <see cref="TumLogEntry.HashVersion"/>.
+        /// An unknown version yields a value that can never equal a SHA-256 digest, so verification fails closed.
+        /// Downgrading an entry's version does not help an attacker: the v1 and v2 digests of an entry differ,
+        /// so the stored hash, or the next entry's <c>PreviousEntryHash</c>, stops matching.
+        /// </summary>
         private static string ComputeEntryHash(TumLogEntry entry)
+        {
+            string payload = entry.HashVersion switch
+            {
+                0 or 1 => HashPayloadV1(entry),
+                2 => HashPayloadV2(entry),
+                _ => string.Empty
+            };
+
+            if (payload.Length == 0)
+            {
+                return $"unsupported-hash-version-{entry.HashVersion}";
+            }
+
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
+
+        /// <summary>Original format. Kept byte-for-byte so existing ledgers still verify.</summary>
+        private static string HashPayloadV1(TumLogEntry entry)
         {
             string statusCode = entry.StatusCode.HasValue
                 ? entry.StatusCode.Value.ToString(CultureInfo.InvariantCulture)
                 : string.Empty;
 
-            string payload = string.Join("|",
+            return string.Join("|",
                 EscapeHashField(entry.LogId),
                 entry.TimestampUtc.UtcTicks.ToString(CultureInfo.InvariantCulture),
                 EscapeHashField(entry.EventName),
@@ -376,9 +409,81 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 EscapeHashField(entry.PayloadSanitized),
                 ((uint)entry.ComplianceFlags).ToString(CultureInfo.InvariantCulture),
                 EscapeHashField(entry.PreviousEntryHash));
+        }
 
-            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
-            return Convert.ToHexString(hash).ToLowerInvariant();
+        /// <summary>
+        /// v2 seals every evidentiary field. Deliberately excluded:
+        /// <list type="bullet">
+        /// <item><c>TamperProofHash</c>/<c>MerkleRoot</c>: outputs of this computation.</item>
+        /// <item><c>DispatchedSinks</c>/<c>FailedSinks</c>: delivery status, updated after the entry is sealed.</item>
+        /// <item><c>RawSnippet</c> of PII/leak detections: unmasked values that must not be committed to the
+        /// seal (and should not be persisted); the masked/redacted snippets are sealed instead.</item>
+        /// </list>
+        /// Fields are length-prefixed and numbers use invariant, round-trippable formatting.
+        /// </summary>
+        private static string HashPayloadV2(TumLogEntry entry)
+        {
+            var sb = new StringBuilder(512);
+            void Field(string? value) => sb.Append(EscapeHashField(value)).Append('|');
+            void Number(long value) => Field(value.ToString(CultureInfo.InvariantCulture));
+
+            Field("v2");
+            Field(entry.LogId);
+            Number(entry.TimestampUtc.UtcTicks);
+            Field(entry.EventName);
+            Number((int)entry.Category);
+            Field(entry.Severity);
+            Field(entry.ApplicationName);
+            Field(entry.Environment);
+            Field(entry.UserId);
+            Field(entry.ClientIp);
+            Field(entry.RequestPath);
+            Field(entry.HttpMethod);
+            Field(entry.StatusCode?.ToString(CultureInfo.InvariantCulture));
+            Field(entry.ExecutionDurationMs.ToString("R", CultureInfo.InvariantCulture));
+            Field(entry.PayloadSanitized);
+            Number(entry.PiiRedactedCount);
+            Field(entry.CorrelationId);
+            Field(entry.StandardAction);
+            Number((int)entry.DefenseModeApplied);
+            Number((uint)entry.ComplianceFlags);
+
+            var pii = entry.RedactedDetails ?? new List<PiiDetectionResult>();
+            Number(pii.Count);
+            foreach (var d in pii)
+            {
+                Number((int)d.Type);
+                Field(d.MaskedSnippet);
+                Field(d.ConfidenceScore.ToString("R", CultureInfo.InvariantCulture));
+                Number(d.CharacterOffset);
+            }
+
+            var threats = entry.SecurityThreats ?? new List<SecurityThreatAlert>();
+            Number(threats.Count);
+            foreach (var t in threats)
+            {
+                Number((int)t.ThreatType);
+                Field(t.Severity);
+                Field(t.MatchedPattern);
+                Field(t.SuspiciousSnippet);
+                Field(t.MitigationAction);
+                Field(t.SourceIp);
+                Number(t.TimestampUtc.UtcTicks);
+            }
+
+            var leaks = entry.OutboundLeaks ?? new List<OutboundLeakDetection>();
+            Number(leaks.Count);
+            foreach (var l in leaks)
+            {
+                Number((int)l.LeakType);
+                Field(l.MatchedPattern);
+                Field(l.RedactedSnippet);
+                Field(l.Severity);
+                Number(l.TimestampUtc.UtcTicks);
+            }
+
+            Field(entry.PreviousEntryHash);
+            return sb.ToString();
         }
 
         private static string EscapeHashField(string? value)
