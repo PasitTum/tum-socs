@@ -11,6 +11,7 @@ using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Persistence;
 using Tum.Siem.Server.Services;
+using Tum.Siem.Server.Services.Syslog;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Analytics;
@@ -248,6 +249,15 @@ public static class ServiceCollectionExtensions
 
         // 9. Health Checks
         services.AddHealthChecks();
+
+        // 10. Syslog receiver (registered ONLY when Siem:Syslog:UdpPort and/or TcpPort is configured)
+        var syslogSection = configuration.GetSection(SyslogListenerOptions.SectionName);
+        if ((syslogSection.Get<SyslogListenerOptions>() ?? new SyslogListenerOptions()).IsEnabled)
+        {
+            services.Configure<SyslogListenerOptions>(syslogSection);
+            services.AddSingleton<SyslogListenerService>();
+            services.AddHostedService(sp => sp.GetRequiredService<SyslogListenerService>());
+        }
 
         return services;
     }
