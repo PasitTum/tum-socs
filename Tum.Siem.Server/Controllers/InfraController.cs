@@ -3,6 +3,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -28,6 +29,7 @@ public sealed class InfraController : ControllerBase
     /// <summary>
     /// Retrieves live OS performance metrics (CPU, RAM, Disk IOPS, TCP Sockets) across the cluster fleet (Zabbix-like).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.DeploymentRead)]
     [HttpGet("nodes")]
     [ProducesResponseType(typeof(IReadOnlyList<HostNodeMetrics>), StatusCodes.Status200OK)]
     public IActionResult GetNodes()
@@ -39,6 +41,7 @@ public sealed class InfraController : ControllerBase
     /// <summary>
     /// Registers or heartbeats an external host node or sensor collector.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.InfraOperate)]
     [HttpPost("nodes/register")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public IActionResult RegisterNode([FromBody] HostNodeMetrics node)
@@ -51,7 +54,7 @@ public sealed class InfraController : ControllerBase
     /// <summary>
     /// Dispatches scaling commands across Kubernetes API, AWS EC2, or VM fleets.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.InfraOperate)]
     [HttpPost("orchestrate/scale")]
     [ProducesResponseType(typeof(CloudScaleResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> Scale([FromBody] CloudScaleRequest? request, CancellationToken cancellationToken)
@@ -64,7 +67,7 @@ public sealed class InfraController : ControllerBase
     /// <summary>
     /// Executes an allowlisted host diagnostic action under Sovereign Sentinel safety guardrails.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.InfraOperate)]
     [HttpPost("orchestrate/command")]
     [ProducesResponseType(typeof(HostCommandResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> ExecuteCommand([FromBody] HostCommandRequest? request, CancellationToken cancellationToken)

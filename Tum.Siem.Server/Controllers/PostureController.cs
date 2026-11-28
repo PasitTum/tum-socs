@@ -4,6 +4,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -29,6 +30,7 @@ public sealed class PostureController : ControllerBase
     /// Evaluates live Security Configuration Assessment (SCA) baseline controls against runtime
     /// SIEM options, signing key configuration, storage directory writability, and operational bounds.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.PostureRead)]
     [HttpGet("sca")]
     [ProducesResponseType(typeof(ScaBaselineReport), StatusCodes.Status200OK)]
     public IActionResult GetScaBaseline()
@@ -41,6 +43,7 @@ public sealed class PostureController : ControllerBase
     /// Correlates a batch of software package coordinates (max 100) against the live OSV.dev batch API.
     /// Fails closed with HTTP 503 (OSV_UNAVAILABLE) if OSV.dev is unreachable or returns an error.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.PostureScan)]
     [HttpPost("cve/scan")]
     [ProducesResponseType(typeof(CveScanResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]

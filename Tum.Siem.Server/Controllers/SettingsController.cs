@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Persistence;
@@ -23,7 +24,7 @@ namespace Tum.Siem.Server.Controllers;
 /// Runtime SIEM system settings inspection and administrator update endpoints
 /// with Thai CCA Sec 26 retention invariants and atomic JSON persistence.
 /// </summary>
-[Authorize]
+[Authorize(Policy = SiemPermissions.SettingsManage)]
 [ApiController]
 [Route("api/settings")]
 [Produces("application/json")]
@@ -81,7 +82,7 @@ public sealed class SettingsController : ControllerBase
     /// <summary>
     /// Retrieves current runtime SIEM system configuration.
     /// </summary>
-    [Authorize]
+    [Authorize(Policy = SiemPermissions.SettingsManage)]
     [HttpGet("system")]
     [ProducesResponseType(typeof(SystemSettingsDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
@@ -108,9 +109,9 @@ public sealed class SettingsController : ControllerBase
     }
 
     /// <summary>
-    /// Validates, applies to live runtime options, and atomically persists SIEM system settings (Admin only).
+    /// Validates, applies to live runtime options, and atomically persists SIEM system settings.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.SettingsManage)]
     [HttpPut("system")]
     [ProducesResponseType(typeof(SystemSettingsDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]

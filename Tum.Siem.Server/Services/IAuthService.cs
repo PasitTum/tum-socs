@@ -38,7 +38,7 @@ public interface IAuthService
     (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request);
 
     /// <summary>
-    /// Updates an existing user's profile, role, active state, or password with last-admin fail-closed protection.
+    /// Updates an existing user's profile, role, permissions, active state, or password with last-admin fail-closed protection.
     /// </summary>
     (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername);
 

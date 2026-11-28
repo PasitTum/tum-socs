@@ -3,6 +3,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.DTOs.Requests;
 using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Services;
@@ -25,6 +26,7 @@ public sealed class DatasetController : ControllerBase
     /// <summary>
     /// Lists available authentic security datasets (OpenSSH brute force, CVE exploits, PDPA transactions).
     /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("catalog")]
     [ProducesResponseType(typeof(DatasetCatalogResponse), StatusCodes.Status200OK)]
     public IActionResult GetCatalog()
@@ -36,6 +38,7 @@ public sealed class DatasetController : ControllerBase
     /// <summary>
     /// Ingests authentic security attack datasets into the SIEM pipeline to demonstrate live correlation.
     /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsIngest)]
     [HttpPost("load")]
     [ProducesResponseType(typeof(DatasetOperationResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> LoadDataset([FromBody] LoadDatasetRequest? request, CancellationToken cancellationToken)
@@ -47,7 +50,7 @@ public sealed class DatasetController : ControllerBase
     /// <summary>
     /// Purges all test and demonstration telemetry, resetting storage and Merkle seals to pristine state for customer delivery.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.InfraOperate)]
     [HttpPost("purge")]
     [ProducesResponseType(typeof(DatasetOperationResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> PurgeForProduction(CancellationToken cancellationToken)

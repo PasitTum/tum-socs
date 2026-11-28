@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Authorization;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -16,7 +17,7 @@ namespace Tum.Siem.Server.Controllers;
 /// <summary>
 /// Outbound alert notification channel administration and live connectivity testing endpoints.
 /// </summary>
-[Authorize]
+[Authorize(Policy = SiemPermissions.AlertsManage)]
 [ApiController]
 [Route("api/alerts")]
 [Produces("application/json")]
@@ -32,7 +33,7 @@ public sealed class AlertsController : ControllerBase
     /// <summary>
     /// Lists all configured outbound alert channels with masked webhook endpoint URLs.
     /// </summary>
-    [Authorize]
+    [Authorize(Policy = SiemPermissions.AlertsManage)]
     [HttpGet("channels")]
     [ProducesResponseType(typeof(IReadOnlyList<AlertChannelDto>), StatusCodes.Status200OK)]
     public IActionResult GetChannels()
@@ -41,9 +42,9 @@ public sealed class AlertsController : ControllerBase
     }
 
     /// <summary>
-    /// Creates a new outbound alert notification channel (Admin only).
+    /// Creates a new outbound alert notification channel.
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AlertsManage)]
     [HttpPost("channels")]
     [ProducesResponseType(typeof(AlertChannelDto), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -76,7 +77,7 @@ public sealed class AlertsController : ControllerBase
     /// <summary>
     /// Updates an existing outbound alert notification channel (Admin only).
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AlertsManage)]
     [HttpPut("channels/{id}")]
     [ProducesResponseType(typeof(AlertChannelDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -120,7 +121,7 @@ public sealed class AlertsController : ControllerBase
     /// <summary>
     /// Deletes a configured outbound alert notification channel (Admin only).
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AlertsManage)]
     [HttpDelete("channels/{id}")]
     [ProducesResponseType(typeof(DeleteAlertChannelResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -158,7 +159,7 @@ public sealed class AlertsController : ControllerBase
     /// <summary>
     /// Dispatches a live HTTP test notification to the specified alert channel (Admin only).
     /// </summary>
-    [Authorize(Roles = "Admin")]
+    [Authorize(Policy = SiemPermissions.AlertsManage)]
     [HttpPost("channels/{id}/test")]
     [ProducesResponseType(typeof(AlertChannelTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]

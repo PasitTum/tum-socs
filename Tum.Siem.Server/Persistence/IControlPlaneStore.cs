@@ -18,6 +18,7 @@ public sealed record ControlPlaneUserRecord
     public string Role { get; init; } = AdminUserRoles.SocAnalyst;
     public string Department { get; init; } = string.Empty;
     public bool IsActive { get; init; } = true;
+    public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
     public DateTimeOffset CreatedAtUtc { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; }
 }

@@ -11,16 +11,17 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- 1. Operator Users & RBAC
 CREATE TABLE IF NOT EXISTS app_users (
-    user_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    username        VARCHAR(64) NOT NULL UNIQUE,
-    full_name       VARCHAR(160) NOT NULL,
-    role            VARCHAR(32) NOT NULL CHECK (role IN ('Administrator', 'SOCAnalyst', 'ComplianceAuditor')),
-    department      VARCHAR(128) NOT NULL DEFAULT '',
-    password_salt   BYTEA NOT NULL,
-    password_hash   BYTEA NOT NULL,
-    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at_utc  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at_utc  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    user_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    username         VARCHAR(64) NOT NULL UNIQUE,
+    full_name        VARCHAR(160) NOT NULL,
+    role             VARCHAR(32) NOT NULL CHECK (role IN ('Administrator', 'SOCAnalyst', 'ComplianceAuditor')),
+    department       VARCHAR(128) NOT NULL DEFAULT '',
+    password_salt    BYTEA NOT NULL,
+    password_hash    BYTEA NOT NULL,
+    is_active        BOOLEAN NOT NULL DEFAULT TRUE,
+    permissions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at_utc   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at_utc   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- 2. Durable Token Revocation List (EI-VS Rule 4)
