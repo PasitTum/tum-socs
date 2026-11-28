@@ -1,11 +1,10 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-const { app, BrowserWindow, ipcMain, Notification, Tray, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, Notification } = require('electron');
 const path = require('path');
 
 let mainWindow = null;
-let tray = null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -31,15 +30,16 @@ function createWindow() {
 
   // Load URL: try Vite dev server, fallback to local backend or packaged file
   const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
+  const backendUrl = process.env.SIEM_URL || 'http://localhost:5200';
   
   if (app.isPackaged) {
     const packagedPath = path.join(__dirname, '../../Tum.Siem.Server/wwwroot/index.html');
     mainWindow.loadFile(packagedPath).catch(() => {
-      mainWindow.loadURL('http://localhost:5000');
+      mainWindow.loadURL(backendUrl);
     });
   } else {
     mainWindow.loadURL(devUrl).catch(() => {
-      mainWindow.loadURL('http://localhost:5000');
+      mainWindow.loadURL(backendUrl);
     });
   }
 

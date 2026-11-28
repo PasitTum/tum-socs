@@ -1,32 +1,56 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
-import React, { useState, useEffect } from 'react';
-import { Search, Filter, ShieldCheck, Copy, Database, Check, X } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Search, Copy, Check, ChevronDown, ChevronRight, Cpu, Briefcase } from 'lucide-react';
 import { siemApi } from '../../api/siemApi';
 import type { EventQueryResult, TumLogEntry } from '../../types/siem';
+import type { Language } from '../../i18n/translations';
 
-export const LogExplorerView: React.FC = () => {
+interface LogExplorerViewProps {
+  lang?: Language;
+  onAnalyzeEvent?: (event: TumLogEntry) => void;
+  onCreateIncident?: (event: TumLogEntry) => void;
+}
+
+export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
+  lang = 'th',
+  onAnalyzeEvent,
+  onCreateIncident,
+}) => {
   const [query, setQuery] = useState<string>('*');
   const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventQueryResult | null>(null);
-  const [selectedEntry, setSelectedEntry] = useState<TumLogEntry | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
-  const executeSearch = async (searchTerm = query) => {
+  const executeSearch = useCallback(async (searchTerm: string) => {
     setLoading(true);
+    setError(null);
     try {
       const data = await siemApi.queryLogs(searchTerm, 100, 0);
       setResult(data);
     } catch (err) {
-      console.error('Search failed:', err);
+      setError(err instanceof Error ? err.message : 'Unable to execute log query');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    executeSearch('*');
+    let active = true;
+    siemApi
+      .queryLogs('*', 100, 0)
+      .then((data) => {
+        if (active) setResult(data);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to execute log query');
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const copyToClipboard = (text: string) => {
@@ -36,98 +60,307 @@ export const LogExplorerView: React.FC = () => {
   };
 
   const sampleQueries = [
-    { label: 'All Logs (*)', q: '*' },
-    { label: 'Critical Threats', q: 'Severity=Critical' },
-    { label: 'SQL Injection', q: 'PayloadSanitized LIKE %UNION%' },
-    { label: 'Tor Exit Node', q: 'ClientIp=185.220.101.5' },
+    { label: 'All (*)', q: '*' },
+    { label: 'Critical', q: 'Severity=Critical' },
+    { label: 'SQLi Pattern', q: 'PayloadSanitized LIKE %UNION%' },
     { label: 'PII Redacted', q: 'PiiRedactedCount > 0' },
   ];
 
+  const renderEntryDetails = (entry: TumLogEntry) => (
+    <tr className="bg-[var(--bg-well)]">
+      <td colSpan={6} className="p-4 border-b border-[var(--border-hairline)]">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 mb-3 font-tabular text-xs">
+          <div>
+            <span className="text-[var(--ink-muted)] block text-[11px]">Log ID</span>
+            <span className="text-[var(--ink-primary)] break-all">{entry.logId}</span>
+          </div>
+          <div>
+            <span className="text-[var(--ink-muted)] block text-[11px]">Timestamp (UTC)</span>
+            <span className="text-[var(--ink-primary)]">{entry.timestampUtc}</span>
+          </div>
+          <div>
+            <span className="text-[var(--ink-muted)] block text-[11px]">Client IP</span>
+            <span className="text-[var(--ink-primary)]">{entry.clientIp || '—'}</span>
+          </div>
+          <div>
+            <span className="text-[var(--ink-muted)] block text-[11px]">Category / PII Masked</span>
+            <span className="text-[var(--ink-primary)]">
+              {entry.category} ({entry.piiRedactedCount})
+            </span>
+          </div>
+        </div>
+        <div className="space-y-2">
+          <div>
+            <span className="text-[var(--ink-muted)] block text-[11px] mb-1">Sanitized Payload</span>
+            <pre className="p-2.5 rounded-[2px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] font-tabular text-xs text-[var(--ink-primary)] whitespace-pre-wrap break-all">
+              {entry.payloadSanitized || entry.eventName}
+            </pre>
+          </div>
+          <div>
+            <span className="text-[var(--ink-muted)] block text-[11px] mb-1">WORM SHA-256 Hash</span>
+            <code className="block font-tabular text-[11px] text-[var(--state-verified)] break-all">
+              {entry.tamperProofHash || 'PENDING'}
+            </code>
+          </div>
+          {(onAnalyzeEvent || onCreateIncident) && (
+            <div className="pt-2 border-t border-[var(--border-hairline)] flex flex-wrap justify-end gap-2">
+              {onCreateIncident && (
+                <button
+                  type="button"
+                  onClick={() => onCreateIncident(entry)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:border-[var(--accent-dispatch)] text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  <Briefcase className="w-3.5 h-3.5 text-[var(--state-warning)] shrink-0" />
+                  <span>{lang === 'th' ? 'เปิดเคส (Incident)' : 'Open Incident'}</span>
+                </button>
+              )}
+              {onAnalyzeEvent && (
+                <button
+                  type="button"
+                  onClick={() => onAnalyzeEvent(entry)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:border-[var(--accent-dispatch)] text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  <Cpu className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+                  <span>{lang === 'th' ? 'วิเคราะห์ด้วย AI' : 'Analyze with AI'}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+
   return (
     <div className="space-y-4">
-      {/* Search Header Bar */}
-      <div className="bg-[#161b22] border border-[#21262d] rounded p-4 space-y-3">
+      <section data-tour="log-search" className="dispatch-surface p-4 space-y-3">
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            executeSearch();
+            void executeSearch(query);
           }}
           className="flex flex-col sm:flex-row gap-2"
         >
-          <div className="relative flex-grow">
-            <Search className="w-4 h-4 text-[#8b949e] absolute left-3 top-1/2 -translate-y-1/2" />
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-[var(--ink-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="ค้นหา Log ด้วยไวยากรณ์ Lucene หรือ SQL (เช่น Severity=Critical, ClientIp=185.220.101.5, หรือ *)..."
-              className="w-full pl-9 pr-3 py-2 bg-[#0d1117] border border-[#30363d] rounded text-[#f0f6fc] font-mono text-xs focus:outline-none focus:border-[#1f6feb] transition-colors placeholder:text-[#6e7681]"
+              placeholder="ค้นหา Log ด้วยไวยากรณ์ query (เช่น Severity=Critical, PiiRedactedCount > 0, หรือ *)"
+              className="w-full pl-9 pr-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none placeholder:text-[var(--ink-muted)]"
             />
           </div>
           <button
             type="submit"
             disabled={loading}
-            className="px-4 py-2 rounded bg-[#1f6feb] hover:bg-[#388bfd] text-white font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+            className="px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
           >
-            <Filter className="w-3.5 h-3.5" />
             {loading ? 'กำลังค้นหา...' : 'สืบค้น Log'}
           </button>
         </form>
 
-        {/* Query Presets */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#21262d] text-xs">
-          <span className="text-[#8b949e] text-[11px] font-medium">ตัวอย่างคำค้น:</span>
-          {sampleQueries.map((item) => (
-            <button
-              key={item.label}
-              onClick={() => {
-                setQuery(item.q);
-                executeSearch(item.q);
-              }}
-              className="px-2 py-0.5 rounded bg-[#21262d] text-[#c9d1d9] hover:text-white hover:bg-[#30363d] border border-[#30363d] font-mono text-[10px] transition-colors cursor-pointer"
-            >
-              {item.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {sampleQueries.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => {
+                  setQuery(item.q);
+                  void executeSearch(item.q);
+                }}
+                className="px-2.5 py-1 rounded-[2px] bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] border border-[var(--border-hairline)] font-tabular text-[11px] transition-colors cursor-pointer"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {result && (
+            <div className="flex flex-wrap items-center gap-3 font-tabular text-[11px] text-[var(--ink-secondary)]">
+              <span>Matched: <strong className="text-[var(--ink-primary)]">{result.totalMatched}</strong></span>
+              <span>Scanned: <strong className="text-[var(--ink-primary)]">{result.totalScanned}</strong></span>
+              <span>Duration: <strong className="text-[var(--state-verified)]">{result.executionDurationMs.toFixed(2)} ms</strong></span>
+            </div>
+          )}
         </div>
 
-        {/* Diagnostics & Query Speed */}
-        {result && (
-          <div className="flex flex-wrap items-center justify-between text-[11px] text-[#8b949e] font-mono bg-[#0d1117] p-2 rounded border border-[#21262d]">
-            <div className="flex items-center gap-3">
-              <span>สแกนพบ: <strong className="text-[#f0f6fc]">{result.totalMatched}</strong> รายการ</span>
-              <span>• ความเร็ว: <strong className="text-[#2ea043]">{result.executionDurationMs.toFixed(2)} ms</strong></span>
-              <span>• ตรวจสอบทั้งหมด: <strong className="text-[#c9d1d9]">{result.totalScanned}</strong> รายการ</span>
-            </div>
-            {result.translatedSqlWhere && (
-              <div className="flex items-center gap-1.5 text-[#58a6ff] text-[10px]">
-                <Database className="w-3 h-3" />
-                <span>SQL: {result.translatedSqlWhere}</span>
-              </div>
-            )}
+        {result?.translatedSqlWhere && (
+          <div className="px-3 py-2 rounded-[2px] bg-[var(--bg-well)] border border-[var(--border-hairline)] font-tabular text-[11px] text-[var(--ink-secondary)] overflow-x-auto whitespace-nowrap">
+            SQL WHERE: <span className="text-[var(--ink-primary)]">{result.translatedSqlWhere}</span>
           </div>
         )}
-      </div>
 
-      {/* Log Data Table */}
-      <div className="bg-[#161b22] border border-[#21262d] rounded overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left font-mono text-xs">
-            <thead className="bg-[#0d1117] text-[#8b949e] uppercase text-[10px] tracking-wider border-b border-[#21262d]">
+        {error && (
+          <div className="px-3 py-2 rounded-[2px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular break-words">
+            {error}
+          </div>
+        )}
+      </section>
+
+      <section className="dispatch-surface overflow-hidden">
+        {/* Mobile stacked list (< md) */}
+        <div className="md:hidden divide-y divide-[var(--border-hairline)]">
+          {!result || result.items.length === 0 ? (
+            <div className="py-10 px-4 text-center text-xs text-[var(--ink-muted)]">
+              ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา
+            </div>
+          ) : (
+            result.items.map((entry) => {
+              const isCritical = entry.severity === 'Critical';
+              const isWarning = entry.severity === 'Warning';
+              const isExpanded = expandedId === entry.logId;
+              const isCopied = copiedHash === entry.tamperProofHash;
+
+              return (
+                <div key={entry.logId}>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedId(isExpanded ? null : entry.logId)}
+                    aria-expanded={isExpanded}
+                    className={`w-full text-left px-3.5 py-3 space-y-1.5 cursor-pointer transition-colors ${
+                      isExpanded ? 'bg-[var(--bg-elevated)]' : 'hover:bg-[var(--bg-elevated)]/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-tabular text-[11px] text-[var(--ink-secondary)] min-w-0">
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {new Date(entry.timestampUtc).toISOString().replace('T', ' ').slice(0, 19)}
+                        </span>
+                      </span>
+                      <span
+                        className={`stamp shrink-0 ${
+                          isCritical
+                            ? 'stamp-critical'
+                            : isWarning
+                            ? 'stamp-warning'
+                            : 'stamp-verified'
+                        }`}
+                      >
+                        {entry.severity}
+                      </span>
+                    </div>
+
+                    <div className="pl-5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2 font-tabular text-xs">
+                        <span className="text-[var(--ink-primary)] font-medium truncate">
+                          {entry.eventName}
+                        </span>
+                        <span className="text-[11px] text-[var(--ink-secondary)] shrink-0">
+                          {entry.clientIp || '—'}
+                        </span>
+                      </div>
+                      {entry.requestPath && (
+                        <div className="font-tabular text-[11px] text-[var(--ink-muted)] truncate">
+                          {entry.httpMethod} {entry.requestPath}
+                        </div>
+                      )}
+                      <div className="text-xs text-[var(--ink-secondary)] truncate">
+                        {entry.payloadSanitized}
+                      </div>
+                    </div>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="px-3.5 py-3 bg-[var(--bg-well)] border-t border-[var(--border-hairline)] space-y-2.5 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-tabular text-[11px]">
+                        <div>
+                          <span className="text-[var(--ink-muted)] block">Log ID</span>
+                          <span className="text-[var(--ink-primary)] break-all">{entry.logId}</span>
+                        </div>
+                        <div>
+                          <span className="text-[var(--ink-muted)] block">Category / PII Masked</span>
+                          <span className="text-[var(--ink-primary)]">
+                            {entry.category} ({entry.piiRedactedCount})
+                          </span>
+                        </div>
+                      </div>
+                      <div>
+                        <span className="text-[var(--ink-muted)] block text-[11px] mb-1">
+                          Sanitized Payload
+                        </span>
+                        <pre className="p-2.5 rounded-[2px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] font-tabular text-xs text-[var(--ink-primary)] whitespace-pre-wrap break-all">
+                          {entry.payloadSanitized || entry.eventName}
+                        </pre>
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="text-[var(--ink-muted)] text-[11px]">WORM SHA-256 Hash</span>
+                          {entry.tamperProofHash && (
+                            <button
+                              type="button"
+                              onClick={() => copyToClipboard(entry.tamperProofHash)}
+                              aria-label="Copy SHA-256 hash"
+                              className="inline-flex items-center gap-1 text-[11px] font-tabular text-[var(--ink-secondary)] hover:text-[var(--accent-dispatch)] cursor-pointer"
+                            >
+                              {isCopied ? (
+                                <Check className="w-3 h-3 text-[var(--state-verified)]" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          )}
+                        </div>
+                        <code className="block font-tabular text-[11px] text-[var(--state-verified)] break-all">
+                          {entry.tamperProofHash || 'PENDING'}
+                        </code>
+                      </div>
+                      {(onAnalyzeEvent || onCreateIncident) && (
+                        <div className="pt-2 border-t border-[var(--border-hairline)] flex flex-wrap justify-end gap-2">
+                          {onCreateIncident && (
+                            <button
+                              type="button"
+                              onClick={() => onCreateIncident(entry)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:border-[var(--accent-dispatch)] text-[var(--ink-primary)] transition-colors cursor-pointer"
+                            >
+                              <Briefcase className="w-3.5 h-3.5 text-[var(--state-warning)] shrink-0" />
+                              <span>{lang === 'th' ? 'เปิดเคส (Incident)' : 'Open Incident'}</span>
+                            </button>
+                          )}
+                          {onAnalyzeEvent && (
+                            <button
+                              type="button"
+                              onClick={() => onAnalyzeEvent(entry)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:border-[var(--accent-dispatch)] text-[var(--ink-primary)] transition-colors cursor-pointer"
+                            >
+                              <Cpu className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+                              <span>{lang === 'th' ? 'วิเคราะห์ด้วย AI' : 'Analyze with AI'}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop/Tablet table (>= md) */}
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-muted)]">
               <tr>
-                <th className="py-2.5 px-3">Timestamp (UTC)</th>
-                <th className="py-2.5 px-3">Severity</th>
-                <th className="py-2.5 px-3">Client IP</th>
-                <th className="py-2.5 px-3">Event / Action</th>
-                <th className="py-2.5 px-3">Sanitized Content</th>
-                <th className="py-2.5 px-3">WORM SHA-256 Hash</th>
-                <th className="py-2.5 px-3 text-right">Actions</th>
+                <th className="py-2.5 px-3.5">Timestamp (UTC)</th>
+                <th className="py-2.5 px-3.5">Severity</th>
+                <th className="py-2.5 px-3.5">Client IP</th>
+                <th className="py-2.5 px-3.5">Event / Path</th>
+                <th className="py-2.5 px-3.5">Sanitized Content</th>
+                <th className="py-2.5 px-3.5">WORM Hash</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#21262d] text-[#c9d1d9]">
+            <tbody className="divide-y divide-[var(--border-hairline)] text-xs font-tabular">
               {!result || result.items.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-[#6e7681] font-sans">
+                  <td colSpan={6} className="py-10 text-center text-[var(--ink-muted)] font-sans">
                     ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา
                   </td>
                 </tr>
@@ -135,155 +368,88 @@ export const LogExplorerView: React.FC = () => {
                 result.items.map((entry) => {
                   const isCritical = entry.severity === 'Critical';
                   const isWarning = entry.severity === 'Warning';
+                  const isExpanded = expandedId === entry.logId;
                   const isCopied = copiedHash === entry.tamperProofHash;
 
                   return (
-                    <tr
-                      key={entry.logId}
-                      className="hover:bg-[#21262d]/50 transition-colors group cursor-pointer"
-                      onClick={() => setSelectedEntry(entry)}
-                    >
-                      <td className="py-2 px-3 text-[#8b949e] whitespace-nowrap text-[11px]">
-                        {new Date(entry.timestampUtc).toISOString().replace('T', ' ').slice(0, 19)}
-                      </td>
-                      <td className="py-2 px-3 whitespace-nowrap">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
-                            isCritical
-                              ? 'bg-[#3c1e1e] text-[#f85149] border-[#f85149]/40'
-                              : isWarning
-                              ? 'bg-[#2b220c] text-[#d29922] border-[#d29922]/40'
-                              : 'bg-[#132a1c] text-[#2ea043] border-[#2ea043]/30'
-                          }`}
-                        >
-                          {entry.severity}
-                        </span>
-                      </td>
-                      <td className="py-2 px-3 text-[#58a6ff] font-medium whitespace-nowrap text-[11px]">
-                        {entry.clientIp}
-                      </td>
-                      <td className="py-2 px-3 whitespace-nowrap">
-                        <span className="text-[#f0f6fc] font-medium text-[11px]">{entry.eventName}</span>
-                        {entry.requestPath && (
-                          <span className="text-[#8b949e] text-[10px] block">{entry.httpMethod} {entry.requestPath}</span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 max-w-xs truncate text-[#8b949e] text-[11px]">
-                        {entry.payloadSanitized}
-                      </td>
-                      <td className="py-2 px-3 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10px] text-[#6e7681] truncate max-w-[130px]">
-                            {entry.tamperProofHash || 'SHA-256 PENDING'}
+                    <React.Fragment key={entry.logId}>
+                      <tr
+                        onClick={() => setExpandedId(isExpanded ? null : entry.logId)}
+                        className={`cursor-pointer transition-colors ${
+                          isExpanded ? 'bg-[var(--bg-elevated)]' : 'hover:bg-[var(--bg-elevated)]/60'
+                        }`}
+                      >
+                        <td className="py-2.5 px-3.5 text-[var(--ink-secondary)] whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1.5">
+                            {isExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+                            )}
+                            {new Date(entry.timestampUtc).toISOString().replace('T', ' ').slice(0, 19)}
                           </span>
-                          {entry.tamperProofHash && (
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                copyToClipboard(entry.tamperProofHash);
-                              }}
-                              className="text-[#6e7681] hover:text-[#58a6ff] p-0.5"
-                              title="คัดลอกแฮชพยานหลักฐาน"
-                            >
-                              {isCopied ? <Check className="w-3 h-3 text-[#2ea043]" /> : <Copy className="w-3 h-3" />}
-                            </button>
+                        </td>
+                        <td className="py-2.5 px-3.5 whitespace-nowrap">
+                          <span
+                            className={`stamp ${
+                              isCritical
+                                ? 'stamp-critical'
+                                : isWarning
+                                ? 'stamp-warning'
+                                : 'stamp-verified'
+                            }`}
+                          >
+                            {entry.severity}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3.5 text-[var(--ink-primary)] whitespace-nowrap">
+                          {entry.clientIp || '—'}
+                        </td>
+                        <td className="py-2.5 px-3.5 whitespace-nowrap">
+                          <span className="text-[var(--ink-primary)]">{entry.eventName}</span>
+                          {entry.requestPath && (
+                            <span className="block text-[11px] text-[var(--ink-muted)]">
+                              {entry.httpMethod} {entry.requestPath}
+                            </span>
                           )}
-                        </div>
-                      </td>
-                      <td className="py-2 px-3 text-right whitespace-nowrap">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedEntry(entry);
-                          }}
-                          className="px-2 py-0.5 rounded bg-[#21262d] hover:bg-[#30363d] text-[#58a6ff] text-[10px] transition-colors cursor-pointer"
-                        >
-                          ตรวจสอบ
-                        </button>
-                      </td>
-                    </tr>
+                        </td>
+                        <td className="py-2.5 px-3.5 max-w-xs truncate text-[var(--ink-secondary)]">
+                          {entry.payloadSanitized}
+                        </td>
+                        <td className="py-2.5 px-3.5 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-[var(--ink-muted)] truncate max-w-[120px]">
+                              {entry.tamperProofHash || 'PENDING'}
+                            </span>
+                            {entry.tamperProofHash && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  copyToClipboard(entry.tamperProofHash);
+                                }}
+                                aria-label="Copy SHA-256 hash"
+                                className="text-[var(--ink-muted)] hover:text-[var(--accent-dispatch)] p-0.5 cursor-pointer"
+                              >
+                                {isCopied ? (
+                                  <Check className="w-3.5 h-3.5 text-[var(--state-verified)]" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {isExpanded && renderEntryDetails(entry)}
+                    </React.Fragment>
                   );
                 })
               )}
             </tbody>
           </table>
         </div>
-      </div>
-
-      {/* Entry Modal Detail Drawer */}
-      {selectedEntry && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
-          <div className="bg-[#161b22] border border-[#30363d] rounded w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden font-mono">
-            <div className="flex items-center justify-between p-4 border-b border-[#21262d] bg-[#0d1117]">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-[#2ea043]" />
-                <h3 className="text-xs font-bold text-[#f0f6fc]">
-                  รายละเอียดพยานหลักฐานทางนิติวิทยาศาสตร์ดิจิทัล (Log Inspection)
-                </h3>
-              </div>
-              <button
-                onClick={() => setSelectedEntry(null)}
-                className="text-[#8b949e] hover:text-white p-1 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 overflow-y-auto space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-2 bg-[#0d1117] p-3 rounded border border-[#21262d] text-[11px]">
-                <div>
-                  <span className="text-[#6e7681] block">Log ID:</span>
-                  <span className="text-[#f0f6fc] font-bold">{selectedEntry.logId}</span>
-                </div>
-                <div>
-                  <span className="text-[#6e7681] block">Timestamp (NTP Stratum 1 Synchronized):</span>
-                  <span className="text-[#2ea043]">{selectedEntry.timestampUtc}</span>
-                </div>
-                <div>
-                  <span className="text-[#6e7681] block">Client IP (Sec 26 Custody):</span>
-                  <span className="text-[#58a6ff] font-bold">{selectedEntry.clientIp}</span>
-                </div>
-                <div>
-                  <span className="text-[#6e7681] block">Severity & Category:</span>
-                  <span className="text-[#f85149] font-bold">{selectedEntry.severity} (Cat: {selectedEntry.category})</span>
-                </div>
-              </div>
-
-              <div>
-                <span className="text-[#8b949e] font-semibold block mb-1 text-[11px]">Cryptographic Chain of Custody:</span>
-                <div className="bg-[#0d1117] p-2.5 rounded border border-[#21262d] space-y-1 text-[10px]">
-                  <div><strong className="text-[#6e7681]">TamperProof Hash:</strong> <span className="text-[#58a6ff]">{selectedEntry.tamperProofHash}</span></div>
-                  <div><strong className="text-[#6e7681]">Merkle Root:</strong> <span className="text-[#8b949e]">{selectedEntry.merkleRoot}</span></div>
-                  <div><strong className="text-[#6e7681]">Previous Entry Hash:</strong> <span className="text-[#6e7681]">{selectedEntry.previousEntryHash}</span></div>
-                </div>
-              </div>
-
-              <div>
-                <span className="text-[#8b949e] font-semibold block mb-1 text-[11px]">Sanitized Payload (PII Redacted: {selectedEntry.piiRedactedCount}):</span>
-                <pre className="bg-[#0d1117] p-2.5 rounded border border-[#21262d] text-[#c9d1d9] overflow-x-auto text-[10px] whitespace-pre-wrap">
-                  {selectedEntry.payloadSanitized}
-                </pre>
-              </div>
-
-              <div>
-                <span className="text-[#8b949e] font-semibold block mb-1 text-[11px]">Full Technical JSON:</span>
-                <pre className="bg-[#0d1117] p-2.5 rounded border border-[#21262d] text-[#8b949e] overflow-x-auto text-[10px]">
-                  {JSON.stringify(selectedEntry, null, 2)}
-                </pre>
-              </div>
-            </div>
-
-            <div className="p-3 border-t border-[#21262d] bg-[#0d1117] flex justify-end">
-              <button
-                onClick={() => setSelectedEntry(null)}
-                className="px-3 py-1.5 rounded bg-[#21262d] text-[#c9d1d9] hover:text-white text-xs cursor-pointer font-medium"
-              >
-                ปิดหน้าต่าง
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      </section>
     </div>
   );
 };

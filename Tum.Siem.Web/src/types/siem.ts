@@ -127,14 +127,60 @@ export interface ComplianceAuditSummary {
   reportGeneratedUtc: string;
 }
 
+export interface SigmaRuleItem {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  level: string;
+  enabled?: boolean;
+  source?: 'standard' | 'custom' | string;
+  logSourceCategory?: string | null;
+  logSourceProduct?: string | null;
+  logSourceService?: string | null;
+  tags: string[];
+  mitreTechniques: string[];
+  condition: string;
+  selections: Record<string, Record<string, string[]>>;
+  falsePositives: string[];
+}
+
 export interface SigmaRulesSummary {
   activeRuleCount: number;
+  totalRuleCount?: number;
+  rules: SigmaRuleItem[];
 }
 
 export interface RegisterSigmaRuleResult {
   message: string;
   ruleId: string;
   title: string;
+}
+
+export interface DeleteSigmaRuleResult {
+  message: string;
+  ruleId: string;
+  activeRuleCount: number;
+}
+
+export interface SigmaRuleImportedItem {
+  sourceFile: string;
+  ruleId: string;
+  title: string;
+  level: string;
+}
+
+export interface SigmaRuleImportError {
+  sourceFile: string;
+  error: string;
+}
+
+export interface UploadSigmaRulesResult {
+  importedCount: number;
+  failedCount: number;
+  activeRuleCount: number;
+  imported: SigmaRuleImportedItem[];
+  errors: SigmaRuleImportError[];
 }
 
 export type ArchitectureTier = 1 | 2 | 3;
@@ -260,43 +306,84 @@ export interface HostCommandResult {
   executionDurationMs: number;
 }
 
-export interface LoadTestScenario {
-  targetEps: number;
-  durationSeconds: number;
-  rampUpSeconds: number;
-  trafficProfile: string;
+export type AiProviderType = 'ollama' | 'openai-compatible' | 'gemini' | 'anthropic';
+
+export interface AiProviderConfig {
+  enabled: boolean;
+  provider: AiProviderType;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string | null;
+  timeoutSeconds: number;
+  temperature: number;
+  maxTokens: number;
+  isConfigured: boolean;
+  isLocalEndpoint: boolean;
+  updatedAtUtc: string | null;
 }
 
-export interface LoadTestRunResult {
-  testId: string;
-  startedAtUtc: string;
-  completedAtUtc: string;
-  targetEps: number;
-  achievedMaxEps: number;
-  averageEps: number;
-  totalEventsSent: number;
-  totalEventsIngested: number;
-  totalDropped: number;
-  latencyP50Ms: number;
-  latencyP90Ms: number;
-  latencyP99Ms: number;
-  peakCpuPercent: number;
-  peakMemoryBytes: number;
-  isTargetSustained: boolean;
-  verdict: string;
+export interface UpdateAiProviderConfigRequest {
+  enabled: boolean;
+  provider: string;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  timeoutSeconds?: number;
+  temperature?: number;
+  maxTokens?: number;
 }
 
-export interface InfraReadinessCertificate {
-  certificateId: string;
-  issuedAtUtc: string;
-  targetSystemName: string;
-  evaluationVerdict: string;
-  testedThroughputEps: number;
-  estimatedConcurrentCapacity: number;
-  latencyP99Ms: number;
-  storageIopsCapacity: number;
-  verifiedCapabilities: string[];
-  recommendations: string[];
-  cryptographicAttestationHash: string;
+export interface AiConnectionTestResult {
+  success: boolean;
+  provider: string;
+  model: string;
+  endpoint: string;
+  isLocalEndpoint: boolean;
+  latencyMs: number;
+  message: string;
+  testedAtUtc: string;
 }
+
+export interface AnalyzeAttackEventInput {
+  eventName?: string;
+  severity?: string;
+  clientIp?: string;
+  httpMethod?: string;
+  requestPath?: string;
+  payloadSanitized?: string;
+  timestampUtc?: string;
+  category?: number;
+  tamperProofHash?: string;
+}
+
+export interface AnalyzeAttackRequest {
+  mode: 'event' | 'batch';
+  logId?: string;
+  event?: AnalyzeAttackEventInput;
+  recentLimit?: number;
+  language: 'th' | 'en';
+  customQuestion?: string;
+}
+
+export interface AiThreatAnalysisResult {
+  provider: string;
+  model: string;
+  isLocalEndpoint: boolean;
+  piiSanitizedBeforeSend: boolean;
+  eventsAnalyzedCount: number;
+  latencyMs: number;
+  analyzedAtUtc: string;
+  summary: string;
+  attackClassification: string;
+  severityAssessment: string;
+  confidence: string;
+  mitreTechniques: string[];
+  indicatorsOfCompromise: string[];
+  recommendedActions: string[];
+  suggestedRuleYaml?: string | null;
+  rawModelOutput: string;
+}
+
 
