@@ -27,9 +27,10 @@ public static class WebApplicationExtensions
         app.UseDefaultFiles();
         app.UseStaticFiles();
 
-        // 4. Routing, CORS, Authentication & Authorization
+        // 4. Routing, CORS, Rate Limiting, Authentication & Authorization
         app.UseRouting();
         app.UseCors();
+        app.UseRateLimiter();
         app.UseAuthentication();
         app.UseMiddleware<WebAuditMiddleware>();
         app.UseAuthorization();

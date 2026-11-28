@@ -12,6 +12,8 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using Tum.Siem.Server.Extensions;
 using Tum.Siem.Server.Models;
 using Tum.Siem.Server.Services;
 
@@ -64,6 +66,7 @@ public sealed class OAuth2OidcController : ControllerBase
     /// OAuth 2.0 Authorization Code + mandatory PKCE S256 issuance endpoint.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("/oauth2/authorize")]
     [ProducesResponseType(typeof(OAuth2AuthorizeResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status400BadRequest)]
@@ -98,6 +101,7 @@ public sealed class OAuth2OidcController : ControllerBase
     /// and application/json payloads for authorization_code (PKCE S256) and refresh_token grants.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("/oauth2/token")]
     [Consumes("application/x-www-form-urlencoded", "application/json")]
     [ProducesResponseType(typeof(OAuth2TokenResponse), StatusCodes.Status200OK)]
@@ -177,6 +181,7 @@ public sealed class OAuth2OidcController : ControllerBase
     /// RFC 7009 OAuth 2.0 Token Revocation endpoint supporting both form-urlencoded and JSON payloads.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("/oauth2/revoke")]
     [Consumes("application/x-www-form-urlencoded", "application/json")]
     [ProducesResponseType(StatusCodes.Status200OK)]
