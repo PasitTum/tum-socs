@@ -12,7 +12,17 @@ const origins = allowedOrigins('http://localhost:5173', 'http://localhost:5200')
 test('navigation stays within the console origins', () => {
   assert.equal(isNavigationAllowed('http://localhost:5173/#/rules', origins), true);
   assert.equal(isNavigationAllowed('http://localhost:5200/api/status', origins), true);
-  assert.equal(isNavigationAllowed('file:///opt/tum/wwwroot/index.html', origins), true);
+});
+
+test('file navigation is allowed only to the packaged console entry', () => {
+  const entry = 'file:///opt/tum/resources/wwwroot/index.html';
+  assert.equal(isNavigationAllowed(entry, origins, entry), true);
+  assert.equal(isNavigationAllowed(entry + '#/rules', origins, entry), true);
+  assert.equal(isNavigationAllowed(entry + '?tab=alerts', origins, entry), true);
+  assert.equal(isNavigationAllowed('file:///tmp/untrusted.html', origins, entry), false);
+  assert.equal(isNavigationAllowed('file:///opt/tum/resources/wwwroot/other.html', origins, entry), false);
+  assert.equal(isNavigationAllowed('file://evil-host/opt/tum/resources/wwwroot/index.html', origins, entry), false);
+  assert.equal(isNavigationAllowed(entry, origins), false);   // unpackaged: no local file is trusted
 });
 
 test('navigation to any other origin is blocked', () => {
