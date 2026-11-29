@@ -96,3 +96,18 @@ All developers and autonomous AI agents operating on `TUMOhm/tum-socs` MUST enfo
 5. Never commit directly to `main` or `develop`; open Pull Requests targeting `develop`, or targeting `main` for `hotfix/*` branches as defined in `GIT_FLOW.md`, and wait for CI (`Build & Test`, `CodeQL`, `Trivy`, `CodeRabbit`) + human approval.
 6. Never claim a capability is `IMPLEMENTED` without verified source files and executed passing tests; classify capabilities strictly using `IMPLEMENTED`, `PARTIAL`, `IN_PROGRESS`, `PLANNED`, or `DEPRECATED` per [`docs/RFC-DOCS-001.md`](docs/RFC-DOCS-001.md).
 7. Validate documentation edits with `python scripts/validate-docs.py` (see [`docs/ai/AI_DEVELOPMENT_WORKFLOW.md`](docs/ai/AI_DEVELOPMENT_WORKFLOW.md) and [`docs/ai/AI_APPROVAL_POLICY.md`](docs/ai/AI_APPROVAL_POLICY.md)).
+
+## 6. Open-Source GitHub vs. Internal Jira (`TS`) Dual-Tracking Standard
+
+All maintainers and autonomous AI agents operating on `TUMOhm/tum-socs` MUST enforce the dual-tracking boundary defined alongside [`GIT_FLOW.md`](GIT_FLOW.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md):
+
+1. **Public vs. Internal Separation (No Jira Required for OSS Contributors):**
+   - External/open-source contributors operate strictly in **GitHub** (`Issues` + `Pull Requests` targeting `develop`). They **never** require Jira access or a Jira account, and MUST NOT be required to include Jira keys in branch names, commits, or PR descriptions.
+   - Accepted branch naming for contributors and maintainers: `feature/gh-<issue>-<desc>`, `feature/<short-desc>`, `bugfix/gh-<issue>-<desc>`, `bugfix/<short-desc>`, `fix/gh-<issue>-<desc>`, `fix/<short-desc>`, or `docs/<short-desc>`. Internal maintainers/bots may optionally use `feature/TS-<id>-<desc>`, `bugfix/TS-<id>-<desc>`, or `fix/TS-<id>-<desc>` (`TS` replaces legacy `SCRUM` for SOC tracking).
+2. **Issue Granularity:**
+   - GitHub Issues are opened for **epic-level or community-ready work** (`help wanted` / `good first issue` when broken out for external contributors). Granular internal subtasks stay in internal Jira (`TS`).
+3. **One-Way Dual-Tracking (`Jira PM` / Maintainers):**
+   - Internal Jira (`TS-*`) tracks internal epics, subtasks, and EI-VS DoA Level 2 gates (`doa:level-2`).
+   - Maintainers and `Jira PM` link **public GitHub Issue/PR URLs inside `TS-*` Jira tickets**. Never insert private Jira URLs into public GitHub Issues, PRs, or commits.
+4. **Confidentiality & Public Surface Sanitization:**
+   - Public GitHub Issues, PR descriptions, review replies, commit messages, and public documentation MUST NEVER leak private Jira URLs, internal security findings, credentials, PII, or internal-only governance chatter.

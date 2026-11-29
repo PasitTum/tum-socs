@@ -2,7 +2,9 @@
 Brief summary of the changes introduced in this PR.
 
 ## Associated Issue
-Closes #[GitHub Issue Number] / Jira: [SCRUM-XX]
+Closes #[GitHub Issue Number]
+<!-- External contributors: GitHub Issue link only (no Jira account or key required). -->
+<!-- Internal maintainers/bots: link this PR inside the TS-* Jira ticket; never paste private Jira URLs here. -->
 
 ## Type of Change
 - [ ] New feature (non-breaking change which adds functionality)
