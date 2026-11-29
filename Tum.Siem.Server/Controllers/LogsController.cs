@@ -72,30 +72,38 @@ public sealed class LogsController : ControllerBase
     {
         request ??= new QueryLogsRequest();
 
-        if (request.FromUtc is { } from && request.ToUtc is { } to && from > to)
+        // Always bounded on both ends: default end is now, default start is one window before the end.
+        DateTimeOffset to = (request.ToUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();   // one time basis for checks and maths
+        if (request.FromUtc is null && to - DateTimeOffset.MinValue < DefaultQueryWindow)
         {
-            return BadRequest(new ProblemDetails
-            {
-                Title = "Invalid Time Range",
-                Detail = "fromUtc must be earlier than or equal to toUtc.",
-                Status = StatusCodes.Status400BadRequest
-            });
+            return InvalidTimeRange("toUtc is too early to apply the default search window; pass fromUtc.");
         }
 
-        // Always bounded: without an explicit start, search the default window (columnar stores prune by time).
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset from = request.FromUtc ?? to - DefaultQueryWindow;
+        if (from > to)
+        {
+            return InvalidTimeRange("fromUtc must be earlier than or equal to toUtc (default: now).");
+        }
+
         var queryRequest = new EventQueryRequest
         {
             Query = string.IsNullOrWhiteSpace(request.Query) ? "*" : request.Query,
             Limit = request.Limit > 0 ? request.Limit : 100,
             Offset = Math.Max(0, request.Offset),
-            FromUtc = request.FromUtc ?? (request.ToUtc ?? now) - DefaultQueryWindow,
-            ToUtc = request.ToUtc
+            FromUtc = from,
+            ToUtc = to
         };
 
         var result = await _queryStore.QueryAsync(queryRequest, cancellationToken);
         return Ok(result);
     }
+
+    private BadRequestObjectResult InvalidTimeRange(string detail) => BadRequest(new ProblemDetails
+    {
+        Title = "Invalid Time Range",
+        Detail = detail,
+        Status = StatusCodes.Status400BadRequest
+    });
 
     /// <summary>
     /// Stream of recent tamper-evident logs for real-time console feeds.
