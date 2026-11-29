@@ -1,0 +1,56 @@
+// Copyright (c) 2026 TUM Trust Security
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+import os from 'node:os';
+import path from 'node:path';
+import { defineConfig, devices } from '@playwright/test';
+
+const baseURL = process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:5200';
+const skipWebServer = process.env.PLAYWRIGHT_SKIP_WEBSERVER === '1';
+
+export default defineConfig({
+  testDir: './e2e',
+  fullyParallel: false,
+  forbidOnly: Boolean(process.env.CI),
+  retries: process.env.CI ? 1 : 0,
+  workers: 1,
+  timeout: 45_000,
+  expect: {
+    timeout: 10_000,
+  },
+  reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
+  use: {
+    baseURL,
+    trace: 'retain-on-failure',
+    screenshot: 'only-on-failure',
+    headless: true,
+  },
+  projects: [
+    {
+      name: 'chromium',
+      use: { ...devices['Desktop Chrome'] },
+    },
+  ],
+  webServer: skipWebServer
+    ? undefined
+    : {
+        command:
+          'dotnet run --project ../Tum.Siem.Server/Tum.Siem.Server.csproj --urls http://localhost:5200',
+        url: `${baseURL}/api/status`,
+        reuseExistingServer: !process.env.CI,
+        timeout: 120_000,
+        env: {
+          ...process.env,
+          ASPNETCORE_ENVIRONMENT: 'Production',
+          TUM_ADMIN_PASSWORD: process.env.E2E_ADMIN_PASSWORD || 'PlaywrightAdmin!2026',
+          TUM_ANALYST_PASSWORD: process.env.E2E_ANALYST_PASSWORD || 'PlaywrightAnalyst!2026',
+          TUM_AUTH_SECRET:
+            process.env.TUM_AUTH_SECRET || 'playwright-e2e-local-hmac-signing-key-32bytes',
+          Siem__StorageDirectory:
+            process.env.Siem__StorageDirectory ||
+            path.join(os.tmpdir(), 'tum-opensiem-e2e-logs'),
+        },
+      },
+});
