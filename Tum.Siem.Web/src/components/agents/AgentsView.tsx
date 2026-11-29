@@ -37,6 +37,7 @@ import {
   type DeployAgentWizardResponse,
 } from '../../api/endpointDepthApi';
 import type { UserProfile } from '../../types/auth';
+import { AiRuntimesPanel } from './AiRuntimesPanel';
 import type { Language } from '../../i18n/translations';
 import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
@@ -384,6 +385,8 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
           </span>
         </div>
       </section>
+
+      <AiRuntimesPanel isTh={isTh} />
 
       {error && (
         <div className="px-4 py-3 rounded-[3px] bg-[var(--state-critical-tint)] border border-[var(--state-critical-border)] text-[var(--state-critical)] text-xs font-tabular flex items-center gap-2 break-words">
