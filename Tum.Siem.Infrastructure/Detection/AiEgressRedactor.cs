@@ -19,6 +19,20 @@ internal static class AiEgressRedactor
     // No options: every category enabled regardless of runtime policy.
     private static readonly TumPiiSanitizer AllCategories = new(options: null);
 
+    // Header-form Authorization: the rest of the line, quoted parameters included. Redaction exempts the marker only
+    // when it is the whole value up to a real line end (or the end of the text), so raw text such as a custom question
+    // cannot pass "[REDACTED_CREDENTIAL]\"Digest ..." through.
+    private static readonly Regex HeaderAuthorization = new(
+        @"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*)(?!\[REDACTED_CREDENTIAL\][ \t]*(?:\r?\n|$))(?:""(?:\\.|[^""\\\r\n])*""|[^""\r\n])+",
+        RegexOptions.Compiled, Timeout);
+
+    // The pre-send guard reads the assembled prompt, where event fields are JSON strings: a redacted value there also
+    // ends at the field's closing quote or an escaped line break. Quotes from the input arrive escaped (\"), so a forged
+    // marker followed by more text still trips it. Never used for redaction.
+    private static readonly Regex HeaderAuthorizationInJson = new(
+        @"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*)(?!\[REDACTED_CREDENTIAL\][ \t]*(?:[\r\n""]|\\[rn]|$))(?:""(?:\\.|[^""\\\r\n])*""|[^""\r\n])+",
+        RegexOptions.Compiled, Timeout);
+
     private static readonly (Regex Pattern, string Replacement)[] SecretPatterns =
     [
         (new Regex(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", RegexOptions.Compiled, Timeout), "[REDACTED_PRIVATE_KEY]"),
@@ -26,14 +40,12 @@ internal static class AiEgressRedactor
         // comma-separated parameters). JSON form first: the value ends at the unescaped closing quote. Only a value that
         // is exactly the marker counts as already redacted; "[REDACTED_CREDENTIAL] Digest ..." from input is redacted.
         (new Regex(@"(?i)(""(?:Proxy-)?Authorization""\s*:\s*"")(?!\[REDACTED_CREDENTIAL\]"")(?:\\.|[^""\\\r\n])+", RegexOptions.Compiled, Timeout), "$1[REDACTED_CREDENTIAL]"),
-        // Header form: the rest of the line, quoted parameters included. The marker is exempt only at the end of the
-        // value: a line end, the end of the text, or (in the assembled JSON prompt) the field's closing quote or an
-        // escaped line break. Input quotes arrive escaped there, so "[REDACTED_CREDENTIAL]\"Digest ..." still trips it.
-        (new Regex(@"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*)(?!\[REDACTED_CREDENTIAL\][ \t]*(?:[\r\n""]|\\[rn]|$))(?:""(?:\\.|[^""\\\r\n])*""|[^""\r\n])+", RegexOptions.Compiled, Timeout), "$1[REDACTED_CREDENTIAL]"),
+        (HeaderAuthorization, "$1[REDACTED_CREDENTIAL]"),
         // Outside headers, long enough not to swallow prose such as "Basic auth".
         (new Regex(@"(?i)\b(Bearer|Basic)\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}", RegexOptions.Compiled, Timeout), "$1 [REDACTED_CREDENTIAL]"),
-        // key=value, key: value and quoted JSON keys ("access-key": "..."). Exempt only a value that is exactly the marker.
-        (new Regex(@"(?i)\b(password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key)(""?\s*[=:]\s*)(?!""\[REDACTED_SECRET\]""|'\[REDACTED_SECRET\]'|\[REDACTED_SECRET\](?![^\s&,;""']))(""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|[^\s&,;""']+)", RegexOptions.Compiled, Timeout), "$1$2[REDACTED_SECRET]"),
+        // key=value, key: value, quoted JSON keys ("access-key": "...") and single-quoted dict keys ({'password': '...'}).
+        // Exempt only a value that is exactly the marker.
+        (new Regex(@"(?i)\b(password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key)([""']?\s*[=:]\s*)(?!""\[REDACTED_SECRET\]""|'\[REDACTED_SECRET\]'|\[REDACTED_SECRET\](?![^\s&,;""']))(""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|[^\s&,;""']+)", RegexOptions.Compiled, Timeout), "$1$2[REDACTED_SECRET]"),
         (new Regex(@"\bsk-[A-Za-z0-9_-]{16,}", RegexOptions.Compiled, Timeout), "[REDACTED_API_KEY]"),
         (new Regex(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", RegexOptions.Compiled, Timeout), "[REDACTED_API_KEY]"),
         (new Regex(@"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}", RegexOptions.Compiled, Timeout), "[REDACTED_API_KEY]"),
@@ -67,12 +79,15 @@ internal static class AiEgressRedactor
         }
     }
 
-    /// <summary>True if any credential pattern is still present (or the text cannot be scanned in time).</summary>
+    /// <summary>
+    /// True if any credential pattern is still present in an assembled prompt (or the text cannot be scanned in time).
+    /// Same patterns as <see cref="Redact"/>, except that a redacted header value may also end a JSON string field.
+    /// </summary>
     public static bool ContainsSecret(string text)
     {
         try
         {
-            return SecretPatterns.Any(p => p.Pattern.IsMatch(text));
+            return SecretPatterns.Any(p => (p.Pattern == HeaderAuthorization ? HeaderAuthorizationInJson : p.Pattern).IsMatch(text));
         }
         catch (RegexMatchTimeoutException)
         {
