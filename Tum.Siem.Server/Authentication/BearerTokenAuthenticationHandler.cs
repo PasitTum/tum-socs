@@ -19,6 +19,15 @@ namespace Tum.Siem.Server.Authentication;
 public static class BearerAuthenticationDefaults
 {
     public const string AuthenticationScheme = "Bearer";
+
+    /// <summary>
+    /// Claim saying whether the session belongs to a local registry account (<see cref="LocalAuthSource"/>) or an
+    /// identity federated from an external IdP (<see cref="FederatedAuthSource"/>). A federated username can equal a
+    /// local account's name, so code that resolves the caller against the local registry must check this first.
+    /// </summary>
+    public const string AuthSourceClaimType = "tum_auth_source";
+    public const string LocalAuthSource = "local";
+    public const string FederatedAuthSource = "federated";
 }
 
 /// <summary>
@@ -67,6 +76,7 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         string fullName;
         string department;
         IReadOnlyList<string> effectivePermissions;
+        string authSource;
 
         // 1. Validate standards-compliant RS256 OAuth 2.0 / OIDC JWT access token first
         var oidcPrincipal = _oidcProvider?.ValidateAccessToken(token);
@@ -82,6 +92,9 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
                 }
             }
 
+            authSource = oidcPrincipal.IsLocalAccount
+                ? BearerAuthenticationDefaults.LocalAuthSource
+                : BearerAuthenticationDefaults.FederatedAuthSource;
             username = oidcPrincipal.Username;
             role = oidcPrincipal.Role;
             fullName = oidcPrincipal.FullName;
@@ -99,6 +112,7 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
                 return Task.FromResult(AuthenticateResult.Fail("Invalid, expired, or revoked Bearer token."));
             }
 
+            authSource = BearerAuthenticationDefaults.LocalAuthSource;
             username = profile.Username;
             role = profile.Role;
             fullName = profile.FullName;
@@ -112,7 +126,8 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         {
             new(ClaimTypes.NameIdentifier, username),
             new(ClaimTypes.Name, username),
-            new(ClaimTypes.Role, role)
+            new(ClaimTypes.Role, role),
+            new(BearerAuthenticationDefaults.AuthSourceClaimType, authSource)
         };
 
         // Map Administrator profile role to "Admin" role claim so [Authorize(Roles = "Admin")] evaluates consistently.

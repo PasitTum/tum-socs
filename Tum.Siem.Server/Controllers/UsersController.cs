@@ -12,6 +12,8 @@ using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Identity;
 
+using Tum.Siem.Server.Authentication;
+
 namespace Tum.Siem.Server.Controllers;
 
 /// <summary>
@@ -409,6 +411,26 @@ public sealed class UsersController : ControllerBase
         });
     }
 
+    /// <summary>
+    /// The caller's name for the local-registry authorization checks in <see cref="IAuthService"/>. A federated
+    /// session is passed as <c>federated:&lt;name&gt;</c>: ':' is not a legal local username, so it can never resolve to
+    /// (and borrow the privileges of) a local account that happens to share the federated name; the service then
+    /// fails closed exactly as for any other unresolved actor (TS-18 / CWE-863).
+    /// </summary>
     private string? ResolveActorUsername()
-        => User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? User?.Identity?.Name;
+    {
+        string? name = User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? User?.Identity?.Name;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return name;
+        }
+
+        bool federated = string.Equals(
+            User?.FindFirstValue(BearerAuthenticationDefaults.AuthSourceClaimType),
+            BearerAuthenticationDefaults.FederatedAuthSource,
+            StringComparison.Ordinal);
+        return federated ? FederatedActorPrefix + name : name;
+    }
+
+    internal const string FederatedActorPrefix = "federated:";
 }
