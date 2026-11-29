@@ -1,6 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -105,6 +105,54 @@ public class SigmaTemporalCorrelationTests
         Assert.False(Fires(engine, "NET.PORTSCAN", 12)); // restart
         Assert.False(Fires(engine, "AUTH.FAILED", 13));
         Assert.True(Fires(engine, "PROC.SHELL", 14));
+    }
+
+    private static SigmaRule Detection(string id, params string[] eventNames) => new()
+    {
+        Id = id,
+        Title = id,
+        Selections = { ["selection"] = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase) { ["EventName"] = eventNames.ToList() } },
+        Condition = "selection"
+    };
+
+    [Fact]
+    public void Temporal_Ordered_Rejects_A_Next_Step_Earlier_Than_The_Previous_One()
+    {
+        var engine = Engine(SigmaCorrelationType.TemporalOrdered);
+
+        Assert.False(Fires(engine, "NET.PORTSCAN", 60));
+        Assert.False(Fires(engine, "AUTH.FAILED", 0));    // an hour *before* the scan: not "after" it
+        Assert.False(Fires(engine, "PROC.SHELL", 61));
+        Assert.False(Fires(engine, "AUTH.FAILED", 62));
+        Assert.True(Fires(engine, "PROC.SHELL", 63));     // in order and in window still completes
+    }
+
+    [Fact]
+    public void Temporal_Ordered_An_Event_Matching_First_And_Next_Step_Also_Starts_A_New_Sequence()
+    {
+        var engine = new SigmaRuleEngine();
+        engine.RegisterRule(Detection("first", "X", "Y"));
+        engine.RegisterRule(Detection("second", "Y", "Z"));
+        engine.RegisterRule(Detection("third", "W"));
+        engine.RegisterRule(Temporal(SigmaCorrelationType.TemporalOrdered, "first", "second", "third"));
+
+        Assert.False(Fires(engine, "X", 0));
+        Assert.False(Fires(engine, "Y", 9));    // second step of the 0-minute prefix *and* a new first step
+        Assert.False(Fires(engine, "Z", 10));
+        Assert.True(Fires(engine, "W", 11));    // the 0-minute prefix expired; the 9-minute one completes
+    }
+
+    [Fact]
+    public void Temporal_Rejects_An_Id_And_A_Name_Of_The_Same_Detection()
+    {
+        var engine = new SigmaRuleEngine();
+        var scan = Detection("uuid-123", "NET.PORTSCAN");
+        scan.Name = "port_scan";
+        engine.RegisterRule(scan);
+        engine.RegisterRule(Temporal(SigmaCorrelationType.Temporal, "uuid-123", "port_scan"));
+
+        Assert.False(Fires(engine, "NET.PORTSCAN", 0));   // one event must not satisfy both references
+        Assert.Equal(1, engine.ActiveRuleCount);
     }
 
     [Fact]

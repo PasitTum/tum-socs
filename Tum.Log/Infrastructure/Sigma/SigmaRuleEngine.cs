@@ -215,6 +215,15 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
                 RebuildIndicesUnderLock();
                 var aliasMap = BuildAliasMapUnderLock();
+                var correlation = rule.Correlation!;
+                // A reference may be a rule ID or a name: two spellings of one detection would let a single event (or
+                // two events of one detection) satisfy a temporal correlation. Compare what they resolve to.
+                if (problem == null && correlation.Type is SigmaCorrelationType.Temporal or SigmaCorrelationType.TemporalOrdered &&
+                    correlation.Rules.Select(r => aliasMap.TryGetValue(r, out var id) ? id : r).Distinct(StringComparer.OrdinalIgnoreCase).Count() != correlation.Rules.Count)
+                {
+                    problem = "temporal correlations must not reference the same rule twice";
+                }
+
                 if (problem != null)
                 {
                     _correlations.Remove(rule.Id, aliasMap);
@@ -263,9 +272,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return 0;
             }
 
-            DateTimeOffset cutoff = SigmaCorrelationEngine.SafeSubtractWindow(nowUtc, timespans.Max());
+            // Replay the whole retained history in append order (the order live processing saw), not just the last
+            // timespan sorted by time: threshold resets and out-of-order arrivals then leave the same pending state.
+            // ponytail: exact only as far back as the history given; persist correlation state if that ever matters.
             int replayed = 0;
-            foreach (var entry in history.Where(e => e.TimestampUtc >= cutoff).OrderBy(e => e.TimestampUtc))
+            foreach (var entry in history.Where(e => e.TimestampUtc <= nowUtc))
             {
                 _ = Evaluate(entry);
                 replayed++;

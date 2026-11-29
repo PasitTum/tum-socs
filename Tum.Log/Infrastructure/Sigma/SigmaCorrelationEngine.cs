@@ -190,17 +190,24 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             public bool IsTemporal => Correlation.Type is SigmaCorrelationType.Temporal or SigmaCorrelationType.TemporalOrdered;
 
-            // Per group: when each referenced rule (by index in Correlation.Rules) was last seen. For temporal_ordered,
-            // only a prefix of the sequence is tracked (stage = number of rules matched in order so far).
+            // Per group. temporal: when each referenced rule (by index in Correlation.Rules) was last seen.
+            // temporal_ordered: for each k, the latest-starting in-order prefix that has matched k steps (StageStart[k])
+            // and when its k-th step happened (StageLast[k]); the latest start leaves the most room in the window.
             private readonly Dictionary<string, TemporalProgress> _temporal = new(StringComparer.Ordinal);
 
             private sealed class TemporalProgress
             {
-                public TemporalProgress(int ruleCount) => SeenAt = new DateTimeOffset?[ruleCount];
+                public TemporalProgress(int ruleCount)
+                {
+                    SeenAt = new DateTimeOffset?[ruleCount];
+                    StageStart = new DateTimeOffset?[ruleCount];
+                    StageLast = new DateTimeOffset[ruleCount];
+                }
 
                 public DateTimeOffset?[] SeenAt { get; }
-                public int Stage { get; set; }
-                public DateTimeOffset LastTouched { get; set; }
+                public DateTimeOffset?[] StageStart { get; }
+                public DateTimeOffset[] StageLast { get; }
+                public DateTimeOffset LastTouched { get; set; } = DateTimeOffset.MinValue;
             }
 
             /// <summary>
@@ -225,7 +232,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         _temporal[key] = progress;
                     }
 
-                    progress.LastTouched = ts;
+                    // Monotonic: an out-of-order event must not make a live group look stale to the capacity sweep.
+                    if (ts > progress.LastTouched)
+                    {
+                        progress.LastTouched = ts;
+                    }
+
                     bool complete = Correlation.Type == SigmaCorrelationType.TemporalOrdered
                         ? AdvanceOrdered(progress, matchedIndexes, ts)
                         : AdvanceUnordered(progress, matchedIndexes, ts);
@@ -274,27 +286,52 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             private bool AdvanceOrdered(TemporalProgress progress, List<int> matchedIndexes, DateTimeOffset ts)
             {
-                // The sequence must complete within Timespan of its first step; a stale prefix is dropped.
-                if (progress.Stage > 0 && ts - progress.SeenAt[0]!.Value > Correlation.Timespan)
+                int n = progress.StageStart.Length;
+                // Highest stage first, so one event never counts as two consecutive steps of the same prefix.
+                for (int k = n - 1; k >= 1; k--)
                 {
-                    Array.Clear(progress.SeenAt);
-                    progress.Stage = 0;
+                    if (progress.StageStart[k] is not { } start)
+                    {
+                        continue;
+                    }
+
+                    if (ts - start > Correlation.Timespan)
+                    {
+                        progress.StageStart[k] = null;   // the sequence must complete within Timespan of its first step
+                        continue;
+                    }
+
+                    // Next expected step, not earlier than the prefix's previous step (an older event cannot follow it).
+                    if (!matchedIndexes.Contains(k) || ts < progress.StageLast[k])
+                    {
+                        continue;
+                    }
+
+                    if (k + 1 == n)
+                    {
+                        return true;
+                    }
+
+                    if (progress.StageStart[k + 1] is not { } existing || start >= existing)
+                    {
+                        progress.StageStart[k + 1] = start;
+                        progress.StageLast[k + 1] = ts;
+                    }
                 }
 
-                if (progress.Stage > 0 && matchedIndexes.Contains(progress.Stage))
+                // A matching first step always starts a new prefix (even if the same event also advanced an older one).
+                if (matchedIndexes.Contains(0) && (progress.StageStart[1] is not { } current || ts >= current))
                 {
-                    progress.SeenAt[progress.Stage] = ts;
-                    progress.Stage++;
-                }
-                else if (matchedIndexes.Contains(0))
-                {
-                    // A (new) first step: restart from the latest start, which leaves the most room in the window.
-                    Array.Clear(progress.SeenAt);
-                    progress.SeenAt[0] = ts;
-                    progress.Stage = 1;
+                    if (n == 1)
+                    {
+                        return true;
+                    }
+
+                    progress.StageStart[1] = ts;
+                    progress.StageLast[1] = ts;
                 }
 
-                return progress.Stage == progress.SeenAt.Length;
+                return false;
             }
 
             private void EnsureTemporalCapacity(DateTimeOffset now)
