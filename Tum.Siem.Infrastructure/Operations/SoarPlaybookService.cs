@@ -170,6 +170,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
                                  .OrderBy(r => r.CreatedAtUtc).Take(MaxRuns / 10).Select(r => r.Id).ToList())
                     {
                         _runs.Remove(old);
+                        _escalationDelivered.Remove(old);   // markers live only as long as their run
                     }
                 }
 
@@ -301,9 +302,11 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
             }
         }
 
-        run = run with { Results = results, Status = results.All(r => r.Succeeded) ? SoarRunStatuses.Completed : SoarRunStatuses.Failed };
         lock (_lock)
         {
+            // Keep an escalation delivered while the steps ran (the stored record may be newer than this copy).
+            bool escalated = run.Escalated || _escalationDelivered.Contains(run.Id) || (_runs.TryGetValue(run.Id, out var stored) && stored.Escalated);
+            run = run with { Results = results, Status = results.All(r => r.Succeeded) ? SoarRunStatuses.Completed : SoarRunStatuses.Failed, Escalated = escalated };
             _runs[run.Id] = run;
         }
 
@@ -380,9 +383,9 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
                     if (delivered > 0)
                     {
                         // Recorded whatever state the run is in now, so a restore after a failed decision keeps it.
-                        _escalationDelivered.Add(r.Id);
-                        if (_runs.TryGetValue(r.Id, out var current))
+                        if (_runs.TryGetValue(r.Id, out var current))   // an evicted run gets no marker
                         {
+                            _escalationDelivered.Add(r.Id);
                             _runs[r.Id] = current with { Escalated = true };
                         }
                     }
