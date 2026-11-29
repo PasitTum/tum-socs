@@ -24,6 +24,9 @@ public static class ContainmentStatuses
     public const string ApprovedAwaitingExecutor = "approved-awaiting-executor";
     public const string Executed = "executed";
     public const string ExecutionFailed = "execution-failed";
+
+    /// <summary>The executor was interrupted and may have partly run: reconcile with the backend; never re-executed automatically.</summary>
+    public const string ExecutionInterrupted = "execution-interrupted";
 }
 
 /// <summary>An AI-recommended containment action and, once decided, who decided what and why.</summary>

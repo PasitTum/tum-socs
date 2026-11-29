@@ -19,18 +19,23 @@ const MIN_JUSTIFICATION = 10;
 /** AI-recommended containment as approval cards: nothing runs until an analyst approves with a justification. */
 export const ContainmentProposalCards: React.FC<ContainmentProposalCardsProps> = ({ proposals, canDecide, isTh, onDecided }) => {
   const [justification, setJustification] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState<string | null>(null);
+  // Every in-flight decision, so one request finishing never re-enables another proposal's buttons.
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<Record<string, string>>({});
 
   const decide = async (p: ContainmentProposal, decision: 'approve' | 'reject') => {
-    setBusy(p.id);
+    setBusy((prev) => new Set(prev).add(p.id));
     setError((prev) => ({ ...prev, [p.id]: '' }));
     try {
       onDecided(await siemApi.decideContainmentProposal(p.id, decision, justification[p.id] ?? ''));
     } catch (err) {
       setError((prev) => ({ ...prev, [p.id]: err instanceof Error ? err.message : 'Decision failed' }));
     } finally {
-      setBusy(null);
+      setBusy((prev) => {
+        const next = new Set(prev);
+        next.delete(p.id);
+        return next;
+      });
     }
   };
 
@@ -73,7 +78,7 @@ export const ContainmentProposalCards: React.FC<ContainmentProposalCardsProps> =
                   <div className="flex gap-2">
                     <button
                       type="button"
-                      disabled={busy === p.id || text.trim().length < MIN_JUSTIFICATION}
+                      disabled={busy.has(p.id) || text.trim().length < MIN_JUSTIFICATION}
                       onClick={() => void decide(p, 'approve')}
                       className="px-2.5 py-1 rounded-[3px] bg-[var(--state-critical)] text-white disabled:opacity-40"
                     >
@@ -81,7 +86,7 @@ export const ContainmentProposalCards: React.FC<ContainmentProposalCardsProps> =
                     </button>
                     <button
                       type="button"
-                      disabled={busy === p.id || text.trim().length < MIN_JUSTIFICATION}
+                      disabled={busy.has(p.id) || text.trim().length < MIN_JUSTIFICATION}
                       onClick={() => void decide(p, 'reject')}
                       className="px-2.5 py-1 rounded-[3px] border border-[var(--border-strong)] text-[var(--ink-primary)] disabled:opacity-40"
                     >
