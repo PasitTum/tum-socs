@@ -142,6 +142,35 @@ public class SigmaTemporalCorrelationTests
         Assert.True(Fires(engine, "W", 11));    // the 0-minute prefix expired; the 9-minute one completes
     }
 
+    [Theory]
+    [InlineData("NET.PORTSCAN:0", "AUTH.FAILED:2", "AUTH.FAILED:8", "PROC.SHELL:5")]    // a later B must not hide B@2
+    [InlineData("NET.PORTSCAN:0", "NET.PORTSCAN:8", "AUTH.FAILED:5", "PROC.SHELL:6")]   // a later A must not hide A@0
+    public void Temporal_Ordered_Fires_For_Any_In_Order_Subsequence_Despite_Out_Of_Order_Arrival(params string[] events)
+    {
+        var engine = Engine(SigmaCorrelationType.TemporalOrdered);
+        bool fired = false;
+        foreach (string e in events)
+        {
+            var parts = e.Split(':');
+            fired |= Fires(engine, parts[0], int.Parse(parts[1]));
+        }
+
+        Assert.True(fired);
+    }
+
+    [Fact]
+    public void Temporal_Duplicate_Alias_Is_Caught_When_The_Detection_Registers_After_The_Correlation()
+    {
+        var engine = new SigmaRuleEngine();
+        engine.RegisterRule(Temporal(SigmaCorrelationType.Temporal, "uuid-123", "port_scan"));   // both unresolved yet
+        var scan = Detection("uuid-123", "NET.PORTSCAN");
+        scan.Name = "port_scan";
+        engine.RegisterRule(scan);
+
+        Assert.False(Fires(engine, "NET.PORTSCAN", 0));
+        Assert.False(Fires(engine, "NET.PORTSCAN", 1));
+    }
+
     [Fact]
     public void Temporal_Rejects_An_Id_And_A_Name_Of_The_Same_Detection()
     {
