@@ -239,4 +239,13 @@ public sealed class WaveCComplianceAndConnectorsTests
     [InlineData("Brute force", false)]
     public void Ai_Coverage_Counts_Only_Whole_AI_Or_LLM_Title_Tokens(string title, bool expected)
         => Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.ComplianceFrameworksService.IsAiTitle(title));
+
+    [Theory]
+    [InlineData("atlas.ai.prompt_injection", true)]
+    [InlineData("ai_security", true)]
+    [InlineData("owasp.llm-top10", true)]
+    [InlineData("tum.provenance.ai-suggested", false)]   // who wrote the rule, not AI attack coverage
+    [InlineData("attack.reconnaissance", false)]
+    public void Ai_Coverage_Tags_Exclude_Provenance(string tag, bool expected)
+        => Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.ComplianceFrameworksService.IsAiTag(tag));
 }

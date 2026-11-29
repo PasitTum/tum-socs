@@ -57,9 +57,13 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         _controlPlaneStore = controlPlaneStore;
     }
 
-    /// <summary>A tag whose dot/dash/underscore-separated segments include "ai" or "llm" (attack.reconnaissance does not).</summary>
-    private static bool IsAiTag(string tag)
-        => tag.Split(['.', '-', '_', ':', '/'], StringSplitOptions.RemoveEmptyEntries)
+    /// <summary>
+    /// A tag whose dot/dash/underscore-separated segments include "ai" or "llm" (attack.reconnaissance does not).
+    /// Provenance tags (tum.provenance.ai-suggested) say who wrote the rule, not what it detects, so they never count.
+    /// </summary>
+    public static bool IsAiTag(string tag)
+        => !tag.StartsWith("tum.provenance.", StringComparison.OrdinalIgnoreCase) &&
+           tag.Split(['.', '-', '_', ':', '/'], StringSplitOptions.RemoveEmptyEntries)
               .Any(segment => segment.Equals("ai", StringComparison.OrdinalIgnoreCase) || segment.Equals("llm", StringComparison.OrdinalIgnoreCase));
 
     private static readonly Regex AiTitleToken = new(@"(?<![A-Za-z])(?:AI|LLM)(?![A-Za-z])", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
