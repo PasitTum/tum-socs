@@ -130,7 +130,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
     private readonly string? _configuredIssuer;
     private readonly string? _revokedJtisFilePath;
     private readonly string? _issuedIssuersFilePath;
+    private readonly ConcurrentDictionary<string, byte> _persistedIssuers = new(StringComparer.OrdinalIgnoreCase);
     private volatile bool _revocationStoreCorrupted;
+    private long _revokedJtisFileStamp = long.MinValue;
     private bool _disposed;
 
     public OidcProviderService(
@@ -193,7 +195,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     public OidcDiscoveryDocument GetDiscoveryDocument(string issuerBaseUrl)
     {
-        string issuer = NormalizeIssuer(issuerBaseUrl);
+        // Same selection as MintTokenBundleLocked: a client validating iss against discovery must see the signed value.
+        string issuer = _configuredIssuer ?? NormalizeIssuer(issuerBaseUrl);
         return new OidcDiscoveryDocument
         {
             Issuer = issuer,
@@ -386,6 +389,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     public OidcTokenPrincipal? ValidateAccessToken(string? token)
     {
+        SyncRevocationsFromDisk();
         if (_revocationStoreCorrupted)
         {
             return null;
@@ -503,7 +507,13 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             PruneExpiredRefreshTokensLocked(now);
             if (_refreshTokens.TryGetValue(tokenHash, out var refreshEntry))
             {
-                RevokeTokenFamilyLocked(refreshEntry.FamilyId, now, "Explicit RFC 7009 refresh token revocation");
+                // The entry stays in _refreshTokens (marked revoked), so a retry after a storage failure lands here
+                // again and re-persists the family before success is reported.
+                if (!RevokeTokenFamilyLocked(refreshEntry.FamilyId, now, "Explicit RFC 7009 refresh token revocation"))
+                {
+                    throw new OidcRevocationStorageException();
+                }
+
                 return true;
             }
         }
@@ -541,11 +551,12 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             PruneExpiredRevokedJtis(now);
             DateTimeOffset expiresAtUtc = new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero);
             DateTimeOffset effectiveExp = expiresAtUtc > now ? expiresAtUtc : now.AddMinutes(5);
-            _revokedJtis[jti] = effectiveExp;
+            // Never roll back: an earlier (or concurrent) revocation of the same jti must survive a failed write, and
+            // keeping an unpersisted one in memory only makes this process stricter until the client retries.
+            _revokedJtis.AddOrUpdate(jti, effectiveExp, (_, current) => current > effectiveExp ? current : effectiveExp);
             if (!PersistRevokedJtis())
             {
-                _revokedJtis.TryRemove(new KeyValuePair<string, DateTimeOffset>(jti, effectiveExp));
-                return false;
+                throw new OidcRevocationStorageException();
             }
             _logger.LogInformation("Revoked OIDC JWT jti '{Jti}' via RFC 7009.", jti);
             return true;
@@ -984,8 +995,10 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         };
     }
 
-    private void RevokeTokenFamilyLocked(string familyId, DateTimeOffset now, string reason)
+    /// <returns><c>false</c> if the family's access-token revocations could not be persisted (still revoked in memory).</returns>
+    private bool RevokeTokenFamilyLocked(string familyId, DateTimeOffset now, string reason)
     {
+        bool persisted = true;
         _revokedFamilies.Add(familyId);
 
         foreach (var entry in _refreshTokens.Values)
@@ -1005,7 +1018,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
             if (jtis.Count > 0)
             {
-                PersistRevokedJtis();
+                persisted = PersistRevokedJtis();
             }
         }
 
@@ -1013,6 +1026,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             "Revoked OAuth 2.0 token family '{FamilyId}': {Reason}.",
             familyId,
             reason);
+        return persisted;
     }
 
     private bool ValidateTokenLifetime(DateTime? notBefore, DateTime? expires, TimeSpan clockSkew)
@@ -1481,17 +1495,31 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             return normalized;
         }
 
-        if (!_issuedIssuers.IsEmpty)
+        // Another replica on the shared volume may have issued for this issuer: reload before rejecting. Only tokens
+        // whose signature already verified get here, so forged tokens cannot drive these reads.
+        if (!_issuedIssuers.ContainsKey(normalized) && _issuedIssuersFilePath != null)
         {
-            if (!_issuedIssuers.ContainsKey(normalized))
+            lock (_persistenceLock)
             {
-                throw new SecurityTokenInvalidIssuerException($"Token issuer '{normalized}' is not recognized by this provider.");
+                try
+                {
+                    MergeIssuersFromFileLocked(_issuedIssuersFilePath);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to reload persisted OIDC issuers from {Path}.", _issuedIssuersFilePath);
+                }
             }
+        }
 
+        if (_issuedIssuers.ContainsKey(normalized))
+        {
             return normalized;
         }
 
-        throw new SecurityTokenInvalidIssuerException("Token issuer cannot be verified because no issuer has been configured or issued.");
+        throw _issuedIssuers.IsEmpty
+            ? new SecurityTokenInvalidIssuerException("Token issuer cannot be verified because no issuer has been configured or issued.")
+            : new SecurityTokenInvalidIssuerException($"Token issuer '{normalized}' is not recognized by this provider.");
     }
 
     private void RecordIssuedIssuer(string issuer)
@@ -1501,7 +1529,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             return;
         }
 
-        if (_issuedIssuers.TryAdd(issuer, 0) && _issuedIssuersFilePath != null)
+        _issuedIssuers.TryAdd(issuer, 0);
+        // Retry on every mint until the issuer is on disk: a failed first write must not leave it memory-only.
+        if (_issuedIssuersFilePath != null && !_persistedIssuers.ContainsKey(issuer))
         {
             PersistIssuedIssuers();
         }
@@ -1512,27 +1542,16 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         lock (_persistenceLock)
         {
             DateTimeOffset now = _timeProvider.GetUtcNow();
-            if (_revokedJtisFilePath != null && File.Exists(_revokedJtisFilePath))
+            if (_revokedJtisFilePath != null)
             {
                 try
                 {
-                    string json = File.ReadAllText(_revokedJtisFilePath, Encoding.UTF8);
-                    var persisted = JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset>>(json);
-                    if (persisted == null)
+                    if (ReadRevokedJtisFile(_revokedJtisFilePath) is { } persisted)
                     {
-                        _revocationStoreCorrupted = true;
-                        _logger.LogError("Persisted OIDC revoked JTI list at {Path} deserialized as null; failing closed on OIDC access token validation.", _revokedJtisFilePath);
+                        MergeRevokedJtis(persisted, now);
                     }
-                    else
-                    {
-                        foreach (var kvp in persisted)
-                        {
-                            if (!string.IsNullOrWhiteSpace(kvp.Key) && kvp.Value > now)
-                            {
-                                _revokedJtis[kvp.Key] = kvp.Value;
-                            }
-                        }
-                    }
+
+                    _revokedJtisFileStamp = FileStamp(_revokedJtisFilePath);
                 }
                 catch (Exception ex)
                 {
@@ -1541,22 +1560,11 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 }
             }
 
-            if (_issuedIssuersFilePath != null && File.Exists(_issuedIssuersFilePath))
+            if (_issuedIssuersFilePath != null)
             {
                 try
                 {
-                    string json = File.ReadAllText(_issuedIssuersFilePath, Encoding.UTF8);
-                    var issuers = JsonSerializer.Deserialize<List<string>>(json);
-                    if (issuers != null)
-                    {
-                        foreach (string iss in issuers)
-                        {
-                            if (!string.IsNullOrWhiteSpace(iss))
-                            {
-                                _issuedIssuers[NormalizeIssuer(iss)] = 0;
-                            }
-                        }
-                    }
+                    MergeIssuersFromFileLocked(_issuedIssuersFilePath);
                 }
                 catch (Exception ex)
                 {
@@ -1566,6 +1574,102 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Reads the revoked-JTI file. Returns <c>null</c> only when the file does not exist (first run). Any other failure
+    /// (unreadable, a directory at the path, malformed or null JSON) throws, so callers fail closed.
+    /// </summary>
+    private static Dictionary<string, DateTimeOffset>? ReadRevokedJtisFile(string path)
+    {
+        string json;
+        try
+        {
+            json = File.ReadAllText(path, Encoding.UTF8);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+
+        return JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset>>(json)
+               ?? throw new InvalidDataException($"Persisted OIDC revoked JTI list at {path} deserialized as null.");
+    }
+
+    private void MergeRevokedJtis(Dictionary<string, DateTimeOffset> persisted, DateTimeOffset now)
+    {
+        foreach (var (jti, exp) in persisted)
+        {
+            if (!string.IsNullOrWhiteSpace(jti) && exp > now)
+            {
+                _revokedJtis.AddOrUpdate(jti, exp, (_, current) => current > exp ? current : exp);
+            }
+        }
+    }
+
+    /// <summary>ponytail: change detection by mtime + length; a same-tick rewrite of equal length is seen on the next change.</summary>
+    private static long FileStamp(string path)
+    {
+        var info = new FileInfo(path);
+        return info.Exists ? info.LastWriteTimeUtc.Ticks ^ (info.Length << 1) : 0;
+    }
+
+    /// <summary>
+    /// Picks up revocations other replicas wrote to the shared file since this process last read it. A file that can
+    /// no longer be read quarantines OIDC validation; one that reads cleanly again is a restored, trusted list.
+    /// </summary>
+    private void SyncRevocationsFromDisk()
+    {
+        string? path = _revokedJtisFilePath;
+        if (path == null)
+        {
+            return;
+        }
+
+        long stamp;
+        try
+        {
+            stamp = FileStamp(path);
+        }
+        catch (Exception)
+        {
+            stamp = -1;
+        }
+
+        if (stamp == Interlocked.Read(ref _revokedJtisFileStamp))
+        {
+            return;
+        }
+
+        lock (_persistenceLock)
+        {
+            if (stamp == Interlocked.Read(ref _revokedJtisFileStamp))
+            {
+                return;
+            }
+
+            try
+            {
+                if (ReadRevokedJtisFile(path) is { } persisted)
+                {
+                    MergeRevokedJtis(persisted, _timeProvider.GetUtcNow());
+                    _revocationStoreCorrupted = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                _revocationStoreCorrupted = true;
+                _logger.LogError(ex, "Persisted OIDC revoked JTI list at {Path} is unreadable; failing closed on OIDC access token validation.", path);
+            }
+
+            Interlocked.Exchange(ref _revokedJtisFileStamp, stamp);
+        }
+    }
+
+    /// <summary>
+    /// Writes the revoked-JTI list. Under a cross-process lock it first merges what is on disk (entries other replicas
+    /// stored since this process loaded), so a whole-file write never drops them. If the file exists but cannot be
+    /// read, it is left untouched and the write fails: overwriting it with only the JTIs this process knows would turn
+    /// an unreadable list into an incomplete one that looks trusted after the next restart.
+    /// </summary>
     private bool PersistRevokedJtis()
     {
         if (_revokedJtisFilePath == null)
@@ -1577,12 +1681,24 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         {
             try
             {
+                using FileStream fileLock = AcquireFileLock(_revokedJtisFilePath);
                 DateTimeOffset now = _timeProvider.GetUtcNow();
+                var onDisk = ReadRevokedJtisFile(_revokedJtisFilePath);
+                if (onDisk != null)
+                {
+                    MergeRevokedJtis(onDisk, now);
+                }
+
                 var active = _revokedJtis
                     .Where(kvp => kvp.Value > now)
                     .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
                 WriteJsonAtomically(_revokedJtisFilePath, active);
-                _revocationStoreCorrupted = false;
+                if (onDisk != null)
+                {
+                    _revocationStoreCorrupted = false; // the complete on-disk list was readable and is now merged
+                }
+
+                Interlocked.Exchange(ref _revokedJtisFileStamp, FileStamp(_revokedJtisFilePath));
                 return true;
             }
             catch (Exception ex)
@@ -1593,6 +1709,31 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         }
     }
 
+    /// <summary>Merges persisted issuers into memory and marks them as on disk. A missing file is a no-op.</summary>
+    private void MergeIssuersFromFileLocked(string path)
+    {
+        string json;
+        try
+        {
+            json = File.ReadAllText(path, Encoding.UTF8);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return;
+        }
+
+        foreach (string iss in JsonSerializer.Deserialize<List<string>>(json) ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(iss))
+            {
+                string normalized = NormalizeIssuer(iss);
+                _issuedIssuers[normalized] = 0;
+                _persistedIssuers[normalized] = 0;
+            }
+        }
+    }
+
+    /// <summary>Writes the union of the on-disk and in-memory issuers under a cross-process lock.</summary>
     private void PersistIssuedIssuers()
     {
         if (_issuedIssuersFilePath == null)
@@ -1604,11 +1745,52 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         {
             try
             {
-                WriteJsonAtomically(_issuedIssuersFilePath, _issuedIssuers.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList());
+                using FileStream fileLock = AcquireFileLock(_issuedIssuersFilePath);
+                try
+                {
+                    MergeIssuersFromFileLocked(_issuedIssuersFilePath);
+                }
+                catch (JsonException ex)
+                {
+                    _logger.LogWarning(ex, "Persisted OIDC issuers at {Path} are malformed; rewriting them from memory.", _issuedIssuersFilePath);
+                }
+
+                var all = _issuedIssuers.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
+                WriteJsonAtomically(_issuedIssuersFilePath, all);
+                foreach (string issuer in all)
+                {
+                    _persistedIssuers[issuer] = 0;
+                }
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to persist OIDC issuers to {Path}.", _issuedIssuersFilePath);
+                _logger.LogWarning(ex, "Failed to persist OIDC issuers to {Path}; retrying on the next token issue.", _issuedIssuersFilePath);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Exclusive lock shared by every replica on the storage volume (FileShare.None maps to flock on Unix).
+    /// ponytail: advisory lock file with a short spin; needs a shared filesystem with working locks (NFSv4, most RWX CSI drivers).
+    /// </summary>
+    private static FileStream AcquireFileLock(string targetPath)
+    {
+        string lockPath = targetPath + ".lock";
+        string? dir = Path.GetDirectoryName(lockPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException) when (attempt < 100)
+            {
+                Thread.Sleep(20);
             }
         }
     }

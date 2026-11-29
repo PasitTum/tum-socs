@@ -127,7 +127,19 @@ public sealed class AuthController : ControllerBase
             string rawToken = authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
                 ? authHeader.Substring(7).Trim()
                 : authHeader.Trim();
-            revoked = _oidcProvider.RevokeToken(rawToken);
+            try
+            {
+                revoked = _oidcProvider.RevokeToken(rawToken);
+            }
+            catch (OidcRevocationStorageException ex)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+                {
+                    Title = "Logout could not be completed",
+                    Detail = ex.Message,
+                    Status = StatusCodes.Status503ServiceUnavailable
+                });
+            }
         }
         return Ok(new { message = "Logged out successfully", revoked });
     }
