@@ -142,9 +142,46 @@ class _ImgSrcParser(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
+def strip_inline_code_spans(text: str) -> str:
+    """Blank out CommonMark inline backtick code spans while preserving newlines and line counts."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+        tick_start = i
+        while i < n and text[i] == "`":
+            i += 1
+        tick_len = i - tick_start
+        # Find matching closing run of exact length tick_len
+        search_pos = i
+        matched_end = -1
+        while search_pos < n:
+            idx = text.find("`", search_pos)
+            if idx == -1:
+                break
+            run_end = idx
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            if run_end - idx == tick_len:
+                matched_end = run_end
+                break
+            search_pos = run_end
+        if matched_end != -1:
+            span = text[tick_start:matched_end]
+            out.append("".join("\n" if ch == "\n" else " " for ch in span))
+            i = matched_end
+        else:
+            out.append(text[tick_start:i])
+    return "".join(out)
+
+
 def extract_img_srcs(html_block: str, start_line: int) -> list[tuple[int, str]]:
     parser = _ImgSrcParser(start_line)
-    parser.feed(html_block)
+    parser.feed(strip_inline_code_spans(html_block))
     parser.close()
     return parser.results
 
@@ -375,6 +412,12 @@ def run_self_tests() -> int:
             '<img\n  alt="multiline"\n  src="missing-multiline.png" />\n',
             root,
             "missing-multiline.png",
+        )
+        expect_fail(
+            "inline-script-then-broken-img",
+            'Use `<script>` here.\n<img src="missing-after-script.png" />\n',
+            root,
+            "missing-after-script.png",
         )
 
         # YAML duplicate-key & YAML 1.2 GitHub-compatible passing controls
