@@ -110,6 +110,42 @@ namespace Tum.Trust.Security.Tests
             Assert.True(await chain.VerifyChainIntegrityAsync());
         }
 
+        /// <summary>Writes the batch, then fails before the fsync completes (once).</summary>
+        private sealed class FlushFailsOnceChain(TumLogOptions options) : TamperProofLogChain(options)
+        {
+            public bool FailNext { get; set; }
+
+            protected override async Task WriteAndSyncAsync(FileStream stream, ReadOnlyMemory<byte> lines)
+            {
+                await stream.WriteAsync(lines);
+                await stream.FlushAsync();
+                if (FailNext)
+                {
+                    FailNext = false;
+                    throw new IOException("simulated fsync failure");
+                }
+
+                stream.Flush(flushToDisk: true);
+            }
+        }
+
+        [Fact]
+        public async Task A_Batch_Whose_Fsync_Fails_Leaves_No_Bytes_Behind_And_The_Chain_Continues_Linked()
+        {
+            var chain = new FlushFailsOnceChain(new TumLogOptions { StorageDirectory = _dir });
+            await chain.AppendEntryAsync(Entry(0));
+            long before = Directory.GetFiles(_dir, "tumlog_*.jsonl").Sum(f => new FileInfo(f).Length);
+
+            chain.FailNext = true;
+            await Assert.ThrowsAsync<IOException>(() => chain.AppendEntryAsync(Entry(1)));
+
+            Assert.Equal(before, Directory.GetFiles(_dir, "tumlog_*.jsonl").Sum(f => new FileInfo(f).Length));   // rolled back
+            await chain.AppendEntryAsync(Entry(2));
+            Assert.Equal(2, LedgerLines(_dir));
+            Assert.True(await chain.VerifyChainIntegrityAsync());
+            Assert.True(await new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir }).VerifyChainIntegrityAsync());
+        }
+
         [Fact]
         public async Task An_Append_Cancelled_Before_It_Is_Batched_Is_Not_Written()
         {

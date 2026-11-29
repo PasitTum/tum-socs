@@ -158,6 +158,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 throw new InvalidOperationException(_appendBlockedReason);
             }
 
+            // A caller that is already cancelled never joins the queue (a batch could otherwise write it anyway).
+            cancellationToken.ThrowIfCancellationRequested();
             var pending = new PendingAppend(entry);
             _pendingAppends.Enqueue(pending);
 
@@ -782,17 +784,58 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             EnsureStorageDirectoryExists();
             string dateFile = Path.Combine(_options.StorageDirectory, $"tumlog_{DateTime.UtcNow:yyyyMMdd}.jsonl");
 
-            using var fs = new FileStream(
+            var fs = new FileStream(
                 dateFile,
                 FileMode.Append,
                 FileAccess.Write,
                 FileShare.Read,
                 64 * 1024,
                 FileOptions.Asynchronous);
+            long startLength = fs.Length;
+            try
+            {
+                await WriteAndSyncAsync(fs, lines).ConfigureAwait(false);
+            }
+            catch
+            {
+                // The batch is not acknowledged, so none of its bytes may stay: a later batch chains from the old head
+                // and would leave unlinked lines behind it. Cut the file back to its pre-batch length.
+                await fs.DisposeAsync().ConfigureAwait(false);
+                ReconcileAfterFailedWrite(dateFile, startLength);
+                throw;
+            }
 
-            await fs.WriteAsync(lines).ConfigureAwait(false);
-            await fs.FlushAsync().ConfigureAwait(false);
-            fs.Flush(flushToDisk: true);
+            await fs.DisposeAsync().ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Writes the batch and makes it durable (<c>Flush(true)</c>). Overridable so storage failures between the
+        /// write and the fsync can be exercised; implementations must leave durability to this method.
+        /// </summary>
+        protected virtual async Task WriteAndSyncAsync(FileStream stream, ReadOnlyMemory<byte> lines)
+        {
+            await stream.WriteAsync(lines).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+            stream.Flush(flushToDisk: true);
+        }
+
+        /// <summary>Truncates the day file to its pre-batch length; if that fails, appends stay blocked (fail closed).</summary>
+        private void ReconcileAfterFailedWrite(string path, long preBatchLength)
+        {
+            try
+            {
+                using var repair = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                if (repair.Length > preBatchLength)
+                {
+                    repair.SetLength(preBatchLength);
+                    repair.Flush(flushToDisk: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _appendBlockedReason =
+                    $"A failed ledger write could not be rolled back ({ex.Message}); appends are blocked until the ledger file is repaired and the service restarted.";
+            }
         }
     }
 }
