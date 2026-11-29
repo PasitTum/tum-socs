@@ -12,6 +12,7 @@ using Tum.Siem.Application.Contracts.Detection;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Detection;
 using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Siem.Server.Controllers;
@@ -42,6 +43,31 @@ public sealed class SigmaController : ControllerBase
     /// <summary>
     /// Gets metrics and full inventory of currently loaded SigmaHQ detection rules (including disabled rules).
     /// </summary>
+    /// <summary>
+    /// Dry-runs candidate Sigma YAML against sealed history and the benign corpus in an isolated engine: match counts,
+    /// a false-positive preview and sample events (metadata only). Nothing is registered or alerted.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.RulesWrite)]
+    [HttpPost("backtest")]
+    [ProducesResponseType(typeof(SigmaBacktestResult), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    public IActionResult Backtest([FromBody] SigmaBacktestRequest? request, [FromServices] SigmaBacktestService backtest, CancellationToken cancellationToken)
+    {
+        if (request == null)
+        {
+            return BadRequest(new ProblemDetails { Title = "Invalid backtest request", Status = StatusCodes.Status400BadRequest });
+        }
+
+        try
+        {
+            return Ok(backtest.Run(request, cancellationToken));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails { Title = "Invalid candidate rule", Detail = ex.Message, Status = StatusCodes.Status400BadRequest });
+        }
+    }
+
     [Authorize(Policy = SiemPermissions.RulesRead)]
     [HttpGet("rules")]
     [ProducesResponseType(typeof(SigmaRulesCountResponse), StatusCodes.Status200OK)]
