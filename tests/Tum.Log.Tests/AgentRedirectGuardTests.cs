@@ -16,7 +16,7 @@ using Xunit;
 
 namespace Tum.Trust.Security.Tests;
 
-/// <summary>TS-19 / CWE-441: the agent must never re-send X-Agent-Token to a redirect target.</summary>
+/// <summary>CWE-441: the agent must never re-send X-Agent-Token to a redirect target.</summary>
 public sealed class AgentRedirectGuardTests : IDisposable
 {
     private const string Token = "agent-secret-token-ts19";
@@ -137,6 +137,31 @@ public sealed class AgentRedirectGuardTests : IDisposable
 
         Assert.False(result.Success);
         Assert.Contains("redirected", result.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Redirect_With_A_Stalled_Body_Is_Refused_After_One_Attempt_Without_Waiting_For_The_Body()
+    {
+        using var configured = new RecordingServer(async ctx =>
+        {
+            ctx.Response.StatusCode = 307;
+            ctx.Response.RedirectLocation = _attacker.BaseUrl + "/";
+            ctx.Response.ContentLength64 = 1000;
+            await ctx.Response.OutputStream.WriteAsync(new byte[10]);   // headers flushed, body never finished
+            await ctx.Response.OutputStream.FlushAsync();
+            await Task.Delay(TimeSpan.FromSeconds(6));
+        });
+
+        var options = Options(configured.BaseUrl);
+        options.HttpTimeoutSeconds = 3;
+        using var client = new SiemServerClient(options, initialBackoff: TimeSpan.FromMilliseconds(1));
+        var started = DateTime.UtcNow;
+        var result = await client.SendHeartbeatAsync(Heartbeat());
+
+        Assert.Equal(307, result.StatusCode);
+        Assert.Contains("redirect", result.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(configured.TokensSeen);
+        Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(3), "must not wait for the body or retry");
     }
 
     [Fact]
