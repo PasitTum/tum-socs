@@ -47,6 +47,8 @@ public sealed class SyslogListenerService : BackgroundService
     private TcpListener? _tcp;
     private TcpListener? _tls;
     private X509Certificate2? _tlsCertificate;
+    private X509Certificate2Collection? _tlsIntermediates;
+    private SslStreamCertificateContext? _tlsContext;
     private X509Certificate2Collection? _clientCaRoots;
     private long _droppedMessages;
     private long _ingestedMessages;
@@ -108,7 +110,10 @@ public sealed class SyslogListenerService : BackgroundService
         if (_options.TlsPort is { } tlsPort)
         {
             // Fail start-up loudly on a missing or unreadable certificate rather than silently running without TLS.
-            _tlsCertificate = LoadTlsCertificate(_options);
+            (_tlsCertificate, _tlsIntermediates) = LoadTlsCertificate(_options);
+            // Build the certificate context (chain incl. bundled intermediates) once, offline, at start-up: per-connection
+            // preparation could otherwise download issuers synchronously, outside the handshake timeout.
+            _tlsContext = SslStreamCertificateContext.Create(_tlsCertificate, _tlsIntermediates, offline: true);
             if (!string.IsNullOrWhiteSpace(_options.TlsClientCaPath))
             {
                 if (!File.Exists(_options.TlsClientCaPath))
@@ -140,7 +145,7 @@ public sealed class SyslogListenerService : BackgroundService
             await Task.WhenAll(
                 ReceiveUdpAsync(stoppingToken),
                 AcceptTcpAsync(_tcp, null, stoppingToken),
-                AcceptTcpAsync(_tls, _tlsCertificate, stoppingToken)).ConfigureAwait(false);
+                AcceptTcpAsync(_tls, _tlsContext, stoppingToken)).ConfigureAwait(false);
         }
         finally
         {
@@ -184,6 +189,13 @@ public sealed class SyslogListenerService : BackgroundService
         _tcp?.Stop();
         _tls?.Stop();
         _tlsCertificate?.Dispose();
+        if (_tlsIntermediates != null)
+        {
+            foreach (var intermediate in _tlsIntermediates)
+            {
+                intermediate.Dispose();
+            }
+        }
         _connectionSlots.Dispose();
         base.Dispose();
     }
@@ -227,7 +239,7 @@ public sealed class SyslogListenerService : BackgroundService
         }
     }
 
-    private async Task AcceptTcpAsync(TcpListener? listener, X509Certificate2? tlsCertificate, CancellationToken stoppingToken)
+    private async Task AcceptTcpAsync(TcpListener? listener, SslStreamCertificateContext? tlsContext, CancellationToken stoppingToken)
     {
         if (listener == null)
         {
@@ -264,7 +276,7 @@ public sealed class SyslogListenerService : BackgroundService
             // Register before attaching cleanup: if the handler has already finished, the continuation
             // runs inline, and it must find the entry to remove or the dictionary would grow forever.
             var id = Guid.NewGuid();
-            var handler = HandleConnectionAsync(socket, tlsCertificate, stoppingToken);
+            var handler = HandleConnectionAsync(socket, tlsContext, stoppingToken);
             _connections[id] = handler;
             _ = handler.ContinueWith(_ => ReleaseConnection(id), CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -287,7 +299,7 @@ public sealed class SyslogListenerService : BackgroundService
     /// <summary>Open TCP connections (for diagnostics and tests).</summary>
     public int OpenTcpConnections => _connections.Count;
 
-    private async Task HandleConnectionAsync(Socket socket, X509Certificate2? tlsCertificate, CancellationToken stoppingToken)
+    private async Task HandleConnectionAsync(Socket socket, SslStreamCertificateContext? tlsContext, CancellationToken stoppingToken)
     {
         var peer = (socket.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
         var idleTimeout = TimeSpan.FromSeconds(Math.Max(1, _options.TcpIdleTimeoutSeconds));
@@ -295,7 +307,7 @@ public sealed class SyslogListenerService : BackgroundService
         await using var network = new NetworkStream(socket, ownsSocket: true);
         Stream stream = network;
         SslStream? tls = null;
-        if (tlsCertificate != null)
+        if (tlsContext != null)
         {
             // RFC 5425: TLS 1.2+ wrapping the same octet-counted framing. The handshake gets the idle budget, so a
             // client that connects and never completes it cannot hold a connection slot.
@@ -306,7 +318,10 @@ public sealed class SyslogListenerService : BackgroundService
             {
                 await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
-                    ServerCertificate = tlsCertificate,
+                    ServerCertificateContext = tlsContext,
+                    // SslStream builds the peer chain itself before our callback: never let that fetch issuers named in an
+                    // unauthenticated client's certificate (AIA caIssuers URIs would be an SSRF primitive).
+                    CertificateChainPolicy = _clientCaRoots == null ? null : ClientChainPolicy(),
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     ClientCertificateRequired = _clientCaRoots != null,
                     RemoteCertificateValidationCallback = _clientCaRoots == null ? null : ValidateClientCertificate
@@ -439,8 +454,27 @@ public sealed class SyslogListenerService : BackgroundService
         }
     }
 
-    /// <summary>Mutual TLS: the sender's certificate must chain to a configured CA (not the machine trust store).</summary>
-    private bool ValidateClientCertificate(object sender, X509Certificate? certificate, X509Chain? _, SslPolicyErrors errors)
+    private const string ClientAuthEku = "1.3.6.1.5.5.7.3.2";
+
+    /// <summary>Configured CA roots only, offline: no issuer downloads, no machine trust store.</summary>
+    private X509ChainPolicy ClientChainPolicy()
+    {
+        var policy = new X509ChainPolicy
+        {
+            TrustMode = X509ChainTrustMode.CustomRootTrust,
+            RevocationMode = X509RevocationMode.NoCheck, // ponytail: no CRL/OCSP; add when a CA publishes one
+            DisableCertificateDownloads = true
+        };
+        policy.CustomTrustStore.AddRange(_clientCaRoots!);
+        policy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid(ClientAuthEku));
+        return policy;
+    }
+
+    /// <summary>
+    /// Mutual TLS: the sender's certificate must chain to a configured CA (not the machine trust store) and carry an
+    /// explicit clientAuth EKU. Intermediates the sender presented are used for path building but never trusted as roots.
+    /// </summary>
+    private bool ValidateClientCertificate(object sender, X509Certificate? certificate, X509Chain? presentedChain, SslPolicyErrors errors)
     {
         if (certificate == null || _clientCaRoots == null)
         {
@@ -448,16 +482,37 @@ public sealed class SyslogListenerService : BackgroundService
         }
 
         using var client = new X509Certificate2(certificate);
-        using var chain = new X509Chain();
-        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-        chain.ChainPolicy.CustomTrustStore.AddRange(_clientCaRoots);
-        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck; // ponytail: no CRL/OCSP; add when a CA publishes one
-        chain.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.2")); // clientAuth
+        if (!HasExplicitClientAuthEku(client))
+        {
+            return false;
+        }
+
+        using var chain = new X509Chain { ChainPolicy = ClientChainPolicy() };
+        if (presentedChain != null)
+        {
+            chain.ChainPolicy.ExtraStore.AddRange(presentedChain.ChainPolicy.ExtraStore);
+            foreach (var element in presentedChain.ChainElements)
+            {
+                if (!element.Certificate.RawData.AsSpan().SequenceEqual(client.RawData))
+                {
+                    chain.ChainPolicy.ExtraStore.Add(element.Certificate);
+                }
+            }
+        }
+
         return chain.Build(client);
     }
 
-    /// <summary>Loads the TLS server certificate (PKCS#12, or PEM certificate + key) with its private key.</summary>
-    internal static X509Certificate2 LoadTlsCertificate(SyslogListenerOptions options)
+    /// <summary>A certificate without an EKU extension is "unrestricted" to chain policy; require clientAuth explicitly.</summary>
+    public static bool HasExplicitClientAuthEku(X509Certificate2 certificate)
+        => certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+            .Any(eku => eku.EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>().Any(o => o.Value == ClientAuthEku));
+
+    /// <summary>
+    /// Loads the TLS server certificate (PKCS#12, or PEM certificate + key) with its private key, plus any intermediate
+    /// certificates bundled in the same file so the full chain is sent to clients.
+    /// </summary>
+    public static (X509Certificate2 Leaf, X509Certificate2Collection Intermediates) LoadTlsCertificate(SyslogListenerOptions options)
     {
         if (string.IsNullOrWhiteSpace(options.TlsCertificatePath) || !File.Exists(options.TlsCertificatePath))
         {
@@ -465,25 +520,41 @@ public sealed class SyslogListenerService : BackgroundService
                 "Siem:Syslog:TlsPort is set but Siem:Syslog:TlsCertificatePath does not point to an existing certificate file.");
         }
 
-        X509Certificate2 certificate;
+        X509Certificate2 leaf;
+        var bundle = new X509Certificate2Collection();
         if (!string.IsNullOrWhiteSpace(options.TlsCertificateKeyPath))
         {
             using var pem = X509Certificate2.CreateFromPemFile(options.TlsCertificatePath, options.TlsCertificateKeyPath);
             // Re-import so the key is usable by SslStream on every platform (ephemeral PEM keys are not, on Windows).
-            certificate = new X509Certificate2(pem.Export(X509ContentType.Pkcs12));
+            leaf = new X509Certificate2(pem.Export(X509ContentType.Pkcs12));
+            bundle.ImportFromPemFile(options.TlsCertificatePath);
         }
         else
         {
-            certificate = new X509Certificate2(options.TlsCertificatePath, options.TlsCertificatePassword);
+            leaf = new X509Certificate2(options.TlsCertificatePath, options.TlsCertificatePassword);
+            bundle.Import(options.TlsCertificatePath, options.TlsCertificatePassword, X509KeyStorageFlags.DefaultKeySet);
         }
 
-        if (!certificate.HasPrivateKey)
+        if (!leaf.HasPrivateKey)
         {
-            certificate.Dispose();
+            leaf.Dispose();
             throw new InvalidOperationException("The syslog TLS certificate has no private key.");
         }
 
-        return certificate;
+        var intermediates = new X509Certificate2Collection();
+        foreach (var certificate in bundle)
+        {
+            if (certificate.Thumbprint != leaf.Thumbprint && !certificate.HasPrivateKey)
+            {
+                intermediates.Add(certificate);
+            }
+            else
+            {
+                certificate.Dispose();
+            }
+        }
+
+        return (leaf, intermediates);
     }
 
     private void RecordDrop(string reason)
