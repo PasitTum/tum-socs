@@ -23,6 +23,13 @@ public interface ISigmaRuleLoaderService
     SigmaRule RegisterFromYaml(string yamlContent);
 
     /// <summary>
+    /// Registers an AI-suggested Sigma rule after a stricter gate: detection rules only (no correlations), no
+    /// selection made only of wildcards, and a sandbox dry-run in an isolated engine that must not match benign
+    /// baseline events. The rule is tagged <c>tum.provenance.ai-suggested</c>.
+    /// </summary>
+    SigmaRule RegisterAiSuggestedFromYaml(string yamlContent);
+
+    /// <summary>
     /// Imports and compiles one or more Sigma rules from an uploaded configuration file (.yml, .yaml, .json, .zip).
     /// </summary>
     UploadSigmaRulesResponse ImportFromFiles(IReadOnlyList<(string FileName, Stream Content)> files);
