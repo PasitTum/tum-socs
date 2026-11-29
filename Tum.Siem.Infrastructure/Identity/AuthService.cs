@@ -344,8 +344,12 @@ public sealed class AuthService : IAuthService, IDisposable
     {
         lock (_usersLock)
         {
+            // Replicas sharing the registry seed under one cross-process lock: the second one reads what the first
+            // wrote and adopts its account identities instead of minting its own.
+            using FileStream? registryLock = AcquireRegistryLock();
+
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
-            bool registryNeedsWrite = LoadPersistedUsersLocked();
+            bool registryNeedsWrite = LoadPersistedUsersLocked(out bool registryLoadFailed);
 
             foreach (var u in _pendingBootstrapUsers)
             {
@@ -383,7 +387,8 @@ public sealed class AuthService : IAuthService, IDisposable
 
             // Persist seeded (or back-filled) accounts now: their creation instant is their identity, and an
             // in-memory-only seed would get a new one at the next start, signing every session out.
-            if (registryNeedsWrite && !string.IsNullOrWhiteSpace(_registryFilePath))
+            // Never replace a registry that exists but failed to load with a bootstrap-only snapshot.
+            if (registryNeedsWrite && !registryLoadFailed && !string.IsNullOrWhiteSpace(_registryFilePath))
             {
                 try
                 {
@@ -636,8 +641,9 @@ public sealed class AuthService : IAuthService, IDisposable
     };
 
     /// <returns><c>true</c> if a loaded record had to be back-filled (no creation time) and should be written back.</returns>
-    private bool LoadPersistedUsersLocked()
+    private bool LoadPersistedUsersLocked(out bool loadFailed)
     {
+        loadFailed = false;
         bool backfilled = false;
         if (string.IsNullOrWhiteSpace(_registryFilePath) || !File.Exists(_registryFilePath))
         {
@@ -650,6 +656,7 @@ public sealed class AuthService : IAuthService, IDisposable
             var persisted = JsonSerializer.Deserialize<List<PersistedUserRecord>>(json, RegistryJsonOptions);
             if (persisted == null)
             {
+                loadFailed = true;
                 return false;
             }
 
@@ -711,10 +718,50 @@ public sealed class AuthService : IAuthService, IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to load persisted users registry from {Path}.", _registryFilePath);
+            loadFailed = true;
             return false;
         }
 
         return backfilled;
+    }
+
+    /// <summary>
+    /// Exclusive lock shared by every process using this registry (FileShare.None maps to flock on Unix), or
+    /// <c>null</c> without a file registry. ponytail: advisory lock file with a bounded spin; needs a shared
+    /// filesystem with working locks. Later user writes still persist the in-memory snapshot (single-writer model).
+    /// </summary>
+    private FileStream? AcquireRegistryLock()
+    {
+        if (string.IsNullOrWhiteSpace(_registryFilePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            string? dir = Path.GetDirectoryName(_registryFilePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return new FileStream(_registryFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException) when (attempt < 250)
+                {
+                    Thread.Sleep(20);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not lock the users registry at {Path}; seeding without cross-process coordination.", _registryFilePath);
+            return null;
+        }
     }
 
     private List<PersistedUserRecord> BuildUsersSnapshotLocked() => _users.Values

@@ -1734,14 +1734,15 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             stamp = -1;
         }
 
-        if (stamp == Interlocked.Read(ref _revokedJtisFileStamp))
+        if (stamp == Interlocked.Read(ref _revokedJtisFileStamp) && !_revocationStoreCorrupted)
         {
             return;
         }
 
         lock (_persistenceLock)
         {
-            if (stamp == Interlocked.Read(ref _revokedJtisFileStamp))
+            // While quarantined, always re-read: the path may have become readable (or absent) without a stamp change.
+            if (stamp == Interlocked.Read(ref _revokedJtisFileStamp) && !_revocationStoreCorrupted)
             {
                 return;
             }
@@ -1751,8 +1752,10 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 if (ReadRevokedJtisFile(path) is { } persisted)
                 {
                     MergeRevokedJtis(persisted, _timeProvider.GetUtcNow());
-                    _revocationStoreCorrupted = false;
                 }
+
+                // A clean read (a missing file is first-run state) lifts the quarantine; an unreadable file threw above.
+                _revocationStoreCorrupted = false;
 
                 // Only a successful read counts as synchronized; a failed one is retried on the next request.
                 Interlocked.Exchange(ref _revokedJtisFileStamp, stamp);
@@ -1794,10 +1797,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     .Where(kvp => kvp.Value > now)
                     .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
                 WriteJsonAtomically(_revokedJtisFilePath, active);
-                if (onDisk != null)
-                {
-                    _revocationStoreCorrupted = false; // the complete on-disk list was readable and is now merged
-                }
+                // Reached only when the existing file was readable (and merged) or absent: the file is now complete.
+                _revocationStoreCorrupted = false;
 
                 Interlocked.Exchange(ref _revokedJtisFileStamp, FileStamp(_revokedJtisFilePath));
                 _revocationPersistPending = false;

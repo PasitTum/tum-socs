@@ -49,7 +49,8 @@ docker compose up -d
   curl -fsS -H "Authorization: Bearer $TOKEN" https://siem.example/swagger/v1/swagger.json \
     | jq '.servers = [{"url": "https://siem.example"}]' > openapi.json   # "Try it out" targets the SIEM, not :8081
   # Loopback only, and mount just the spec file: the spec is Admin-gated on the server.
-  docker run --rm -p 127.0.0.1:8081:8080 -e SWAGGER_JSON=/spec/openapi.json \
+  # CORS=false: the image otherwise sends Access-Control-Allow-Origin: *, letting any page read the local spec.
+  docker run --rm -p 127.0.0.1:8081:8080 -e CORS=false -e SWAGGER_JSON=/spec/openapi.json \
     -v "$PWD/openapi.json:/spec/openapi.json:ro" swaggerapi/swagger-ui
   ```
 
