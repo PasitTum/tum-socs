@@ -76,7 +76,7 @@ public sealed class UsersController : ControllerBase
         }
 
         string? actorUsername = ResolveActorUsername();
-        var (user, error) = _authService.CreateUser(request, actorUsername);
+        var (user, error) = _authService.CreateUser(request, actorUsername, ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -121,7 +121,7 @@ public sealed class UsersController : ControllerBase
         }
 
         string? actorUsername = ResolveActorUsername();
-        var (user, error) = _authService.UpdateUser(username, request, actorUsername);
+        var (user, error) = _authService.UpdateUser(username, request, actorUsername, ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -156,7 +156,7 @@ public sealed class UsersController : ControllerBase
     public IActionResult DeleteUser(string username)
     {
         string? actorUsername = ResolveActorUsername();
-        var (deleted, error) = _authService.DeleteUser(username, actorUsername);
+        var (deleted, error) = _authService.DeleteUser(username, actorUsername, ResolveActorAccountId());
         if (!deleted)
         {
             if (error != null && error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -215,7 +215,7 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActorUsername());
+        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActorUsername(), ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -259,7 +259,7 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActorUsername());
+        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActorUsername(), ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -305,7 +305,7 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (group, error) = _authService.AddUserToGroup(groupId, username, actorUsername);
+        var (group, error) = _authService.AddUserToGroup(groupId, username, actorUsername, ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("Privilege escalation blocked", StringComparison.OrdinalIgnoreCase))
@@ -349,7 +349,7 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult RemoveUserFromGroup(string groupId, string username)
     {
-        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername());
+        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername(), ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -383,7 +383,7 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult DeletePermissionGroup(string groupId)
     {
-        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername());
+        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername(), ResolveActorAccountId());
         if (!deleted)
         {
             if (error != null && !error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -431,6 +431,9 @@ public sealed class UsersController : ControllerBase
             StringComparison.Ordinal);
         return federated ? FederatedActorPrefix + name : name;
     }
+
+    /// <summary>The account incarnation the request authenticated as (local accounts only), checked again at write time.</summary>
+    private string? ResolveActorAccountId() => User?.FindFirstValue(BearerAuthenticationDefaults.AccountIdClaimType);
 
     internal const string FederatedActorPrefix = "federated:";
 }
