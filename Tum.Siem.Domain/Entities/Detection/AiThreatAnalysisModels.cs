@@ -134,6 +134,12 @@ public sealed record AiThreatAnalysisResponse
     public IReadOnlyList<string> RecommendedActions { get; init; } = Array.Empty<string>();
     public string? SuggestedRuleYaml { get; init; }
     public string RawModelOutput { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Telemetry fields withheld from the model as possible indirect prompt injection, as "logId:field (rules)".
+    /// Only the prompt copy is replaced; the sealed WORM/ClickHouse record is unchanged.
+    /// </summary>
+    public IReadOnlyList<string> QuarantinedFields { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>

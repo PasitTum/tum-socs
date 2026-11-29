@@ -343,6 +343,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
 
         List<SanitizedTelemetryEvent> sanitizedEvents = await CollectAndSanitizeEventsAsync(request, mode, cancellationToken).ConfigureAwait(false);
+        var quarantinedFields = new List<string>();
+        sanitizedEvents = sanitizedEvents.Select(e => QuarantineInjectedFields(e, quarantinedFields)).ToList();
 
         string? sanitizedQuestion = string.IsNullOrWhiteSpace(request.CustomQuestion)
             ? null
@@ -364,7 +366,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             rawModelOutput,
             config,
             sanitizedEvents.Count,
-            sw.ElapsedMilliseconds);
+            sw.ElapsedMilliseconds) with { QuarantinedFields = quarantinedFields };
 
         if (_controlPlaneStore != null)
         {
@@ -437,6 +439,40 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// Replaces, in the prompt copy only, every field that looks like indirect prompt injection with a placeholder, and
+    /// records and logs each one (the sealed record in storage is never modified).
+    /// </summary>
+    private SanitizedTelemetryEvent QuarantineInjectedFields(SanitizedTelemetryEvent e, List<string> report)
+    {
+        string? Check(string? value, string field)
+        {
+            var rules = PromptInjectionInspector.Inspect(value);
+            if (rules.Count == 0)
+            {
+                return value;
+            }
+
+            string where = $"{e.LogId ?? "inline"}:{field} ({string.Join(", ", rules)})";
+            report.Add(where);
+            _logger.LogWarning(
+                "AI_PROMPT_INJECTION_QUARANTINED {Location}: field withheld from the AI provider; the stored record is unchanged.",
+                LogText.Sanitize(where));
+            return PromptInjectionInspector.Placeholder(rules, value!.Length);
+        }
+
+        return e with
+        {
+            EventName = Check(e.EventName, "eventName")!,
+            Category = Check(e.Category, "category")!,
+            Severity = Check(e.Severity, "severity")!,
+            ClientIp = Check(e.ClientIp, "clientIp")!,
+            HttpMethod = Check(e.HttpMethod, "httpMethod"),
+            RequestPath = Check(e.RequestPath, "requestPath"),
+            PayloadSanitized = Check(e.PayloadSanitized, "payloadSanitized")!
+        };
     }
 
     private SanitizedTelemetryEvent SanitizeInlineEvent(AnalyzeInlineEventDto dto) => new()
