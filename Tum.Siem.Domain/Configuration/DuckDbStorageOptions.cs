@@ -32,7 +32,8 @@ public sealed class DuckDbStorageOptions
     /// <summary>Checkpoint file for this destination: a different database or table starts a fresh, full replay.</summary>
     public string CheckpointFileName(string storageDirectory)
     {
-        string identity = $"{ResolveDatabasePath(storageDirectory).ToLowerInvariant()}|{Table}";
+        // Case kept: on Linux Events.duckdb and events.duckdb are different databases and must not share a position.
+        string identity = $"{ResolveDatabasePath(storageDirectory)}|{Table}";
         string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity)));
         return $"duckdb-{hash[..12].ToLowerInvariant()}.checkpoint.json";
     }
