@@ -121,6 +121,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// so response formatting never has to resolve DNS itself).</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _validatedPrivateHosts = new(StringComparer.OrdinalIgnoreCase);
 
+    // The saved BaseUrl whose host did not resolve when it was classified; retried before locality is read.
+    private volatile string? _unresolvedSavedDestination;
+
     public AiThreatAnalyzerService(
         IHttpClientFactory httpClientFactory,
         ITamperProofLogStorage storage,
@@ -1372,11 +1375,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     {
         try
         {
-            EnsureNetworkAllowed(baseUrl);
+            // A DNS failure is not a verdict: keep retrying until the host resolves once.
+            _unresolvedSavedDestination = EnsureNetworkAllowed(baseUrl) ? null : baseUrl;
         }
         catch (AiProviderValidationException)
         {
             // Not allowed any more: every call will be refused at connection time anyway.
+            _unresolvedSavedDestination = null;
         }
     }
 
@@ -1385,11 +1390,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// Names are resolved here so the operator gets a clear error; a name that does not resolve now is left to the
     /// connection-time check rather than blocking the save.
     /// </summary>
-    private void EnsureNetworkAllowed(string baseUrl)
+    /// <returns><c>false</c> if the host name did not resolve (nothing was decided).</returns>
+    private bool EnsureNetworkAllowed(string baseUrl)
     {
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
         {
-            return;
+            return true;
         }
 
         string host = uri.DnsSafeHost.Trim().TrimEnd('.');
@@ -1406,7 +1412,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
             catch (System.Net.Sockets.SocketException)
             {
-                return;
+                return false;
             }
         }
 
@@ -1421,6 +1427,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             _validatedPrivateHosts[host] = 0;
         }
+        else
+        {
+            _validatedPrivateHosts.TryRemove(host, out _);   // now (also) public: no longer local
+        }
+
+        return true;
     }
 
     internal static bool IsLocalEndpoint(string? baseUrl)
@@ -1498,6 +1510,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             string.IsNullOrWhiteSpace(config.Model))
         {
             return false;
+        }
+
+        if (_unresolvedSavedDestination is { } pending && string.Equals(pending, config.BaseUrl, StringComparison.Ordinal))
+        {
+            ClassifySavedDestination(pending);
         }
 
         bool isLocal = IsLocal(config.BaseUrl);
