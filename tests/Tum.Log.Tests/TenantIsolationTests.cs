@@ -31,6 +31,7 @@ public sealed class TenantIsolationTests : IAsyncDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "tenancy_" + Guid.NewGuid().ToString("N"));
     private WebApplication? _app;
+    private readonly List<HttpClient> _clients = new();
 
     private static string RepoPath(string relative)
     {
@@ -71,6 +72,7 @@ public sealed class TenantIsolationTests : IAsyncDisposable
     private async Task<HttpClient> LoginAsync(string username, string password)
     {
         var client = new HttpClient { BaseAddress = new Uri(_app!.Urls.First()) };
+        _clients.Add(client);
         var response = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest { Username = username, Password = password });
         response.EnsureSuccessStatusCode();
         var login = (await response.Content.ReadFromJsonAsync<LoginResponse>())!;
@@ -80,6 +82,7 @@ public sealed class TenantIsolationTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _clients.ForEach(c => c.Dispose());
         if (_app != null)
         {
             await _app.StopAsync();
