@@ -1,0 +1,113 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+namespace Tum.Siem.Domain.Entities.Operations;
+
+/// <summary>Containment action kinds a playbook step may take.</summary>
+public static class SoarActionKinds
+{
+    /// <summary>Ask the integration (EDR/agent) behind the webhook to network-isolate the host.</summary>
+    public const string IsolateHost = "isolate-host";
+
+    /// <summary>Ask the identity integration behind the webhook to revoke the user's sessions and tokens.</summary>
+    public const string RevokeSessions = "revoke-sessions";
+
+    /// <summary>Ask the firewall/WAF integration behind the webhook to block the source address.</summary>
+    public const string BlockIp = "block-ip";
+
+    /// <summary>Send a notification through the configured alert channels (no external change).</summary>
+    public const string Notify = "notify";
+
+    public static readonly IReadOnlyList<string> All = [IsolateHost, RevokeSessions, BlockIp, Notify];
+}
+
+/// <summary>Which alert field a step acts on.</summary>
+public static class SoarTargets
+{
+    public const string ClientIp = "client-ip";
+    public const string User = "user";
+    public const string Host = "host";
+
+    public static readonly IReadOnlyList<string> All = [ClientIp, User, Host];
+}
+
+public static class SoarRunStatuses
+{
+    public const string AwaitingApproval = "awaiting-approval";
+    public const string Running = "running";
+    public const string Completed = "completed";
+    public const string Failed = "failed";
+    public const string Rejected = "rejected";
+}
+
+/// <summary>When a playbook fires: every criterion that is set must match the alert.</summary>
+public sealed record SoarTriggerDto
+{
+    /// <summary>Fires when the alert came from one of these Sigma rule ids (correlation rules included).</summary>
+    public IReadOnlyList<string> RuleIds { get; init; } = Array.Empty<string>();
+
+    /// <summary>Fires when the alert's standard action is one of these (e.g. IDENTITY_RBA, BEHAVIORAL_LOTL_INTENT_CHAIN).</summary>
+    public IReadOnlyList<string> StandardActions { get; init; } = Array.Empty<string>();
+
+    /// <summary>Minimum severity band name (Low, Medium, High, Critical). Empty: any.</summary>
+    public string? MinSeverity { get; init; }
+}
+
+public sealed record SoarStepDto
+{
+    public string Action { get; init; } = SoarActionKinds.Notify;
+    public string Target { get; init; } = SoarTargets.ClientIp;
+}
+
+/// <summary>A containment playbook: trigger, ordered steps, approval policy and acknowledgement SLA.</summary>
+public sealed record SoarPlaybookDto
+{
+    public string Id { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public bool Enabled { get; init; } = true;
+    public SoarTriggerDto Trigger { get; init; } = new();
+    public IReadOnlyList<SoarStepDto> Steps { get; init; } = Array.Empty<SoarStepDto>();
+
+    /// <summary>Containment steps wait for an analyst (default). False runs immediately: only for low-blast playbooks.</summary>
+    public bool RequiresApproval { get; init; } = true;
+
+    /// <summary>Minutes an awaiting run may wait before it is escalated.</summary>
+    public int SlaMinutes { get; init; } = 15;
+
+    /// <summary>HTTPS endpoint of the automation (EDR, firewall, IdP) that performs isolate/revoke/block steps.</summary>
+    public string? WebhookUrl { get; init; }
+}
+
+public sealed record SoarStepResultDto
+{
+    public string Action { get; init; } = string.Empty;
+    public string Target { get; init; } = string.Empty;
+    public bool Succeeded { get; init; }
+    public string Detail { get; init; } = string.Empty;
+}
+
+/// <summary>One triggering of a playbook: what fired it, its approval, step results and SLA state.</summary>
+public sealed record SoarRunDto
+{
+    public string Id { get; init; } = string.Empty;
+    public string PlaybookId { get; init; } = string.Empty;
+    public string PlaybookName { get; init; } = string.Empty;
+    public string AlertTitle { get; init; } = string.Empty;
+    public string AlertSeverity { get; init; } = string.Empty;
+    public string? ClientIp { get; init; }
+    public string? UserId { get; init; }
+    public string? Host { get; init; }
+    public string Status { get; init; } = SoarRunStatuses.AwaitingApproval;
+    public DateTimeOffset CreatedAtUtc { get; init; }
+    public DateTimeOffset SlaDueUtc { get; init; }
+    public bool Escalated { get; init; }
+    public string? DecidedBy { get; init; }
+    public string? Justification { get; init; }
+    public IReadOnlyList<SoarStepResultDto> Results { get; init; } = Array.Empty<SoarStepResultDto>();
+}
+
+public sealed record SoarDecisionRequest
+{
+    public string Justification { get; init; } = string.Empty;
+}
