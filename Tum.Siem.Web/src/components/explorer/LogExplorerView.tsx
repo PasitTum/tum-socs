@@ -208,7 +208,11 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           >
             {bounds?.fromUtc && (
               <option value="__citation" disabled>
-                {lang === 'th' ? `ตั้งแต่ ${new Date(bounds.fromUtc).toLocaleString()}` : `Since ${new Date(bounds.fromUtc).toLocaleString()}`}
+                {bounds.toUtc
+                  ? `${new Date(bounds.fromUtc).toLocaleString()} – ${new Date(bounds.toUtc).toLocaleString()}`
+                  : lang === 'th'
+                    ? `ตั้งแต่ ${new Date(bounds.fromUtc).toLocaleString()}`
+                    : `Since ${new Date(bounds.fromUtc).toLocaleString()}`}
               </option>
             )}
             {TIME_RANGES.map((r) => (

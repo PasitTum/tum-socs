@@ -990,9 +990,15 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private static IReadOnlyList<AiEvidenceReference> ReadEvidenceRefs(JsonElement root, out bool truncated)
     {
         truncated = false;
-        if (!root.TryGetProperty("evidenceRefs", out var refs) || refs.ValueKind != JsonValueKind.Array)
+        if (!root.TryGetProperty("evidenceRefs", out var refs) || refs.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
         {
-            return Array.Empty<AiEvidenceReference>();
+            return Array.Empty<AiEvidenceReference>();   // omitted: valid (e.g. inline events have no log ids to cite)
+        }
+
+        if (refs.ValueKind != JsonValueKind.Array)
+        {
+            // Present but not an array (e.g. a bare object): kept as one unverifiable citation, never dropped.
+            return [new AiEvidenceReference { Claim = "(malformed citation container)" }];
         }
 
         // Only the first MaxEvidenceRefs are verified; more is reported, never silently dropped.
