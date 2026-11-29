@@ -103,11 +103,17 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
           : data.frameworks[0]?.frameworkId ?? null
       );
     } catch (err) {
-      setFrameworksError(err instanceof Error ? err.message : 'ไม่สามารถโหลดรายงานมาตรฐานสากลได้');
+      setFrameworksError(
+        err instanceof Error
+          ? err.message
+          : isTh
+          ? 'ไม่สามารถโหลดรายงานมาตรฐานสากลได้'
+          : 'Unable to load multi-framework compliance report'
+      );
     } finally {
       setFrameworksLoading(false);
     }
-  }, []);
+  }, [isTh]);
 
   useEffect(() => {
     if (activeTab !== 'frameworks') return;
@@ -212,7 +218,9 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
       syncDraftFromPolicy(updated);
       setPolicyNotice({
         type: 'success',
-        text: 'บันทึกนโยบาย PDPA และ พ.ร.บ.คอมพิวเตอร์ฯ ม.26 เรียบร้อยแล้ว (มีผลทันทีกับ Log ใหม่ทั้งหมด)',
+        text: isTh
+          ? 'บันทึกนโยบาย PDPA และ พ.ร.บ.คอมพิวเตอร์ฯ ม.26 เรียบร้อยแล้ว (มีผลทันทีกับ Log ใหม่ทั้งหมด)'
+          : 'Saved PDPA and Thai CCA Sec 26 retention policy (takes effect immediately for new logs).',
       });
       await loadAll();
     } catch (err) {
@@ -220,8 +228,12 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
       setPolicyNotice({
         type: 'error',
         text: msg.includes('403')
-          ? 'ต้องใช้สิทธิ์ Administrator เพื่อแก้ไขนโยบาย PDPA / ม.26'
-          : `ไม่สามารถบันทึกนโยบายได้: ${msg}`,
+          ? isTh
+            ? 'ต้องใช้สิทธิ์ Administrator เพื่อแก้ไขนโยบาย PDPA / ม.26'
+            : 'Administrator permission required to modify PDPA / Sec 26 policy.'
+          : isTh
+          ? `ไม่สามารถบันทึกนโยบายได้: ${msg}`
+          : `Failed to save policy: ${msg}`,
       });
     } finally {
       setSavingPolicy(false);
@@ -256,32 +268,44 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
 
   const standards = [
     {
-      name: 'พ.ร.บ.ว่าด้วยการกระทำความผิดเกี่ยวกับคอมพิวเตอร์ พ.ศ. 2560 (มาตรา 26)',
-      detail: 'จัดเก็บข้อมูลจราจรทางคอมพิวเตอร์ไม่น้อยกว่า 90 วัน ในรูปแบบ WORM พร้อมสายโซ่แฮช SHA-256',
+      name: isTh
+        ? 'พ.ร.บ.ว่าด้วยการกระทำความผิดเกี่ยวกับคอมพิวเตอร์ พ.ศ. 2560 (มาตรา 26)'
+        : 'Thai Computer Crime Act B.E. 2560 (Section 26)',
+      detail: isTh
+        ? 'จัดเก็บข้อมูลจราจรทางคอมพิวเตอร์ไม่น้อยกว่า 90 วัน ในรูปแบบ WORM พร้อมสายโซ่แฮช SHA-256 (กลไกควบคุมทางเทคนิค)'
+        : '90-day append-only WORM ledger with SHA-256 Merkle chain verification (technical audit controls)',
       badge: statusStamp(report?.computerCrimeActSec26Compliant, 'VERIFIED', 'UNVERIFIED CHAIN'),
       evidence: policy
-        ? `${policy.storedEventsSampled.toLocaleString()} stored events | Retention ${policy.wormRetentionDays} วัน`
+        ? `${policy.storedEventsSampled.toLocaleString()} stored events | Retention ${policy.wormRetentionDays} ${isTh ? 'วัน' : 'days'}`
         : report
         ? `${report.totalAuditedEvents.toLocaleString()} audited events`
         : 'Telemetry unavailable',
     },
     {
-      name: 'พ.ร.บ.คุ้มครองข้อมูลส่วนบุคคล พ.ศ. 2562 (PDPA B.E. 2562)',
-      detail: 'ตัดกำบังข้อมูลส่วนบุคคลอัตโนมัติ (บัตรประชาชน Modulo-11, บัตรเครดิต Luhn, มือถือ, อีเมล, พาสปอร์ต, JWT/Secrets) ก่อนบันทึกลงดิสก์',
+      name: isTh
+        ? 'พ.ร.บ.คุ้มครองข้อมูลส่วนบุคคล พ.ศ. 2562 (PDPA B.E. 2562)'
+        : 'Thailand Personal Data Protection Act (PDPA B.E. 2562)',
+      detail: isTh
+        ? 'ตัดกำบังข้อมูลส่วนบุคคลอัตโนมัติ (บัตรประชาชน Modulo-11, บัตรเครดิต Luhn, มือถือ, อีเมล, พาสปอร์ต, JWT/Secrets) ก่อนบันทึกลงดิสก์'
+        : 'Automatic pre-storage PII redaction (Modulo-11 Thai National ID, Luhn PAN, phone, email, passport, JWT/secrets)',
       badge: policy
         ? pdpaMaskingActive
           ? { label: `ACTIVE (${enabledPdpaCount}/${totalPdpaCount})`, cls: 'stamp-verified' }
           : { label: 'MASKING DISABLED', cls: 'stamp-critical' }
         : statusStamp(report?.thaiPdpaCompliant, 'ACTIVE', 'NON-COMPLIANT'),
       evidence: policy
-        ? `ปิดบังแล้ว ${policy.redactedElementsTotal.toLocaleString()} รายการ ใน ${policy.redactedEventsCount.toLocaleString()} เหตุการณ์`
+        ? isTh
+          ? `ปิดบังแล้ว ${policy.redactedElementsTotal.toLocaleString()} รายการ ใน ${policy.redactedEventsCount.toLocaleString()} เหตุการณ์`
+          : `${policy.redactedElementsTotal.toLocaleString()} elements redacted across ${policy.redactedEventsCount.toLocaleString()} events`
         : report
         ? `${report.totalPiiRedactedElements.toLocaleString()} PII elements redacted`
         : 'Telemetry unavailable',
     },
     {
       name: 'ISO/IEC 27001:2022 Control A.12.4 (Logging & Monitoring)',
-      detail: 'บันทึกเหตุการณ์แบบตรวจสอบการแก้ไขได้ พร้อมสถานะการเทียบเวลา NTP ตามจริง (ยังไม่ผ่านการรับรองจาก External Audit Lab)',
+      detail: isTh
+        ? 'บันทึกเหตุการณ์แบบตรวจสอบการแก้ไขได้ พร้อมสถานะการเทียบเวลา NTP ตามจริง (ยังไม่ผ่านการรับรองจาก External Audit Lab)'
+        : 'Tamper-evident event logging with live NTP sync status telemetry (not externally certified by an accredited audit body)',
       badge: statusStamp(report?.iso27001Compliant, 'CERTIFIED', 'SELF-ASSESSED'),
       evidence: report
         ? `NTP Stratum-1: ${report.ntpStratum1Synchronized ? 'SYNCHRONIZED' : 'UNSYNCHRONIZED (Local UTC)'}`
@@ -310,10 +334,14 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
         <div className="px-4 sm:px-5 py-4 border-b border-[var(--border-hairline)] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="min-w-0">
             <h2 className="text-base font-semibold text-[var(--ink-primary)]">
-              ศูนย์จัดการพยานหลักฐานดิจิทัล ม.26 และคุ้มครองข้อมูลส่วนบุคคล (PDPA)
+              {isTh
+                ? 'ศูนย์จัดการพยานหลักฐานดิจิทัล ม.26 และคุ้มครองข้อมูลส่วนบุคคล (PDPA)'
+                : 'Digital Custody (CCA Sec 26) & PDPA Privacy Center'}
             </h2>
             <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-              ตรวจสอบสายโซ่ WORM SHA-256, ตั้งค่ากฎปิดบังข้อมูลส่วนบุคคล 7 ประเภท และทดสอบ PDPA Sanitizer แบบเรียลไทม์
+              {isTh
+                ? 'ตรวจสอบสายโซ่ WORM SHA-256, ตั้งค่ากฎปิดบังข้อมูลส่วนบุคคล 7 ประเภท และทดสอบ PDPA Sanitizer แบบเรียลไทม์'
+                : 'Verify the WORM SHA-256 chain, configure 7 PII masking rules, and test the live PDPA sanitizer'}
             </p>
           </div>
 
@@ -325,7 +353,15 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
               className="px-3 py-2 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] font-medium text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent-dispatch)] ${verifyingWorm ? 'animate-spin' : ''}`} />
-              <span>{verifyingWorm ? 'กำลังตรวจสอบ...' : 'ตรวจสอบสายโซ่ WORM'}</span>
+              <span>
+                {verifyingWorm
+                  ? isTh
+                    ? 'กำลังตรวจสอบ...'
+                    : 'Verifying...'
+                  : isTh
+                  ? 'ตรวจสอบสายโซ่ WORM'
+                  : 'Verify WORM Chain'}
+              </span>
             </button>
 
             <button
@@ -335,7 +371,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
               className="px-3.5 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>ส่งออกหลักฐาน (JSON)</span>
+              <span>{isTh ? 'ส่งออกหลักฐาน (JSON)' : 'Export Evidence (JSON)'}</span>
             </button>
           </div>
         </div>
@@ -352,7 +388,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-            <span>ภาพรวม &amp; พยานหลักฐาน ม.26</span>
+            <span>{isTh ? 'ภาพรวม & พยานหลักฐาน ม.26' : 'Overview & Sec 26 Custody'}</span>
           </button>
 
           <button
@@ -365,7 +401,11 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
             }`}
           >
             <Sliders className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-            <span>จัดการนโยบาย PDPA ({enabledPdpaCount}/{totalPdpaCount})</span>
+            <span>
+              {isTh
+                ? `จัดการนโยบาย PDPA (${enabledPdpaCount}/${totalPdpaCount})`
+                : `PDPA Policy (${enabledPdpaCount}/${totalPdpaCount})`}
+            </span>
           </button>
 
           <button
@@ -378,7 +418,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
             }`}
           >
             <FlaskConical className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-            <span>ทดสอบตัดกำบัง PDPA &amp; ประวัติที่ปิดบัง</span>
+            <span>{isTh ? 'ทดสอบตัดกำบัง PDPA & ประวัติที่ปิดบัง' : 'PDPA Tester & Redacted History'}</span>
           </button>
 
           <button
@@ -391,7 +431,11 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
             }`}
           >
             <Layers className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-            <span>มาตรฐานสากล (PCI DSS · GDPR · HIPAA · NIST · TSC)</span>
+            <span>
+              {isTh
+                ? 'มาตรฐานสากล (PCI DSS · GDPR · HIPAA · NIST · TSC)'
+                : 'Global Frameworks (PCI DSS · GDPR · HIPAA · NIST · TSC)'}
+            </span>
           </button>
         </div>
 
@@ -400,7 +444,9 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
           <div className="px-4 sm:px-5 py-3 bg-[var(--state-warning-tint)] border-b border-[var(--state-warning-border)] text-xs text-[var(--ink-primary)] flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-[var(--state-warning)] shrink-0 mt-0.5" />
             <div className="leading-relaxed">
-              <strong className="text-[var(--state-warning)]">คำอธิบายสถานะปัจจุบัน: </strong>
+              <strong className="text-[var(--state-warning)]">
+                {isTh ? 'คำอธิบายสถานะปัจจุบัน: ' : 'Diagnostic Notice: '}
+              </strong>
               {policy.diagnosticReason}
             </div>
           </div>
@@ -431,19 +477,25 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
         {/* 4-Column Custody Summary Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px bg-[var(--border-hairline)]">
           <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
-            <span className="text-xs text-[var(--ink-muted)] block mb-1">การตัดกำบังข้อมูล PDPA</span>
+            <span className="text-xs text-[var(--ink-muted)] block mb-1">
+              {isTh ? 'การตัดกำบังข้อมูล PDPA' : 'PDPA PII Masking'}
+            </span>
             <div className="flex items-center gap-2 flex-wrap">
               <span className={`stamp ${pdpaMaskingActive ? 'stamp-verified' : 'stamp-critical'}`}>
                 {pdpaMaskingActive ? `ACTIVE (${enabledPdpaCount}/${totalPdpaCount})` : 'DISABLED'}
               </span>
             </div>
             <span className="text-[11px] font-tabular text-[var(--ink-muted)] block mt-1">
-              ปิดบังแล้ว {policy?.redactedElementsTotal ?? report?.totalPiiRedactedElements ?? 0} จุด
+              {isTh
+                ? `ปิดบังแล้ว ${policy?.redactedElementsTotal ?? report?.totalPiiRedactedElements ?? 0} จุด`
+                : `${policy?.redactedElementsTotal ?? report?.totalPiiRedactedElements ?? 0} elements redacted`}
             </span>
           </div>
 
           <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
-            <span className="text-xs text-[var(--ink-muted)] block mb-1">สถานะสายโซ่ Merkle (ม.26)</span>
+            <span className="text-xs text-[var(--ink-muted)] block mb-1">
+              {isTh ? 'สถานะสายโซ่ Merkle (ม.26)' : 'Merkle Chain (Sec 26)'}
+            </span>
             <span
               className={`stamp ${
                 !report
@@ -460,17 +512,27 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                 : 'UNVERIFIED'}
             </span>
             <span className="text-[11px] font-tabular text-[var(--ink-muted)] block mt-1">
-              {policy ? `${policy.storedEventsSampled} เหตุการณ์ในคลัง` : '—'}
+              {policy
+                ? isTh
+                  ? `${policy.storedEventsSampled} เหตุการณ์ในคลัง`
+                  : `${policy.storedEventsSampled} stored events`
+                : '—'}
             </span>
           </div>
 
           <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
-            <span className="text-xs text-[var(--ink-muted)] block mb-1">ระยะเวลาจัดเก็บ WORM</span>
+            <span className="text-xs text-[var(--ink-muted)] block mb-1">
+              {isTh ? 'ระยะเวลาจัดเก็บ WORM' : 'WORM Retention Period'}
+            </span>
             <span className="font-tabular text-sm font-semibold text-[var(--ink-primary)]">
-              {policy ? `${policy.wormRetentionDays} วัน` : report ? `${report.wormRetentionDaysEnforced} วัน` : 'N/A'}
+              {policy
+                ? `${policy.wormRetentionDays} ${isTh ? 'วัน' : 'days'}`
+                : report
+                ? `${report.wormRetentionDaysEnforced} ${isTh ? 'วัน' : 'days'}`
+                : 'N/A'}
             </span>
             <span className="text-[11px] font-tabular text-[var(--ink-muted)] block mt-1">
-              ขั้นต่ำกฎหมาย ม.26: 90 วัน
+              {isTh ? 'ขั้นต่ำกฎหมาย ม.26: 90 วัน' : 'Sec 26 statutory baseline: 90 days'}
             </span>
           </div>
 
@@ -499,7 +561,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
           <section className="dispatch-surface overflow-hidden">
             <div className="px-4 sm:px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]">
               <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-                รายการตรวจสอบตามข้อกำหนดกฎหมายและมาตรฐาน
+                {isTh ? 'รายการตรวจสอบตามข้อกำหนดกฎหมายและมาตรฐาน' : 'Regulatory & Technical Control Checks'}
               </h3>
             </div>
             <div className="divide-y divide-[var(--border-hairline)]">
@@ -555,10 +617,14 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
             <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-                  กำหนดประเภทข้อมูลส่วนบุคคล (PDPA) ที่บังคับตัดกำบังอัตโนมัติ
+                  {isTh
+                    ? 'กำหนดประเภทข้อมูลส่วนบุคคล (PDPA) ที่บังคับตัดกำบังอัตโนมัติ'
+                    : 'Configure Mandatory PDPA PII Redaction Categories'}
                 </h3>
                 <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-                  ข้อมูลที่เปิดใช้งานจะถูก Mask ก่อนบันทึกลงดิสก์ WORM และก่อนส่งเข้าโมเดล AI (ต้องใช้สิทธิ์ Admin เพื่อบันทึก)
+                  {isTh
+                    ? 'ข้อมูลที่เปิดใช้งานจะถูก Mask ก่อนบันทึกลงดิสก์ WORM และก่อนส่งเข้าโมเดล AI (ต้องใช้สิทธิ์ Admin เพื่อบันทึก)'
+                    : 'Enabled PII patterns are masked before WORM disk persistence and prior to AI model submission (Admin role required to save).'}
                 </p>
               </div>
 
@@ -570,7 +636,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                   onChange={(e) => setDraft((p) => ({ ...p, enableAutoPiiMasking: e.target.checked }))}
                   className="accent-[var(--accent-dispatch)] w-4 h-4 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 />
-                <span>เปิดระบบตัดกำบัง PII อัตโนมัติ (Master Switch)</span>
+                <span>{isTh ? 'เปิดระบบตัดกำบัง PII อัตโนมัติ (Master Switch)' : 'Enable Auto PII Masking (Master Switch)'}</span>
               </label>
             </div>
 
@@ -608,7 +674,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                           <span className="text-[var(--ink-muted)] font-normal">({rule.nameEn})</span>
                         </div>
                         <div className="text-[11px] font-tabular text-[var(--ink-secondary)] mt-0.5">
-                          อัลกอริทึม: {rule.algorithm}
+                          {isTh ? 'อัลกอริทึม' : 'Algorithm'}: {rule.algorithm}
                         </div>
                       </div>
                     </div>
@@ -626,13 +692,17 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
 
           <section className="dispatch-surface p-4 sm:p-5 space-y-4">
             <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-              นโยบายจัดเก็บหลักฐาน ม.26 และเวลาอ้างอิง (Retention &amp; NTP)
+              {isTh
+                ? 'นโยบายจัดเก็บหลักฐาน ม.26 และเวลาอ้างอิง (Retention & NTP)'
+                : 'Sec 26 Retention & NTP Reference Policy'}
             </h3>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs text-[var(--ink-secondary)] mb-1.5">
-                  ระยะเวลาจัดเก็บ WORM (วัน — ขั้นต่ำตามกฎหมาย 90 วัน)
+                  {isTh
+                    ? 'ระยะเวลาจัดเก็บ WORM (วัน — ขั้นต่ำตามกฎหมาย 90 วัน)'
+                    : 'WORM Retention Period (days — statutory baseline: 90 days)'}
                 </label>
                 <input
                   type="number"
@@ -649,7 +719,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
 
               <div>
                 <label className="block text-xs text-[var(--ink-secondary)] mb-1.5">
-                  เซิร์ฟเวอร์เทียบเวลา NTP (Stratum-1 Host)
+                  {isTh ? 'เซิร์ฟเวอร์เทียบเวลา NTP (Reference Host)' : 'NTP Reference Server Host'}
                 </label>
                 <input
                   type="text"
@@ -685,7 +755,13 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                   disabled={savingPolicy}
                   className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
                 >
-                  {savingPolicy ? 'กำลังบันทึก...' : 'บันทึกนโยบาย PDPA & ม.26'}
+                  {savingPolicy
+                    ? isTh
+                      ? 'กำลังบันทึก...'
+                      : 'Saving...'
+                    : isTh
+                    ? 'บันทึกนโยบาย PDPA & ม.26'
+                    : 'Save PDPA & Sec 26 Policy'}
                 </button>
               </div>
             )}
@@ -702,10 +778,14 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
             <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)] flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-                  ทดสอบการตรวจจับและตัดกำบังข้อมูลส่วนบุคคล (Live PDPA Sandbox)
+                  {isTh
+                    ? 'ทดสอบการตรวจจับและตัดกำบังข้อมูลส่วนบุคคล (Live PDPA Sandbox)'
+                    : 'PII Detection & Masking Tester (Live PDPA Sandbox)'}
                 </h3>
                 <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-                  พิมพ์หรือวางข้อความตัวอย่างที่มีข้อมูลส่วนบุคคลเพื่อทดสอบตามนโยบายที่เปิดอยู่ (ข้อมูลทดสอบจะไม่ถูกบันทึกลงดิสก์)
+                  {isTh
+                    ? 'พิมพ์หรือวางข้อความตัวอย่างที่มีข้อมูลส่วนบุคคลเพื่อทดสอบตามนโยบายที่เปิดอยู่ (ข้อมูลทดสอบจะไม่ถูกบันทึกลงดิสก์)'
+                    : 'Enter or paste sample text containing PII to test against active masking rules (test input is never persisted to disk).'}
                 </p>
               </div>
               <button
@@ -713,7 +793,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                 onClick={() => setTestInput(SAMPLE_PDPA_TEXT)}
                 className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] text-xs cursor-pointer"
               >
-                ใส่ข้อความตัวอย่าง
+                {isTh ? 'ใส่ข้อความตัวอย่าง' : 'Load Sample'}
               </button>
             </div>
 
@@ -722,7 +802,11 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                 value={testInput}
                 onChange={(e) => setTestInput(e.target.value)}
                 rows={4}
-                placeholder="วางข้อความ Log ตัวอย่าง เช่น เลขบัตรประชาชน 13 หลัก, บัตรเครดิต, เบอร์มือถือ, อีเมล..."
+                placeholder={
+                  isTh
+                    ? 'วางข้อความ Log ตัวอย่าง เช่น เลขบัตรประชาชน 13 หลัก, บัตรเครดิต, เบอร์มือถือ, อีเมล...'
+                    : 'Paste sample log text containing 13-digit Citizen ID, credit card, phone number, or email...'
+                }
                 className="w-full p-3 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none leading-relaxed"
               />
 
@@ -734,7 +818,15 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                   className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <FlaskConical className="w-3.5 h-3.5" />
-                  <span>{testingPdpa ? 'กำลังทดสอบ...' : 'ทดสอบตัดกำบัง PII'}</span>
+                  <span>
+                    {testingPdpa
+                      ? isTh
+                        ? 'กำลังทดสอบ...'
+                        : 'Testing...'
+                      : isTh
+                      ? 'ทดสอบตัดกำบัง PII'
+                      : 'Test PII Masking'}
+                  </span>
                 </button>
               </div>
 
@@ -748,10 +840,12 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                 <div className="space-y-3 pt-2 border-t border-[var(--border-hairline)]">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-[var(--ink-primary)]">
-                      ผลลัพธ์หลังผ่านตัวกรอง PDPA (ที่จะถูกเก็บลง Log จริง):
+                      {isTh
+                        ? 'ผลลัพธ์หลังผ่านตัวกรอง PDPA (ที่จะถูกเก็บลง Log จริง):'
+                        : 'Sanitized output after PDPA filter (as persisted to ledger):'}
                     </span>
                     <span className={`stamp ${testResult.redactedCount > 0 ? 'stamp-verified' : 'stamp-info'}`}>
-                      ปิดบังไป {testResult.redactedCount} จุด
+                      {isTh ? `ปิดบังไป ${testResult.redactedCount} จุด` : `${testResult.redactedCount} redacted`}
                     </span>
                   </div>
 
@@ -782,14 +876,18 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
               <div className="flex items-center gap-2">
                 <Lock className="w-4 h-4 text-[var(--state-verified)]" />
                 <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-                  เหตุการณ์จริงล่าสุดที่มีการตัดกำบัง PII ({redactedEvents.length} รายการ)
+                  {isTh
+                    ? `เหตุการณ์จริงล่าสุดที่มีการตัดกำบัง PII (${redactedEvents.length} รายการ)`
+                    : `Recent Live PII-Redacted Events (${redactedEvents.length})`}
                 </h3>
               </div>
             </div>
 
             {redactedEvents.length === 0 ? (
               <div className="py-10 px-4 text-center text-xs text-[var(--ink-muted)]">
-                ยังไม่พบเหตุการณ์ที่มีข้อมูลส่วนบุคคลถูกตัดกำบังในคลัง Log ปัจจุบัน (สามารถยิงทดสอบได้จาก เครื่องมือปฏิบัติการ → จำลองการโจมตี → Baseline Web Request)
+                {isTh
+                  ? 'ยังไม่พบเหตุการณ์ที่มีข้อมูลส่วนบุคคลถูกตัดกำบังในคลัง Log ปัจจุบัน (สามารถยิงทดสอบได้จาก เครื่องมือปฏิบัติการ → จำลองการโจมตี → Baseline Web Request)'
+                  : 'No PII-redacted events recorded yet in the ledger (you can trigger a test via Operations Tools → Attack Simulator → Baseline Web Request).'}
               </div>
             ) : (
               <div className="divide-y divide-[var(--border-hairline)]">
@@ -826,10 +924,14 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-                  การประเมินมาตรฐานสากลแบบเรียลไทม์ (WORM Telemetry &amp; Control Evidence)
+                  {isTh
+                    ? 'การประเมินมาตรฐานสากลแบบเรียลไทม์ (WORM Telemetry & Control Evidence)'
+                    : 'Live Multi-Framework Control Assessment (WORM Telemetry & Control Evidence)'}
                 </h3>
                 <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-                  คำนวณคะแนนจากสายโซ่ WORM SHA-256, กฎ PDPA Sanitizer, สถานะ Agent Baseline/FIM และ Audit Trail จริงในระบบ
+                  {isTh
+                    ? 'คำนวณคะแนนจากสายโซ่ WORM SHA-256, กฎ PDPA Sanitizer, สถานะ Agent Baseline/FIM และ Audit Trail จริงในระบบ'
+                    : 'Derived from WORM SHA-256 chain state, PDPA sanitizer rules, Agent Baseline/FIM telemetry, and immutable operator audit logs.'}
                 </p>
               </div>
               <div className="flex items-center gap-3">
@@ -845,7 +947,15 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                   className="px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs font-medium text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent-dispatch)] ${frameworksLoading ? 'animate-spin' : ''}`} />
-                  <span>{frameworksLoading ? 'กำลังประเมิน...' : 'ประเมินใหม่'}</span>
+                  <span>
+                    {frameworksLoading
+                      ? isTh
+                        ? 'กำลังประเมิน...'
+                        : 'Assessing...'
+                      : isTh
+                      ? 'ประเมินใหม่'
+                      : 'Reassess'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -976,11 +1086,15 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
 
                       <div>
                         <h4 className="text-xs font-semibold text-[var(--ink-primary)] mb-2">
-                          เหตุการณ์ WORM ล่าสุดที่เกี่ยวข้องกับ {activeFw.name} ({activeFw.recentEvents.length})
+                          {isTh
+                            ? `เหตุการณ์ WORM ล่าสุดที่เกี่ยวข้องกับ ${activeFw.name} (${activeFw.recentEvents.length})`
+                            : `Recent WORM Events Mapped to ${activeFw.name} (${activeFw.recentEvents.length})`}
                         </h4>
                         {activeFw.recentEvents.length === 0 ? (
                           <div className="p-3 rounded-[3px] bg-[var(--bg-rail)] border border-[var(--border-hairline)] text-xs text-[var(--ink-muted)]">
-                            ยังไม่มีเหตุการณ์ WORM ที่จับคู่กับมาตรฐานนี้ในช่วงล่าสุด
+                            {isTh
+                              ? 'ยังไม่มีเหตุการณ์ WORM ที่จับคู่กับมาตรฐานนี้ในช่วงล่าสุด'
+                              : 'No recent WORM events mapped to this framework.'}
                           </div>
                         ) : (
                           <div className="space-y-1.5">

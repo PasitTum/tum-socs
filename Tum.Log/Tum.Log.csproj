@@ -17,7 +17,7 @@
     <Company>Pasit Boonpanase &amp; Patchanon Wongtangton</Company>
     <Copyright>Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton</Copyright>
     <Product>TUMLog — Sovereign Application Compliance &amp; Threat Defense Mesh (Powered by TUM)</Product>
-    <Description>TUMLog is an enterprise application-layer compliance and real-time threat defense logging mesh (Powered by TUM). Features automated compliance with Thai Computer Crime Act B.E. 2560 Section 26 (90-day WORM immutable storage, NTP Stratum 1 synchronization, SHA-256 Merkle chain of custody), Thai PDPA, GDPR, and ISO/IEC 27001 (A.12.4). Includes AI Modulo-11 Thai Citizen ID and Luhn PAN redaction, bidirectional OWASP Top 10 threat detection and outbound data leak shield.</Description>
+    <Description>TUMLog is an application-layer logging, PII redaction, and threat defense SDK (Powered by TUM). Provides 90-day append-only WORM storage with SHA-256 Merkle chaining, configurable NTP reference host metadata, Modulo-11 Thai Citizen ID and Luhn PAN redaction, and inbound/outbound OWASP pattern detection to support Thai CCA Section 26, PDPA, GDPR, and ISO/IEC 27001 technical audit workflows (external legal or standards certification is out of scope).</Description>
     <PackageProjectUrl>https://github.com/TUMOhm/tum-socs</PackageProjectUrl>
     <RepositoryUrl>https://github.com/TUMOhm/tum-socs</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

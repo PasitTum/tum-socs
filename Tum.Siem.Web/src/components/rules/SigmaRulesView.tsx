@@ -253,7 +253,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
       const res = await siemApi.registerSigmaRule(yamlInput);
       setStatusMessage({
         type: 'success',
-        text: `คอมไพล์และลงทะเบียนกฎสำเร็จ: "${res.title}" (ID: ${res.ruleId})`,
+        text: isTh
+          ? `คอมไพล์และลงทะเบียนกฎสำเร็จ: "${res.title}" (ID: ${res.ruleId})`
+          : `Compiled and registered rule: "${res.title}" (ID: ${res.ruleId})`,
       });
       setEditingRuleId(res.ruleId);
       setExpandedRuleId(res.ruleId);
@@ -262,7 +264,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
       const msg = err instanceof Error ? err.message : 'Compilation failed';
       setStatusMessage({
         type: 'error',
-        text: `เกิดข้อผิดพลาดในการคอมไพล์: ${msg}`,
+        text: isTh ? `เกิดข้อผิดพลาดในการคอมไพล์: ${msg}` : `Rule compilation error: ${msg}`,
       });
     } finally {
       setRegistering(false);
@@ -277,14 +279,16 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
       const res = await operationsApi.toggleSigmaRule(rule.id, nextEnabled);
       setStatusMessage({
         type: 'success',
-        text: `${res.enabled ? 'เปิดใช้งาน' : 'ปิดการใช้งาน'}กฎ "${rule.title}" แล้ว (ทำงานอยู่ ${res.activeRuleCount} กฎ)`,
+        text: isTh
+          ? `${res.enabled ? 'เปิดใช้งาน' : 'ปิดการใช้งาน'}กฎ "${rule.title}" แล้ว (ทำงานอยู่ ${res.activeRuleCount} กฎ)`
+          : `${res.enabled ? 'Enabled' : 'Disabled'} rule "${rule.title}" (${res.activeRuleCount} active)`,
       });
       await loadRulesSummary();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Toggle failed';
       setStatusMessage({
         type: 'error',
-        text: `ไม่สามารถเปลี่ยนสถานะกฎได้: ${msg}`,
+        text: isTh ? `ไม่สามารถเปลี่ยนสถานะกฎได้: ${msg}` : `Unable to toggle rule state: ${msg}`,
       });
     } finally {
       setTogglingId(null);
@@ -303,7 +307,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
       const res = await siemApi.deleteSigmaRule(rule.id);
       setStatusMessage({
         type: 'success',
-        text: `ลบกฎ "${rule.title}" เรียบร้อยแล้ว (คงเหลือ ${res.activeRuleCount} กฎ)`,
+        text: isTh
+          ? `ลบกฎ "${rule.title}" เรียบร้อยแล้ว (คงเหลือ ${res.activeRuleCount} กฎ)`
+          : `Deleted rule "${rule.title}" (${res.activeRuleCount} remaining)`,
       });
       setConfirmDeleteId(null);
       if (expandedRuleId === rule.id) setExpandedRuleId(null);
@@ -313,7 +319,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
       const msg = err instanceof Error ? err.message : 'Delete failed';
       setStatusMessage({
         type: 'error',
-        text: `ไม่สามารถลบกฎได้: ${msg}`,
+        text: isTh ? `ไม่สามารถลบกฎได้: ${msg}` : `Unable to delete rule: ${msg}`,
       });
     } finally {
       setDeletingId(null);
@@ -343,12 +349,14 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
       handleRightModeChange('editor');
       setStatusMessage({
         type: 'success',
-        text: `โหลดไฟล์ "${file.name}" ลง Editor แล้ว กดปุ่มคอมไพล์เพื่อลงทะเบียนกฎ`,
+        text: isTh
+          ? `โหลดไฟล์ "${file.name}" ลง Editor แล้ว กดปุ่มคอมไพล์เพื่อลงทะเบียนกฎ`
+          : `Loaded "${file.name}" into the YAML editor; click Compile & Register to activate.`,
       });
     } catch {
       setStatusMessage({
         type: 'error',
-        text: `ไม่สามารถอ่านไฟล์ "${file.name}" ได้`,
+        text: isTh ? `ไม่สามารถอ่านไฟล์ "${file.name}" ได้` : `Unable to read file "${file.name}".`,
       });
     }
   };
@@ -502,7 +510,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
       {/* Horizontal Status Strip */}
       <section className="dispatch-surface overflow-hidden grid grid-cols-1 md:grid-cols-3 gap-px bg-[var(--border-hairline)]">
         <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
-          <span className="text-xs text-[var(--ink-secondary)]">กฎตรวจจับที่เปิดทำงาน / ทั้งหมด</span>
+          <span className="text-xs text-[var(--ink-secondary)]">
+            {isTh ? 'กฎตรวจจับที่เปิดทำงาน / ทั้งหมด' : 'Enabled / Total Rules'}
+          </span>
           <div className="text-2xl font-semibold text-[var(--ink-primary)] font-tabular mt-1">
             {rulesSummary ? `${rulesSummary.activeRuleCount} / ${totalRulesCount}` : 'N/A'}
           </div>
@@ -513,7 +523,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
           </span>
         </div>
         <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
-          <span className="text-xs text-[var(--ink-secondary)]">สถานะเครื่องยนต์</span>
+          <span className="text-xs text-[var(--ink-secondary)]">
+            {isTh ? 'สถานะเครื่องยนต์' : 'Engine Status'}
+          </span>
           <div className="mt-2">
             <span
               className={`stamp ${
@@ -528,9 +540,11 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
           </span>
         </div>
         <div className="bg-[var(--bg-surface)] px-4 sm:px-5 py-4 min-w-0">
-          <span className="text-xs text-[var(--ink-secondary)]">รูปแบบที่รองรับ &amp; ทดสอบกฎ</span>
+          <span className="text-xs text-[var(--ink-secondary)]">
+            {isTh ? 'รูปแบบที่รองรับ & ทดสอบกฎ' : 'Supported Formats & Rule Testing'}
+          </span>
           <div className="text-sm font-semibold text-[var(--ink-primary)] mt-1.5">
-            Hot-Reload เปิด/ปิด · นำเข้าไฟล์ · Log Sandbox
+            {isTh ? 'Hot-Reload เปิด/ปิด · นำเข้าไฟล์ · Log Sandbox' : 'Hot-Reload Toggle · File Import · Log Sandbox'}
           </div>
           <span className="text-[11px] text-[var(--ink-muted)] font-tabular break-all">
             YAML, JSON, ZIP (Open Rule Schema)
@@ -545,7 +559,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
           <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
-                รายการกฎตรวจจับ ({filteredRules.length} / {allRules.length})
+                {isTh
+                  ? `รายการกฎตรวจจับ (${filteredRules.length} / ${allRules.length})`
+                  : `Detection Rules (${filteredRules.length} / ${allRules.length})`}
               </h2>
             </div>
 
@@ -574,7 +590,11 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="ค้นหาชื่อกฎ, Rule ID, MITRE tag (เช่น T1190), custom หรือ category..."
+                placeholder={
+                  isTh
+                    ? 'ค้นหาชื่อกฎ, Rule ID, MITRE tag (เช่น T1190), custom หรือ category...'
+                    : 'Filter by title, Rule ID, MITRE tag (e.g., T1190), custom, or category...'
+                }
                 className="w-full pl-8 pr-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] text-xs focus:outline-none placeholder:text-[var(--ink-muted)]"
               />
             </div>
@@ -584,8 +604,12 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
             {filteredRules.length === 0 ? (
               <div className="py-12 px-6 text-center text-xs text-[var(--ink-muted)]">
                 {allRules.length === 0
-                  ? 'ไม่พบกฎตรวจจับในระบบ'
-                  : 'ไม่พบกฎที่ตรงกับคำค้นหาหรือระดับความรุนแรงที่เลือก'}
+                  ? isTh
+                    ? 'ไม่พบกฎตรวจจับในระบบ'
+                    : 'No detection rules loaded.'
+                  : isTh
+                  ? 'ไม่พบกฎที่ตรงกับคำค้นหาหรือระดับความรุนแรงที่เลือก'
+                  : 'No rules match the current search filter or severity.'}
               </div>
             ) : (
               filteredRules.map((rule) => {
@@ -657,13 +681,21 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                             type="button"
                             onClick={() => void handleToggleRule(rule)}
                             disabled={isToggling}
-                            title={isEnabled ? 'คลิกเพื่อปิดกฎนี้' : 'คลิกเพื่อเปิดใช้งานกฎนี้'}
+                            title={
+                              isEnabled
+                                ? isTh
+                                  ? 'คลิกเพื่อปิดกฎนี้'
+                                  : 'Click to disable this rule'
+                                : isTh
+                                ? 'คลิกเพื่อเปิดใช้งานกฎนี้'
+                                : 'Click to enable this rule'
+                            }
                             className={`stamp cursor-pointer transition-colors disabled:opacity-50 ${
                               isEnabled ? 'stamp-verified' : ''
                             }`}
                           >
                             <Power className="w-2.5 h-2.5" />
-                            <span>{isToggling ? '...' : isEnabled ? 'เปิด' : 'ปิด'}</span>
+                            <span>{isToggling ? '...' : isEnabled ? (isTh ? 'เปิด' : 'ON') : isTh ? 'ปิด' : 'OFF'}</span>
                           </button>
                         ) : (
                           <span className={`stamp ${isEnabled ? 'stamp-verified' : ''}`}>
@@ -716,7 +748,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                               className="px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                             >
                               <Pencil className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-                              <span>โหลดลง YAML Editor</span>
+                              <span>{isTh ? 'โหลดลง YAML Editor' : 'Load into YAML Editor'}</span>
                             </button>
 
                             <button
@@ -726,7 +758,15 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                               className="px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                             >
                               <Power className="w-3.5 h-3.5 text-[var(--state-verified)]" />
-                              <span>{isEnabled ? 'ปิดการใช้งานกฎ' : 'เปิดใช้งานกฎ'}</span>
+                              <span>
+                                {isEnabled
+                                  ? isTh
+                                    ? 'ปิดการใช้งานกฎ'
+                                    : 'Disable Rule'
+                                  : isTh
+                                  ? 'เปิดใช้งานกฎ'
+                                  : 'Enable Rule'}
+                              </span>
                             </button>
                           </div>
 
@@ -737,7 +777,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                                 onClick={() => setConfirmDeleteId(null)}
                                 className="px-2.5 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] text-[var(--ink-secondary)] text-xs cursor-pointer border border-[var(--border-strong)]"
                               >
-                                ยกเลิก
+                                {isTh ? 'ยกเลิก' : 'Cancel'}
                               </button>
                             )}
                             <button
@@ -753,10 +793,16 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                               <Trash2 className="w-3.5 h-3.5" />
                               <span>
                                 {isDeleting
-                                  ? 'กำลังลบ...'
+                                  ? isTh
+                                    ? 'กำลังลบ...'
+                                    : 'Deleting...'
                                   : isConfirmingDelete
-                                  ? 'ยืนยันการลบกฎนี้'
-                                  : 'ลบกฎ'}
+                                  ? isTh
+                                    ? 'ยืนยันการลบกฎนี้'
+                                    : 'Confirm Delete'
+                                  : isTh
+                                  ? 'ลบกฎ'
+                                  : 'Delete Rule'}
                               </span>
                             </button>
                           </div>
@@ -798,7 +844,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                     }`}
                   >
                     <Upload className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-                    <span>อัปโหลดไฟล์กฎ</span>
+                    <span>{isTh ? 'อัปโหลดไฟล์กฎ' : 'Upload Rules'}</span>
                   </button>
                 </>
               )}
@@ -812,7 +858,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                 }`}
               >
                 <FlaskConical className="w-3.5 h-3.5 text-[var(--state-verified)]" />
-                <span>ทดสอบจับกฎ</span>
+                <span>{isTh ? 'ทดสอบจับกฎ' : 'Rule Sandbox'}</span>
               </button>
             </div>
 
@@ -833,10 +879,10 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                     type="button"
                     onClick={() => editorFileInputRef.current?.click()}
                     className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                    title="โหลดไฟล์ YAML เข้า Editor"
+                    title={isTh ? 'โหลดไฟล์ YAML เข้า Editor' : 'Load YAML file into editor'}
                   >
                     <FileText className="w-3.5 h-3.5 text-[var(--ink-secondary)]" />
-                    <span>เปิดไฟล์</span>
+                    <span>{isTh ? 'เปิดไฟล์' : 'Open File'}</span>
                   </button>
                   <button
                     type="button"
@@ -844,7 +890,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                     className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-                    <span>สร้างใหม่</span>
+                    <span>{isTh ? 'สร้างใหม่' : 'New Rule'}</span>
                   </button>
                 </>
               )}
@@ -855,7 +901,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                   className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-                  <span>ส่งออก (.json)</span>
+                  <span>{isTh ? 'ส่งออก (.json)' : 'Export (.json)'}</span>
                 </button>
               )}
             </div>
@@ -865,7 +911,8 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
             <div className="p-4 flex-1 flex flex-col gap-3">
               {editingRuleId && (
                 <div className="text-[11px] font-tabular text-[var(--ink-muted)] break-all">
-                  กำลังแก้ไข Rule ID: <span className="text-[var(--accent-dispatch)]">{editingRuleId}</span>
+                  {isTh ? 'กำลังแก้ไข Rule ID: ' : 'Editing Rule ID: '}
+                  <span className="text-[var(--accent-dispatch)]">{editingRuleId}</span>
                 </div>
               )}
 
@@ -902,10 +949,16 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                   className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
                 >
                   {registering
-                    ? 'กำลังคอมไพล์...'
+                    ? isTh
+                      ? 'กำลังคอมไพล์...'
+                      : 'Compiling...'
                     : editingRuleId
-                    ? 'บันทึกและคอมไพล์ทับกฎเดิม'
-                    : 'คอมไพล์และลงทะเบียนกฎ'}
+                    ? isTh
+                      ? 'บันทึกและคอมไพล์ทับกฎเดิม'
+                      : 'Save & Overwrite Rule'
+                    : isTh
+                    ? 'คอมไพล์และลงทะเบียนกฎ'
+                    : 'Compile & Register Rule'}
                 </button>
               </div>
             </div>
@@ -953,28 +1006,37 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
               >
                 <Upload className="w-6 h-6 text-[var(--accent-dispatch)] mx-auto mb-2" />
                 <p className="text-xs font-semibold text-[var(--ink-primary)]">
-                  คลิกเพื่อเลือกไฟล์ หรือ ลากไฟล์มาวางที่นี่
+                  {isTh ? 'คลิกเพื่อเลือกไฟล์ หรือ ลากไฟล์มาวางที่นี่' : 'Click to select files or drag and drop here'}
                 </p>
                 <p className="text-[11px] text-[var(--ink-secondary)] mt-1">
-                  รองรับ <span className="font-tabular text-[var(--ink-primary)]">.yml / .yaml</span> (เดี่ยวหรือหลายกฎคั่นด้วย <code className="font-tabular">---</code>),{' '}
-                  <span className="font-tabular text-[var(--ink-primary)]">.json</span> (กฎเดี่ยว / array / bundle), และ{' '}
-                  <span className="font-tabular text-[var(--ink-primary)]">.zip</span> (ชุดแพ็กกฎตรวจจับ)
+                  {isTh ? 'รองรับ ' : 'Supports '}
+                  <span className="font-tabular text-[var(--ink-primary)]">.yml / .yaml</span>{' '}
+                  {isTh ? '(เดี่ยวหรือหลายกฎคั่นด้วย ' : '(single or multi-document separated by '}
+                  <code className="font-tabular">---</code>),{' '}
+                  <span className="font-tabular text-[var(--ink-primary)]">.json</span>{' '}
+                  {isTh ? '(กฎเดี่ยว / array / bundle), และ ' : '(single rule / array / bundle), and '}
+                  <span className="font-tabular text-[var(--ink-primary)]">.zip</span>{' '}
+                  {isTh ? '(ชุดแพ็กกฎตรวจจับ)' : '(detection rule pack archive)'}
                 </p>
                 <p className="text-[11px] font-tabular text-[var(--ink-muted)] mt-1">
-                  สูงสุด 50 ไฟล์ / 5 MB ต่อครั้ง (ต้องใช้สิทธิ์ Admin)
+                  {isTh
+                    ? 'สูงสุด 50 ไฟล์ / 5 MB ต่อครั้ง (ต้องใช้สิทธิ์ Admin)'
+                    : 'Max 50 files / 5 MB per upload (Admin role required)'}
                 </p>
               </div>
 
               {queuedFiles.length > 0 && (
                 <div className="border border-[var(--border-hairline)] rounded-[3px] bg-[var(--bg-well)] divide-y divide-[var(--border-hairline)]">
                   <div className="px-3 py-2 flex items-center justify-between text-[11px] text-[var(--ink-muted)] font-tabular">
-                    <span>ไฟล์ที่รอการอัปโหลด ({queuedFiles.length})</span>
+                    <span>
+                      {isTh ? `ไฟล์ที่รอการอัปโหลด (${queuedFiles.length})` : `Queued files (${queuedFiles.length})`}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setQueuedFiles([])}
                       className="text-[var(--ink-secondary)] hover:text-[var(--state-critical)] cursor-pointer"
                     >
-                      ล้างทั้งหมด
+                      {isTh ? 'ล้างทั้งหมด' : 'Clear All'}
                     </button>
                   </div>
                   {queuedFiles.map((file, idx) => (
@@ -1026,8 +1088,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                       <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     )}
                     <div>
-                      นำเข้าสำเร็จ {uploadResult.importedCount} กฎ, ล้มเหลว {uploadResult.failedCount} รายการ
-                      (กฎทำงานทั้งหมด {uploadResult.activeRuleCount} กฎ)
+                      {isTh
+                        ? `นำเข้าสำเร็จ ${uploadResult.importedCount} กฎ, ล้มเหลว ${uploadResult.failedCount} รายการ (กฎทำงานทั้งหมด ${uploadResult.activeRuleCount} กฎ)`
+                        : `Imported ${uploadResult.importedCount} rule(s), ${uploadResult.failedCount} failed (${uploadResult.activeRuleCount} active total)`}
                     </div>
                   </div>
 
@@ -1063,8 +1126,12 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                   <Upload className="w-3.5 h-3.5" />
                   <span>
                     {uploading
-                      ? 'กำลังอัปโหลดและคอมไพล์...'
-                      : `อัปโหลดและคอมไพล์ (${queuedFiles.length} ไฟล์)`}
+                      ? isTh
+                        ? 'กำลังอัปโหลดและคอมไพล์...'
+                        : 'Uploading & compiling...'
+                      : isTh
+                      ? `อัปโหลดและคอมไพล์ (${queuedFiles.length} ไฟล์)`
+                      : `Upload & Compile (${queuedFiles.length} file(s))`}
                   </span>
                 </button>
               </div>
@@ -1075,7 +1142,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
             <div className="p-4 flex-1 flex flex-col gap-3.5 text-xs">
               <div>
                 <span className="block text-[11px] text-[var(--ink-muted)] mb-1.5">
-                  ตัวอย่างเหตุการณ์ทดสอบ (Attack Presets · ไม่บันทึกลง WORM Ledger)
+                  {isTh
+                    ? 'ตัวอย่างเหตุการณ์ทดสอบ (Attack Presets · ไม่บันทึกลง WORM Ledger)'
+                    : 'Sample Attack Presets (not persisted to WORM ledger)'}
                 </span>
                 <div className="flex flex-wrap gap-1.5">
                   {SANDBOX_PRESETS.map((preset) => (
@@ -1158,7 +1227,11 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                   value={sandboxRawLog}
                   onChange={(e) => setSandboxRawLog(e.target.value)}
                   spellCheck={false}
-                  placeholder="วางข้อความ Log ดิบเพื่อทดสอบกับกฎที่เปิดใช้งานอยู่ทั้งหมด..."
+                  placeholder={
+                    isTh
+                      ? 'วางข้อความ Log ดิบเพื่อทดสอบกับกฎที่เปิดใช้งานอยู่ทั้งหมด...'
+                      : 'Paste raw log text to evaluate against all enabled detection rules...'
+                  }
                   className="w-full p-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none leading-relaxed"
                 />
               </div>
@@ -1171,7 +1244,15 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
                   className="w-full sm:w-auto px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>{testingSandbox ? 'กำลังประเมินกฎ...' : 'ทดสอบจับกฎทันที'}</span>
+                  <span>
+                    {testingSandbox
+                      ? isTh
+                        ? 'กำลังประเมินกฎ...'
+                        : 'Evaluating rules...'
+                      : isTh
+                      ? 'ทดสอบจับกฎทันที'
+                      : 'Evaluate Rules'}
+                  </span>
                 </button>
               </div>
 
@@ -1233,7 +1314,9 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
 
                   <div>
                     <span className="text-[11px] text-[var(--ink-muted)] block mb-1">
-                      Sanitized Payload (หลังผ่านตัวกรอง PDPA PII)
+                      {isTh
+                        ? 'Sanitized Payload (หลังผ่านตัวกรอง PDPA PII)'
+                        : 'Sanitized Payload (after PDPA PII redaction)'}
                     </span>
                     <pre className="p-2.5 rounded-[2px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] font-tabular text-[11px] text-[var(--ink-primary)] whitespace-pre-wrap break-all">
                       {sandboxResult.payloadSanitized || '—'}
@@ -1242,11 +1325,15 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
 
                   <div>
                     <span className="text-[11px] text-[var(--ink-muted)] block mb-1">
-                      กฎที่ตรวจจับตรงกัน ({sandboxResult.matchedRules.length})
+                      {isTh
+                        ? `กฎที่ตรวจจับตรงกัน (${sandboxResult.matchedRules.length})`
+                        : `Matched Rules (${sandboxResult.matchedRules.length})`}
                     </span>
                     {sandboxResult.matchedRules.length === 0 ? (
                       <div className="p-2.5 rounded-[2px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px] text-[var(--ink-secondary)]">
-                        ไม่พบกฎที่ตรงกับ Log ทดสอบนี้ (0 matches)
+                        {isTh
+                          ? 'ไม่พบกฎที่ตรงกับ Log ทดสอบนี้ (0 matches)'
+                          : 'No detection rules matched this test payload (0 matches).'}
                       </div>
                     ) : (
                       <div className="divide-y divide-[var(--border-hairline)] border border-[var(--border-hairline)] rounded-[2px] bg-[var(--bg-surface)]">

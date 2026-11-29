@@ -1,3 +1,8 @@
+// Copyright (c) 2026 TUM Trust Security
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
 using Tum.Log.Core.Models.Ebpf;
 
 namespace Tum.Siem.Application.Ports.Endpoint;

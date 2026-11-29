@@ -159,7 +159,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "Req 7",
                     Title = "Restrict Access by Business Need-to-Know (RBAC)",
                     Status = "Pass",
-                    Evidence = "23-permission policy matrix enforced at [Authorize(Policy = ...)] across controllers."
+                    Evidence = "35-permission policy matrix enforced at [Authorize(Policy = ...)] across controllers."
                 },
                 new()
                 {
@@ -241,7 +241,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "§164.312(a)",
                     Title = "Access Control & Unique Operator Identification",
                     Status = "Pass",
-                    Evidence = "Per-operator accounts with 23 granular RBAC permissions and OAuth 2.0/OIDC SSO support."
+                    Evidence = "Per-operator accounts with 35 granular RBAC permissions and OAuth 2.0/OIDC SSO support."
                 },
                 new()
                 {
@@ -323,7 +323,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "CC6",
                     Title = "Logical Access Security & Token Revocation",
                     Status = "Pass",
-                    Evidence = "RS256 OAuth 2.0 tokens with persistent revocation list (auth_revoked_tokens / JTI)."
+                    Evidence = "RS256 OAuth 2.0 tokens with persistent revocation registries (auth_revoked_tokens & oidc_revoked_jtis)."
                 },
                 new()
                 {

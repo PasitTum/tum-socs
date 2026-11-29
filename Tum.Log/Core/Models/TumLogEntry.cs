@@ -8,8 +8,8 @@ using System.Collections.Generic;
 namespace Tum.Trust.Security.Core.Models.Logging
 {
     /// <summary>
-    /// Represents a sovereign, tamper-proof, PII-sanitized application-layer log entry conforming
-    /// to the Thai Computer Crime Act B.E. 2560 Section 26 and PDPA regulations.
+    /// Represents a tamper-evident, PII-sanitized application-layer log entry designed to support
+    /// Thai Computer Crime Act B.E. 2560 Section 26 and PDPA audit workflows.
     /// </summary>
     public class TumLogEntry
     {
@@ -19,7 +19,7 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public string LogId { get; set; } = Guid.NewGuid().ToString("N");
 
         /// <summary>
-        /// Gets or sets the high-precision UTC timestamp synchronized via NTP Stratum 1.
+        /// Gets or sets the UTC timestamp captured from the host system clock at entry creation.
         /// </summary>
         public DateTimeOffset TimestampUtc { get; set; } = DateTimeOffset.UtcNow;
 
