@@ -9,13 +9,11 @@ namespace Tum.Siem.Server.Extensions;
 
 public static class WebApplicationExtensions
 {
-    public static WebApplication UseSiemPipeline(this WebApplication app)
-    {
-        // 1. Global Exception Shielding & Security Headers
-        app.UseMiddleware<GlobalExceptionMiddleware>();
-        app.UseMiddleware<SecurityHeadersMiddleware>();
+    /// <summary>Opt-in to serve Swagger outside Development (Admin session required). Env var: <c>Siem__Api__EnableSwagger</c>.</summary>
+    public const string SwaggerOptInKey = "Siem:Api:EnableSwagger";
 
-        // 2. Swagger / OpenAPI Documentation
+    private static void UseSwaggerDocs(WebApplication app)
+    {
         app.UseSwagger();
         app.UseSwaggerUI(c =>
         {
@@ -23,6 +21,22 @@ public static class WebApplicationExtensions
             c.RoutePrefix = "swagger";
             c.DocumentTitle = "TUM-SOC Platform API Explorer (SIEM Core)";
         });
+    }
+
+    public static WebApplication UseSiemPipeline(this WebApplication app)
+    {
+        // 1. Global Exception Shielding & Security Headers
+        app.UseMiddleware<GlobalExceptionMiddleware>();
+        app.UseMiddleware<SecurityHeadersMiddleware>();
+
+        // 2. Swagger / OpenAPI: the full API surface (routes, DTO schemas, auth scheme). Development only, unless an
+        //    operator opts in with Siem:Api:EnableSwagger=true; outside Development it then requires an Admin session.
+        bool isDevelopment = app.Environment.IsDevelopment();
+        bool swaggerEnabled = isDevelopment || app.Configuration.GetValue<bool>(SwaggerOptInKey);
+        if (swaggerEnabled && isDevelopment)
+        {
+            UseSwaggerDocs(app);
+        }
 
         // 3. Static Files for modern SPA frontend (React / Vite)
         app.UseDefaultFiles();
@@ -33,6 +47,27 @@ public static class WebApplicationExtensions
         app.UseCors();
         app.UseRateLimiter();
         app.UseAuthentication();
+        if (swaggerEnabled && !isDevelopment)
+        {
+            // Swagger is middleware, not an endpoint, so [Authorize] can't protect it: gate the path explicitly.
+            app.UseWhen(ctx => ctx.Request.Path.StartsWithSegments("/swagger"), branch => branch.Use(async (ctx, next) =>
+            {
+                if (ctx.User.Identity?.IsAuthenticated != true)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    return;
+                }
+
+                if (!ctx.User.IsInRole("Admin"))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
+
+                await next();
+            }));
+            UseSwaggerDocs(app);
+        }
         app.UseMiddleware<WebAuditMiddleware>();
         app.UseAuthorization();
 
@@ -45,8 +80,8 @@ public static class WebApplicationExtensions
         // 7. SPA Fallback routing
         app.MapFallback(async context =>
         {
-            // If request is under /api, do not fallback to index.html
-            if (context.Request.Path.StartsWithSegments("/api"))
+            // If request is under /api (or /swagger while Swagger is disabled), do not fallback to index.html
+            if (context.Request.Path.StartsWithSegments("/api") || context.Request.Path.StartsWithSegments("/swagger"))
             {
                 context.Response.StatusCode = StatusCodes.Status404NotFound;
                 return;

@@ -41,6 +41,7 @@ docker compose up -d
 ```
 
 - **Server HTTP Endpoint:** `http://localhost:5200` (Docker Compose / default appliance binding; Swagger UI available in Development)
+- **Swagger outside Development:** disabled by default (`/swagger` returns 404). Set `Siem:Api:EnableSwagger=true` (env `Siem__Api__EnableSwagger=true`, Helm `siemConfig.enableSwagger`) to serve it; it then requires an authenticated Administrator Bearer token.
 - **Syslog Listener (Container):** Host `514` (UDP/TCP) mapped to container non-root `5514` (`Siem__Syslog__UdpPort` / `Siem__Syslog__TcpPort`)
 
 ---
