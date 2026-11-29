@@ -38,7 +38,7 @@ public class FileTracingController : ControllerBase
         return Ok(new EbpfFileStatusResponse
         {
             Engine = "TUM-FIM",
-            Version = "2.0.0",
+            Version = typeof(FileTracingController).Assembly.GetName().Version?.ToString(3) ?? "2.0.0",
             Status = "Standby",
             Mode = "PassiveTraceAnalyzer",
             Statistics = stats

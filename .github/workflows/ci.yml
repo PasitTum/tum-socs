@@ -35,6 +35,9 @@ jobs:
       - name: Execute Automated Unit & Regression Tests
         run: dotnet test Tum.Socs.sln -c Release --no-build --verbosity normal
 
+      - name: Pack Tum.Log NuGet Package
+        run: dotnet pack Tum.Log/Tum.Log.csproj -c Release --no-build -o artifacts/nuget
+
       - name: Publish OpenSIEM Server Artifacts
         run: dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release --no-build -o artifacts/server
 
@@ -111,11 +114,13 @@ jobs:
           bash -n scripts/start-appliance.sh
           bash -n scripts/build-desktop.sh
           bash -n hallmark-console/launch-console.sh
+          bash -n deploy/docker-sandbox/single-node/setup-sandbox.sh
+          bash -n deploy/docker-sandbox/single-node/config/certs-generator/generate-certs.sh
 
       - name: Validate PowerShell Scripts Syntax
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Recurse -Include *.ps1 -Path verify-system.ps1, scripts, tests/stress-test, hallmark-console
+          $files = Get-ChildItem -Recurse -Include *.ps1 -Path verify-system.ps1, scripts, tests/stress-test, hallmark-console, deploy/docker-sandbox/single-node
           foreach ($f in $files) {
             $tokens = $null
             $errors = $null
