@@ -1128,6 +1128,8 @@ public sealed class AiThreatAnalyzerTests
                 Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
             }));
             await Assert.ThrowsAsync<AiProviderUnconfiguredException>(() => service.TestConnectionAsync());
+            var testResult = Assert.IsType<ObjectResult>(await new AiController(service).TestConnection(null, CancellationToken.None));
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, testResult.StatusCode);   // handled, not a 500
 
             // Re-pointing the endpoint without a new key would hand the old ciphertext to the new host later.
             var moved = await Assert.ThrowsAsync<AiProviderValidationException>(() => service.UpdateConfigAsync(new UpdateAiProviderConfigRequest

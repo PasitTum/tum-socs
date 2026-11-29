@@ -255,12 +255,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             effectiveConfig = overrideRequest != null
                 ? BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc)
                 : _currentConfig;
-        }
 
-        bool usesStoredKey = overrideRequest == null || (!overrideRequest.ClearApiKey && string.IsNullOrWhiteSpace(overrideRequest.ApiKey));
-        if (usesStoredKey)
-        {
-            EnsureStoredKeyReadable();
+            // Checked with the config it belongs to: a key replaced right after capture must not let a stale,
+            // key-less config through.
+            bool usesStoredKey = overrideRequest == null || (!overrideRequest.ClearApiKey && string.IsNullOrWhiteSpace(overrideRequest.ApiKey));
+            if (usesStoredKey)
+            {
+                EnsureStoredKeyReadable();
+            }
         }
 
         string endpoint = ResolveCompletionEndpoint(effectiveConfig.Provider, effectiveConfig.BaseUrl, effectiveConfig.Model);
