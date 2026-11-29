@@ -208,10 +208,19 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           </div>
           <select
             aria-label={lang === 'th' ? 'ช่วงเวลา' : 'Time range'}
-            value={timeRange}
+            value={bounds?.fromUtc ? '__citation' : timeRange}
             onChange={(e) => changeTimeRange(e.target.value as TimeRangeKey)}
             className="px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none cursor-pointer"
           >
+            {bounds?.fromUtc && (
+              <option value="__citation" disabled>
+                {bounds.toUtc
+                  ? `${new Date(bounds.fromUtc).toLocaleString()} – ${new Date(bounds.toUtc).toLocaleString()}`
+                  : lang === 'th'
+                    ? `ตั้งแต่ ${new Date(bounds.fromUtc).toLocaleString()}`
+                    : `Since ${new Date(bounds.fromUtc).toLocaleString()}`}
+              </option>
+            )}
             {TIME_RANGES.map((r) => (
               <option key={r.key} value={r.key}>
                 {lang === 'th' ? `ย้อนหลัง ${r.th}` : `Last ${r.en}`}

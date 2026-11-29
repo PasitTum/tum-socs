@@ -110,8 +110,8 @@ namespace Tum.Trust.Security.Infrastructure.Query
             QueryField.StandardAction => "standard_action",
             QueryField.ApplicationName => "application_name",
             QueryField.Environment => "environment",
-            QueryField.StatusCode => "status_code",
             QueryField.LogId => "log_id",
+            QueryField.StatusCode => "status_code",
             QueryField.Payload => "payload_sanitized",
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, null)
         };
@@ -160,6 +160,8 @@ namespace Tum.Trust.Security.Infrastructure.Query
                         return node.Value.Length == 0 ? wildcard : $"({column} != '' AND {wildcard})";
                     case MatchKind.Contains:
                         return $"ilike({column}, {Bind("String", "%" + EscapeLike(node.Value) + "%")})";
+                    case MatchKind.Exact:
+                        return $"{column} = {Bind("String", node.Value)}";
                     default:
                         return $"ilike({column}, {Bind("String", EscapeLike(node.Value))})";
                 }
