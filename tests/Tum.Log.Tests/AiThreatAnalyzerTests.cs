@@ -1020,11 +1020,14 @@ public sealed class AiThreatAnalyzerTests
                 "AKIAIOSFODNN7EXAMPLE",
                 "ghp_" + new string('a', 36),
                 "AIza" + new string('B', 35),
+                "dTpw",                                                     // 4-character Basic credential
+                "opaqueCredentialValue",                                    // quoted JSON key
             };
             string payload =
                 $"cid={thaiId} -----BEGIN RSA PRIVATE KEY-----\n{secrets[1]}\n-----END RSA PRIVATE KEY----- " +
                 $"Authorization: Bearer {secrets[2]} Authorization: Basic {secrets[3]} password={secrets[4]} " +
-                $"openai={secrets[5]} aws={secrets[6]} gh={secrets[7]} gcp={secrets[8]}";
+                $"openai={secrets[5]} aws={secrets[6]} gh={secrets[7]} gcp={secrets[8]} " +
+                $"Authorization: Basic {secrets[9]} {{\"access-key\":\"{secrets[10]}\"}} Basic auth is enabled";
 
             var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
@@ -1056,6 +1059,7 @@ public sealed class AiThreatAnalyzerTests
             }
 
             Assert.Contains("[REDACTED_PRIVATE_KEY]", body, StringComparison.Ordinal);
+            Assert.Contains("Basic auth is enabled", body, StringComparison.Ordinal);   // prose is left alone
             Assert.True(result.PiiSanitizedBeforeSend);
         }
         finally
