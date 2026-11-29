@@ -8,6 +8,7 @@ import { siemApi } from '../../api/siemApi';
 import type { EventQueryResult, TumLogEntry } from '../../types/siem';
 import type { Language } from '../../i18n/translations';
 import { TIME_RANGES, TIME_RANGE_STORAGE_KEY, fromUtcFor, loadTimeRange, type TimeRangeKey } from './timeRange';
+import { getQueryParam } from '../../utils/router';
 
 interface LogExplorerViewProps {
   lang?: Language;
@@ -21,7 +22,8 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   onCreateIncident,
 }) => {
   const isTh = lang === 'th';
-  const [query, setQuery] = useState<string>('*');
+  // A link such as /explorer?q=logid:evt-1 (AI evidence citations) opens with that search.
+  const [query, setQuery] = useState<string>(() => getQueryParam('q') || '*');
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(loadTimeRange);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -61,7 +63,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     const generations = searchGeneration;
     const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
     siemApi
-      .queryLogs('*', 100, 0, fromUtcFor(loadTimeRange()))
+      .queryLogs(getQueryParam('q') || '*', 100, 0, fromUtcFor(loadTimeRange()))
       .then((data) => {
         if (generation === generations.current) setResult(data);
       })

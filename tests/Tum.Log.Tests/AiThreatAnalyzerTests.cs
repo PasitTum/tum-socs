@@ -35,7 +35,7 @@ using Tum.Siem.Infrastructure.Detection;
 
 namespace Tum.Trust.Security.Tests;
 
-public sealed class AiThreatAnalyzerTests
+public sealed partial class AiThreatAnalyzerTests
 {
     private sealed class CapturedRequest
     {

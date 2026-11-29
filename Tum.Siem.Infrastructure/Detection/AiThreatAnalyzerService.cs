@@ -360,11 +360,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             cancellationToken).ConfigureAwait(false);
         sw.Stop();
 
-        var analysis = ParseModelAnalysisOutput(
-            rawModelOutput,
-            config,
-            sanitizedEvents.Count,
-            sw.ElapsedMilliseconds);
+        var analysis = AiEvidenceGrounding.Apply(
+            ParseModelAnalysisOutput(rawModelOutput, config, sanitizedEvents.Count, sw.ElapsedMilliseconds),
+            sanitizedEvents.Select(ToGroundingEvidence).ToList());
 
         if (_controlPlaneStore != null)
         {
@@ -439,6 +437,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         return results;
     }
 
+    /// <summary>The event as the model saw it: every field it was sent, for indicator matching.</summary>
+    private static GroundingEvidence ToGroundingEvidence(SanitizedTelemetryEvent e) => new(
+        e.LogId,
+        e.TimestampUtc,
+        string.Join("\n", e.LogId, e.EventName, e.Category, e.Severity, e.ClientIp, e.HttpMethod, e.RequestPath, e.PayloadSanitized, e.TamperProofHash));
+
     private SanitizedTelemetryEvent SanitizeInlineEvent(AnalyzeInlineEventDto dto) => new()
     {
         LogId = null,
@@ -500,8 +504,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             "  \"mitreTechniques\": [\"T1190 - Exploit Public-Facing Application\"],\n" +
             "  \"indicatorsOfCompromise\": [\"185.220.101.5\"],\n" +
             "  \"recommendedActions\": [\"action 1\"],\n" +
-            "  \"suggestedRuleYaml\": \"optional Sigma YAML string or null\"\n" +
-            "}";
+            "  \"suggestedRuleYaml\": \"optional Sigma YAML string or null\",\n" +
+            "  \"evidenceRefs\": [{\"logId\": \"logId of an event in the evidence\", \"timestampUtc\": \"that event's timestampUtc\", \"claim\": \"the statement it supports\"}]\n" +
+            "}\n" +
+            "Ground every claim: cite the logId (and timestampUtc) of the evidence event(s) behind it in evidenceRefs, and list only " +
+            "indicatorsOfCompromise that appear verbatim in the evidence. Never invent logIds, timestamps or indicators; the server " +
+            "verifies every citation against the evidence and flags anything ungrounded.";
     }
 
     private static string BuildUserPrompt(
@@ -524,7 +532,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         sb.AppendLine("<untrusted_telemetry_evidence>");
         sb.AppendLine(evidenceJson);
         sb.AppendLine("</untrusted_telemetry_evidence>");
-        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml.");
+        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml, evidenceRefs.");
         return sb.ToString();
     }
 
@@ -887,6 +895,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     IndicatorsOfCompromise = ReadStringListProperty(root, "indicatorsOfCompromise"),
                     RecommendedActions = ReadStringListProperty(root, "recommendedActions"),
                     SuggestedRuleYaml = ReadOptionalStringProperty(root, "suggestedRuleYaml"),
+                    EvidenceRefs = ReadEvidenceRefs(root),
                     RawModelOutput = rawModelOutput
                 };
             }
@@ -926,6 +935,34 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             IsLocal(config.BaseUrl),
             eventsAnalyzedCount,
             latencyMs);
+
+    /// <summary>The model's citations as given (unverified; <see cref="AiEvidenceGrounding"/> decides what holds).</summary>
+    private static IReadOnlyList<AiEvidenceReference> ReadEvidenceRefs(JsonElement root)
+    {
+        if (!root.TryGetProperty("evidenceRefs", out var refs) || refs.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<AiEvidenceReference>();
+        }
+
+        var list = new List<AiEvidenceReference>();
+        foreach (var item in refs.EnumerateArray().Take(100))
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string logId = item.TryGetProperty("logId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString()!.Trim() : string.Empty;
+            DateTimeOffset? ts = item.TryGetProperty("timestampUtc", out var t) && t.ValueKind == JsonValueKind.String &&
+                                 DateTimeOffset.TryParse(t.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed)
+                ? parsed
+                : null;
+            string claim = item.TryGetProperty("claim", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()!.Trim() : string.Empty;
+            list.Add(new AiEvidenceReference { LogId = logId, TimestampUtc = ts, Claim = claim });
+        }
+
+        return list;
+    }
 
     private static readonly string[] AllowedSeverities = ["Critical", "High", "Medium", "Low", "Informational"];
     private static readonly string[] AllowedConfidences = ["High", "Medium", "Low"];

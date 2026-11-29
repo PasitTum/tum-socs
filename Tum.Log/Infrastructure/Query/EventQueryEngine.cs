@@ -138,6 +138,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 QueryField.StandardAction => e => e.StandardAction,
                 QueryField.ApplicationName => e => e.ApplicationName,
                 QueryField.Environment => e => e.Environment,
+                QueryField.LogId => e => e.LogId,
                 QueryField.Payload => e => e.PayloadSanitized,
                 QueryField.StatusCode => _ => null,
                 _ => throw new ArgumentOutOfRangeException(nameof(node))
