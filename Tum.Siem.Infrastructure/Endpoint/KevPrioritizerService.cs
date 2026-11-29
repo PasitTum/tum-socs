@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
@@ -75,8 +76,22 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
             // HttpClient.Timeout stops at the headers with ResponseHeadersRead: the body needs its own deadline.
             using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             bodyCts.CancelAfter(BodyTimeout);
-            string json = await response.Content.ReadAsStringAsync(bodyCts.Token).ConfigureAwait(false);
-            return Import(json);
+            // Content-Length is optional (chunked responses), so the cap is enforced while reading too.
+            await using var body = await response.Content.ReadAsStreamAsync(bodyCts.Token).ConfigureAwait(false);
+            using var buffer = new MemoryStream();
+            var chunk = new byte[81920];
+            int read;
+            while ((read = await body.ReadAsync(chunk, bodyCts.Token).ConfigureAwait(false)) > 0)
+            {
+                if (buffer.Length + read > MaxFeedBytes)
+                {
+                    return Failed($"KEV feed is larger than {MaxFeedBytes} bytes.");
+                }
+
+                buffer.Write(chunk, 0, read);
+            }
+
+            return Import(Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length));
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException or IOException)
         {

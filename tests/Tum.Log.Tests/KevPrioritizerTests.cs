@@ -59,12 +59,36 @@ public sealed class KevPrioritizerTests : IAsyncLifetime
     private sealed class StubFeed : HttpMessageHandler
     {
         public string Body { get; set; } = "{}";
+        public EndlessStream? Endless { get; set; }
         public int Calls { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls++;
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Body, Encoding.UTF8, "application/json") });
+            HttpContent content = Endless != null ? new StreamContent(Endless) : new StringContent(Body, Encoding.UTF8, "application/json");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
         }
+    }
+
+    /// <summary>A body with no Content-Length (like a chunked response) that never ends.</summary>
+    private sealed class EndlessStream : Stream
+    {
+        public long Served { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => Served; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Array.Fill(buffer, (byte)' ', offset, count);
+            Served += count;
+            return count;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "kev_" + Guid.NewGuid().ToString("N"));
@@ -200,5 +224,19 @@ public sealed class KevPrioritizerTests : IAsyncLifetime
         var queue = await _admin.GetFromJsonAsync<KevUrgentQueueResponse>("/api/vulnerabilities/kev");
         Assert.Equal("2026.11.29", queue!.CatalogVersion);
         Assert.Equal(1, queue.CatalogEntryCount);
+    }
+
+    [Fact]
+    public async Task A_Feed_Without_Content_Length_Is_Cut_Off_At_The_Size_Cap_And_The_Stored_Catalog_Kept()
+    {
+        Assert.Equal(HttpStatusCode.OK, (await _admin!.PostAsync("/api/vulnerabilities/kev/import",
+            new StringContent(Kev(("CVE-2026-1111", 10, false)), Encoding.UTF8, "application/json"))).StatusCode);
+        _feed.Endless = new EndlessStream();
+
+        var sync = await _admin.PostAsync("/api/vulnerabilities/kev/sync", null);
+
+        Assert.NotEqual(HttpStatusCode.OK, sync.StatusCode);
+        Assert.InRange(_feed.Endless.Served, 32L * 1024 * 1024, 33L * 1024 * 1024);   // stopped at the cap, not at the deadline
+        Assert.Equal(1, (await _admin.GetFromJsonAsync<KevUrgentQueueResponse>("/api/vulnerabilities/kev"))!.CatalogEntryCount);
     }
 }
