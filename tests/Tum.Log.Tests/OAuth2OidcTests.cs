@@ -44,12 +44,63 @@ public sealed class OAuth2OidcTests
     private sealed class FakeTimeProvider : TimeProvider
     {
         private DateTimeOffset _utcNow;
+        private readonly List<ManualTimer> _timers = new();
 
         public FakeTimeProvider(DateTimeOffset initialUtc) => _utcNow = initialUtc;
 
-        public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
+        /// <summary>Moves the clock and fires every timer that came due (on the calling thread).</summary>
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow = _utcNow.Add(delta);
+            foreach (var timer in _timers.ToArray())
+            {
+                timer.FireIfDue(_utcNow);
+            }
+        }
 
         public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state);
+            timer.Change(dueTime, period);
+            _timers.Add(timer);
+            return timer;
+        }
+
+        private sealed class ManualTimer(FakeTimeProvider owner, TimerCallback callback, object? state) : ITimer
+        {
+            private DateTimeOffset? _due;
+            private TimeSpan _period;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                _due = dueTime == Timeout.InfiniteTimeSpan ? null : owner._utcNow + dueTime;
+                _period = period;
+                return true;
+            }
+
+            public void FireIfDue(DateTimeOffset now)
+            {
+                if (_due is { } due && due <= now)
+                {
+                    _due = _period > TimeSpan.Zero && _period != Timeout.InfiniteTimeSpan ? now + _period : null;
+                    callback(state);
+                }
+            }
+
+            public void Dispose()
+            {
+                _due = null;
+                owner._timers.Remove(this);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private sealed class StubUpstreamIdpHandler : HttpMessageHandler
@@ -2193,8 +2244,10 @@ public sealed class OAuth2OidcTests
                 Assert.Throws<OidcRevocationStorageException>(() => provider.RevokeToken(viaBackground.AccessToken));
                 Directory.Delete(revokedPath);
 
-                // No client retry at all: token validation retries the write (throttled).
+                // No client retry and no request at all: the background timer writes it.
+                Assert.False(File.Exists(revokedPath));
                 clock.Advance(TimeSpan.FromSeconds(6));
+                Assert.True(File.Exists(revokedPath));
                 Assert.Null(provider.ValidateAccessToken(viaBackground.AccessToken));
             }
 
