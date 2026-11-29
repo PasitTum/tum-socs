@@ -22,12 +22,15 @@ internal static class AiEgressRedactor
     private static readonly (Regex Pattern, string Replacement)[] SecretPatterns =
     [
         (new Regex(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", RegexOptions.Compiled, Timeout), "[REDACTED_PRIVATE_KEY]"),
-        // Any credential in an Authorization header, whatever its length ("Basic dTpw" is only 4 characters).
-        (new Regex(@"(?i)\b((?:Proxy-)?Authorization""?\s*[:=]\s*""?\s*[A-Za-z][A-Za-z0-9_-]*)\s+(?!\[REDACTED)[^\s""',;]+", RegexOptions.Compiled, Timeout), "$1 [REDACTED_CREDENTIAL]"),
+        // The complete value of an Authorization header, whatever its scheme or length ("Basic dTpw", Digest with quoted
+        // comma-separated parameters). JSON form first: the value ends at the unescaped closing quote.
+        (new Regex(@"(?i)(""(?:Proxy-)?Authorization""\s*:\s*"")(?!\[REDACTED)(?:\\.|[^""\\\r\n])+", RegexOptions.Compiled, Timeout), "$1[REDACTED_CREDENTIAL]"),
+        // Header form: the rest of the line, quoted parameters included.
+        (new Regex(@"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*)(?!\s*\[REDACTED)(?:""(?:\\.|[^""\\\r\n])*""|[^""\r\n])+", RegexOptions.Compiled, Timeout), "$1[REDACTED_CREDENTIAL]"),
         // Outside headers, long enough not to swallow prose such as "Basic auth".
         (new Regex(@"(?i)\b(Bearer|Basic)\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}", RegexOptions.Compiled, Timeout), "$1 [REDACTED_CREDENTIAL]"),
         // key=value, key: value and quoted JSON keys ("access-key": "...").
-        (new Regex(@"(?i)\b(password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key)(""?\s*[=:]\s*)(?!""?\[REDACTED)(""[^""]*""|'[^']*'|[^\s&,;""']+)", RegexOptions.Compiled, Timeout), "$1$2[REDACTED_SECRET]"),
+        (new Regex(@"(?i)\b(password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key)(""?\s*[=:]\s*)(?!""?\[REDACTED)(""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|[^\s&,;""']+)", RegexOptions.Compiled, Timeout), "$1$2[REDACTED_SECRET]"),
         (new Regex(@"\bsk-[A-Za-z0-9_-]{16,}", RegexOptions.Compiled, Timeout), "[REDACTED_API_KEY]"),
         (new Regex(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", RegexOptions.Compiled, Timeout), "[REDACTED_API_KEY]"),
         (new Regex(@"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}", RegexOptions.Compiled, Timeout), "[REDACTED_API_KEY]"),
@@ -45,13 +48,15 @@ internal static class AiEgressRedactor
 
         try
         {
-            string text = AllCategories.SanitizeText(input).SanitizedText;
+            // Credential patterns first: they understand escaped JSON values, which the PII sanitizer's secret rule
+            // would otherwise cut short and leave the tail of behind.
+            string text = input;
             foreach (var (pattern, replacement) in SecretPatterns)
             {
                 text = pattern.Replace(text, replacement);
             }
 
-            return text;
+            return AllCategories.SanitizeText(text).SanitizedText;
         }
         catch (RegexMatchTimeoutException)
         {

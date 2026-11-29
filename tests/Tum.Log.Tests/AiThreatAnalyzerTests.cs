@@ -1022,12 +1022,20 @@ public sealed class AiThreatAnalyzerTests
                 "AIza" + new string('B', 35),
                 "dTpw",                                                     // 4-character Basic credential
                 "opaqueCredentialValue",                                    // quoted JSON key
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",                         // Digest response parameter
+                "escapedTailSecretValue",                                   // after an escaped quote in a JSON value
+                "jsonHeaderDigestResp",                                     // Authorization inside JSON
             };
             string payload =
                 $"cid={thaiId} -----BEGIN RSA PRIVATE KEY-----\n{secrets[1]}\n-----END RSA PRIVATE KEY----- " +
                 $"Authorization: Bearer {secrets[2]} Authorization: Basic {secrets[3]} password={secrets[4]} " +
                 $"openai={secrets[5]} aws={secrets[6]} gh={secrets[7]} gcp={secrets[8]} " +
-                $"Authorization: Basic {secrets[9]} {{\"access-key\":\"{secrets[10]}\"}} Basic auth is enabled";
+                $"\nAuthorization: Basic {secrets[9]}\n" +
+                $"{{\"access-key\":\"{secrets[10]}\"}}\n" +
+                $"Authorization: Digest username=\"alice\", response=\"{secrets[11]}\"\n" +
+                $"{{\"api_key\":\"prefix\\\"{secrets[12]}\"}}\n" +
+                $"{{\"Authorization\":\"Digest username=\\\"bob\\\", response=\\\"{secrets[13]}\\\"\"}}\n" +
+                "Basic auth is enabled";
 
             var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
