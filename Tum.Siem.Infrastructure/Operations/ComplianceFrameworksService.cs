@@ -533,7 +533,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
 
         // ===== ISO/IEC 27001:2022 Annex A (technical controls evidenced by live state) =====
         TimeSyncSnapshot? clock = _timeSync?.Current;
-        bool clockFresh = clock != null && now - clock.CheckedAtUtc is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(15);
+        DateTimeOffset clockNow = _timeProvider.GetUtcNow();   // read after the snapshot: a check finishing mid-request isn't "in the future"
+        bool clockFresh = clock != null && clockNow - clock.CheckedAtUtc is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(15);
         bool hmacKeyed = _tumLogOptions.LedgerHmacKey is { Length: >= 32 };
         bool? fips = CryptoPosture.OsFipsModeEnabled();
         var iso27001 = BuildReport(
@@ -596,10 +597,10 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                 {
                     ControlId = "A.8.24",
                     Requirement = "Use of cryptography",
-                    Title = "Approved algorithms, keyed evidence and FIPS-mode crypto provider",
+                    Title = "Approved algorithms, keyed evidence and OS FIPS mode",
                     Status = hmacKeyed && fips == true ? "Pass" : "Warning",
                     Evidence = $"{CryptoPosture.Algorithms} (FIPS 140-approved algorithms). Ledger HMAC key configured={hmacKeyed}. " +
-                               $"OS FIPS mode={(fips == null ? "unknown" : fips.Value ? "enabled" : "disabled")}. HSM key custody: not integrated (keys from configuration/environment)."
+                               $"OS FIPS mode={(fips == null ? "unknown" : fips.Value ? "enabled" : "disabled")} (the crypto provider this process loads is not separately verified, e.g. the OpenSSL FIPS provider). HSM key custody: not integrated (keys from configuration/environment)."
                 },
                 new()
                 {
