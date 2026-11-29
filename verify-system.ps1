@@ -123,14 +123,17 @@ if (-not $inspectedDisk) {
 # Step 5: Query Engine Verification & Redaction Check
 Write-Host "`n[STEP 5] Verifying Forensic Event Query (q=$marker)..." -ForegroundColor Yellow
 # The query store (e.g. ClickHouse) is fed asynchronously from the ledger: allow it a short catch-up window.
+# Wait for this run's own event (its logId), not any older event that shares a fixed marker.
+$queryUri = "$BaseUrl/api/logs/query?q=$([Uri]::EscapeDataString($marker))"
 $deadline = (Get-Date).AddSeconds(45)
 do {
-    $queryRes = Invoke-RestMethod -Uri "$BaseUrl/api/logs/query?q=$marker" -Headers $headers -TimeoutSec 5
-    if ([int]$queryRes.totalMatched -ge 1) { break }
+    $queryRes = Invoke-RestMethod -Uri $queryUri -Headers $headers -TimeoutSec 5
+    $currentHits = @($queryRes.items | Where-Object { $_.logId -eq $ingestRes.logId })
+    if ($currentHits.Count -ge 1) { break }
     Start-Sleep -Seconds 2
 } while ((Get-Date) -lt $deadline)
-if ([int]$queryRes.totalMatched -lt 1) {
-    Write-Error "Query engine assertion failed: expected totalMatched >= 1 for marker '$marker', got $($queryRes.totalMatched)."
+if ($currentHits.Count -lt 1) {
+    Write-Error "Query engine assertion failed: event $($ingestRes.logId) (marker '$marker') not returned; totalMatched=$($queryRes.totalMatched)."
     exit 1
 }
 
