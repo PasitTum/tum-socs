@@ -167,7 +167,7 @@ jobs:
           export TUM_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD"
           export TUM_ANALYST_PASSWORD="$E2E_ANALYST_PASSWORD"
           export Siem__StorageDirectory="$STORAGE_DIR"
-          dotnet artifacts/server/Tum.Siem.Server.dll --urls http://localhost:5200 > /tmp/siem-e2e.log 2>&1 &
+          dotnet artifacts/server/Tum.Siem.Server.dll --urls http://localhost:5200 --webroot "$PWD/artifacts/server/wwwroot" > /tmp/siem-e2e.log 2>&1 &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$STORAGE_DIR"' EXIT
           for _ in $(seq 1 30); do
@@ -177,6 +177,7 @@ jobs:
             sleep 1
           done
           curl -fsS http://localhost:5200/api/status >/dev/null
+          curl -fsS http://localhost:5200/ | grep -q '<div id="root">'
           cd Tum.Siem.Web
           npm run test:e2e
 

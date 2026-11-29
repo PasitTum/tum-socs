@@ -72,8 +72,16 @@ test.describe('TUM-OpenSIEM Web UI Smoke Suite', () => {
     await expect(page).toHaveURL(/\/explorer$/);
     const searchInput = page.locator('form input[type="text"]').first();
     await expect(searchInput).toBeVisible();
-    await searchInput.fill('*');
+    await searchInput.fill('E2E.SMOKE.EVENT');
+    const queryResponsePromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/api/logs/query') &&
+        res.url().includes('E2E.SMOKE.EVENT') &&
+        res.request().method() === 'GET',
+    );
     await page.locator('form button[type="submit"]').click();
+    const queryResponse = await queryResponsePromise;
+    expect(queryResponse.ok()).toBeTruthy();
     await expect(page.locator('table').getByText('E2E.SMOKE.EVENT').first()).toBeVisible();
 
     // 3. Sigma Rules view navigation & rule inventory rendering
