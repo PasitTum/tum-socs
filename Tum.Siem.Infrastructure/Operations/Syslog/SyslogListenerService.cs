@@ -6,7 +6,10 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -42,6 +45,9 @@ public sealed class SyslogListenerService : BackgroundService
 
     private UdpClient? _udp;
     private TcpListener? _tcp;
+    private TcpListener? _tls;
+    private X509Certificate2? _tlsCertificate;
+    private X509Certificate2Collection? _clientCaRoots;
     private long _droppedMessages;
     private long _ingestedMessages;
 
@@ -70,6 +76,9 @@ public sealed class SyslogListenerService : BackgroundService
     /// <summary>Bound TCP endpoint, once started.</summary>
     public IPEndPoint? TcpEndpoint { get; private set; }
 
+    /// <summary>Bound TLS (RFC 5425) endpoint, once started.</summary>
+    public IPEndPoint? TlsEndpoint { get; private set; }
+
     /// <summary>UDP messages discarded because the queue was full or the datagram was oversized.</summary>
     public long DroppedMessages => Interlocked.Read(ref _droppedMessages);
 
@@ -96,6 +105,30 @@ public sealed class SyslogListenerService : BackgroundService
             _logger.LogInformation("Syslog TCP listener bound to {Endpoint}.", TcpEndpoint);
         }
 
+        if (_options.TlsPort is { } tlsPort)
+        {
+            // Fail start-up loudly on a missing or unreadable certificate rather than silently running without TLS.
+            _tlsCertificate = LoadTlsCertificate(_options);
+            if (!string.IsNullOrWhiteSpace(_options.TlsClientCaPath))
+            {
+                if (!File.Exists(_options.TlsClientCaPath))
+                {
+                    throw new InvalidOperationException("Siem:Syslog:TlsClientCaPath does not point to an existing CA file.");
+                }
+
+                _clientCaRoots = new X509Certificate2Collection();
+                _clientCaRoots.ImportFromPemFile(_options.TlsClientCaPath);
+                if (_clientCaRoots.Count == 0)
+                {
+                    throw new InvalidOperationException("Siem:Syslog:TlsClientCaPath contains no certificates.");
+                }
+            }
+            _tls = new TcpListener(address, tlsPort);
+            _tls.Start();
+            TlsEndpoint = (IPEndPoint)_tls.LocalEndpoint;
+            _logger.LogInformation("Syslog TLS listener bound to {Endpoint} (certificate {Subject}).", TlsEndpoint, _tlsCertificate.Subject);
+        }
+
         return base.StartAsync(cancellationToken);
     }
 
@@ -104,7 +137,10 @@ public sealed class SyslogListenerService : BackgroundService
         var consumer = ConsumeAsync(_drainCts.Token);
         try
         {
-            await Task.WhenAll(ReceiveUdpAsync(stoppingToken), AcceptTcpAsync(stoppingToken)).ConfigureAwait(false);
+            await Task.WhenAll(
+                ReceiveUdpAsync(stoppingToken),
+                AcceptTcpAsync(_tcp, null, stoppingToken),
+                AcceptTcpAsync(_tls, _tlsCertificate, stoppingToken)).ConfigureAwait(false);
         }
         finally
         {
@@ -138,6 +174,7 @@ public sealed class SyslogListenerService : BackgroundService
         await base.StopAsync(cancellationToken).ConfigureAwait(false);
         _udp?.Dispose();
         _tcp?.Stop();
+        _tls?.Stop();
     }
 
     public override void Dispose()
@@ -145,6 +182,8 @@ public sealed class SyslogListenerService : BackgroundService
         _drainCts.Dispose();
         _udp?.Dispose();
         _tcp?.Stop();
+        _tls?.Stop();
+        _tlsCertificate?.Dispose();
         _connectionSlots.Dispose();
         base.Dispose();
     }
@@ -188,9 +227,9 @@ public sealed class SyslogListenerService : BackgroundService
         }
     }
 
-    private async Task AcceptTcpAsync(CancellationToken stoppingToken)
+    private async Task AcceptTcpAsync(TcpListener? listener, X509Certificate2? tlsCertificate, CancellationToken stoppingToken)
     {
-        if (_tcp == null)
+        if (listener == null)
         {
             return;
         }
@@ -200,7 +239,7 @@ public sealed class SyslogListenerService : BackgroundService
             Socket socket;
             try
             {
-                socket = await _tcp.AcceptSocketAsync(stoppingToken).ConfigureAwait(false);
+                socket = await listener.AcceptSocketAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException
                                        || stoppingToken.IsCancellationRequested)
@@ -225,7 +264,7 @@ public sealed class SyslogListenerService : BackgroundService
             // Register before attaching cleanup: if the handler has already finished, the continuation
             // runs inline, and it must find the entry to remove or the dictionary would grow forever.
             var id = Guid.NewGuid();
-            var handler = HandleConnectionAsync(socket, stoppingToken);
+            var handler = HandleConnectionAsync(socket, tlsCertificate, stoppingToken);
             _connections[id] = handler;
             _ = handler.ContinueWith(_ => ReleaseConnection(id), CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -248,12 +287,42 @@ public sealed class SyslogListenerService : BackgroundService
     /// <summary>Open TCP connections (for diagnostics and tests).</summary>
     public int OpenTcpConnections => _connections.Count;
 
-    private async Task HandleConnectionAsync(Socket socket, CancellationToken stoppingToken)
+    private async Task HandleConnectionAsync(Socket socket, X509Certificate2? tlsCertificate, CancellationToken stoppingToken)
     {
         var peer = (socket.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
         var idleTimeout = TimeSpan.FromSeconds(Math.Max(1, _options.TcpIdleTimeoutSeconds));
 
-        await using var stream = new NetworkStream(socket, ownsSocket: true);
+        await using var network = new NetworkStream(socket, ownsSocket: true);
+        Stream stream = network;
+        SslStream? tls = null;
+        if (tlsCertificate != null)
+        {
+            // RFC 5425: TLS 1.2+ wrapping the same octet-counted framing. The handshake gets the idle budget, so a
+            // client that connects and never completes it cannot hold a connection slot.
+            tls = new SslStream(network, leaveInnerStreamOpen: false);
+            using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            handshake.CancelAfter(idleTimeout);
+            try
+            {
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = tlsCertificate,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    ClientCertificateRequired = _clientCaRoots != null,
+                    RemoteCertificateValidationCallback = _clientCaRoots == null ? null : ValidateClientCertificate
+                }, handshake.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is AuthenticationException or IOException or OperationCanceledException)
+            {
+                _logger.LogWarning("Syslog TLS handshake with {Peer} failed: {Reason}", peer, ex.GetType().Name);
+                await tls.DisposeAsync().ConfigureAwait(false);
+                return;
+            }
+
+            stream = tls;
+        }
+
+        await using var tlsScope = tls;
         var reader = PipeReader.Create(stream);
         try
         {
@@ -368,6 +437,53 @@ public sealed class SyslogListenerService : BackgroundService
                 }
             }
         }
+    }
+
+    /// <summary>Mutual TLS: the sender's certificate must chain to a configured CA (not the machine trust store).</summary>
+    private bool ValidateClientCertificate(object sender, X509Certificate? certificate, X509Chain? _, SslPolicyErrors errors)
+    {
+        if (certificate == null || _clientCaRoots == null)
+        {
+            return false;
+        }
+
+        using var client = new X509Certificate2(certificate);
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.AddRange(_clientCaRoots);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck; // ponytail: no CRL/OCSP; add when a CA publishes one
+        chain.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.2")); // clientAuth
+        return chain.Build(client);
+    }
+
+    /// <summary>Loads the TLS server certificate (PKCS#12, or PEM certificate + key) with its private key.</summary>
+    internal static X509Certificate2 LoadTlsCertificate(SyslogListenerOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.TlsCertificatePath) || !File.Exists(options.TlsCertificatePath))
+        {
+            throw new InvalidOperationException(
+                "Siem:Syslog:TlsPort is set but Siem:Syslog:TlsCertificatePath does not point to an existing certificate file.");
+        }
+
+        X509Certificate2 certificate;
+        if (!string.IsNullOrWhiteSpace(options.TlsCertificateKeyPath))
+        {
+            using var pem = X509Certificate2.CreateFromPemFile(options.TlsCertificatePath, options.TlsCertificateKeyPath);
+            // Re-import so the key is usable by SslStream on every platform (ephemeral PEM keys are not, on Windows).
+            certificate = new X509Certificate2(pem.Export(X509ContentType.Pkcs12));
+        }
+        else
+        {
+            certificate = new X509Certificate2(options.TlsCertificatePath, options.TlsCertificatePassword);
+        }
+
+        if (!certificate.HasPrivateKey)
+        {
+            certificate.Dispose();
+            throw new InvalidOperationException("The syslog TLS certificate has no private key.");
+        }
+
+        return certificate;
     }
 
     private void RecordDrop(string reason)
