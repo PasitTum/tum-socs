@@ -131,6 +131,10 @@ chmod 644 "${CERT_DIR}"/*.pem
 chmod 600 "${CERT_DIR}/root-ca.key" "${CERT_DIR}/tum-app-db-key.pem" "${CERT_DIR}/tum-agent-client-key.pem"
 chown 1000:1000 "${CERT_DIR}/tum-siem-server-key.pem"
 chmod 600 "${CERT_DIR}/tum-siem-server-key.pem"
-chmod 644 "${CERT_DIR}/tum-app-cache-key.pem"
+# redis:7-alpine runs redis-server as redis (uid 999, gid 1000): only that account may read the cache key.
+chown 999:1000 "${CERT_DIR}/tum-app-cache-key.pem"
+chmod 600 "${CERT_DIR}/tum-app-cache-key.pem"
+# Containers only need to traverse the bind-mounted directory to open known file names, not list it.
+chmod 711 "${CERT_DIR}"
 
 echo "[OK] TUM-OpenSIEM X.509 SSL/TLS PKI generated and verified in ${CERT_DIR}."

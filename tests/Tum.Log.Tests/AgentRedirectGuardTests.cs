@@ -120,7 +120,7 @@ public sealed class AgentRedirectGuardTests : IDisposable
     }
 
     [Fact]
-    public async Task Injected_Client_That_Follows_Redirects_Is_Detected_And_The_Response_Refused()
+    public async Task Injected_Handler_That_Follows_Redirects_Is_Forced_Not_To_And_The_Token_Is_Never_Forwarded()
     {
         using var configured = new RecordingServer(ctx =>
         {
@@ -129,15 +129,21 @@ public sealed class AgentRedirectGuardTests : IDisposable
             return Task.CompletedTask;
         });
 
-        // A caller-supplied client with default (following) redirects: the guard can't un-send the header, but it
-        // must not treat the foreign authority's answer as the server's.
-        using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = true });
-        using var client = new SiemServerClient(Options(configured.BaseUrl), http, initialBackoff: TimeSpan.FromMilliseconds(1));
+        // A caller-supplied handler with default (following) redirects, wrapped in a delegating handler: the client
+        // must switch redirects off before the first send, so the token never reaches the redirect target.
+        using var inner = new SocketsHttpHandler { AllowAutoRedirect = true };
+        using var wrapped = new PassThroughHandler(inner);
+        using var client = new SiemServerClient(Options(configured.BaseUrl), wrapped, initialBackoff: TimeSpan.FromMilliseconds(1));
         var result = await client.SendHeartbeatAsync(Heartbeat());
 
         Assert.False(result.Success);
-        Assert.Contains("redirected", result.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(307, result.StatusCode);
+        Assert.False(inner.AllowAutoRedirect);
+        Assert.Empty(_attacker.TokensSeen);
+        Assert.Single(configured.TokensSeen);
     }
+
+    private sealed class PassThroughHandler(HttpMessageHandler inner) : DelegatingHandler(inner);
 
     [Fact]
     public async Task Redirect_With_A_Stalled_Body_Is_Refused_After_One_Attempt_Without_Waiting_For_The_Body()

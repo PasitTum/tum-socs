@@ -365,6 +365,43 @@ public sealed class AiThreatAnalyzerTests
         }
     }
 
+    [Theory]
+    [InlineData("http://ollama.localhost:11434", false)]   // a resolver name, not a loopback guarantee
+    [InlineData("http://10.0.0.5:11434", false)]
+    [InlineData("http://localhost:11434", true)]
+    [InlineData("http://127.0.0.1:11434", true)]
+    [InlineData("http://[::1]:11434", true)]
+    public async Task UpdateConfig_Allows_A_Keyed_Plain_Http_BaseUrl_Only_For_Literal_Loopback(string baseUrl, bool allowed)
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var service = CreateService(dir);
+            Task Update() => service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "openai-compatible",
+                BaseUrl = baseUrl,
+                Model = "local-model",
+                ApiKey = "sk-proj-secretkey99991234"
+            });
+
+            if (allowed)
+            {
+                await Update();
+            }
+            else
+            {
+                var ex = await Assert.ThrowsAsync<AiProviderValidationException>(Update);
+                Assert.Contains("Plain HTTP", ex.Message, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
     [Fact]
     public async Task UpdateConfig_Should_Reject_Invalid_Provider_And_Parameter_Ranges()
     {

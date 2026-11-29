@@ -62,7 +62,9 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends curl wget ca-certificates tzdata && \
     rm -rf /var/lib/apt/lists/*
 
-# Create deterministic non-root user (UID/GID 1000 matches Helm securityContext)
+# Create deterministic non-root user (UID/GID 1000 matches Helm securityContext).
+# Upgrading from an image that used an auto-allocated UID: existing ledger volumes are re-owned by the compose
+# ledger-permissions step (Helm: fsGroup 1000). Elsewhere: chown -R 1000:1000 the volume once before starting.
 RUN groupadd -r -g 1000 tumsiem && useradd -r -u 1000 -g 1000 -d /app -s /sbin/nologin tumsiem && \
     mkdir -p /app/tum_logs /app/rules /app/certs && \
     chown -R tumsiem:tumsiem /app
