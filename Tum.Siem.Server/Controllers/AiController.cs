@@ -8,6 +8,8 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Extensions;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Authorization;
@@ -84,6 +86,8 @@ public sealed class AiController : ControllerBase
     /// </summary>
     [Authorize(Policy = SiemPermissions.AiConfigure)]
     [HttpPost("test")]
+    [EnableRateLimiting(ServiceCollectionExtensions.AiRateLimitPolicyName)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
     [ProducesResponseType(typeof(AiConnectionTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> TestConnection(
@@ -112,6 +116,8 @@ public sealed class AiController : ControllerBase
     /// </summary>
     [Authorize(Policy = SiemPermissions.AiAnalyze)]
     [HttpPost("analyze")]
+    [EnableRateLimiting(ServiceCollectionExtensions.AiRateLimitPolicyName)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
     [ProducesResponseType(typeof(AiThreatAnalysisResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
