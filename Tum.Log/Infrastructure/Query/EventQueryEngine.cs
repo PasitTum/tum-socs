@@ -141,7 +141,6 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 QueryField.LogId => e => e.LogId,
                 QueryField.Payload => e => e.PayloadSanitized,
                 QueryField.StatusCode => _ => null,
-                QueryField.LogId => e => e.LogId,
                 _ => throw new ArgumentOutOfRangeException(nameof(node))
             };
 
