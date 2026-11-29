@@ -162,6 +162,16 @@ public static class DependencyInjection
             sp.GetRequiredService<TamperProofLogChain>(), sp.GetRequiredService<TumLogOptions>(), sp.GetService<ITenantContext>()));
         services.Replace(ServiceDescriptor.Singleton<ITamperProofLogStorage>(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger>()));
 
+        // Shared rule catalog, per-tenant detection and risk state (correlation windows never mix tenants).
+        services.Replace(ServiceDescriptor.Singleton<ISigmaRuleEngine>(sp => new Tum.Siem.Infrastructure.Tenancy.TenantSigmaRuleEngine(
+            new Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine(sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine>>()),
+            () => new Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine(sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine>>()),
+            sp.GetService<ITenantContext>())));
+        services.Replace(ServiceDescriptor.Singleton<IDynamicRiskEngine>(sp => Tum.Siem.Infrastructure.Tenancy.TenantRouter<IDynamicRiskEngine>.Create(
+            new Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine(sp.GetService<Tum.Trust.Security.Core.Models.Risk.DynamicRiskOptions>(), sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine>>()),
+            _ => new Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine(sp.GetService<Tum.Trust.Security.Core.Models.Risk.DynamicRiskOptions>(), sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine>>()),
+            sp.GetService<ITenantContext>())));
+
         // 2. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
         if (clickHouseOptions.IsConfigured)
