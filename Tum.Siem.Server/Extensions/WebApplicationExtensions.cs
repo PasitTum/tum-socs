@@ -29,6 +29,7 @@ public static class WebApplicationExtensions
         // 1. Global Exception Shielding & Security Headers
         app.UseMiddleware<GlobalExceptionMiddleware>();
         app.UseMiddleware<SecurityHeadersMiddleware>();
+        app.UseMiddleware<DecoyRouteMiddleware>();   // before static files and routing: a decoy path must never resolve
 
         // 2. Swagger / OpenAPI: the full API surface (routes, DTO schemas, auth scheme). Development only, unless an
         //    operator opts in with Siem:Api:EnableSwagger=true; outside Development it then requires an Admin session.
