@@ -103,6 +103,7 @@ public class IdentityRiskTests
         Assert.Equal(new[] { "alice", "bob" }, scorer.Top().Select(t => t.Identity));
 
         // Old contributions roll out of the 24h window; a fresh crossing alerts again.
+        clock.Now = T0.AddDays(2);
         Assert.Null(scorer.Observe(E(60 * 25), high, 60));
         Assert.Null(scorer.Observe(E(60 * 25 + 1), high, 60));
         Assert.NotNull(scorer.Observe(E(60 * 25 + 2), high, 60));
@@ -133,11 +134,46 @@ public class IdentityRiskTests
     public void Releasing_An_Undelivered_Alert_Lets_The_Next_Risky_Event_Alert_Again()
     {
         var scorer = new IdentityRiskScorer(new Clock(T0));
-        Assert.NotNull(scorer.Observe(new TumLogEntry { UserId = "dave", TimestampUtc = T0 }, High, 160));
+        var first = scorer.Observe(new TumLogEntry { UserId = "dave", TimestampUtc = T0 }, High, 160);
+        Assert.NotNull(first);
         Assert.Null(scorer.Observe(new TumLogEntry { UserId = "dave", TimestampUtc = T0.AddMinutes(1) }, High, 60));   // suppressed
 
-        scorer.ReleaseAlert("dave");                                                                                  // no channel accepted it
+        scorer.ReleaseAlert(first!);                                                                                  // no channel accepted it
         Assert.NotNull(scorer.Observe(new TumLogEntry { UserId = "dave", TimestampUtc = T0.AddMinutes(2) }, High, 60));
+    }
+
+    [Fact]
+    public void A_Late_Release_Does_Not_Clear_A_Newer_Alerts_Suppression()
+    {
+        var scorer = new IdentityRiskScorer(new Clock(T0.AddDays(2)));
+        var alertA = scorer.Observe(new TumLogEntry { UserId = "erin", TimestampUtc = T0 }, High, 160)!;
+        var alertB = scorer.Observe(new TumLogEntry { UserId = "erin", TimestampUtc = T0.AddHours(25) }, High, 160);   // A's window passed
+        Assert.NotNull(alertB);
+
+        scorer.ReleaseAlert(alertA);                                                                                  // A's dispatch fails late
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "erin", TimestampUtc = T0.AddHours(25).AddMinutes(1) }, High, 60));   // B still suppresses
+    }
+
+    [Fact]
+    public void Reading_Top_Does_Not_Change_What_A_Late_Event_Counts()
+    {
+        var clock = new Clock(T0);
+        var scorer = new IdentityRiskScorer(clock);
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "frank", TimestampUtc = T0 }, High, 100));
+
+        clock.Now = T0.AddHours(26);
+        Assert.Empty(scorer.Top());                                                                                   // idle past the window: not listed
+
+        Assert.NotNull(scorer.Observe(new TumLogEntry { UserId = "frank", TimestampUtc = T0.AddMinutes(1) }, High, 60));   // 100 + 60, as without the read
+    }
+
+    [Fact]
+    public void A_Far_Future_Timestamp_Cannot_Expire_An_Identitys_History()
+    {
+        var scorer = new IdentityRiskScorer(new Clock(T0));
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "gina", TimestampUtc = T0 }, High, 100));
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "gina", TimestampUtc = T0.AddDays(30) }, High, 40));   // clamped to now + 5 min
+        Assert.NotNull(scorer.Observe(new TumLogEntry { UserId = "gina", TimestampUtc = T0.AddMinutes(1) }, High, 40));   // 100 + 40 + 40
     }
 
     [Theory]

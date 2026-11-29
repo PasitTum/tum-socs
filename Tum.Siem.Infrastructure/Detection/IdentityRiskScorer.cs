@@ -32,6 +32,9 @@ public sealed class IdentityRiskScorer : IIdentityRiskView
     /// <summary>Contributions kept per identity: the score saturates long before this, so it bounds memory and work.</summary>
     public const int MaxContributionsPerIdentity = 10_000;
 
+    /// <summary>How far ahead of the clock an event time is trusted; later claims are clamped to now + this.</summary>
+    public static readonly TimeSpan MaxFutureSkew = TimeSpan.FromMinutes(5);
+
     private sealed record Contribution(DateTimeOffset At, double Risk, string? Rule);
 
     /// <summary>
@@ -103,7 +106,14 @@ public sealed class IdentityRiskScorer : IIdentityRiskView
             return null;
         }
 
-        DateTimeOffset at = entry.TimestampUtc == default ? _time.GetUtcNow() : entry.TimestampUtc;
+        // A forged future time would become the identity's window end and expire its real history: clamp it.
+        DateTimeOffset clock = _time.GetUtcNow();
+        DateTimeOffset at = entry.TimestampUtc == default ? clock : entry.TimestampUtc;
+        if (at > clock + MaxFutureSkew)
+        {
+            at = clock + MaxFutureSkew;
+        }
+
         string? rule = matches.OrderByDescending(m => m.IsCorrelation).Select(m => m.RuleTitle).FirstOrDefault();
 
         lock (_lock)
@@ -139,33 +149,34 @@ public sealed class IdentityRiskScorer : IIdentityRiskView
     }
 
     /// <summary>
-    /// Lifts the per-window suppression after an RBA alert reached no channel, so the identity's next risky event
-    /// alerts again instead of staying silent for the rest of the window.
+    /// Lifts the per-window suppression that <paramref name="alert"/> (a state <see cref="Observe"/> returned) set,
+    /// after that alert reached no channel, so the identity's next risky event alerts again. A newer alert's
+    /// suppression is left alone.
     /// </summary>
-    public void ReleaseAlert(string identity)
+    public void ReleaseAlert(IdentityRiskDto alert)
     {
+        ArgumentNullException.ThrowIfNull(alert);
         lock (_lock)
         {
-            if (_entities.TryGetValue(identity, out var entity))
+            if (_entities.TryGetValue(alert.Identity, out var entity) && entity.AlertedUntil == alert.LastSeenUtc + Window)
             {
                 entity.AlertedUntil = null;
             }
         }
     }
 
-    /// <summary>Identities with risk in the current window, highest first.</summary>
+    /// <summary>
+    /// Identities active within the window of the wall clock, highest risk first. Read-only: each identity's score is
+    /// its window ending at its newest event (the same reference Observe uses), so reading never changes what a later
+    /// event counts.
+    /// </summary>
     public IReadOnlyList<IdentityRiskDto> Top(int limit = 50)
     {
         DateTimeOffset now = _time.GetUtcNow();
         lock (_lock)
         {
-            foreach (var entity in _entities.Values)
-            {
-                entity.Trim(now);
-            }
-
             return _entities
-                .Where(kv => kv.Value.Contributions.Count > 0)
+                .Where(kv => kv.Value.Contributions.Count > 0 && now - kv.Value.LastSeen <= Window)
                 .OrderByDescending(kv => kv.Value.Score)
                 .Take(Math.Clamp(limit, 1, 500))
                 .Select(kv => Snapshot(kv.Key, kv.Value))

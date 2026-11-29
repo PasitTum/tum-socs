@@ -172,7 +172,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 if (delivered == 0)
                 {
                     // No channel took it: don't let the window's suppression swallow the identity's next alert.
-                    _identityRisk.ReleaseAlert(identityRisk.Identity);
+                    _identityRisk.ReleaseAlert(identityRisk);
                 }
             }, CancellationToken.None);
         }
