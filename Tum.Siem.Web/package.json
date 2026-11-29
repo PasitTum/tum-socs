@@ -18,7 +18,8 @@
     "desktop:build:win": "npm run build:desktop && electron-builder --win portable nsis --x64",
     "desktop:build:linux": "npm run build:desktop && electron-builder --linux AppImage deb --x64",
     "desktop:build:mac": "npm run build:desktop && electron-builder --mac dmg zip",
-    "desktop:build:all": "npm run build:desktop && electron-builder -mwl"
+    "desktop:build:all": "npm run build:desktop && electron-builder -mwl",
+    "test:electron": "node --test \"electron/**/*.test.cjs\""
   },
   "build": {
     "appId": "com.tum.siem.console",
@@ -29,6 +30,7 @@
     },
     "files": [
       "electron/**/*",
+      "!electron/**/*.test.cjs",
       "public/icon.png",
       "public/icon.ico"
     ],
