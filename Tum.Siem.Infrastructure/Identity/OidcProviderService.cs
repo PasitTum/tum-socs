@@ -135,6 +135,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
     private long _revokedJtisFileStamp = long.MinValue;
     private long _issuersFileStamp = long.MinValue;
     private volatile bool _revocationPersistPending;
+    // Retries an unwritten revocation on its own, so it does not depend on this instance receiving authenticated
+    // requests before a restart would drop it from memory.
+    private readonly ITimer? _pendingRevocationTimer;
     private long _nextPendingPersistAttemptTicks;
     private const string AccountIdClaim = "aid";
     private bool _disposed;
@@ -160,6 +163,13 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         string? configuredIssuerRaw = configuration["Oidc:Issuer"];
         if (!string.IsNullOrWhiteSpace(configuredIssuerRaw))
         {
+            // Same rules the token validator applies: never advertise or sign with an issuer it would then reject.
+            if (!IsWellFormedIssuer(configuredIssuerRaw))
+            {
+                throw new InvalidOperationException(
+                    $"Oidc:Issuer '{configuredIssuerRaw.Trim()}' must be an absolute http(s) URI without user info (e.g. https://siem.example.com).");
+            }
+
             _configuredIssuer = NormalizeIssuer(configuredIssuerRaw);
             _issuedIssuers[_configuredIssuer] = 0;
         }
@@ -170,6 +180,11 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             _revokedJtisFilePath = Path.Combine(storageDirectory, RevokedJtisFileName);
             _issuedIssuersFilePath = Path.Combine(storageDirectory, IssuedIssuersFileName);
             LoadPersistedTokenMetadata();
+            _pendingRevocationTimer = _timeProvider.CreateTimer(
+                static state => ((OidcProviderService)state!).RetryPendingRevocationPersist(),
+                this,
+                TimeSpan.FromSeconds(5),
+                TimeSpan.FromSeconds(5));
         }
 
         _signingRsa = LoadOrCreateSigningKey(storageDirectory);
@@ -651,6 +666,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         }
 
         _disposed = true;
+        _pendingRevocationTimer?.Dispose();
         _signingRsa.Dispose();
         _publicRsa.Dispose();
     }
@@ -1027,7 +1043,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 FullName = user.FullName,
                 Role = user.Role,
                 Department = user.Department ?? string.Empty,
-                Permissions = permissions
+                Permissions = permissions,
+                // Same identity as the token's aid claim and the password-login profile; empty for federated accounts.
+                AccountId = user.IsLocalAccount ? user.AccountId ?? string.Empty : string.Empty
             }
         };
     }
@@ -1519,13 +1537,16 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             : Path.Combine(AppContext.BaseDirectory, trimmed);
     }
 
+    private static bool IsWellFormedIssuer(string? issuer)
+        => !string.IsNullOrWhiteSpace(issuer) &&
+           Uri.TryCreate(issuer.Trim(), UriKind.Absolute, out var uri) &&
+           string.IsNullOrEmpty(uri.UserInfo) &&
+           (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
+
     private string ValidateTokenIssuer(string? issuer)
     {
-        if (string.IsNullOrWhiteSpace(issuer) ||
-            !Uri.TryCreate(issuer.Trim(), UriKind.Absolute, out var uri) ||
-            !string.IsNullOrEmpty(uri.UserInfo) ||
-            (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-             !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        if (!IsWellFormedIssuer(issuer))
         {
             throw new SecurityTokenInvalidIssuerException("Token issuer is missing or malformed.");
         }
@@ -1692,11 +1713,12 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     /// <summary>
     /// Retries an unwritten revocation (one answered with 503) without waiting for the client: a logout retry may
-    /// never reach the endpoint, because this process already rejects the revoked token. Throttled to every 5 s.
+    /// never reach the endpoint, because this process already rejects the revoked token. Runs from a 5 s timer and
+    /// on token validation, throttled to every 5 s.
     /// </summary>
     private void RetryPendingRevocationPersist()
     {
-        if (!_revocationPersistPending)
+        if (_disposed || !_revocationPersistPending)
         {
             return;
         }
@@ -1749,12 +1771,22 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
             try
             {
-                if (ReadRevokedJtisFile(path) is { } persisted)
+                var persisted = ReadRevokedJtisFile(path);
+                if (persisted == null && _revocationStoreCorrupted)
+                {
+                    // The history this process could not read is gone, not recovered: absence proves nothing about
+                    // earlier revocations. Stay closed until a readable file is restored (or a restart with a rotated
+                    // signing key makes every earlier token invalid anyway).
+                    _logger.LogError("OIDC revoked JTI list at {Path} disappeared while quarantined; still failing closed. Restore the file or rotate the OIDC signing key and restart.", path);
+                    return;
+                }
+
+                if (persisted != null)
                 {
                     MergeRevokedJtis(persisted, _timeProvider.GetUtcNow());
                 }
 
-                // A clean read (a missing file is first-run state) lifts the quarantine; an unreadable file threw above.
+                // A clean read lifts the quarantine (a missing file is first-run state only if never quarantined).
                 _revocationStoreCorrupted = false;
 
                 // Only a successful read counts as synchronized; a failed one is retried on the next request.

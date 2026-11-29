@@ -933,4 +933,134 @@ public sealed class RbacPermissionsTests
         Assert.Contains("no longer holds", createErr!, StringComparison.Ordinal);
         Assert.Contains("no longer holds", auth.DeletePermissionGroup("readers", "delegated").Error!, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Replicas_Sharing_A_Registry_Keep_Each_Others_Users_And_Deletions()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "registry_replicas_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "replica-merge-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+
+            // Both replicas are running, each with the registry as it was when it started.
+            var replicaA = new AuthService(NullLogger<AuthService>.Instance, config);
+            var replicaB = new AuthService(NullLogger<AuthService>.Instance, config);
+
+            CreateUserRequest User(string name) => new()
+            {
+                Username = name, Password = "ReplicaPass!2026", FullName = name, Role = AdminUserRoles.SocAnalyst
+            };
+
+            Assert.Null(replicaA.CreateUser(User("made.on.a")).Error);
+            Assert.Null(replicaB.CreateUser(User("made.on.b")).Error);       // B never loaded made.on.a
+            Assert.Null(replicaA.CreateUser(User("doomed")).Error);
+            Assert.Null(replicaA.CreateUser(User("third")).Error);            // B still has an older snapshot
+            Assert.True(replicaA.DeleteUser("doomed", "admin").Deleted);
+            Assert.Null(replicaB.CreateUser(User("made.on.b.later")).Error);  // must not resurrect "doomed"
+
+            var restarted = new AuthService(NullLogger<AuthService>.Instance, config);
+            foreach (var name in new[] { "made.on.a", "made.on.b", "third", "made.on.b.later" })
+            {
+                Assert.NotNull(restarted.Authenticate(new LoginRequest { Username = name, Password = "ReplicaPass!2026" }));
+            }
+
+            Assert.Null(restarted.Authenticate(new LoginRequest { Username = "doomed", Password = "ReplicaPass!2026" }));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void A_Write_Is_Refused_When_The_Actor_Account_Was_Replaced_After_The_Request_Authenticated()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "actor_account_binding_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "actor-binding-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+            var auth = new AuthService(NullLogger<AuthService>.Instance, config);
+            CreateUserRequest User(string name, string role) => new()
+            {
+                Username = name, Password = "BindingPass!2026", FullName = name, Role = role
+            };
+
+            Assert.Null(auth.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+            string authenticatedAid = auth.Authenticate(new LoginRequest { Username = "ops.lead", Password = "BindingPass!2026" })!.User.AccountId;
+            Assert.False(string.IsNullOrEmpty(authenticatedAid));
+
+            // While that request is in flight, the account is deleted and recreated under the same name.
+            Assert.True(auth.DeleteUser("ops.lead", "admin").Deleted);
+            Assert.Null(auth.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+
+            var (stale, error) = auth.CreateUser(User("via.stale.request", AdminUserRoles.SocAnalyst), "ops.lead", authenticatedAid);
+            Assert.Null(stale);
+            Assert.Contains("replaced", error, StringComparison.Ordinal);
+
+            string currentAid = auth.Authenticate(new LoginRequest { Username = "ops.lead", Password = "BindingPass!2026" })!.User.AccountId;
+            Assert.NotEqual(authenticatedAid, currentAid);
+            Assert.Null(auth.CreateUser(User("via.current.request", AdminUserRoles.SocAnalyst), "ops.lead", currentAid).Error);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void A_Stale_Replica_Refuses_A_Request_From_An_Account_Replaced_On_Another_Replica()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "replica_actor_binding_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "replica-actor-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+            CreateUserRequest User(string name, string role) => new()
+            {
+                Username = name, Password = "ReplicaPass!2026", FullName = name, Role = role
+            };
+
+            var replicaA = new AuthService(NullLogger<AuthService>.Instance, config);
+            Assert.Null(replicaA.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+            string oldAid = replicaA.Authenticate(new LoginRequest { Username = "ops.lead", Password = "ReplicaPass!2026" })!.User.AccountId;
+
+            // Replica B replaces the account; replica A still holds the old record in memory.
+            var replicaB = new AuthService(NullLogger<AuthService>.Instance, config);
+            Assert.True(replicaB.DeleteUser("ops.lead", "admin").Deleted);
+            Assert.Null(replicaB.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+
+            var (created, error) = replicaA.CreateUser(User("via.stale.replica", AdminUserRoles.SocAnalyst), "ops.lead", oldAid);
+            Assert.Null(created);
+            Assert.Contains("replaced", error, StringComparison.Ordinal);
+            Assert.Null(new AuthService(NullLogger<AuthService>.Instance, config)
+                .Authenticate(new LoginRequest { Username = "via.stale.replica", Password = "ReplicaPass!2026" }));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }
