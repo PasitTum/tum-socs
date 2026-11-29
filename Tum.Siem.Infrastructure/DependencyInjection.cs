@@ -302,6 +302,18 @@ public static class DependencyInjection
             services.AddHostedService(sp => sp.GetRequiredService<NtpTimeSyncService>());
         }
 
+        // SIEM self-defense: silent-sensor tamper alerts, and alert-storm clustering in front of the dispatcher.
+        services.AddSingleton<SensorSilenceMonitor>();
+        services.AddHostedService(sp => sp.GetRequiredService<SensorSilenceMonitor>());
+        if (services.LastOrDefault(d => d.ServiceType == typeof(IAlertDispatcher)) is { } dispatcher)
+        {
+            services.Remove(dispatcher);
+            services.AddSingleton<IAlertDispatcher>(sp => new AlertStormShield(
+                (IAlertDispatcher)(dispatcher.ImplementationInstance
+                    ?? dispatcher.ImplementationFactory?.Invoke(sp)
+                    ?? ActivatorUtilities.CreateInstance(sp, dispatcher.ImplementationType!))));
+        }
+
         return services;
     }
 }
