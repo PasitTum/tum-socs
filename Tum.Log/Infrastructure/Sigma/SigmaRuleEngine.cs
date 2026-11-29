@@ -373,7 +373,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return string.Empty;
             }
 
-            return new string(input.Where(ch => !char.IsControl(ch)).ToArray());
+            // Strip control sequences, then terminate with explicit CR/LF Replace so static analyzers (CodeQL cs/log-forging) recognize the sanitizer.
+            string stripped = new string(input.Where(ch => !char.IsControl(ch)).ToArray());
+            return stripped
+                .Replace("\r", string.Empty, StringComparison.Ordinal)
+                .Replace("\n", string.Empty, StringComparison.Ordinal)
+                .Replace(Environment.NewLine, string.Empty, StringComparison.Ordinal);
         }
 
         private void RebuildIndicesUnderLock()
