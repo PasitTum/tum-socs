@@ -32,6 +32,8 @@ using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Infrastructure.Detection;
+using Tum.Siem.Application.Ports.Persistence;
+using Tum.Siem.Application.Contracts.Persistence;
 
 namespace Tum.Trust.Security.Tests;
 
@@ -994,6 +996,86 @@ public sealed class AiThreatAnalyzerTests
                         Model = "llama3"
                     }));
             }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    private sealed class AiRecordingControlPlane : IControlPlaneStore
+    {
+        public ControlPlaneAiConfigRecord? Config { get; private set; }
+        public List<ControlPlaneAiHistoryRecord> History { get; } = new();
+
+        public string BackendName => "test";
+        public Task EnsureSchemaAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> CheckHealthAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public IReadOnlyList<ControlPlaneUserRecord> LoadUsers() => Array.Empty<ControlPlaneUserRecord>();
+        public void UpsertUser(ControlPlaneUserRecord user) { }
+        public bool DeleteUser(string username) => false;
+        public IReadOnlyList<ControlPlaneRevokedTokenRecord> LoadRevokedTokens(DateTimeOffset nowUtc) => Array.Empty<ControlPlaneRevokedTokenRecord>();
+        public void UpsertRevokedToken(ControlPlaneRevokedTokenRecord token) { }
+        public int PurgeExpiredRevokedTokens(DateTimeOffset nowUtc) => 0;
+        public ControlPlaneSettingRecord? LoadSettingJson(string settingKey) => null;
+        public void UpsertSettingJson(string settingKey, string jsonValue, string? updatedBy, DateTimeOffset updatedAtUtc) { }
+        public ControlPlaneAiConfigRecord? LoadAiConfig(string configId = "default") => Config;
+        public void UpsertAiConfig(ControlPlaneAiConfigRecord config) => Config = config;
+        public void AppendAiHistory(ControlPlaneAiHistoryRecord entry) => History.Add(entry);
+        public IReadOnlyList<ControlPlaneAiHistoryRecord> LoadRecentAiHistory(int limit = 50) => History;
+        public IReadOnlyList<ControlPlaneAlertChannelRecord> LoadAlertChannels() => Array.Empty<ControlPlaneAlertChannelRecord>();
+        public void UpsertAlertChannel(ControlPlaneAlertChannelRecord channel) { }
+        public bool DeleteAlertChannel(string channelId) => false;
+        public IReadOnlyList<ControlPlaneAgentRecord> LoadAgents() => Array.Empty<ControlPlaneAgentRecord>();
+        public void UpsertAgent(ControlPlaneAgentRecord agent) { }
+        public bool DeleteAgent(string agentId) => false;
+        public IReadOnlyList<ControlPlaneIncidentRecord> LoadIncidents() => Array.Empty<ControlPlaneIncidentRecord>();
+        public void UpsertIncident(ControlPlaneIncidentRecord incident) { }
+        public bool DeleteIncident(string incidentId) => false;
+    }
+
+    [Fact]
+    public async Task Operators_Are_Recorded_And_The_Prompt_Digest_Matches_What_Was_Sent()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var store = new AiRecordingControlPlane();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                NullLogger<AiThreatAnalyzerService>.Instance,
+                store);
+
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "ollama",
+                BaseUrl = "http://localhost:11434",
+                Model = "llama3.1:8b"
+            }, actor: "alice");
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Language = "en",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", Severity = "High", ClientIp = "203.0.113.9" }
+            }, actor: "bob");
+
+            Assert.Equal("alice", store.Config!.UpdatedBy);
+            Assert.Equal("bob", Assert.Single(store.History).RequestedBy);
+
+            using var sent = JsonDocument.Parse(Assert.Single(handler.Requests).Body);
+            var messages = sent.RootElement.GetProperty("messages");
+            string prompt = messages[0].GetProperty("content").GetString() + "\n" + messages[1].GetProperty("content").GetString();
+            string expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(prompt))).ToLowerInvariant();
+            Assert.Equal(expected, result.PromptSha256);
         }
         finally
         {
