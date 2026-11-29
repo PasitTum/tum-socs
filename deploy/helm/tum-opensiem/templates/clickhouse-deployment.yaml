@@ -74,6 +74,8 @@ spec:
               mountPath: /var/lib/clickhouse
             - name: clickhouse-logs
               mountPath: /var/log/clickhouse-server
+            - name: clickhouse-run
+              mountPath: /var/run/clickhouse-server
             - name: clickhouse-users-d
               mountPath: /etc/clickhouse-server/users.d
             - name: clickhouse-tmp
@@ -83,6 +85,8 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "tum-opensiem.fullname" . }}-clickhouse-pvc
         - name: clickhouse-logs
+          emptyDir: {}
+        - name: clickhouse-run
           emptyDir: {}
         - name: clickhouse-users-d
           emptyDir: {}

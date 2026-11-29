@@ -9,7 +9,9 @@
 # Node / Frontend
 **/node_modules/
 **/dist/
+**/dist-desktop/
 **/.vite/
+artifacts/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

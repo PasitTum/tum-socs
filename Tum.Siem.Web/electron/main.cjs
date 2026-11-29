@@ -20,7 +20,7 @@ function createWindow() {
     minHeight: 700,
     title: 'TUM-OpenSIEM — Sovereign Cyber Defense Console',
     backgroundColor: '#030712',
-    icon: path.join(__dirname, '../public/favicon.svg'),
+    icon: path.join(__dirname, '../public/icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
@@ -53,7 +53,7 @@ function createWindow() {
   // Load URL: try Vite dev server, fallback to local backend or packaged file
 
   if (app.isPackaged) {
-    const packagedPath = path.join(__dirname, '../../Tum.Siem.Server/wwwroot/index.html');
+    const packagedPath = path.join(process.resourcesPath, 'wwwroot', 'index.html');
     mainWindow.loadFile(packagedPath).catch(() => {
       mainWindow.loadURL(backendUrl);
     });
@@ -80,7 +80,7 @@ ipcMain.handle('show-notification', async (event, { title, body, isCritical } = 
       title: String(title || 'TUM-OpenSIEM Security Alert').slice(0, 200),
       body: String(body || 'Threat alert detected').slice(0, 1000),
       urgency: isCritical ? 'critical' : 'normal',
-      icon: path.join(__dirname, '../public/favicon.svg'),
+      icon: path.join(__dirname, '../public/icon.png'),
     });
     notif.show();
     return true;
