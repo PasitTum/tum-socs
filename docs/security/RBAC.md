@@ -55,9 +55,16 @@ Every permission above operates at **Single-Tenant Instance Scope**:
 - **RS256 OIDC Access Tokens:** Claims in validated OIDC JWTs are evaluated against the same ASP.NET Core authorization policies and mirrored in `Tum.Siem.Web` route guards.
 - **Agent Ingest Endpoints:** Anonymous ingestion routes (`AgentIngestController`, `AgentsController.Heartbeat`, `EndpointDepthController`) bypass user permission policies and authenticate instead via constant-time `X-Agent-Token` hash verification.
 
-### Multi-Tenant Isolation Model (`PLANNED`)
-A repository-wide search across `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, and `Tum.Log` confirms **no `TenantId` isolation layer is currently implemented in C# code** (`PLANNED`). Before supporting multi-tenant hosting:
-1. **Identity Claim Binding:** Add an immutable server-verified `tenant_id` claim issued during login/OIDC exchange (never trusted from client query/body parameters).
-2. **Row-Level / Partition Scoping:** Scope PostgreSQL control-plane tables (`tenant_id` composite keys / Row-Level Security), WORM ledger directories (`{StorageDirectory}/{tenant_id}/`), and ClickHouse `WHERE tenant_id = {t_id:String}` mandatory query filters.
-3. **Agent Enrollment Isolation:** Bind each endpoint agent token (`agents_registry`) to a single `tenant_id` so compromised agent credentials cannot ingest into or query another tenant.
-4. **Adversarial Cross-Tenant Tests:** Require negative integration tests proving `403`/`404` fail-closed isolation before marking multi-tenancy `IMPLEMENTED`.
+### Multi-Tenant Isolation Model (`PARTIAL`, store per tenant, behind `Siem:Tenancy:Enabled`)
+Each tenant gets its own stores. With `Siem:Tenancy:Enabled=false` (the default) only the `default` tenant exists and nothing changes.
+
+Built (`TenantIsolationTests.cs`):
+1. **Identity claim binding:** every local account has a `TenantId` (JSON registry and Postgres `app_users.tenant_id`, default `default`). `BearerTokenAuthenticationHandler` adds a server-side `tum_tenant` claim from the account record, never from the request. Federated (external IdP) sessions belong to `default`.
+2. **WORM ledger per tenant:** `TenantRoutedLedger` sends every `ITamperProofLogStorage` call to the caller's tenant chain: `default` keeps `{StorageDirectory}`, other tenants get `{StorageDirectory}/tenants/{tenant_id}/` with their own hash chain. Tenant ids are `^[a-z0-9][a-z0-9-]{0,31}$`; anything else fails closed. Purge is a default-tenant operation.
+3. **Tenant-scoped administration:** a tenant admin creates accounts only in its own tenant, cannot update or delete accounts of other tenants, sees only its tenant's users, and cannot change the shared permission groups. Only `default`-tenant admins pick another tenant.
+
+`PLANNED` (do not enable tenancy for untrusted tenants until these land):
+1. **Postgres:** a schema per tenant for incidents, alert channels, agents and settings.
+2. **ClickHouse:** a table per tenant for the columnar projection and query pushdown.
+3. **Agent enrollment:** bind each agent token to one tenant; agent, syslog and other background ingestion currently write to `default`.
+4. **Detection state:** Sigma correlation and risk-engine state are still shared across tenants.

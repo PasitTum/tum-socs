@@ -55,6 +55,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             updated_at_utc   TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         ALTER TABLE app_users ADD COLUMN IF NOT EXISTS permissions_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE app_users ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(32) NOT NULL DEFAULT 'default';
         """,
         """
         CREATE TABLE IF NOT EXISTS auth_revoked_tokens (
@@ -171,17 +172,17 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
     };
 
     private const string SqlSelectUsers = """
-        SELECT username, full_name, role, department, password_salt, password_hash, is_active, permissions_json::text, created_at_utc, updated_at_utc
+        SELECT username, full_name, role, department, password_salt, password_hash, is_active, permissions_json::text, created_at_utc, updated_at_utc, tenant_id
         FROM app_users
         ORDER BY username ASC;
         """;
 
     private const string SqlUpsertUser = """
         INSERT INTO app_users (
-            username, full_name, role, department, password_salt, password_hash, is_active, permissions_json, created_at_utc, updated_at_utc
+            username, full_name, role, department, password_salt, password_hash, is_active, permissions_json, created_at_utc, updated_at_utc, tenant_id
         )
         VALUES (
-            @username, @full_name, @role, @department, @password_salt, @password_hash, @is_active, @permissions_json, @created_at_utc, @updated_at_utc
+            @username, @full_name, @role, @department, @password_salt, @password_hash, @is_active, @permissions_json, @created_at_utc, @updated_at_utc, @tenant_id
         )
         ON CONFLICT (username) DO UPDATE SET
             full_name = EXCLUDED.full_name,
@@ -191,7 +192,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             password_hash = EXCLUDED.password_hash,
             is_active = EXCLUDED.is_active,
             permissions_json = EXCLUDED.permissions_json,
-            updated_at_utc = EXCLUDED.updated_at_utc;
+            updated_at_utc = EXCLUDED.updated_at_utc,
+            tenant_id = EXCLUDED.tenant_id;
         """;
 
     private const string SqlDeleteUser = """
@@ -515,7 +517,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                     IsActive = reader.GetBoolean(6),
                     Permissions = DeserializeStringList(reader.IsDBNull(7) ? null : reader.GetString(7)),
                     CreatedAtUtc = reader.GetFieldValue<DateTimeOffset>(8),
-                    UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(9)
+                    UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(9),
+                    TenantId = reader.GetString(10)
                 });
             }
 
@@ -543,6 +546,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             });
             cmd.Parameters.Add(new NpgsqlParameter("created_at_utc", NpgsqlDbType.TimestampTz) { Value = user.CreatedAtUtc.ToUniversalTime() });
             cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = user.UpdatedAtUtc.ToUniversalTime() });
+            cmd.Parameters.Add(new NpgsqlParameter("tenant_id", NpgsqlDbType.Varchar) { Value = TenantIds.Normalize(user.TenantId) });
             cmd.ExecuteNonQuery();
             return 0;
         });
