@@ -27,6 +27,14 @@ function readDeepLink(): { q: string; fromUtc?: string; toUtc?: string; logId: s
   };
 }
 
+/** One page of results; a pinned (deep-linked) event that the page missed is fetched by id and put first. */
+async function fetchLogs(q: string, fromUtc: string, toUtc: string | undefined, pinnedLogId: string | null): Promise<EventQueryResult> {
+  const data = await siemApi.queryLogs(q, 100, 0, fromUtc, toUtc);
+  if (!pinnedLogId || data.items.some((e) => e.logId === pinnedLogId)) return data;
+  const pinned = await siemApi.queryLogs(`logid:${pinnedLogId}`, 1, 0, fromUtc, toUtc);
+  return pinned.items.length > 0 ? { ...data, items: [...pinned.items, ...data.items] } : data;
+}
+
 export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   lang = 'th',
   onAnalyzeEvent,
@@ -36,6 +44,10 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   const [deepLink] = useState(readDeepLink);
   const [query, setQuery] = useState<string>(deepLink.q);
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(loadTimeRange);
+  // Explicit bounds from a deep link win over the relative range until the user picks a range.
+  const [bounds, setBounds] = useState<{ fromUtc: string; toUtc?: string } | null>(
+    deepLink.fromUtc ? { fromUtc: deepLink.fromUtc, toUtc: deepLink.toUtc } : null,
+  );
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventQueryResult | null>(null);
@@ -45,20 +57,20 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   // Responses can arrive out of order: only the latest search (by generation) may update result, error or loading.
   const searchGeneration = useRef(0);
 
-  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange) => {
+  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange, window = bounds) => {
     const generation = ++searchGeneration.current;
     const isLatest = () => generation === searchGeneration.current;
     setLoading(true);
     setError(null);
     try {
-      const data = await siemApi.queryLogs(searchTerm, 100, 0, fromUtcFor(range));
+      const data = await fetchLogs(searchTerm, window?.fromUtc ?? fromUtcFor(range), window?.toUtc, window ? deepLink.logId : null);
       if (isLatest()) setResult(data);
     } catch (err) {
       if (isLatest()) setError(err instanceof Error ? err.message : 'Unable to execute log query');
     } finally {
       if (isLatest()) setLoading(false);
     }
-  }, [timeRange]);
+  }, [timeRange, bounds, deepLink]);
 
   const changeTimeRange = (range: TimeRangeKey) => {
     setTimeRange(range);
@@ -67,14 +79,14 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     } catch {
       // storage unavailable (private mode): the choice just isn't remembered
     }
-    void executeSearch(query, range);
+    setBounds(null);
+    void executeSearch(query, range, null);
   };
 
   useEffect(() => {
     const generations = searchGeneration;
     const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
-    siemApi
-      .queryLogs(deepLink.q, 100, 0, deepLink.fromUtc ?? fromUtcFor(loadTimeRange()), deepLink.toUtc)
+    fetchLogs(deepLink.q, deepLink.fromUtc ?? fromUtcFor(loadTimeRange()), deepLink.toUtc, deepLink.logId)
       .then((data) => {
         if (generation === generations.current) setResult(data);
       })
