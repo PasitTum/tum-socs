@@ -256,4 +256,29 @@ public sealed class ProcessLineageTests
     [InlineData("dst=files.example.net:443 dst_ip=203.0.113.4", true)]
     public void Destinations_Are_Classified_By_Peer_Ip(string destination, bool chains)
         => Assert.Equal(chains ? 1 : 0, Run(Base().Append(E("NET.CONNECT", $"pid=200 {destination}", 3))).Count);
+
+    [Fact]
+    public void A_Child_Does_Not_Attach_To_A_New_Service_Reusing_Its_Parents_Pid()
+    {
+        var events = Base().Concat(new[]
+        {
+            E("PROCESS.START", "pid=100 ppid=1 exe=nginx", 5),                  // a new nginx instance reuses pid 100
+            E("NET.CONNECT", "pid=200 dst=203.0.113.1", 6),                     // the old shell's link points at the old instance
+        });
+        Assert.Empty(Run(events));
+    }
+
+    [Fact]
+    public void The_Lotl_Step_Must_Start_Before_The_Credential_Read()
+    {
+        var events = new[]
+        {
+            E("PROCESS.START", "pid=100 ppid=1 exe=nginx", 0),
+            E("PROCESS.START", "pid=200 ppid=100 exe=/opt/app/worker", 1),      // not LotL
+            E("FILE.READ", "pid=200 path=/etc/shadow", 2),
+            E("PROCESS.START", "pid=300 ppid=100 exe=/usr/bin/curl", 3),        // LotL, but after the read
+            E("NET.CONNECT", "pid=300 dst=203.0.113.1", 4),
+        };
+        Assert.Empty(Run(events));
+    }
 }
