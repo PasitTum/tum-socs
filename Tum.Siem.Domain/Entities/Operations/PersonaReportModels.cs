@@ -76,6 +76,12 @@ public sealed record TechnicalFindingDto
 
 public sealed record TechnicalAppendixDto
 {
+    /// <summary>Ledger entries the report was computed from (the storage's recent-entry window).</summary>
+    public int EntriesSampled { get; init; }
+    public DateTimeOffset? OldestSampledUtc { get; init; }
+
+    /// <summary>False when the sample doesn't reach back over the previous period: trends are then withheld.</summary>
+    public bool SampleCoversBothPeriods { get; init; }
     public bool LedgerChainIntact { get; init; }
     public int EventsInWindow { get; init; }
     public IReadOnlyList<TechnicalFindingDto> Findings { get; init; } = Array.Empty<TechnicalFindingDto>();
