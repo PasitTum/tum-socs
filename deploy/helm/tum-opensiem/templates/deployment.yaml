@@ -69,14 +69,14 @@ spec:
                   optional: {{ not .Values.clickhouse.enabled }}
             - name: TUM_RISK_THRESHOLD
               value: {{ .Values.siemConfig.alertRiskThreshold | quote }}
-            {{- if .Values.auth.existingSecret }}
+            {{- if and .Values.auth .Values.auth.existingSecret }}
             - name: Auth__SigningKey
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret | quote }}
                   key: {{ .Values.auth.signingKeyKey | default "signing-key" | quote }}
             {{- end }}
-            {{- if .Values.controlPlane.existingSecret }}
+            {{- if and .Values.controlPlane .Values.controlPlane.existingSecret }}
             - name: ConnectionStrings__AppDatabase
               valueFrom:
                 secretKeyRef:

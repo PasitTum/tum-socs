@@ -76,8 +76,6 @@ spec:
               mountPath: /var/log/clickhouse-server
             - name: clickhouse-run
               mountPath: /var/run/clickhouse-server
-            - name: clickhouse-config-d
-              mountPath: /etc/clickhouse-server/config.d
             - name: clickhouse-users-d
               mountPath: /etc/clickhouse-server/users.d
             - name: clickhouse-tmp
@@ -89,8 +87,6 @@ spec:
         - name: clickhouse-logs
           emptyDir: {}
         - name: clickhouse-run
-          emptyDir: {}
-        - name: clickhouse-config-d
           emptyDir: {}
         - name: clickhouse-users-d
           emptyDir: {}
