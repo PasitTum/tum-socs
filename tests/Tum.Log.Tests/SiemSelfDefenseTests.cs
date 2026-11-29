@@ -32,11 +32,12 @@ public sealed class SiemSelfDefenseTests
     private sealed class Recorder : IAlertDispatcher
     {
         public List<AlertNotification> Delivered { get; } = new();
+        public int Result { get; set; } = 1;
         public void RegisterChannel(AlertChannelConfig channel) { }
         public Task<int> DispatchAlertAsync(AlertNotification alert, CancellationToken cancellationToken = default)
         {
             Delivered.Add(alert);
-            return Task.FromResult(1);
+            return Task.FromResult(Result);
         }
         public void Dispose() { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -119,5 +120,53 @@ public sealed class SiemSelfDefenseTests
         clock.Now = T0.AddMinutes(45);                                       // silent again: a new episode
         Assert.Single(await monitor.CheckAsync());
         Assert.Equal(2, alerts.Delivered.Count);
+    }
+
+    [Fact]
+    public async Task The_Shield_Returns_Only_The_Supplied_Alerts_Delivery_Not_The_Summaries()
+    {
+        var clock = new Clock(T0);
+        var inner = new Recorder();
+        var shield = new AlertStormShield(inner, clock);
+        for (int i = 0; i < AlertStormShield.BurstPerWindow + 2; i++)
+        {
+            await shield.DispatchAlertAsync(new AlertNotification { Title = "Noisy", ClientIp = "203.0.113.1" });
+        }
+
+        clock.Now = T0 + AlertStormShield.Window;
+        int delivered = await shield.DispatchAlertAsync(new AlertNotification { Title = "Distinct", ClientIp = "198.51.100.1" });
+
+        Assert.Equal(1, delivered);                                          // the summary went out too, but is not counted
+        Assert.Contains(inner.Delivered, a => a.StandardAction == "ALERT_STORM_SUMMARY");
+    }
+
+    [Fact]
+    public async Task A_Silence_Alert_That_Reached_No_Channel_Is_Retried_Then_Given_Up_After_The_Attempt_Cap()
+    {
+        var clock = new Clock(T0);
+        var alerts = new Recorder { Result = 0 };                            // e.g. the webhook is down
+        var fleet = new StubFleet([new() { AgentId = "agt-db", Hostname = "db-01", LastHeartbeatUtc = T0 }]);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Siem:SelfDefense:SensorSilenceMinutes"] = "10" }).Build();
+        var monitor = new SensorSilenceMonitor(fleet, alerts, config, NullLogger<SensorSilenceMonitor>.Instance, clock);
+
+        clock.Now = T0.AddMinutes(11);
+        await monitor.CheckAsync();
+        alerts.Result = 1;                                                   // webhook recovers
+        clock.Now = T0.AddMinutes(12);
+        await monitor.CheckAsync();
+        clock.Now = T0.AddMinutes(13);
+        await monitor.CheckAsync();
+        Assert.Equal(2, alerts.Delivered.Count);                             // retried once, then closed by the 2xx
+        Assert.Contains("agt-db", alerts.Delivered[0].Title, StringComparison.Ordinal);
+
+        fleet.Agents[0] = fleet.Agents[0] with { LastHeartbeatUtc = T0.AddMinutes(14) };
+        alerts.Result = 0;                                                   // no channel ever accepts
+        for (int m = 30; m < 40; m++)
+        {
+            clock.Now = T0.AddMinutes(m);
+            await monitor.CheckAsync();
+        }
+
+        Assert.Equal(2 + SensorSilenceMonitor.MaxDeliveryAttempts, alerts.Delivered.Count);
     }
 }

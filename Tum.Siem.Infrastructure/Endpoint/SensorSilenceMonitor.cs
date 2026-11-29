@@ -26,6 +26,10 @@ public sealed class SensorSilenceMonitor : BackgroundService
     private readonly TimeProvider _time;
     private readonly TimeSpan _sla;
     private readonly TimeSpan _interval;
+    /// <summary>Delivery attempts per silence episode before it is given up (and logged).</summary>
+    public const int MaxDeliveryAttempts = 3;
+
+    private readonly Dictionary<string, (DateTimeOffset Episode, int Count)> _attempts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _reported = new(StringComparer.OrdinalIgnoreCase);   // agent -> heartbeat it went silent after
 
     public SensorSilenceMonitor(IAgentFleetService fleet, IAlertDispatcher alerts, IConfiguration configuration, ILogger<SensorSilenceMonitor> logger, TimeProvider? timeProvider = null)
@@ -56,6 +60,7 @@ public sealed class SensorSilenceMonitor : BackgroundService
             if (!silent)
             {
                 _reported.Remove(agent.AgentId);   // heartbeats resumed: a later silence is a new episode
+                _attempts.Remove(agent.AgentId);
                 continue;
             }
 
@@ -64,11 +69,10 @@ public sealed class SensorSilenceMonitor : BackgroundService
                 continue;   // this episode was already alerted
             }
 
-            _reported[agent.AgentId] = last;
             newlySilent.Add(agent);
-            await _alerts.DispatchAlertAsync(new AlertNotification
+            int delivered = await _alerts.DispatchAlertAsync(new AlertNotification
             {
-                Title = $"Sensor silent: {agent.Hostname}",
+                Title = $"Sensor silent: {agent.Hostname} ({agent.AgentId})",   // per sensor: duplicate hostnames get separate storm buckets
                 Description = $"Agent {agent.AgentId} ({agent.Hostname}) last heartbeat {last:u}, {(now - last).TotalMinutes:F0} min ago (SLA {_sla.TotalMinutes:F0} min). Check whether the agent was stopped, uninstalled or its host isolated.",
                 RiskScore = 75,
                 SeverityBand = RiskSeverityBand.High,
@@ -77,12 +81,31 @@ public sealed class SensorSilenceMonitor : BackgroundService
                 StandardAction = "SENSOR_SILENT",
                 MitreTechniques = ["T1562.001 - Impair Defenses: Disable or Modify Tools"]
             }, cancellationToken).ConfigureAwait(false);
+
+            // The episode closes only once a channel accepted the alert. A 0 (failed webhook, no enabled channel,
+            // thresholds above 75) is retried on the next checks up to MaxDeliveryAttempts, then given up loudly.
+            // With the agent id in the title a storm-shield hold-back needs more than 5 attempts in 60 s: out of reach.
+            int attempts = _attempts.TryGetValue(agent.AgentId, out var tried) && tried.Episode == last ? tried.Count + 1 : 1;
+            if (delivered > 0 || attempts >= MaxDeliveryAttempts)
+            {
+                _reported[agent.AgentId] = last;
+                _attempts.Remove(agent.AgentId);
+                if (delivered == 0)
+                {
+                    _logger.LogWarning("SENSOR_SILENT alert for agent {AgentId} ({Hostname}) reached no channel after {Attempts} attempts; giving up for this silence episode.", agent.AgentId, agent.Hostname, attempts);
+                }
+            }
+            else
+            {
+                _attempts[agent.AgentId] = (last, attempts);
+            }
         }
 
         // Forget agents that no longer exist.
         foreach (var gone in _reported.Keys.Where(id => agents.All(a => !string.Equals(a.AgentId, id, StringComparison.OrdinalIgnoreCase))).ToList())
         {
             _reported.Remove(gone);
+            _attempts.Remove(gone);
         }
 
         return newlySilent;
