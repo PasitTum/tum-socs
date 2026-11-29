@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 
+using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Domain.Entities.Identity;
 namespace Tum.Siem.Application.Ports.Identity;
 
@@ -64,7 +65,3 @@ public interface IOidcProviderService
         OidcUserIdentity user,
         string issuerBaseUrl);
 }
-
-/// <summary>A revocation was accepted but could not be persisted; it is safe (and necessary) to retry.</summary>
-public sealed class OidcRevocationStorageException()
-    : Exception("The token revocation could not be persisted. Retry the request.");
