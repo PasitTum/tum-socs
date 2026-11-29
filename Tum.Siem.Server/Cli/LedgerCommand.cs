@@ -23,7 +23,11 @@ public static class LedgerCommand
         Removes the legacy RawSnippet field (unmasked PII written by releases before the fix) from
         existing tumlog_*.jsonl files. The chain is verified before and after; files are backed up
         first and restored automatically if anything fails. STOP THE SERVER before running.
+        If the ledger is HMAC-keyed, set the same key the server uses in the Siem__Ledger__HmacKey
+        environment variable (base64); it is not accepted on the command line.
         """;
+
+    public const string HmacKeyVariable = "Siem__Ledger__HmacKey";
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken cancellationToken = default)
     {
@@ -62,7 +66,31 @@ public static class LedgerCommand
             return 2;
         }
 
-        var result = await new LedgerPiiScrubber(storage).ScrubAsync(backup, dryRun, cancellationToken);
+        byte[]? hmacKey = null;
+        string? encodedKey = Environment.GetEnvironmentVariable(HmacKeyVariable);
+        if (!string.IsNullOrWhiteSpace(encodedKey))
+        {
+            try
+            {
+                hmacKey = Convert.FromBase64String(encodedKey);
+            }
+            catch (FormatException)
+            {
+                await stderr.WriteLineAsync($"{HmacKeyVariable} must be base64.");
+                return 2;
+            }
+        }
+
+        LedgerScrubResult result;
+        try
+        {
+            result = await new LedgerPiiScrubber(storage, hmacKey: hmacKey).ScrubAsync(backup, dryRun, cancellationToken);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            await stderr.WriteLineAsync(ex.Message);
+            return 1;
+        }
 
         var output = result.Succeeded ? stdout : stderr;
         await output.WriteLineAsync(result.Message);
