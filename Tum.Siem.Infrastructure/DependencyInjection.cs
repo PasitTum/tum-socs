@@ -96,6 +96,21 @@ public static class DependencyInjection
             services.AddHostedService<ColumnarReplicationService>();
         }
 
+        // Optional HMAC key for keyed ledger hashing (hash v3). Base64, >= 32 bytes; from a secret store / env, never the ledger dir.
+        string? ledgerKeyBase64 = configuration["Siem:Ledger:HmacKey"];
+        byte[]? ledgerHmacKey = null;
+        if (!string.IsNullOrWhiteSpace(ledgerKeyBase64))
+        {
+            try
+            {
+                ledgerHmacKey = Convert.FromBase64String(ledgerKeyBase64.Trim());
+            }
+            catch (FormatException ex)
+            {
+                throw new InvalidOperationException("Siem:Ledger:HmacKey must be base64 (at least 32 bytes decoded).", ex);
+            }
+        }
+
         // 1. OpenSIEM / TumLog Core Compliance & WORM Engine
         services.AddTumLog(opts =>
         {
@@ -108,6 +123,7 @@ public static class DependencyInjection
             opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
             opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
+            opts.LedgerHmacKey = ledgerHmacKey;
             Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts);
         });
 

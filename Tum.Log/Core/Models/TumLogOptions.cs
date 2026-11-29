@@ -83,6 +83,13 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public int RecentEntryCacheSize { get; set; } = 10_000;
 
         /// <summary>
+        /// Optional key (at least 32 bytes) for HMAC-SHA256 ledger hashing (hash v3). When set, new entries are keyed,
+        /// so someone who can rewrite the ledger files but does not hold the key cannot recompute a valid chain.
+        /// Keep it outside the ledger host's write path (secret store / KMS / HSM). Null keeps unkeyed SHA-256 (v2).
+        /// </summary>
+        public byte[]? LedgerHmacKey { get; set; }
+
+        /// <summary>
         /// Gets or sets the capacity of the high-speed lock-free ring buffer channel.
         /// </summary>
         public int ChannelBufferCapacity { get; set; } = 50000;

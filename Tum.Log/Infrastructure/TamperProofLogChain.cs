@@ -33,7 +33,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// </summary>
         public const int CurrentHashVersion = 2;
 
+        /// <summary>HMAC-SHA256 over the v2 payload, keyed with <see cref="TumLogOptions.LedgerHmacKey"/>.</summary>
+        public const int KeyedHashVersion = 3;
+
+        /// <summary>Minimum HMAC key length (bytes): the SHA-256 block-security level.</summary>
+        public const int MinHmacKeyBytes = 32;
+
         private readonly TumLogOptions _options;
+        private readonly byte[]? _hmacKey;
+
+        /// <summary>Hash version stamped on new entries: keyed (v3) when a ledger key is configured, otherwise v2.</summary>
+        public int AppendHashVersion => _hmacKey != null ? KeyedHashVersion : CurrentHashVersion;
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly int _recentCapacity;
 
@@ -64,6 +74,16 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             _recentCapacity = _options.RecentEntryCacheSize;
+            if (_options.LedgerHmacKey is { } key)
+            {
+                if (key.Length < MinHmacKeyBytes)
+                {
+                    throw new ArgumentException($"LedgerHmacKey must be at least {MinHmacKeyBytes} bytes.", nameof(options));
+                }
+
+                _hmacKey = (byte[])key.Clone();
+            }
+
             EnsureStorageDirectoryExists();
             LoadPersistedLedgerFromDisk();
         }
@@ -81,7 +101,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             {
                 // Link previous block hash and compute chain hashes before persisting
                 entry.PreviousEntryHash = _lastBlockHash;
-                entry.HashVersion = CurrentHashVersion;
+                entry.HashVersion = AppendHashVersion;
                 entry.TamperProofHash = ComputeEntryHash(entry);
 
                 string nextMerkleRoot = ComputeMerkleNode(_currentMerkleRoot, entry.TamperProofHash);
@@ -264,6 +284,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             string rollingMerkle = GenesisHash;
             long diskEntryCount = 0;
             bool intact = !_startupCorruptionDetected;
+            bool keyedSeen = false;
 
             if (!intact && stopOnFirstBreak)
             {
@@ -298,6 +319,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                             !string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) ||
                             !string.Equals(entry.TamperProofHash, expectedEntryHash, StringComparison.Ordinal) ||
                             !string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
+                        {
+                            intact = false;
+                        }
+
+                        // No downgrade after keyed hashing started: otherwise an attacker without the key could rewrite
+                        // the tail as unkeyed v2 entries and recompute a "valid" plain-SHA-256 chain.
+                        if (entry.HashVersion == KeyedHashVersion)
+                        {
+                            keyedSeen = true;
+                        }
+                        else if (keyedSeen)
                         {
                             intact = false;
                         }
@@ -408,7 +440,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// Downgrading an entry's version does not help an attacker: the v1 and v2 digests of an entry differ,
         /// so the stored hash, or the next entry's <c>PreviousEntryHash</c>, stops matching.
         /// </summary>
-        private static string ComputeEntryHash(TumLogEntry entry)
+        private string ComputeEntryHash(TumLogEntry entry)
         {
             if (!TryComputeEntryHash(entry, out string hash))
             {
@@ -418,22 +450,29 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             return hash;
         }
 
-        private static bool TryComputeEntryHash(TumLogEntry entry, out string computedHash)
+        /// <summary>
+        /// v3 entries need the ledger key: without it (or with a different key) they cannot be verified and the
+        /// chain fails closed. v1/v2 entries verify with plain SHA-256 as before.
+        /// </summary>
+        private bool TryComputeEntryHash(TumLogEntry entry, out string computedHash)
         {
             string? payload = entry.HashVersion switch
             {
                 0 or 1 => HashPayloadV1(entry),
-                2 => TryHashPayloadV2(entry),
+                2 or KeyedHashVersion => TryHashPayloadV2(entry),
                 _ => null
             };
 
-            if (string.IsNullOrEmpty(payload))
+            if (string.IsNullOrEmpty(payload) || (entry.HashVersion == KeyedHashVersion && _hmacKey == null))
             {
                 computedHash = string.Empty;
                 return false;
             }
 
-            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+            byte[] data = Encoding.UTF8.GetBytes(payload);
+            byte[] hash = entry.HashVersion == KeyedHashVersion
+                ? HMACSHA256.HashData(_hmacKey!, data)
+                : SHA256.HashData(data);
             computedHash = Convert.ToHexString(hash).ToLowerInvariant();
             return true;
         }
