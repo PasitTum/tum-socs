@@ -178,7 +178,13 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal(HttpStatusCode.OK, fwResp.StatusCode);
             var frameworks = await fwResp.Content.ReadFromJsonAsync<MultiFrameworkComplianceResponse>();
             Assert.NotNull(frameworks);
-            Assert.Equal(5, frameworks!.Frameworks.Count);
+            Assert.Equal(10, frameworks!.Frameworks.Count);   // 5 security frameworks + the 5-framework AI readiness pack
+            foreach (string id in new[] { "th-pdpc-ai", "eu-ai-act", "iso-42001", "nist-ai-600-1", "owasp-llm-top10" })
+            {
+                var ai = frameworks.Frameworks.Single(f => f.FrameworkId == id);
+                Assert.Contains("not a legal assessment or certification", ai.Description, StringComparison.Ordinal);
+                Assert.NotEmpty(ai.Controls);
+            }
             Assert.Contains(frameworks.Frameworks, f => f.FrameworkId == "pci-dss");
             Assert.Contains(frameworks.Frameworks, f => f.FrameworkId == "gdpr");
             Assert.Contains(frameworks.Frameworks, f => f.FrameworkId == "hipaa");
