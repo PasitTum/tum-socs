@@ -415,7 +415,7 @@ public sealed class UsersController : ControllerBase
     /// The caller's name for the local-registry authorization checks in <see cref="IAuthService"/>. A federated
     /// session is passed as <c>federated:&lt;name&gt;</c>: ':' is not a legal local username, so it can never resolve to
     /// (and borrow the privileges of) a local account that happens to share the federated name; the service then
-    /// fails closed exactly as for any other unresolved actor (TS-18 / CWE-863).
+    /// rejects such actors before any local-account lookup (CWE-863).
     /// </summary>
     private string? ResolveActorUsername()
     {
