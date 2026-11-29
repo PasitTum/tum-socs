@@ -54,6 +54,13 @@ export const KevUrgentQueuePanel: React.FC<KevUrgentQueuePanelProps> = ({ isTh, 
         )}
       </h3>
       {error && <p className="text-xs text-[var(--state-critical)]">{error}</p>}
+      {queue && (queue.rescanRecommendedHosts?.length ?? 0) > 0 && (
+        <p className="text-xs text-[var(--state-warning)]">
+          {isTh
+            ? `สแกนใหม่เพื่อจับคู่ KEV ให้ครบ (ผลสแกนเก่าไม่มี alias): ${queue.rescanRecommendedHosts!.join(', ')}`
+            : `Rescan for complete KEV matching (stored scan predates aliases): ${queue.rescanRecommendedHosts!.join(', ')}`}
+        </p>
+      )}
       {queue && queue.catalogEntryCount === 0 && (
         <p className="text-xs text-[var(--ink-muted)]">
           {isTh ? 'ยังไม่มีแคตตาล็อก KEV: ซิงค์หรือนำเข้าก่อน' : 'No KEV catalog yet: sync or import it first.'}

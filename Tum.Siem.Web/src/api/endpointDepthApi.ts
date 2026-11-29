@@ -28,6 +28,8 @@ export interface KevUrgentQueue {
   affectedHostCount: number;
   overdueCount: number;
   items: KevUrgentItem[];
+  /** Hosts whose stored scan predates alias capture: rescan them so GHSA/OSV findings can match KEV CVEs. */
+  rescanRecommendedHosts?: string[];
 }
 
 export interface AiShadowItFinding {

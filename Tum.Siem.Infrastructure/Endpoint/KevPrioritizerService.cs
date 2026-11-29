@@ -148,9 +148,15 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
 
         DateOnly today = DateOnly.FromDateTime(_time.GetUtcNow().UtcDateTime);
         var items = new List<KevUrgentItem>();
+        var rescan = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var finding in _depth.GetFleetVulnerabilitySummary().Findings)
         {
-            var kev = new[] { finding.VulnerabilityId }.Concat(finding.Aliases)
+            if (finding.Aliases is null && !finding.VulnerabilityId.StartsWith("CVE-", StringComparison.OrdinalIgnoreCase))
+            {
+                rescan.Add(finding.Hostname);   // legacy scan: the CVE behind this GHSA/OSV id was never stored
+            }
+
+            var kev = new[] { finding.VulnerabilityId }.Concat(finding.Aliases ?? [])
                 .Select(id => catalog.Entries.TryGetValue(id.Trim(), out var e) ? e : null)
                 .FirstOrDefault(e => e != null);
             if (kev == null)
@@ -192,7 +198,8 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
             CatalogSyncedAtUtc = catalog.SyncedAtUtc,
             AffectedHostCount = ordered.Select(i => i.AgentId).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
             OverdueCount = ordered.Count(i => i.Overdue),
-            Items = ordered
+            Items = ordered,
+            RescanRecommendedHosts = rescan.ToList()
         };
     }
 
