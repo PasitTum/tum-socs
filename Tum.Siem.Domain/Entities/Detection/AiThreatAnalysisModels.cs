@@ -122,6 +122,9 @@ public sealed record AiThreatAnalysisResponse
     public string Model { get; init; } = string.Empty;
     public bool IsLocalEndpoint { get; init; }
     public bool PiiSanitizedBeforeSend { get; init; } = true;
+
+    /// <summary>SHA-256 (hex) of the exact prompt sent (system + user), for audit evidence without storing its content.</summary>
+    public string PromptSha256 { get; init; } = string.Empty;
     public int EventsAnalyzedCount { get; init; }
     public long LatencyMs { get; init; }
     public DateTimeOffset AnalyzedAtUtc { get; init; }

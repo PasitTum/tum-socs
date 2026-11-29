@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Server.Middleware;
 using Tum.Siem.Server.Extensions;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
@@ -67,7 +68,7 @@ public sealed class AiController : ControllerBase
 
         try
         {
-            var updated = await _aiService.UpdateConfigAsync(request, cancellationToken);
+            var updated = await _aiService.UpdateConfigAsync(request, cancellationToken, actor: Actor);
             return Ok(updated);
         }
         catch (AiProviderValidationException ex)
@@ -99,6 +100,8 @@ public sealed class AiController : ControllerBase
         try
         {
             var result = await _aiService.TestConnectionAsync(request, cancellationToken);
+            SetAuditDetail(
+                $"AI connectivity test: provider={result.Provider} model={result.Model} local={result.IsLocalEndpoint} success={result.Success}");
             return Ok(result);
         }
         catch (AiProviderUnconfiguredException ex)
@@ -152,7 +155,10 @@ public sealed class AiController : ControllerBase
 
         try
         {
-            var response = await _aiService.AnalyzeAsync(request, cancellationToken);
+            var response = await _aiService.AnalyzeAsync(request, cancellationToken, actor: Actor);
+            SetAuditDetail(
+                $"AI analysis: provider={response.Provider} model={response.Model} local={response.IsLocalEndpoint} " +
+                $"events={response.EventsAnalyzedCount} piiSanitized={response.PiiSanitizedBeforeSend} promptSha256={response.PromptSha256}");
             return Ok(response);
         }
         catch (AiProviderUnconfiguredException ex)
@@ -196,6 +202,18 @@ public sealed class AiController : ControllerBase
                 Detail = ex.Message,
                 Status = statusCode
             });
+        }
+    }
+
+    /// <summary>The authenticated operator (null outside an HTTP request, e.g. in unit tests).</summary>
+    private string? Actor => HttpContext?.User?.Identity?.Name;
+
+    /// <summary>Hands a secret-free description of this call to the web audit (WORM) record.</summary>
+    private void SetAuditDetail(string detail)
+    {
+        if (HttpContext != null)
+        {
+            HttpContext.Items[WebAuditMiddleware.AuditDetailKey] = detail;
         }
     }
 }
