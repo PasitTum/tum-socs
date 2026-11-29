@@ -1003,6 +1003,11 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null)
     {
+        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
+        {
+            return (null, preAuthError);
+        }
+
         if (request == null)
         {
             return (null, "User creation payload is required.");
@@ -1077,7 +1082,7 @@ public sealed class AuthService : IAuthService, IDisposable
                     return (null, "Privilege escalation blocked: Non-administrators cannot create Administrator accounts.");
                 }
 
-                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, resolvedPermissions, "assign");
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, resolvedPermissions, "assign");
                 if (permEscalationError != null)
                 {
                     return (null, permEscalationError);
@@ -1167,6 +1172,11 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername)
     {
+        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
+        {
+            return (null, preAuthError);
+        }
+
         if (string.IsNullOrWhiteSpace(username))
         {
             return (null, "Username is required.");
@@ -1264,7 +1274,7 @@ public sealed class AuthService : IAuthService, IDisposable
                     var addedPermissions = resolvedPermissions.Where(p => !existingSet.Contains(p)).ToList();
                     if (addedPermissions.Count > 0)
                     {
-                        string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, addedPermissions, "assign");
+                        string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, addedPermissions, "assign");
                         if (permEscalationError != null)
                         {
                             return (null, permEscalationError);
@@ -1644,6 +1654,11 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername)
     {
+        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
+        {
+            return (null, preAuthError);
+        }
+
         if (request == null || string.IsNullOrWhiteSpace(request.Name))
         {
             return (null, "Group name is required.");
@@ -1695,7 +1710,7 @@ public sealed class AuthService : IAuthService, IDisposable
             // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold (Sourcery CR-08)
             if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
-                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, normalizedPerms, "delegate");
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, normalizedPerms, "delegate");
                 if (permEscalationError != null)
                 {
                     return (null, permEscalationError);
@@ -1724,6 +1739,11 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername)
     {
+        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
+        {
+            return (null, preAuthError);
+        }
+
         if (string.IsNullOrWhiteSpace(groupId) || request == null)
         {
             return (null, "GroupId and request payload are required.");
@@ -1776,7 +1796,7 @@ public sealed class AuthService : IAuthService, IDisposable
             // Privilege escalation defense: non-admin callers cannot delegate or mutate permissions they do not hold
             if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
-                string? targetPermError = ValidateNonAdminPermissionDelegationLocked(actorUser, existing.Permissions.Concat(normalizedPerms), "delegate");
+                string? targetPermError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, existing.Permissions.Concat(normalizedPerms), "delegate");
                 if (targetPermError != null)
                 {
                     return (null, targetPermError);
@@ -1898,7 +1918,7 @@ public sealed class AuthService : IAuthService, IDisposable
             string targetUser = username.Trim();
             if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
-                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, group.Permissions, "modify membership of");
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, group.Permissions, "modify membership of");
                 if (permEscalationError != null)
                 {
                     return (null, permEscalationError);
@@ -1972,7 +1992,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
             if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
-                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, existing.Permissions, "delete");
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, existing.Permissions, "delete");
                 if (permEscalationError != null)
                 {
                     return (false, permEscalationError);
@@ -2027,6 +2047,21 @@ public sealed class AuthService : IAuthService, IDisposable
         return true;
     }
 
+    private bool TryResolveActorAuthority(string? actorUsername, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(actorUsername))
+        {
+            return true;
+        }
+
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            return TryResolveActorAuthorityLocked(actorUsername, out _, out error);
+        }
+    }
+
     private bool TryResolveActorAuthorityLocked(string? actorUsername, out UserRecord? actorUser, out string? error)
     {
         actorUser = null;
@@ -2047,7 +2082,7 @@ public sealed class AuthService : IAuthService, IDisposable
         return true;
     }
 
-    private string? ValidateNonAdminPermissionDelegationLocked(
+    private string? GetUnheldDelegatedPermissionsErrorLocked(
         UserRecord actorUser,
         IEnumerable<string> permissions,
         string actionVerb)
