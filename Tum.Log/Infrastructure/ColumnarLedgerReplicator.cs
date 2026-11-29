@@ -103,7 +103,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             // Durable intent first: if truncation succeeds but the checkpoint cannot be removed (or we crash), the
             // marker makes both this instance and a restart redo the reset instead of resuming from the old position.
-            WriteResetMarker();
+            // Pending first: if even the marker write fails, the next batch in this process still finishes the reset.
             _resetPending = true;
             Checkpoint = null;
             await CompleteResetAsync(cancellationToken).ConfigureAwait(false);
@@ -128,6 +128,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         private async Task CompleteResetAsync(CancellationToken cancellationToken)
         {
+            WriteResetMarker();   // durable before every truncate attempt (idempotent rewrite on retries)
             await _sink.TruncateAsync(cancellationToken).ConfigureAwait(false);
             File.Delete(_checkpointPath);   // no-op when absent
             File.Delete(ResetMarkerPath);
