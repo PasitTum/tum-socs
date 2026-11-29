@@ -147,6 +147,44 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task An_Append_Cancelled_While_Waiting_For_The_Lock_Is_Not_Written()
+        {
+            var chain = new SlowSyncChain(new TumLogOptions { StorageDirectory = _dir });
+            var holder = chain.AppendEntryAsync(Entry(0));          // holds the lock while its fsync is slow
+            await chain.Syncing.Task;
+
+            using var cts = new CancellationTokenSource();
+            var waiting = chain.AppendEntryAsync(Entry(1), cts.Token);
+            cts.Cancel();                                           // cancelled while queued behind the holder
+            chain.Release.SetResult();
+
+            await holder;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+            await chain.AppendEntryAsync(Entry(2));
+
+            Assert.Equal(2, chain.TotalEntryCount);
+            Assert.DoesNotContain(Directory.GetFiles(_dir, "tumlog_*.jsonl").SelectMany(File.ReadLines), l => l.Contains("\"log-1\""));
+            Assert.True(await chain.VerifyChainIntegrityAsync());
+        }
+
+        /// <summary>Signals when the first fsync starts and holds it until released.</summary>
+        private sealed class SlowSyncChain(TumLogOptions options) : TamperProofLogChain(options)
+        {
+            public TaskCompletionSource Syncing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            protected override async Task WriteAndSyncAsync(FileStream stream, ReadOnlyMemory<byte> lines)
+            {
+                if (Syncing.TrySetResult())
+                {
+                    await Release.Task;
+                }
+
+                await base.WriteAndSyncAsync(stream, lines);
+            }
+        }
+
+        [Fact]
         public async Task An_Append_Cancelled_Before_It_Is_Batched_Is_Not_Written()
         {
             var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });

@@ -161,19 +161,27 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             // A caller that is already cancelled never joins the queue (a batch could otherwise write it anyway).
             cancellationToken.ThrowIfCancellationRequested();
             var pending = new PendingAppend(entry);
+
+            // Cancellation claims the entry with the same 0 -> x transition batch selection uses: whichever wins decides
+            // whether it is written (receipt) or not (cancelled), with no window in between.
+            using var cancellation = cancellationToken.Register(static state =>
+            {
+                var (p, token) = ((PendingAppend, CancellationToken))state!;
+                if (Interlocked.CompareExchange(ref p.State, 2, 0) == 0)
+                {
+                    p.Completion.TrySetCanceled(token);
+                }
+            }, (pending, cancellationToken));
             _pendingAppends.Enqueue(pending);
 
             try
             {
                 await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (Interlocked.CompareExchange(ref pending.State, 2, 0) == 0)
-            {
-                throw; // never taken: not appended
-            }
             catch (OperationCanceledException)
             {
-                return await pending.Completion.Task.ConfigureAwait(false); // already in a batch: it will be durable
+                // Either cancelled before batching (completion is cancelled) or already taken (it will be durable).
+                return await pending.Completion.Task.ConfigureAwait(false);
             }
 
             try
@@ -196,6 +204,21 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// <returns><c>false</c> if nothing was queued.</returns>
         private async Task<bool> SealPendingBatchLockedAsync()
         {
+            // A failed rollback blocks appends; requests that queued before it was set must not write either.
+            if (_appendBlockedReason != null)
+            {
+                var blocked = new InvalidOperationException(_appendBlockedReason);
+                while (_pendingAppends.TryDequeue(out var queued))
+                {
+                    if (Interlocked.CompareExchange(ref queued.State, 1, 0) == 0)
+                    {
+                        queued.Completion.TrySetException(blocked);
+                    }
+                }
+
+                return false;
+            }
+
             var batch = new List<PendingAppend>();
             while (batch.Count < MaxGroupCommitEntries && _pendingAppends.TryDequeue(out var next))
             {
@@ -792,20 +815,34 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 64 * 1024,
                 FileOptions.Asynchronous);
             long startLength = fs.Length;
+            Exception? failure = null;
             try
             {
                 await WriteAndSyncAsync(fs, lines).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+
+            try
+            {
+                // After a successful Flush(true) nothing is buffered, so closing cannot change what is durable; after a
+                // failure, closing may retry the buffered write and throw again - either way reconciliation still runs.
+                await fs.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Success path: already durable, so reporting failure would orphan acknowledged-on-disk lines.
+            }
+
+            if (failure != null)
             {
                 // The batch is not acknowledged, so none of its bytes may stay: a later batch chains from the old head
                 // and would leave unlinked lines behind it. Cut the file back to its pre-batch length.
-                await fs.DisposeAsync().ConfigureAwait(false);
                 ReconcileAfterFailedWrite(dateFile, startLength);
-                throw;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
             }
-
-            await fs.DisposeAsync().ConfigureAwait(false);
         }
 
         /// <summary>
