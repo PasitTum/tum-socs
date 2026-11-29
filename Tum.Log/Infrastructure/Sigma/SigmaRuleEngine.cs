@@ -215,6 +215,15 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
                 RebuildIndicesUnderLock();
                 var aliasMap = BuildAliasMapUnderLock();
+                var correlation = rule.Correlation!;
+                // A reference may be a rule ID or a name: two spellings of one detection would let a single event (or
+                // two events of one detection) satisfy a temporal correlation. Compare what they resolve to.
+                if (problem == null && correlation.Type is SigmaCorrelationType.Temporal or SigmaCorrelationType.TemporalOrdered &&
+                    correlation.Rules.Select(r => aliasMap.TryGetValue(r, out var id) ? id : r).Distinct(StringComparer.OrdinalIgnoreCase).Count() != correlation.Rules.Count)
+                {
+                    problem = "temporal correlations must not reference the same rule twice";
+                }
+
                 if (problem != null)
                 {
                     _correlations.Remove(rule.Id, aliasMap);
@@ -250,6 +259,31 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 RegisterRule(rule);
             }
+        }
+
+        /// <inheritdoc />
+        public int WarmUpCorrelations(IEnumerable<TumLogEntry> history, DateTimeOffset nowUtc)
+        {
+            ArgumentNullException.ThrowIfNull(history);
+            var timespans = _correlations.Rules.Where(r => r.Enabled && r.Correlation != null).Select(r => r.Correlation!.Timespan).ToList();
+            if (timespans.Count == 0)
+            {
+                return 0;
+            }
+
+            // Replay the whole retained history in append order (the order live processing saw), not sorted by time
+            // and not cut to a horizon: a threshold group's reset phase depends on every earlier match, so any shorter
+            // replay can leave a different pending state than live processing did (a continuous burst shows it).
+            // ponytail: O(ledger) evaluation at start-up; persist correlation state instead if that gets too slow.
+            int replayed = 0;
+            foreach (var entry in history.Where(e => e.TimestampUtc <= nowUtc))
+            {
+                _ = Evaluate(entry);
+                replayed++;
+            }
+
+            _logger.LogInformation("Replayed {Count} ledger entries to restore Sigma correlation windows.", replayed);
+            return replayed;
         }
 
         /// <inheritdoc />
@@ -554,15 +588,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         return null;
                     }
 
-                    string fieldName = fieldWithModifier;
-                    string modifier = "exact";
-
-                    int pipeIdx = fieldWithModifier.IndexOf('|');
-                    if (pipeIdx > 0)
-                    {
-                        fieldName = fieldWithModifier.Substring(0, pipeIdx).Trim();
-                        modifier = fieldWithModifier.Substring(pipeIdx + 1).Trim().ToLowerInvariant();
-                    }
+                    string[] parts = fieldWithModifier.Split('|');
+                    string fieldName = parts[0].Trim();
 
                     var propExpr = ResolvePropertyExpression(entryParam, fieldName);
                     if (propExpr == null)
@@ -571,28 +598,44 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         return null;
                     }
 
-                    // Build OR expressions across values
-                    var valueDisjunctions = new List<Expression>();
-                    foreach (var val in values)
+                    if (!SigmaModifiers.TryParse(parts.Skip(1), out var modifiers, out string? modifierError))
                     {
-                        var valueExpr = BuildFieldComparison(propExpr, val, modifier);
-                        if (valueExpr != null)
-                        {
-                            valueDisjunctions.Add(valueExpr);
-                        }
-                    }
-
-                    if (valueDisjunctions.Count == 0)
-                    {
+                        _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}): {Problem}.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id), SanitizeForLog(modifierError));
                         return null;
                     }
 
-                    Expression combinedValues = valueDisjunctions[0];
-                    for (int v = 1; v < valueDisjunctions.Count; v++)
+                    // Each value expands to its variants (windash / base64 forms): any variant matches the value.
+                    // Values combine with OR, or with AND under the `all` modifier.
+                    var valueExpressions = new List<Expression>();
+                    foreach (var val in values)
                     {
-                        combinedValues = Expression.OrElse(combinedValues, valueDisjunctions[v]);
+                        var variantExpressions = new List<Expression>();
+                        foreach (string variant in modifiers.ExpandValue(val))
+                        {
+                            var variantExpr = BuildFieldComparison(propExpr, variant, modifiers, out string? valueError);
+                            if (variantExpr == null)
+                            {
+                                _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}): {Problem}.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id),
+                                    SanitizeForLog(valueError ?? $"value '{val}' cannot be compared with field '{fieldName}' using '{fieldWithModifier}'"));
+                                return null;
+                            }
+
+                            variantExpressions.Add(variantExpr);
+                        }
+
+                        if (variantExpressions.Count == 0)
+                        {
+                            _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}): value '{Value}' of '{Field}' expands to no comparable form (empty base64offset value, or too many windash positions).",
+                                SanitizeForLog(rule.Title), SanitizeForLog(rule.Id), SanitizeForLog(val), SanitizeForLog(fieldWithModifier));
+                            return null;
+                        }
+
+                        valueExpressions.Add(variantExpressions.Aggregate(Expression.OrElse));
                     }
-                    fieldExpressions.Add(combinedValues);
+
+                    fieldExpressions.Add(modifiers.All
+                        ? valueExpressions.Aggregate(Expression.AndAlso)
+                        : valueExpressions.Aggregate(Expression.OrElse));
                 }
 
                 if (fieldExpressions.Count == 0)
@@ -785,8 +828,9 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             return Expression.Property(entryParam, prop);
         }
 
-        private static Expression? BuildFieldComparison(Expression propExpr, string value, string modifier)
+        private static Expression? BuildFieldComparison(Expression propExpr, string value, SigmaModifiers modifiers, out string? error)
         {
+            error = null;
             var comparisonConst = Expression.Constant(StringComparison.OrdinalIgnoreCase);
 
             // Handle string properties
@@ -795,20 +839,52 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 var valConst = Expression.Constant(value, typeof(string));
                 var notNullCheck = Expression.NotEqual(propExpr, Expression.Constant(null, typeof(string)));
 
-                Expression matchExpr = modifier switch
+                Expression matchExpr;
+                switch (modifiers.Match)
                 {
-                    "contains" => Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst),
-                    "startswith" => Expression.Call(propExpr, StringStartsWithMethod, valConst, comparisonConst),
-                    "endswith" => Expression.Call(propExpr, StringEndsWithMethod, valConst, comparisonConst),
-                    _ => Expression.Call(propExpr, StringEqualsMethod, valConst, comparisonConst)
-                };
+                    case SigmaMatch.Contains:
+                        matchExpr = Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst);
+                        break;
+                    case SigmaMatch.StartsWith:
+                        matchExpr = Expression.Call(propExpr, StringStartsWithMethod, valConst, comparisonConst);
+                        break;
+                    case SigmaMatch.EndsWith:
+                        matchExpr = Expression.Call(propExpr, StringEndsWithMethod, valConst, comparisonConst);
+                        break;
+                    case SigmaMatch.Regex:
+                        if (!SigmaModifiers.TryCreateRegex(value, out var regex, out error))
+                        {
+                            return null;
+                        }
+
+                        matchExpr = Expression.Call(SigmaModifiers.RegexIsMatchMethod, Expression.Constant(regex), propExpr);
+                        break;
+                    case SigmaMatch.Cidr:
+                        if (!System.Net.IPNetwork.TryParse(value.Trim(), out var network))
+                        {
+                            error = $"'{value}' is not a valid CIDR network";
+                            return null;
+                        }
+
+                        matchExpr = Expression.Call(SigmaModifiers.CidrContainsMethod, Expression.Constant(network), propExpr);
+                        break;
+                    default:
+                        matchExpr = Expression.Call(propExpr, StringEqualsMethod, valConst, comparisonConst);
+                        break;
+                }
 
                 return Expression.AndAlso(notNullCheck, matchExpr);
             }
 
-            // Handle nullable int properties (e.g. StatusCode)
+            // Handle nullable int properties (e.g. StatusCode): exact match only.
             if (propExpr.Type == typeof(int?))
             {
+                if (modifiers.Match != SigmaMatch.Exact)
+                {
+                    error = $"modifier '{modifiers.Match}' is not supported on numeric fields";
+                    return null;
+                }
+
                 if (int.TryParse(value, out int intVal))
                 {
                     var valConst = Expression.Constant((int?)intVal, typeof(int?));

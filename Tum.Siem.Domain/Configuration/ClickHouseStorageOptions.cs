@@ -42,11 +42,16 @@ public sealed class ClickHouseStorageOptions
     {
         get
         {
-            string identity = $"{Endpoint?.Trim().TrimEnd('/').ToLowerInvariant()}|{Database}|{Table}";
+            string trimmedEndpoint = Endpoint?.Trim().TrimEnd('/') ?? string.Empty;
+        string normalizedEndpoint = Uri.TryCreate(trimmedEndpoint, UriKind.Absolute, out var endpointUri)
+            ? endpointUri.GetLeftPart(UriPartial.Authority).ToLowerInvariant() + endpointUri.AbsolutePath.TrimEnd('/')
+            : trimmedEndpoint;
+        string identity = $"{normalizedEndpoint}|{Database}|{Table}";
             string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity)));
             return $"clickhouse-{hash[..12].ToLowerInvariant()}.checkpoint.json";
         }
     }
+
 
     /// <summary>
     /// Fails start-up if credentials would cross a network in cleartext without an explicit opt-in.

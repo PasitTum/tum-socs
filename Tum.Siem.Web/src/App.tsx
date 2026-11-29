@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ShieldAlert, ArrowLeft, LogOut } from 'lucide-react';
 import { Sidebar, type ActiveTab } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
@@ -96,13 +96,25 @@ export const App: React.FC = () => {
     return saved === 'en' ? 'en' : 'th';
   });
 
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
   const handleLanguageChange = (newLang: Language) => {
     setLang(newLang);
     localStorage.setItem('tum_siem_lang', newLang);
   };
 
+  const [revocationIncomplete, setRevocationIncomplete] = useState(false);
+  const latestLogout = useRef(0);
   const handleLogout = useCallback(() => {
-    siemApi.logout();
+    const logoutId = ++latestLogout.current;
+    setRevocationIncomplete(false);
+    void siemApi.logout().then((complete) => {
+      if (logoutId === latestLogout.current) {
+        setRevocationIncomplete(!complete); // an older logout finishing late must not overwrite the newest result
+      }
+    });
     setUser(null);
   }, []);
 
@@ -413,11 +425,20 @@ export const App: React.FC = () => {
 
   if (!user) {
     return (
-      <LoginPage
-        onLoginSuccess={handleLoginSuccess}
-        lang={lang}
-        onLanguageChange={handleLanguageChange}
-      />
+      <>
+        {revocationIncomplete && (
+          <div role="alert" className="bg-amber-500/15 border-b border-amber-500/40 text-amber-200 text-sm px-4 py-2 text-center">
+            {lang === 'th'
+              ? 'ออกจากระบบบนอุปกรณ์นี้แล้ว แต่เซิร์ฟเวอร์ยังยืนยันการเพิกถอนโทเค็นไม่สำเร็จ เซสชันอาจยังใช้งานได้จนกว่าจะหมดอายุ โปรดแจ้งผู้ดูแลระบบ'
+              : 'Signed out on this device, but the server could not confirm token revocation. The session may stay valid until it expires; tell your administrator.'}
+          </div>
+        )}
+        <LoginPage
+          onLoginSuccess={handleLoginSuccess}
+          lang={lang}
+          onLanguageChange={handleLanguageChange}
+        />
+      </>
     );
   }
 
@@ -654,6 +675,7 @@ export const App: React.FC = () => {
           isOpen={isSimulatorOpen}
           onClose={() => setIsSimulatorOpen(false)}
           onAttackInjected={handleAttackInjected}
+          lang={lang}
         />
       )}
 

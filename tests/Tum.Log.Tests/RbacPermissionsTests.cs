@@ -834,4 +834,233 @@ public sealed class RbacPermissionsTests
             CleanupDir(dir);
         }
     }
+
+    [Fact]
+    public void NonAdmin_And_Unknown_Actor_Should_Be_Blocked_From_Admin_Modifications()
+    {
+        var bootstrap = new[]
+        {
+            new AuthBootstrapUser { Username = "admin", Password = "AdminPassword!2026", Role = AdminUserRoles.Administrator },
+            new AuthBootstrapUser { Username = "delegated", Password = "DelegatedPassword!2026", Role = AdminUserRoles.SocAnalyst, Permissions = new[] { SiemPermissions.UsersRead, SiemPermissions.UsersManage, SiemPermissions.GroupsManage, SiemPermissions.LogsRead } }
+        };
+        using var auth = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, bootstrap);
+
+        var (_, adminGrpErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "super-group",
+            Name = "Super Group",
+            Permissions = new[] { SiemPermissions.SettingsManage },
+            MemberUsernames = new[] { "admin" }
+        }, "admin");
+        Assert.Null(adminGrpErr);
+
+        // Non-admin with users:manage must NOT reset Admin password or modify Admin accounts
+        var (pwRes, pwErr) = auth.UpdateUser("admin", new UpdateUserRequest { NewPassword = "HijackedPassword!2026" }, "delegated");
+        Assert.Null(pwRes);
+        Assert.Contains("Privilege escalation blocked", pwErr!, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(auth.Authenticate(new LoginRequest { Username = "admin", Password = "AdminPassword!2026" }));
+        Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "HijackedPassword!2026" }));
+
+        // Non-admin must NOT modify or delete high-privilege groups or strip ordinary users from high-priv groups
+        var (_, delGrpErr) = auth.DeletePermissionGroup("super-group", "delegated");
+        Assert.Contains("Privilege escalation blocked", delGrpErr!, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Null(auth.CreateUser(new CreateUserRequest { Username = "ordinary", Password = "OrdinaryPassword!2026", Role = AdminUserRoles.ComplianceAuditor }, "admin").Error);
+        Assert.Null(auth.AddUserToGroup("super-group", "ordinary", "admin").Error);
+        var (_, stripGrpErr) = auth.UpdateUser("ordinary", new UpdateUserRequest { GroupIds = Array.Empty<string>() }, "delegated");
+        Assert.Contains("Privilege escalation blocked", stripGrpErr!, StringComparison.OrdinalIgnoreCase);
+
+        var (_, adminMemberGrpErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "non-admin-grp-with-admin",
+            Name = "Non Admin Grp With Admin",
+            Permissions = new[] { SiemPermissions.LogsRead },
+            MemberUsernames = new[] { "admin" }
+        }, "delegated");
+        Assert.Contains("Privilege escalation blocked", adminMemberGrpErr!, StringComparison.OrdinalIgnoreCase);
+
+        // Unknown / unregistered actor must fail closed on mutations
+        var (_, unkCreateErr) = auth.CreateUser(new CreateUserRequest { Username = "newuser", Password = "NewPassword!2026", Role = AdminUserRoles.SocAnalyst }, "ghost.actor");
+        Assert.Contains("Privilege escalation blocked", unkCreateErr!, StringComparison.OrdinalIgnoreCase);
+
+        var (_, unkUpdateErr) = auth.UpdateUser("delegated", new UpdateUserRequest { FullName = "Spoofed" }, "ghost.actor");
+        Assert.Contains("Privilege escalation blocked", unkUpdateErr!, StringComparison.OrdinalIgnoreCase);
+
+        // UsersController.AddUserToGroup returns 403 Forbidden (never 404) on privilege escalation
+        var controller = new Tum.Siem.Server.Controllers.UsersController(auth)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(new[] { new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Name, "delegated") }, "Bearer"))
+                }
+            }
+        };
+        var forbidResult = Assert.IsType<Microsoft.AspNetCore.Mvc.ObjectResult>(controller.AddUserToGroup("super-group", "delegated"));
+        Assert.Equal(Microsoft.AspNetCore.Http.StatusCodes.Status403Forbidden, forbidResult.StatusCode);
+    }
+
+    [Fact]
+    public void Delegate_Who_Lost_GroupsManage_Cannot_Change_Groups_Even_While_Holding_The_Groups_Permissions()
+    {
+        var bootstrap = new[]
+        {
+            new AuthBootstrapUser { Username = "admin", Password = "AdminPassword!2026", Role = AdminUserRoles.Administrator },
+            new AuthBootstrapUser { Username = "delegated", Password = "DelegatedPassword!2026", Role = AdminUserRoles.SocAnalyst, Permissions = new[] { SiemPermissions.UsersRead, SiemPermissions.GroupsManage, SiemPermissions.LogsRead } },
+            new AuthBootstrapUser { Username = "ordinary", Password = "OrdinaryPassword!2026", Role = AdminUserRoles.ComplianceAuditor }
+        };
+        using var auth = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, bootstrap);
+
+        Assert.Null(auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "readers",
+            Name = "Readers",
+            Permissions = new[] { SiemPermissions.LogsRead }
+        }, "delegated").Error);
+
+        // groups:manage revoked; the delegate's old token may still carry it, so the service must re-check.
+        Assert.Null(auth.UpdateUser("delegated", new UpdateUserRequest { Permissions = new[] { SiemPermissions.UsersRead, SiemPermissions.LogsRead } }, "admin").Error);
+
+        var (_, addErr) = auth.AddUserToGroup("readers", "ordinary", "delegated");
+        Assert.Contains("no longer holds", addErr!, StringComparison.Ordinal);
+        var (_, createErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "readers-2",
+            Name = "Readers 2",
+            Permissions = new[] { SiemPermissions.LogsRead }
+        }, "delegated");
+        Assert.Contains("no longer holds", createErr!, StringComparison.Ordinal);
+        Assert.Contains("no longer holds", auth.DeletePermissionGroup("readers", "delegated").Error!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Replicas_Sharing_A_Registry_Keep_Each_Others_Users_And_Deletions()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "registry_replicas_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "replica-merge-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+
+            // Both replicas are running, each with the registry as it was when it started.
+            var replicaA = new AuthService(NullLogger<AuthService>.Instance, config);
+            var replicaB = new AuthService(NullLogger<AuthService>.Instance, config);
+
+            CreateUserRequest User(string name) => new()
+            {
+                Username = name, Password = "ReplicaPass!2026", FullName = name, Role = AdminUserRoles.SocAnalyst
+            };
+
+            Assert.Null(replicaA.CreateUser(User("made.on.a")).Error);
+            Assert.Null(replicaB.CreateUser(User("made.on.b")).Error);       // B never loaded made.on.a
+            Assert.Null(replicaA.CreateUser(User("doomed")).Error);
+            Assert.Null(replicaA.CreateUser(User("third")).Error);            // B still has an older snapshot
+            Assert.True(replicaA.DeleteUser("doomed", "admin").Deleted);
+            Assert.Null(replicaB.CreateUser(User("made.on.b.later")).Error);  // must not resurrect "doomed"
+
+            var restarted = new AuthService(NullLogger<AuthService>.Instance, config);
+            foreach (var name in new[] { "made.on.a", "made.on.b", "third", "made.on.b.later" })
+            {
+                Assert.NotNull(restarted.Authenticate(new LoginRequest { Username = name, Password = "ReplicaPass!2026" }));
+            }
+
+            Assert.Null(restarted.Authenticate(new LoginRequest { Username = "doomed", Password = "ReplicaPass!2026" }));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void A_Write_Is_Refused_When_The_Actor_Account_Was_Replaced_After_The_Request_Authenticated()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "actor_account_binding_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "actor-binding-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+            var auth = new AuthService(NullLogger<AuthService>.Instance, config);
+            CreateUserRequest User(string name, string role) => new()
+            {
+                Username = name, Password = "BindingPass!2026", FullName = name, Role = role
+            };
+
+            Assert.Null(auth.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+            string authenticatedAid = auth.Authenticate(new LoginRequest { Username = "ops.lead", Password = "BindingPass!2026" })!.User.AccountId;
+            Assert.False(string.IsNullOrEmpty(authenticatedAid));
+
+            // While that request is in flight, the account is deleted and recreated under the same name.
+            Assert.True(auth.DeleteUser("ops.lead", "admin").Deleted);
+            Assert.Null(auth.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+
+            var (stale, error) = auth.CreateUser(User("via.stale.request", AdminUserRoles.SocAnalyst), "ops.lead", authenticatedAid);
+            Assert.Null(stale);
+            Assert.Contains("replaced", error, StringComparison.Ordinal);
+
+            string currentAid = auth.Authenticate(new LoginRequest { Username = "ops.lead", Password = "BindingPass!2026" })!.User.AccountId;
+            Assert.NotEqual(authenticatedAid, currentAid);
+            Assert.Null(auth.CreateUser(User("via.current.request", AdminUserRoles.SocAnalyst), "ops.lead", currentAid).Error);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void A_Stale_Replica_Refuses_A_Request_From_An_Account_Replaced_On_Another_Replica()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "replica_actor_binding_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "replica-actor-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+            CreateUserRequest User(string name, string role) => new()
+            {
+                Username = name, Password = "ReplicaPass!2026", FullName = name, Role = role
+            };
+
+            var replicaA = new AuthService(NullLogger<AuthService>.Instance, config);
+            Assert.Null(replicaA.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+            string oldAid = replicaA.Authenticate(new LoginRequest { Username = "ops.lead", Password = "ReplicaPass!2026" })!.User.AccountId;
+
+            // Replica B replaces the account; replica A still holds the old record in memory.
+            var replicaB = new AuthService(NullLogger<AuthService>.Instance, config);
+            Assert.True(replicaB.DeleteUser("ops.lead", "admin").Deleted);
+            Assert.Null(replicaB.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+
+            var (created, error) = replicaA.CreateUser(User("via.stale.replica", AdminUserRoles.SocAnalyst), "ops.lead", oldAid);
+            Assert.Null(created);
+            Assert.Contains("replaced", error, StringComparison.Ordinal);
+            Assert.Null(new AuthService(NullLogger<AuthService>.Instance, config)
+                .Authenticate(new LoginRequest { Username = "via.stale.replica", Password = "ReplicaPass!2026" }));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

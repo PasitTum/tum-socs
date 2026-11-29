@@ -17,4 +17,7 @@ public sealed record UserProfileDto
     public string Role { get; init; } = string.Empty; // Administrator, SOCAnalyst, ComplianceAuditor
     public string Department { get; init; } = string.Empty;
     public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
+
+    /// <summary>Local accounts: the account incarnation (changes when a username is deleted and recreated).</summary>
+    public string AccountId { get; init; } = string.Empty;
 }

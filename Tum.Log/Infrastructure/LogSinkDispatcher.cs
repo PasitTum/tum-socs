@@ -129,7 +129,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         default:
                             entry.FailedSinks[dest.SinkType] = "UNIMPLEMENTED_SINK";
                             _logger.LogWarning("Sink {SinkType} is not implemented; entry {LogId} was not delivered to this sink.",
-                                dest.SinkType, entry.LogId);
+                                dest.SinkType, LogText.Sanitize(entry.LogId));
                             break;
                     }
                 }
@@ -137,7 +137,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 {
                     entry.FailedSinks[dest.SinkType] = ex.Message;
                     _logger.LogWarning(ex, "Failed to dispatch log entry {LogId} to destination sink {SinkType}: {Message}",
-                        entry.LogId, dest.SinkType, ex.Message);
+                        LogText.Sanitize(entry.LogId), dest.SinkType, LogText.Sanitize(ex.Message));
                 }
             }
 

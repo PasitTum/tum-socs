@@ -20,7 +20,7 @@ public sealed record PermissionDefinition(
     IReadOnlyList<string> DefaultRoles);
 
 /// <summary>
-/// Canonical 22-permission granular RBAC catalog, claim type, default role templates,
+/// Canonical 35-permission granular RBAC catalog, claim type, default role templates,
 /// and strict fail-closed permission validation utilities.
 /// </summary>
 public static class SiemPermissions

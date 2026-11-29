@@ -29,6 +29,7 @@ using Tum.Siem.Infrastructure.Persistence;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
+using Tum.Trust.Security.Infrastructure.Adapters.DuckDB;
 using Tum.Trust.Security.Infrastructure.Analytics;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Trust.Security.Infrastructure.Query;
@@ -96,6 +97,48 @@ public static class DependencyInjection
             services.AddHostedService<ColumnarReplicationService>();
         }
 
+        // 0.6 Embedded DuckDB analytical projection (registered ONLY when Siem:Storage:DuckDb:DatabasePath is set).
+        var duckDbOptions = configuration.GetSection(DuckDbStorageOptions.SectionName).Get<DuckDbStorageOptions>()
+            ?? new DuckDbStorageOptions();
+        duckDbOptions.Validate();
+        if (duckDbOptions.IsConfigured)
+        {
+            services.AddSingleton(new DuckDbSinkOptions
+            {
+                DatabasePath = duckDbOptions.ResolveDatabasePath(storageDirectory),
+                TableName = duckDbOptions.Table,
+                BatchSize = duckDbOptions.BatchSize,
+                IsEnabled = true
+            });
+            services.AddSingleton(sp => new ColumnarLedgerReplicator(
+                sp.GetRequiredService<DuckDbSinkAdapter>(),
+                new LedgerFileReader(storageDirectory),
+                Path.Combine(storageDirectory, ".replication", duckDbOptions.CheckpointFileName(storageDirectory)),
+                duckDbOptions.BatchSize,
+                sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>()));
+            services.AddHostedService<ColumnarReplicationService>();   // TryAddEnumerable: one service drives all replicators
+        }
+        else
+        {
+            // AddTumLog always registers the adapter; keep it inert unless configured (no stray tum_siem_edge.duckdb).
+            services.AddSingleton(new DuckDbSinkOptions { IsEnabled = false });
+        }
+
+        // Optional HMAC key for keyed ledger hashing (hash v3). Base64, >= 32 bytes; from a secret store / env, never the ledger dir.
+        string? ledgerKeyBase64 = configuration["Siem:Ledger:HmacKey"];
+        byte[]? ledgerHmacKey = null;
+        if (!string.IsNullOrWhiteSpace(ledgerKeyBase64))
+        {
+            try
+            {
+                ledgerHmacKey = Convert.FromBase64String(ledgerKeyBase64.Trim());
+            }
+            catch (FormatException ex)
+            {
+                throw new InvalidOperationException("Siem:Ledger:HmacKey must be base64 (at least 32 bytes decoded).", ex);
+            }
+        }
+
         // 1. OpenSIEM / TumLog Core Compliance & WORM Engine
         services.AddTumLog(opts =>
         {
@@ -108,6 +151,8 @@ public static class DependencyInjection
             opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
             opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
+            opts.LedgerHmacKey = ledgerHmacKey;
+            Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts);
         });
 
         // 2. Analytics & Query Engines
@@ -147,6 +192,11 @@ public static class DependencyInjection
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
         services.AddHttpClient();
+        services.AddHttpClient(AiThreatAnalyzerService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
+                AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed));
+        services.AddHttpClient(OidcFederationService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
@@ -221,7 +271,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IPostureAndCveService>(),
             sp.GetRequiredService<IWebAuditService>(),
             sp.GetRequiredService<IEndpointDepthService>(),
-            sp.GetService<TimeProvider>()));
+            sp.GetService<TimeProvider>(),
+            sp.GetService<IControlPlaneStore>()));
         services.AddSingleton<ICloudConnectorsService>(sp => new CloudConnectorsService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -239,6 +290,16 @@ public static class DependencyInjection
             services.Configure<SyslogListenerOptions>(syslogSection);
             services.AddSingleton<SyslogListenerService>();
             services.AddHostedService(sp => sp.GetRequiredService<SyslogListenerService>());
+        }
+
+        // Clock integrity for WORM timestamps: poll Siem:NtpServerHost (disable with Siem:NtpCheckEnabled=false).
+        if (!string.IsNullOrWhiteSpace(siemOptions.NtpServerHost) && configuration.GetValue("Siem:NtpCheckEnabled", true))
+        {
+            services.AddSingleton(sp => new NtpTimeSyncService(
+                siemOptions.NtpServerHost,
+                logger: sp.GetRequiredService<ILogger<NtpTimeSyncService>>()));
+            services.AddSingleton<ITimeSyncStatus>(sp => sp.GetRequiredService<NtpTimeSyncService>());
+            services.AddHostedService(sp => sp.GetRequiredService<NtpTimeSyncService>());
         }
 
         return services;

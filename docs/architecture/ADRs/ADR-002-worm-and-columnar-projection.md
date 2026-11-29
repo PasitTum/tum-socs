@@ -17,3 +17,12 @@ Statutory audit requirements (Thai CCA Sec 26 alignment pattern) forbid bufferin
 
 - **Positive:** Zero log loss if ClickHouse restarts; purge/rotation resets checkpoint cleanly; replayed batches never inflate query counts or produce duplicates; injection-proof parameterized queries.
 - **Trade-off:** `FINAL` trades small read-time merge overhead for strong query deduplication; live multi-hour high-EPS ClickHouse soak telemetry remains to be certified under EI-VS Rule 5.
+
+## Keyed ledger hashing (hash v3)
+
+- **Why:** a plain SHA-256 chain (v1/v2) detects accidental corruption, but anyone who can rewrite `tumlog_*.jsonl` can recompute every hash after an edit. With `Siem:Ledger:HmacKey` set (env `Siem__Ledger__HmacKey`, base64, at least 32 bytes), new entries are sealed as **v3 = HMAC-SHA256 over the v2 payload**, which cannot be recomputed without the key.
+- **Compatibility:** existing v1/v2 entries keep verifying; a ledger may be v2 up to the point the key was enabled and v3 afterwards.
+- **Fail-closed rules:** once a v3 entry appears, any later entry with a lower version fails verification (no downgrade to unkeyed hashes); v3 entries without the configured key, or with a different key, fail verification.
+- **Key custody:** keep the key outside the ledger host's write path (secret store / KMS / HSM). A host compromise that also reads the key can still forge, so pair this with off-host anchoring of the chain head where that threat matters.
+- **Rotation:** the key is not versioned per entry, so rotating means sealing a new segment: archive and verify the current ledger with the old key, purge to genesis (or start a new storage directory), then start with the new key. Entries sealed under the old key only verify with the old key.
+- **Residual gap:** an attacker without the key could replace the *entire* ledger with a fresh, consistent unkeyed v2 chain; detecting that needs an external anchor of the head (e.g. periodic export of the head hash/Merkle root).

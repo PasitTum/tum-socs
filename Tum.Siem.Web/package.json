@@ -10,14 +10,16 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:desktop": "tsc -b && vite build --base=./ --outDir dist-desktop",
     "lint": "oxlint",
     "preview": "vite preview",
     "desktop:dev": "electron electron/main.cjs",
-    "desktop:pack": "npm run build && electron-builder --dir",
-    "desktop:build:win": "npm run build && electron-builder --win portable nsis --x64",
-    "desktop:build:linux": "npm run build && electron-builder --linux AppImage deb --x64",
-    "desktop:build:mac": "npm run build && electron-builder --mac dmg zip",
-    "desktop:build:all": "npm run build && electron-builder -mwl"
+    "desktop:pack": "npm run build:desktop && electron-builder --dir",
+    "desktop:build:win": "npm run build:desktop && electron-builder --win portable nsis --x64",
+    "desktop:build:linux": "npm run build:desktop && electron-builder --linux AppImage deb --x64",
+    "desktop:build:mac": "npm run build:desktop && electron-builder --mac dmg zip",
+    "desktop:build:all": "npm run build:desktop && electron-builder -mwl",
+    "test:electron": "node --test \"../tests/Tum.Siem.Web.Electron/*.test.cjs\""
   },
   "build": {
     "appId": "com.tum.siem.console",
@@ -28,14 +30,24 @@
     },
     "files": [
       "electron/**/*",
-      "../Tum.Siem.Server/wwwroot/**/*"
+      "public/icon.png",
+      "public/icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "dist-desktop",
+        "to": "wwwroot",
+        "filter": [
+          "**/*"
+        ]
+      }
     ],
     "win": {
       "target": [
         "portable",
         "nsis"
       ],
-      "icon": "public/favicon.svg"
+      "icon": "public/icon.ico"
     },
     "nsis": {
       "oneClick": false,
@@ -48,7 +60,7 @@
         "AppImage",
         "deb"
       ],
-      "icon": "public/favicon.svg",
+      "icon": "public/icon.png",
       "category": "Security"
     },
     "mac": {
@@ -56,7 +68,7 @@
         "dmg",
         "zip"
       ],
-      "icon": "public/favicon.svg",
+      "icon": "public/icon.png",
       "category": "public.app-category.security"
     }
   },

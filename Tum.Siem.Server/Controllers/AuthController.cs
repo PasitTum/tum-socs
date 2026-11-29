@@ -118,6 +118,7 @@ public sealed class AuthController : ControllerBase
     [HttpPost("logout")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
     public IActionResult Logout()
     {
         string? authHeader = Request.Headers["Authorization"];
@@ -127,7 +128,22 @@ public sealed class AuthController : ControllerBase
             string rawToken = authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
                 ? authHeader.Substring(7).Trim()
                 : authHeader.Trim();
-            revoked = _oidcProvider.RevokeToken(rawToken);
+            try
+            {
+                revoked = _oidcProvider.RevokeToken(rawToken);
+            }
+            catch (OidcRevocationStorageException ex)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+                {
+                    Title = "Logout could not be completed",
+                    // This bearer is already rejected here, so a retry of /logout would get 401: point clients at the
+                    // anonymous RFC 7009 endpoint. A revocation held in memory is also retried on a 5 s timer, but a
+                    // client that gets 503 should still retry: a token never recorded here is not covered by that.
+                    Detail = ex.Message + " Retry with POST /oauth2/revoke (token=<this token>).",
+                    Status = StatusCodes.Status503ServiceUnavailable
+                });
+            }
         }
         return Ok(new { message = "Logged out successfully", revoked });
     }

@@ -128,6 +128,42 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
         }
 
         /// <inheritdoc />
+        public async Task TruncateAsync(CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_options.IsEnabled)
+            {
+                return;
+            }
+
+            ValidateTableName();
+            string sql = $"DELETE FROM {_options.TableName}";
+            if (_options.CustomCommandExecutor != null)
+            {
+                await _options.CustomCommandExecutor(sql, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            ValidateNativeDatabasePath();
+            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (!_isInitialized || _connection == null)
+                {
+                    await InitializeLockedAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                using var command = _connection!.CreateCommand();
+                command.CommandText = sql;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        /// <inheritdoc />
         public string GetSchemaDefinitionSql()
         {
             ValidateTableName();
@@ -168,7 +204,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
             ValidateTableName();
 
             var sb = new StringBuilder(batch.Count * 256);
-            sb.Append($"INSERT INTO {_options.TableName} VALUES ");
+            sb.Append($"INSERT OR IGNORE INTO {_options.TableName} VALUES ");
 
             for (int i = 0; i < batch.Count; i++)
             {
@@ -277,7 +313,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
             {
                 using var command = _connection.CreateCommand();
                 command.Transaction = transaction;
-                command.CommandText = $@"INSERT INTO {_options.TableName} (
+                command.CommandText = $@"INSERT OR IGNORE INTO {_options.TableName} (
     log_id, timestamp, event_name, category, severity, application_name, environment,
     user_id, client_ip, request_path, http_method, status_code, execution_duration_ms,
     payload_sanitized, pii_redacted_count, tamper_proof_hash, previous_entry_hash,

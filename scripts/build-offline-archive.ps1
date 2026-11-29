@@ -30,22 +30,18 @@ $rulesDir = Join-Path $repoRoot "rules"
 Copy-Item -Recurse (Join-Path $rulesDir "*") (Join-Path $stagingDir "rules")
 $sigmaRulesCount = (Get-ChildItem -File -Recurse $rulesDir).Count
 
-# Copy compiled Linux x64 server runtime
-Copy-Item (Join-Path $linuxDistDir "Tum.Siem.Server") (Join-Path $stagingDir "server")
-Copy-Item (Join-Path $linuxDistDir "appsettings.json") (Join-Path $stagingDir "server")
-if (Test-Path (Join-Path $linuxDistDir "wwwroot")) {
-    Copy-Item -Recurse (Join-Path $linuxDistDir "wwwroot") (Join-Path $stagingDir "server")
-}
+# Copy compiled Linux x64 server runtime (full published framework-dependent or self-contained payload)
+Copy-Item -Recurse -Force (Join-Path $linuxDistDir "*") (Join-Path $stagingDir "server")
 
 # Copy standalone Web Console fallback
 Copy-Item (Join-Path $repoRoot "visualizers\index.html") (Join-Path $stagingDir "web\hallmark-console.html")
 
-# ClickHouse schema initialization script
+# ClickHouse schema initialization script (aligned with ClickHouseSinkAdapter)
 $initSchemaSql = @"
 CREATE DATABASE IF NOT EXISTS tum_siem;
 
-CREATE TABLE IF NOT EXISTS tum_siem.security_events (
-    log_id UUID,
+CREATE TABLE IF NOT EXISTS tum_siem.tum_security_logs (
+    log_id String,
     timestamp DateTime64(3, 'UTC'),
     event_name LowCardinality(String),
     category LowCardinality(String),
@@ -67,26 +63,26 @@ CREATE TABLE IF NOT EXISTS tum_siem.security_events (
     standard_action LowCardinality(String),
     defense_mode LowCardinality(String),
     compliance_flags UInt32
-) ENGINE = MergeTree()
+) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (timestamp, category, severity, application_name);
+ORDER BY (timestamp, log_id);
 "@
 $initSchemaSql | Out-File -FilePath (Join-Path $stagingDir "clickhouse\init-schema.sql") -Encoding utf8
 
-# ClickHouse sink config template (secret injected via CLICKHOUSE_PASSWORD env var at runtime)
+# ClickHouse sink config template (supply password via Siem__Storage__ClickHouse__Password env var at runtime)
 $clickhouseConfig = @"
 {
-  "ClickHouseSink": {
-    "IsEnabled": true,
-    "EndpointUri": "http://clickhouse:8123",
-    "Database": "tum_siem",
-    "TableName": "security_events",
-    "Username": "tum_admin",
-    "Password": "${CLICKHOUSE_PASSWORD}",
-    "AutoCreateSchema": true,
-    "BatchSize": 10000,
-    "FlushIntervalMs": 500,
-    "MaxBufferCapacity": 500000
+  "Siem": {
+    "Storage": {
+      "ClickHouse": {
+        "Endpoint": "http://clickhouse:8123",
+        "Database": "tum_siem",
+        "Table": "tum_security_logs",
+        "Username": "tum_admin",
+        "AllowInsecureTransport": true,
+        "BatchSize": 5000
+      }
+    }
   }
 }
 "@
@@ -103,7 +99,7 @@ $manifestJson = @"
   "components": {
     "tum-siem-appliance": {
       "image": "tum-trust/tum-opensiem:2.0.0",
-      "runtime": "dotnet-8.0-aspnet-alpine",
+      "runtime": "dotnet-8.0-aspnet-bookworm-slim",
       "ports": ["5200:5200", "514:5514/udp", "514:5514/tcp"],
       "binary": "server/Tum.Siem.Server"
     },
@@ -111,7 +107,7 @@ $manifestJson = @"
       "image": "clickhouse/clickhouse-server:24.3-alpine",
       "ports": ["8123:8123", "9000:9000"],
       "database": "tum_siem",
-      "table": "security_events"
+      "table": "tum_security_logs"
     }
   },
   "sigmaRulesCount": $sigmaRulesCount,

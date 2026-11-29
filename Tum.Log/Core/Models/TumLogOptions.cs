@@ -63,7 +63,7 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public int WormRetentionDays { get; set; } = 90;
 
         /// <summary>
-        /// Gets or sets the primary Stratum 1 NTP server host for time synchronization (default: 'time.navy.mi.th' / 'time.nist.gov').
+        /// Gets or sets the configured NTP server host reference recorded in audit metadata (default: 'time.navy.mi.th'; does not execute an in-process NTP client sync).
         /// </summary>
         public string NtpServerHost { get; set; } = "time.navy.mi.th";
 
@@ -81,6 +81,13 @@ namespace Tum.Trust.Security.Core.Models.Logging
         /// </para>
         /// </summary>
         public int RecentEntryCacheSize { get; set; } = 10_000;
+
+        /// <summary>
+        /// Optional key (at least 32 bytes) for HMAC-SHA256 ledger hashing (hash v3). When set, new entries are keyed,
+        /// so someone who can rewrite the ledger files but does not hold the key cannot recompute a valid chain.
+        /// Keep it outside the ledger host's write path (secret store / KMS / HSM). Null keeps unkeyed SHA-256 (v2).
+        /// </summary>
+        public byte[]? LedgerHmacKey { get; set; }
 
         /// <summary>
         /// Gets or sets the capacity of the high-speed lock-free ring buffer channel.

@@ -6,10 +6,12 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Configuration;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Ingestion;
 
 /// <summary>
@@ -21,17 +23,21 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
     private readonly ITamperProofLogStorage _storage;
     private readonly SiemServerOptions _options;
     private readonly ILogger<DatasetIngestionService> _logger;
+    private readonly IReadOnlyList<ColumnarLedgerReplicator> _replicators;
+
 
     public DatasetIngestionService(
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
         IOptions<SiemServerOptions> options,
-        ILogger<DatasetIngestionService> logger)
+        ILogger<DatasetIngestionService> logger,
+        IEnumerable<ColumnarLedgerReplicator>? replicators = null)
     {
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _options = options?.Value ?? new SiemServerOptions();
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _replicators = replicators?.ToList() ?? new List<ColumnarLedgerReplicator>();
     }
 
     public DatasetCatalogResponse GetCatalog()
@@ -92,7 +98,7 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
         request ??= new LoadDatasetRequest();
         var sampleEntries = GenerateAuthenticEntries(request.DatasetId, request.Limit);
 
-        _logger.LogInformation("Starting ingestion of {Count} authentic security records from dataset '{DatasetId}'", sampleEntries.Count, request.DatasetId);
+        _logger.LogInformation("Starting ingestion of {Count} authentic security records from dataset '{DatasetId}'", sampleEntries.Count, LogText.Sanitize(request.DatasetId));
 
         int ingested = 0;
         int threatMatches = 0;
@@ -128,17 +134,30 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
     {
         _logger.LogWarning("Executing complete purge of test telemetry. Preparing clean state for customer delivery.");
 
+        // Hold every columnar replicator for the whole purge: no in-flight or new batch can re-insert purged rows.
+        var paused = new List<IAsyncDisposable>();
         try
         {
+            foreach (var replicator in _replicators)
+            {
+                paused.Add(await replicator.PauseAsync(cancellationToken).ConfigureAwait(false));
+            }
+
+            // Empty the projections first. If a store is unreachable the purge fails here, before any local file is
+            // touched, instead of reporting success while /api/logs/query still serves the old rows from it.
+            foreach (var replicator in _replicators)
+            {
+                await replicator.ResetProjectionAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             string storageDir = Path.IsPathRooted(_options.StorageDirectory)
                 ? _options.StorageDirectory
                 : Path.Combine(AppContext.BaseDirectory, _options.StorageDirectory);
 
             if (Directory.Exists(storageDir))
             {
-                var files = Directory.GetFiles(storageDir, "*.tumlog*")
-                    .Concat(Directory.GetFiles(storageDir, "*.json*"))
-                    .Concat(Directory.GetFiles(storageDir, "*.bin*"));
+                var files = Directory.GetFiles(storageDir, "tumlog_*.jsonl")
+                    .Concat(Directory.GetFiles(storageDir, "*.tumlog*"));
 
                 var failedFiles = new List<string>();
                 foreach (var file in files)
@@ -205,6 +224,13 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
                 Message = $"เกิดข้อผิดพลาดในการล้างข้อมูล: {ex.Message}",
                 TimestampUtc = DateTimeOffset.UtcNow
             };
+        }
+        finally
+        {
+            foreach (var handle in paused)
+            {
+                await handle.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 

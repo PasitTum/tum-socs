@@ -11,6 +11,7 @@ using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Configuration;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Ingestion;
 
 /// <summary>
@@ -54,7 +55,43 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
         // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
         var processed = await _engine.LogAsync(entry);
+        return EvaluateSealed(processed);
+    }
 
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<IngestBatchResult>> IngestBatchAsync(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+
+        // Start every seal before awaiting any: the ledger then commits the whole batch with one fsync (group commit).
+        // LogAsync reaches the ledger's append queue synchronously, so the chain order is the list order.
+        var sealing = new List<Task<TumLogEntry>>(entries.Count);
+        foreach (var entry in entries)
+        {
+            sealing.Add(entry == null
+                ? Task.FromException<TumLogEntry>(new ArgumentNullException(nameof(entries)))
+                : _engine.LogAsync(entry));
+        }
+
+        // Detection and analytics stay sequential and in list order (correlations depend on it).
+        var results = new List<IngestBatchResult>(entries.Count);
+        foreach (var seal in sealing)
+        {
+            try
+            {
+                results.Add(new IngestBatchResult(EvaluateSealed(await seal.ConfigureAwait(false)), null));
+            }
+            catch (Exception ex)
+            {
+                results.Add(new IngestBatchResult(null, ex));
+            }
+        }
+
+        return results;
+    }
+
+    private IngestLogResponse EvaluateSealed(TumLogEntry processed)
+    {
         // 2. Smart In-Line Sampling Check for live analytics/alerting (Protects compute/memory from flash crowd saturation)
         var sampling = _governor.Evaluate(processed);
         if (sampling.ShouldSampleOut)
@@ -105,7 +142,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Failed to dispatch alert for EventId: {EventId}", processed.LogId);
+                    _logger.LogError(ex, "Failed to dispatch alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
                 }
             }, CancellationToken.None);
         }

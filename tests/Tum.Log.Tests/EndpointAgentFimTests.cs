@@ -525,8 +525,7 @@ namespace Tum.Trust.Security.Tests
                     ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("busy") }
                     : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"status\":\"active\"}") });
 
-            using (var httpClient = new HttpClient(retryHandler))
-            using (var client = new SiemServerClient(options, httpClient, initialBackoff: TimeSpan.FromMilliseconds(10)))
+            using (var client = new SiemServerClient(options, retryHandler, initialBackoff: TimeSpan.FromMilliseconds(10)))
             {
                 SiemPostResult res = await client.SendHeartbeatAsync(new AgentHeartbeatPayload
                 {
@@ -547,8 +546,7 @@ namespace Tum.Trust.Security.Tests
             var authFailHandler = new RecordingHttpMessageHandler((_, _) =>
                 new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("unauthorized") });
 
-            using (var httpClient = new HttpClient(authFailHandler))
-            using (var client = new SiemServerClient(options, httpClient, initialBackoff: TimeSpan.FromMilliseconds(10)))
+            using (var client = new SiemServerClient(options, authFailHandler, initialBackoff: TimeSpan.FromMilliseconds(10)))
             {
                 SiemPostResult res = await client.SendEventsAsync(new[]
                 {
@@ -559,6 +557,30 @@ namespace Tum.Trust.Security.Tests
                 Assert.Equal(401, res.StatusCode);
                 Assert.Equal(1, authFailHandler.CallCount);
             }
+        }
+
+        [Fact]
+        public void Validate_Should_Reject_Cleartext_NonLoopback_ServerUrl_Unless_Allowed()
+        {
+            var remoteHttp = new AgentOptions
+            {
+                ServerUrl = "http://siem.internal:5000",
+                AgentId = "agt-1234567890ab",
+                AgentToken = "secret-agent-token-xyz",
+                AllowInsecureTransport = false
+            };
+            Assert.Contains(remoteHttp.Validate(requireServerCredentials: true), e => e.Contains("https://", StringComparison.OrdinalIgnoreCase));
+
+            remoteHttp.AllowInsecureTransport = true;
+            Assert.Empty(remoteHttp.Validate(requireServerCredentials: true));
+
+            var loopbackHttp = new AgentOptions
+            {
+                ServerUrl = "http://localhost:5000",
+                AgentId = "agt-1234567890ab",
+                AgentToken = "secret-agent-token-xyz"
+            };
+            Assert.Empty(loopbackHttp.Validate(requireServerCredentials: true));
         }
     }
 }

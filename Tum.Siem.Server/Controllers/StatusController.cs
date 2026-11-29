@@ -2,14 +2,19 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Extensions;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -23,30 +28,45 @@ public sealed class StatusController : ControllerBase
     private readonly TumLogOptions _tumLogOptions;
     private readonly SiemServerOptions _options;
     private readonly IControlPlaneStore? _controlPlaneStore;
+    private readonly ITimeSyncStatus? _timeSync;
 
     public StatusController(
         ITamperProofLogStorage storage,
         ISigmaRuleEngine sigmaEngine,
         TumLogOptions tumLogOptions,
         IOptions<SiemServerOptions> options,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        ITimeSyncStatus? timeSync = null)
     {
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _sigmaEngine = sigmaEngine ?? throw new ArgumentNullException(nameof(sigmaEngine));
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _options = options?.Value ?? new SiemServerOptions();
         _controlPlaneStore = controlPlaneStore;
+        _timeSync = timeSync;
     }
 
     /// <summary>
     /// Checks the operational status, Merkle integrity seal, control-plane backend health, and active rule engine metrics.
     /// </summary>
+    private static readonly TimeSpan IntegrityCacheTtl = TimeSpan.FromSeconds(5);
+    private static readonly ConditionalWeakTable<ITamperProofLogStorage, IntegrityCacheEntry> IntegrityCache = new();
+
+    private sealed record IntegritySnapshot(bool Intact, long VerifiedAtTimestamp);
+
+    private sealed class IntegrityCacheEntry
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public volatile IntegritySnapshot? Snapshot;
+    }
+
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.StatusRateLimitPolicyName)]
     [HttpGet]
     [ProducesResponseType(typeof(SystemStatusResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetStatus(CancellationToken cancellationToken)
     {
-        bool intact = await _storage.VerifyChainIntegrityAsync();
+        bool intact = await GetCachedChainIntegrityAsync(cancellationToken);
         var recent = await _storage.GetRecentEntriesAsync(1);
         string lastHash = recent.Count > 0 ? recent[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = recent.Count > 0 ? recent[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
@@ -59,10 +79,11 @@ public sealed class StatusController : ControllerBase
             controlPlaneHealthy = await _controlPlaneStore.CheckHealthAsync(cancellationToken);
         }
 
+        var time = _timeSync?.Current;
         var response = new SystemStatusResponse
         {
             Engine = "TUM-OpenSIEM Sovereign Edition",
-            Version = "2.0.0-PROD",
+            Version = typeof(StatusController).Assembly.GetName().Version?.ToString(3) ?? "2.0.0",
             Status = (intact && controlPlaneHealthy) ? "Operational" : "Degraded",
             ChainIntact = intact,
             ControlPlaneBackend = controlPlaneBackend,
@@ -70,12 +91,46 @@ public sealed class StatusController : ControllerBase
             LastTamperProofHash = lastHash,
             GlobalMerkleRoot = merkleRoot,
             ActiveSigmaRules = _sigmaEngine.ActiveRuleCount,
-            // No live NTP sync client is implemented in this server build; return null rather than echoing static config.
-            NtpSynchronizedWith = null,
+            // Only claim synchronization from a recent, in-tolerance measurement; otherwise null plus the reason.
+            NtpSynchronizedWith = time is { Synchronized: true } && DateTimeOffset.UtcNow - time.CheckedAtUtc is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(15)
+                ? time.Server
+                : null,
+            NtpOffsetMs = time?.Offset?.TotalMilliseconds,
+            NtpStratum = time?.Stratum,
+            NtpCheckedAtUtc = time?.CheckedAtUtc,
+            NtpError = time?.Error,
             WormRetentionDays = _tumLogOptions.WormRetentionDays,
             TimestampUtc = DateTimeOffset.UtcNow
         };
 
         return Ok(response);
+    }
+
+    private async Task<bool> GetCachedChainIntegrityAsync(CancellationToken cancellationToken)
+    {
+        var entry = IntegrityCache.GetOrCreateValue(_storage);
+        var snapshot = entry.Snapshot;
+        if (snapshot != null && Stopwatch.GetElapsedTime(snapshot.VerifiedAtTimestamp) < IntegrityCacheTtl)
+        {
+            return snapshot.Intact;
+        }
+
+        await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            snapshot = entry.Snapshot;
+            if (snapshot != null && Stopwatch.GetElapsedTime(snapshot.VerifiedAtTimestamp) < IntegrityCacheTtl)
+            {
+                return snapshot.Intact;
+            }
+
+            bool verified = await _storage.VerifyChainIntegrityAsync(cancellationToken).ConfigureAwait(false);
+            entry.Snapshot = new IntegritySnapshot(verified, Stopwatch.GetTimestamp());
+            return verified;
+        }
+        finally
+        {
+            entry.Gate.Release();
+        }
     }
 }

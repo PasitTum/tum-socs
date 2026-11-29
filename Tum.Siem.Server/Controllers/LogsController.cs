@@ -24,6 +24,9 @@ public sealed class LogsController : ControllerBase
     private readonly ITamperProofLogStorage _storage;
     private readonly ILogQueryStore _queryStore;
 
+    /// <summary>Time window searched when a log query gives no <c>fromUtc</c>.</summary>
+    public static readonly TimeSpan DefaultQueryWindow = TimeSpan.FromHours(24);
+
     public LogsController(
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
@@ -69,16 +72,38 @@ public sealed class LogsController : ControllerBase
     {
         request ??= new QueryLogsRequest();
 
+        // Always bounded on both ends: default end is now, default start is one window before the end.
+        DateTimeOffset to = (request.ToUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();   // one time basis for checks and maths
+        if (request.FromUtc is null && to - DateTimeOffset.MinValue < DefaultQueryWindow)
+        {
+            return InvalidTimeRange("toUtc is too early to apply the default search window; pass fromUtc.");
+        }
+
+        DateTimeOffset from = request.FromUtc ?? to - DefaultQueryWindow;
+        if (from > to)
+        {
+            return InvalidTimeRange("fromUtc must be earlier than or equal to toUtc (default: now).");
+        }
+
         var queryRequest = new EventQueryRequest
         {
             Query = string.IsNullOrWhiteSpace(request.Query) ? "*" : request.Query,
             Limit = request.Limit > 0 ? request.Limit : 100,
-            Offset = Math.Max(0, request.Offset)
+            Offset = Math.Max(0, request.Offset),
+            FromUtc = from,
+            ToUtc = to
         };
 
         var result = await _queryStore.QueryAsync(queryRequest, cancellationToken);
         return Ok(result);
     }
+
+    private BadRequestObjectResult InvalidTimeRange(string detail) => BadRequest(new ProblemDetails
+    {
+        Title = "Invalid Time Range",
+        Detail = detail,
+        Status = StatusCodes.Status400BadRequest
+    });
 
     /// <summary>
     /// Stream of recent tamper-evident logs for real-time console feeds.

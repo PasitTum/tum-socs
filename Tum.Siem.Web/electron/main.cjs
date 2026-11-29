@@ -2,8 +2,17 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-const { app, BrowserWindow, ipcMain, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, Notification, shell } = require('electron');
 const path = require('path');
+const { pathToFileURL } = require('url');
+const { allowedOrigins, isNavigationAllowed, windowOpenDecision } = require('./navigation-policy.cjs');
+
+const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
+const backendUrl = process.env.SIEM_URL || 'http://localhost:5200';
+const consoleOrigins = allowedOrigins(devUrl, backendUrl);
+const packagedEntryPath = app.isPackaged ? path.join(process.resourcesPath, 'wwwroot', 'index.html') : null;
+const packagedEntryUrl = packagedEntryPath ? pathToFileURL(packagedEntryPath).href : null;
+const isConsoleUrl = (url) => isNavigationAllowed(url, consoleOrigins, packagedEntryUrl);
 
 let mainWindow = null;
 
@@ -15,12 +24,15 @@ function createWindow() {
     minHeight: 700,
     title: 'TUM-OpenSIEM — Sovereign Cyber Defense Console',
     backgroundColor: '#030712',
-    icon: path.join(__dirname, '../public/favicon.svg'),
+    icon: path.join(__dirname, '../public/icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
+      // The renderer displays attacker-influenced data (log payloads, rule text): keep it sandboxed. The preload only
+      // uses contextBridge/ipcRenderer and process.platform, which a sandboxed preload can access.
+      sandbox: true,
+      webSecurity: true,
     },
     show: false,
   });
@@ -29,13 +41,23 @@ function createWindow() {
     mainWindow.show();
   });
 
+  // Never leave the console's own origins (or its packaged entry file), and never open extra Electron windows.
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isConsoleUrl(url)) {
+      event.preventDefault();
+    }
+  });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (windowOpenDecision(url) === 'external') {
+      shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
   // Load URL: try Vite dev server, fallback to local backend or packaged file
-  const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
-  const backendUrl = process.env.SIEM_URL || 'http://localhost:5200';
-  
-  if (app.isPackaged) {
-    const packagedPath = path.join(__dirname, '../../Tum.Siem.Server/wwwroot/index.html');
-    mainWindow.loadFile(packagedPath).catch(() => {
+
+  if (packagedEntryPath) {
+    mainWindow.loadFile(packagedEntryPath).catch(() => {
       mainWindow.loadURL(backendUrl);
     });
   } else {
@@ -50,13 +72,18 @@ function createWindow() {
 }
 
 // Handle native OS Notifications
-ipcMain.handle('show-notification', async (event, { title, body, isCritical }) => {
+ipcMain.handle('show-notification', async (event, { title, body, isCritical } = {}) => {
+  // Only the console itself may raise OS notifications.
+  if (!isConsoleUrl(event.senderFrame?.url ?? '')) {
+    return false;
+  }
+
   if (Notification.isSupported()) {
     const notif = new Notification({
-      title: title || 'TUM-OpenSIEM Security Alert',
-      body: body || 'Threat alert detected',
+      title: String(title || 'TUM-OpenSIEM Security Alert').slice(0, 200),
+      body: String(body || 'Threat alert detected').slice(0, 1000),
       urgency: isCritical ? 'critical' : 'normal',
-      icon: path.join(__dirname, '../public/favicon.svg'),
+      icon: path.join(__dirname, '../public/icon.png'),
     });
     notif.show();
     return true;

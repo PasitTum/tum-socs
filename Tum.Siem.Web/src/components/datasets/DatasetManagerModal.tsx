@@ -29,6 +29,7 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
   const [confirmPurge, setConfirmPurge] = useState<boolean>(false);
 
   const t = translations[lang];
+  const isTh = lang === 'th';
 
   useEffect(() => {
     if (!isOpen) return;
@@ -194,7 +195,7 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
               className="px-3.5 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[var(--ink-primary)] font-medium text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <Database className="w-3.5 h-3.5 text-[var(--accent-dispatch)]" />
-              <span>{loadingId === 'all' ? t.btnLoadingDataset : 'โหลดชุดข้อมูลทั้งหมด'}</span>
+              <span>{loadingId === 'all' ? t.btnLoadingDataset : isTh ? 'โหลดชุดข้อมูลทั้งหมด' : 'Load All Datasets'}</span>
             </button>
           </div>
         </div>
@@ -203,7 +204,11 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
           <div className="flex items-center gap-2 text-xs">
             <AlertTriangle className="w-4 h-4 text-[var(--state-critical)] shrink-0" />
             <span className="text-[var(--ink-secondary)]">
-              {confirmPurge ? t.purgeConfirm : 'ล้างข้อมูลทดสอบทั้งหมดก่อนเริ่มใช้งานจริง (Admin Role)'}
+              {confirmPurge
+                ? t.purgeConfirm
+                : isTh
+                ? 'ล้างข้อมูลทดสอบทั้งหมดก่อนเริ่มใช้งานจริง (Admin Role)'
+                : 'Purge all test dataset events before production cutover (Admin Role)'}
             </span>
           </div>
 
@@ -214,7 +219,7 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
                 onClick={() => setConfirmPurge(false)}
                 className="px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] text-[var(--ink-primary)] text-xs cursor-pointer border border-[var(--border-strong)]"
               >
-                ยกเลิก
+                {isTh ? 'ยกเลิก' : 'Cancel'}
               </button>
             )}
             <button
@@ -228,7 +233,7 @@ export const DatasetManagerModal: React.FC<DatasetManagerModalProps> = ({
               }`}
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>{confirmPurge ? 'ยืนยันการล้างข้อมูล' : t.btnPurgeProd}</span>
+              <span>{confirmPurge ? (isTh ? 'ยืนยันการล้างข้อมูล' : 'Confirm Purge') : t.btnPurgeProd}</span>
             </button>
           </div>
         </div>

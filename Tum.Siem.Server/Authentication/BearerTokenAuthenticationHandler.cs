@@ -19,6 +19,18 @@ namespace Tum.Siem.Server.Authentication;
 public static class BearerAuthenticationDefaults
 {
     public const string AuthenticationScheme = "Bearer";
+
+    /// <summary>
+    /// Claim saying whether the session belongs to a local registry account (<see cref="LocalAuthSource"/>) or an
+    /// identity federated from an external IdP (<see cref="FederatedAuthSource"/>). A federated username can equal a
+    /// local account's name, so code that resolves the caller against the local registry must check this first.
+    /// </summary>
+    public const string AuthSourceClaimType = "tum_auth_source";
+    public const string LocalAuthSource = "local";
+    public const string FederatedAuthSource = "federated";
+
+    /// <summary>The local account incarnation (aid) the request authenticated as; absent for federated sessions.</summary>
+    public const string AccountIdClaimType = "tum_account_id";
 }
 
 /// <summary>
@@ -67,11 +79,35 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         string fullName;
         string department;
         IReadOnlyList<string> effectivePermissions;
+        string authSource;
+        string? accountId;
 
         // 1. Validate standards-compliant RS256 OAuth 2.0 / OIDC JWT access token first
         var oidcPrincipal = _oidcProvider?.ValidateAccessToken(token);
         if (oidcPrincipal != null)
         {
+            if (oidcPrincipal.IsLocalAccount)
+            {
+                var currentAccount = _authService.GetUsers().FirstOrDefault(u =>
+                    string.Equals(u.Username, oidcPrincipal.Username, StringComparison.OrdinalIgnoreCase));
+                if (currentAccount == null || !currentAccount.IsActive)
+                {
+                    return Task.FromResult(AuthenticateResult.Fail("Local user account is disabled or no longer exists."));
+                }
+
+                // Usernames can be reused after a delete: the token is bound to the account incarnation that
+                // authenticated (aid claim), not to the name, so a deleted account's token never authenticates its
+                // replacement (whatever the timing of the delete, the code exchange, or the refresh).
+                if (!string.Equals(oidcPrincipal.AccountId, currentAccount.AccountId, StringComparison.Ordinal))
+                {
+                    return Task.FromResult(AuthenticateResult.Fail("Token was issued to an earlier account with this username."));
+                }
+            }
+
+            authSource = oidcPrincipal.IsLocalAccount
+                ? BearerAuthenticationDefaults.LocalAuthSource
+                : BearerAuthenticationDefaults.FederatedAuthSource;
+            accountId = oidcPrincipal.IsLocalAccount ? oidcPrincipal.AccountId : null;
             username = oidcPrincipal.Username;
             role = oidcPrincipal.Role;
             fullName = oidcPrincipal.FullName;
@@ -89,6 +125,8 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
                 return Task.FromResult(AuthenticateResult.Fail("Invalid, expired, or revoked Bearer token."));
             }
 
+            authSource = BearerAuthenticationDefaults.LocalAuthSource;
+            accountId = profile.AccountId;
             username = profile.Username;
             role = profile.Role;
             fullName = profile.FullName;
@@ -102,13 +140,19 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         {
             new(ClaimTypes.NameIdentifier, username),
             new(ClaimTypes.Name, username),
-            new(ClaimTypes.Role, role)
+            new(ClaimTypes.Role, role),
+            new(BearerAuthenticationDefaults.AuthSourceClaimType, authSource)
         };
 
         // Map Administrator profile role to "Admin" role claim so [Authorize(Roles = "Admin")] evaluates consistently.
         if (string.Equals(role, "Administrator", StringComparison.OrdinalIgnoreCase))
         {
             claims.Add(new Claim(ClaimTypes.Role, "Admin"));
+        }
+
+        if (!string.IsNullOrWhiteSpace(accountId))
+        {
+            claims.Add(new Claim(BearerAuthenticationDefaults.AccountIdClaimType, accountId));
         }
 
         if (!string.IsNullOrWhiteSpace(fullName))

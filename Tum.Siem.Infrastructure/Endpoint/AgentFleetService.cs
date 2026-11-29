@@ -13,6 +13,7 @@ using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Application.Contracts.Persistence;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Endpoint;
 
 /// <summary>
@@ -149,7 +150,7 @@ public sealed class AgentFleetService : IAgentFleetService
         }
 
         _logger.LogInformation("Enrolled endpoint agent '{AgentId}' for host '{Hostname}' (group: {Group}, os: {Os})",
-            agentId, hostname, agentGroup, osPlatform);
+            LogText.Sanitize(agentId), LogText.Sanitize(hostname), LogText.Sanitize(agentGroup), LogText.Sanitize(osPlatform));
 
         string heartbeatPath = $"/api/agents/{agentId}/heartbeat";
         string fullEndpoint = string.IsNullOrWhiteSpace(baseUrl)

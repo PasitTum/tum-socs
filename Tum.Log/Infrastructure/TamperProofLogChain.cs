@@ -3,6 +3,7 @@
 // Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -23,7 +24,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     /// enforcing 90-day WORM retention under Thai Computer Crime Act B.E. 2560 Section 26.
     /// Fully optimized for .NET 8/10 Native AOT via source-generated JSON serialization.
     /// </summary>
-    public class TamperProofLogChain : ITamperProofLogStorage
+    public class TamperProofLogChain : ITamperProofLogStorage, ILedgerEntryCountProvider
     {
         private const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -33,8 +34,35 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// </summary>
         public const int CurrentHashVersion = 2;
 
+        /// <summary>HMAC-SHA256 over the v2 payload, keyed with <see cref="TumLogOptions.LedgerHmacKey"/>.</summary>
+        public const int KeyedHashVersion = 3;
+
+        /// <summary>Minimum HMAC key length (bytes): the SHA-256 block-security level.</summary>
+        public const int MinHmacKeyBytes = 32;
+
         private readonly TumLogOptions _options;
+        private readonly byte[]? _hmacKey;
+
+        /// <summary>Hash version stamped on new entries: keyed (v3) when a ledger key is configured, otherwise v2.</summary>
+        public int AppendHashVersion => _hmacKey != null ? KeyedHashVersion : CurrentHashVersion;
         private readonly SemaphoreSlim _lock = new(1, 1);
+
+        /// <summary>Appends waiting to be sealed; drained in batches by whichever caller holds <see cref="_lock"/>.</summary>
+        private readonly ConcurrentQueue<PendingAppend> _pendingAppends = new();
+
+        /// <summary>Upper bound on entries sealed by one fsync (bounds batch memory and worst-case latency).</summary>
+        internal const int MaxGroupCommitEntries = 1024;
+
+        private sealed class PendingAppend
+        {
+            public PendingAppend(TumLogEntry entry) => Entry = entry;
+
+            public TumLogEntry Entry { get; }
+            public TaskCompletionSource<TamperProofReceipt> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            /// <summary>0 = queued, 1 = taken into a batch, 2 = cancelled by its caller before being taken.</summary>
+            public int State;
+        }
         private readonly int _recentCapacity;
 
         // Bounded window of the newest entries (oldest first). The ledger files hold the full history;
@@ -45,6 +73,16 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private long _totalEntryCount;
         private string _lastBlockHash = GenesisHash;
         private string _currentMerkleRoot = GenesisHash;
+        private bool _startupCorruptionDetected;
+        private string? _appendBlockedReason;
+
+        /// <inheritdoc />
+        public long TotalEntryCount => Volatile.Read(ref _totalEntryCount);
+
+        private long _sealedBatchCount;
+
+        /// <summary>Diagnostics: fsynced append batches so far (entries / batches = average group-commit size).</summary>
+        public long SealedBatchCount => Volatile.Read(ref _sealedBatchCount);
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TamperProofLogChain"/> class.
@@ -60,11 +98,54 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             _recentCapacity = _options.RecentEntryCacheSize;
+            if (_options.LedgerHmacKey is { } key)
+            {
+                if (key.Length < MinHmacKeyBytes)
+                {
+                    throw new ArgumentException($"LedgerHmacKey must be at least {MinHmacKeyBytes} bytes.", nameof(options));
+                }
+
+                _hmacKey = (byte[])key.Clone();
+            }
+
             EnsureStorageDirectoryExists();
             LoadPersistedLedgerFromDisk();
+            EnsureKeyMatchesKeyedTail();
+        }
+
+        /// <summary>
+        /// Fail closed before any append (verification still runs and reports the chain as broken): once the ledger
+        /// tail is keyed (v3), appending without the key would stamp an unkeyed v2 entry (a downgrade verification
+        /// rejects forever), and a different key would extend a chain whose existing digests it cannot reproduce.
+        /// </summary>
+        private void EnsureKeyMatchesKeyedTail()
+        {
+            var tail = _recentEntries.Count > 0 ? _recentEntries[^1] : null;
+            if (tail?.HashVersion != KeyedHashVersion)
+            {
+                return;
+            }
+
+            if (_hmacKey == null)
+            {
+                _appendBlockedReason =
+                    "The ledger contains HMAC-keyed (v3) entries but no LedgerHmacKey is configured; refusing to append unkeyed entries.";
+            }
+            else if (!TryComputeEntryHash(tail, out string tailHash) || !string.Equals(tailHash, tail.TamperProofHash, StringComparison.Ordinal))
+            {
+                _appendBlockedReason =
+                    "The ledger's latest keyed entry does not verify under the configured LedgerHmacKey (wrong key, or the tail was altered); refusing to append.";
+            }
         }
 
         /// <inheritdoc />
+        /// <remarks>
+        /// Group commit: concurrent appends queue up while one batch is being fsynced, and the next lock holder seals
+        /// all of them (in queue order, chained one after another) with a single write and a single
+        /// <c>Flush(true)</c>. Every caller's receipt completes only after the fsync that covers its entry, so the
+        /// contract is unchanged: a returned receipt means the entry is durable on disk. A caller cancelled before its
+        /// entry was taken into a batch is not appended; once taken, the append completes regardless.
+        /// </remarks>
         public async Task<TamperProofReceipt> AppendEntryAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
         {
             if (entry == null)
@@ -72,40 +153,144 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 throw new ArgumentNullException(nameof(entry));
             }
 
-            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (_appendBlockedReason != null)
+            {
+                throw new InvalidOperationException(_appendBlockedReason);
+            }
+
+            // A caller that is already cancelled never joins the queue (a batch could otherwise write it anyway).
+            cancellationToken.ThrowIfCancellationRequested();
+            var pending = new PendingAppend(entry);
+
+            // Cancellation claims the entry with the same 0 -> x transition batch selection uses: whichever wins decides
+            // whether it is written (receipt) or not (cancelled), with no window in between.
+            using var cancellation = cancellationToken.Register(static state =>
+            {
+                var (p, token) = ((PendingAppend, CancellationToken))state!;
+                if (Interlocked.CompareExchange(ref p.State, 2, 0) == 0)
+                {
+                    p.Completion.TrySetCanceled(token);
+                }
+            }, (pending, cancellationToken));
+            _pendingAppends.Enqueue(pending);
+
             try
             {
-                // Link previous block hash and compute chain hashes before persisting
-                entry.PreviousEntryHash = _lastBlockHash;
-                entry.HashVersion = CurrentHashVersion;
-                entry.TamperProofHash = ComputeEntryHash(entry);
+                await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Either cancelled before batching (completion is cancelled) or already taken (it will be durable).
+                return await pending.Completion.Task.ConfigureAwait(false);
+            }
 
-                string nextMerkleRoot = ComputeMerkleNode(_currentMerkleRoot, entry.TamperProofHash);
-                entry.MerkleRoot = nextMerkleRoot;
-
-                // Persist durably to WORM disk storage BEFORE mutating in-memory head state (fail closed)
-                await PersistEntryToFileAsync(entry, cancellationToken).ConfigureAwait(false);
-
-                _currentMerkleRoot = nextMerkleRoot;
-                _lastBlockHash = entry.TamperProofHash;
-                _totalEntryCount++;
-                AddToRecentWindow(entry);
-
-                return new TamperProofReceipt
+            try
+            {
+                // Another holder may have sealed this entry in its batch while we waited for the lock. Otherwise seal until
+                // it is: one batch takes at most MaxGroupCommitEntries, and this entry may be queued behind more than that.
+                while (!pending.Completion.Task.IsCompleted && await SealPendingBatchLockedAsync().ConfigureAwait(false))
                 {
-                    LogId = entry.LogId,
-                    EntryHashSha256 = entry.TamperProofHash,
-                    PreviousEntryHashSha256 = entry.PreviousEntryHash,
-                    MerkleRootSha256 = entry.MerkleRoot,
-                    NtpTimestampUtc = entry.TimestampUtc,
-                    IsChainIntact = true,
-                    WormRetentionExpiresUtc = entry.TimestampUtc.AddDays(_options.WormRetentionDays)
-                };
+                }
             }
             finally
             {
                 _lock.Release();
             }
+
+            return await pending.Completion.Task.ConfigureAwait(false);
+        }
+
+        /// <summary>Seals up to <see cref="MaxGroupCommitEntries"/> queued appends with one write + fsync. Caller holds <see cref="_lock"/>.</summary>
+        /// <returns><c>false</c> if nothing was queued.</returns>
+        private async Task<bool> SealPendingBatchLockedAsync()
+        {
+            // A failed rollback blocks appends; requests that queued before it was set must not write either.
+            if (_appendBlockedReason != null)
+            {
+                var blocked = new InvalidOperationException(_appendBlockedReason);
+                while (_pendingAppends.TryDequeue(out var queued))
+                {
+                    if (Interlocked.CompareExchange(ref queued.State, 1, 0) == 0)
+                    {
+                        queued.Completion.TrySetException(blocked);
+                    }
+                }
+
+                return false;
+            }
+
+            var batch = new List<PendingAppend>();
+            while (batch.Count < MaxGroupCommitEntries && _pendingAppends.TryDequeue(out var next))
+            {
+                if (Interlocked.CompareExchange(ref next.State, 1, 0) == 0)
+                {
+                    batch.Add(next);
+                }
+            }
+
+            if (batch.Count == 0)
+            {
+                return false;
+            }
+
+            // Chain the batch in queue order against a provisional head; the real head moves only after the fsync.
+            string lastHash = _lastBlockHash;
+            string merkleRoot = _currentMerkleRoot;
+            var receipts = new List<TamperProofReceipt>(batch.Count);
+            try
+            {
+                var buffer = new MemoryStream();
+                foreach (var item in batch)
+                {
+                    var e = item.Entry;
+                    e.PreviousEntryHash = lastHash;
+                    e.HashVersion = AppendHashVersion;
+                    e.TamperProofHash = ComputeEntryHash(e);
+                    merkleRoot = ComputeMerkleNode(merkleRoot, e.TamperProofHash);
+                    e.MerkleRoot = merkleRoot;
+                    lastHash = e.TamperProofHash;
+
+                    JsonSerializer.Serialize(buffer, e, TumLogJsonSerializerContext.Default.TumLogEntry);
+                    buffer.Write(NewLineBytes);
+
+                    // Built before persisting: anything that can throw must fail the whole batch, not strand callers.
+                    receipts.Add(new TamperProofReceipt
+                    {
+                        LogId = e.LogId,
+                        EntryHashSha256 = e.TamperProofHash,
+                        PreviousEntryHashSha256 = e.PreviousEntryHash,
+                        MerkleRootSha256 = e.MerkleRoot,
+                        NtpTimestampUtc = e.TimestampUtc,
+                        IsChainIntact = true,
+                        WormRetentionExpiresUtc = e.TimestampUtc.AddDays(_options.WormRetentionDays)
+                    });
+                }
+
+                // Persist durably to WORM disk storage BEFORE mutating in-memory head state (fail closed)
+                await PersistBatchToFileAsync(buffer.GetBuffer().AsMemory(0, (int)buffer.Length)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Head unchanged: every caller in the batch sees the failure (none is acknowledged).
+                foreach (var item in batch)
+                {
+                    item.Completion.TrySetException(ex);
+                }
+
+                return true;
+            }
+
+            _currentMerkleRoot = merkleRoot;
+            _lastBlockHash = lastHash;
+            Interlocked.Increment(ref _sealedBatchCount);
+            for (int i = 0; i < batch.Count; i++)
+            {
+                _totalEntryCount++;
+                AddToRecentWindow(batch[i].Entry);
+                batch[i].Completion.TrySetResult(receipts[i]);
+            }
+
+            return true;
         }
 
         /// <inheritdoc />
@@ -144,6 +329,30 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 _totalEntryCount = 0;
                 _lastBlockHash = GenesisHash;
                 _currentMerkleRoot = GenesisHash;
+                _startupCorruptionDetected = false;
+                _appendBlockedReason = null;   // the keyed history it protected is gone
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        /// <inheritdoc />
+        public async Task<LedgerVerificationSnapshot> VerifyChainWithRecentEntriesAsync(int recentCount, CancellationToken cancellationToken = default)
+        {
+            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                bool intact = await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
+                // Detached copies: the snapshot must keep describing the verified state even if a caller re-appends
+                // one of these entry objects later (append mutates hash fields in place).
+                var recent = RecentEntriesLocked(recentCount)
+                    .Select(e => JsonSerializer.Deserialize(
+                        JsonSerializer.Serialize(e, TumLogJsonSerializerContext.Default.TumLogEntry),
+                        TumLogJsonSerializerContext.Default.TumLogEntry)!)
+                    .ToArray();
+                return new LedgerVerificationSnapshot(intact, recent, _totalEntryCount);
             }
             finally
             {
@@ -157,21 +366,26 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                int available = Math.Min(_recentEntries.Count, _recentCapacity);
-                int take = Math.Min(Math.Max(count, 0), available);
-                if (take == 0)
-                {
-                    return Array.Empty<TumLogEntry>();
-                }
-
-                var slice = _recentEntries.GetRange(_recentEntries.Count - take, take);
-                slice.Reverse();
-                return slice.AsReadOnly();
+                return RecentEntriesLocked(count);
             }
             finally
             {
                 _lock.Release();
             }
+        }
+
+        private IReadOnlyList<TumLogEntry> RecentEntriesLocked(int count)
+        {
+            int available = Math.Min(_recentEntries.Count, _recentCapacity);
+            int take = Math.Min(Math.Max(count, 0), available);
+            if (take == 0)
+            {
+                return Array.Empty<TumLogEntry>();
+            }
+
+            var slice = _recentEntries.GetRange(_recentEntries.Count - take, take);
+            slice.Reverse();
+            return slice.AsReadOnly();
         }
 
         /// <inheritdoc />
@@ -238,7 +452,13 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             string expectedPrev = GenesisHash;
             string rollingMerkle = GenesisHash;
             long diskEntryCount = 0;
-            bool intact = true;
+            bool intact = !_startupCorruptionDetected;
+            bool keyedSeen = false;
+
+            if (!intact && stopOnFirstBreak)
+            {
+                return false;
+            }
 
             foreach (string file in GetLedgerFilesInOrder())
             {
@@ -264,10 +484,18 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         diskEntryCount++;
 
                         rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
-                        if (!TryComputeEntryHash(entry, out string expectedEntryHash) ||
-                            !string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) ||
-                            !string.Equals(entry.TamperProofHash, expectedEntryHash, StringComparison.Ordinal) ||
-                            !string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
+                        if (!IsLinkedEntry(entry, expectedPrev, rollingMerkle))
+                        {
+                            intact = false;
+                        }
+
+                        // No downgrade after keyed hashing started: otherwise an attacker without the key could rewrite
+                        // the tail as unkeyed v2 entries and recompute a "valid" plain-SHA-256 chain.
+                        if (entry.HashVersion == KeyedHashVersion)
+                        {
+                            keyedSeen = true;
+                        }
+                        else if (keyedSeen)
                         {
                             intact = false;
                         }
@@ -324,9 +552,66 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         _totalEntryCount++;
                         AddToRecentWindow(entry);
                     }
+                    else
+                    {
+                        _startupCorruptionDetected = true;
+                    }
                 }
             }
         }
+
+        /// <inheritdoc />
+        /// <remarks>Reads the ledger files directly, so it is not limited by the recent-entry cache. Unparsable lines
+        /// are skipped (verification reports them). ponytail: a full-file scan per call; only start-up uses it.</remarks>
+        /// <summary>
+        /// Streams only the verified prefix of the ledger: replay stops at the first record whose hash, previous-hash
+        /// link or Merkle root does not check out (or that cannot be parsed, or downgrades from keyed hashing), so an
+        /// edited record can never seed state such as correlation windows. Losing the rest of a tampered ledger only
+        /// loses warm-up, never invents events.
+        /// </summary>
+        public IEnumerable<TumLogEntry> ReadSealedEntries()
+        {
+            string expectedPrev = GenesisHash;
+            string rollingMerkle = GenesisHash;
+            bool keyedSeen = false;
+            foreach (string file in GetLedgerFilesInOrder())
+            {
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
+                using var reader = new StreamReader(fs, Encoding.UTF8);
+
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    var entry = TryParse(line);
+                    if (entry == null)
+                    {
+                        yield break;
+                    }
+
+                    rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
+                    if (!IsLinkedEntry(entry, expectedPrev, rollingMerkle) || (keyedSeen && entry.HashVersion != KeyedHashVersion))
+                    {
+                        yield break;
+                    }
+
+                    keyedSeen |= entry.HashVersion == KeyedHashVersion;
+                    expectedPrev = entry.TamperProofHash;
+                    yield return entry;
+                }
+            }
+        }
+
+        /// <summary>The entry's own hash re-derives, it links to the previous one, and its Merkle root is the rolling one.</summary>
+        private bool IsLinkedEntry(TumLogEntry entry, string expectedPrev, string rollingMerkle)
+            => TryComputeEntryHash(entry, out string expectedEntryHash) &&
+               string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) &&
+               string.Equals(entry.TamperProofHash, expectedEntryHash, StringComparison.Ordinal) &&
+               string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal);
 
         private IEnumerable<string> GetLedgerFilesInOrder()
         {
@@ -374,7 +659,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// Downgrading an entry's version does not help an attacker: the v1 and v2 digests of an entry differ,
         /// so the stored hash, or the next entry's <c>PreviousEntryHash</c>, stops matching.
         /// </summary>
-        private static string ComputeEntryHash(TumLogEntry entry)
+        private string ComputeEntryHash(TumLogEntry entry)
         {
             if (!TryComputeEntryHash(entry, out string hash))
             {
@@ -384,22 +669,29 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             return hash;
         }
 
-        private static bool TryComputeEntryHash(TumLogEntry entry, out string computedHash)
+        /// <summary>
+        /// v3 entries need the ledger key: without it (or with a different key) they cannot be verified and the
+        /// chain fails closed. v1/v2 entries verify with plain SHA-256 as before.
+        /// </summary>
+        private bool TryComputeEntryHash(TumLogEntry entry, out string computedHash)
         {
             string? payload = entry.HashVersion switch
             {
                 0 or 1 => HashPayloadV1(entry),
-                2 => TryHashPayloadV2(entry),
+                2 or KeyedHashVersion => TryHashPayloadV2(entry),
                 _ => null
             };
 
-            if (string.IsNullOrEmpty(payload))
+            if (string.IsNullOrEmpty(payload) || (entry.HashVersion == KeyedHashVersion && _hmacKey == null))
             {
                 computedHash = string.Empty;
                 return false;
             }
 
-            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+            byte[] data = Encoding.UTF8.GetBytes(payload);
+            byte[] hash = entry.HashVersion == KeyedHashVersion
+                ? HMACSHA256.HashData(_hmacKey!, data)
+                : SHA256.HashData(data);
             computedHash = Convert.ToHexString(hash).ToLowerInvariant();
             return true;
         }
@@ -554,24 +846,83 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
-        private async Task PersistEntryToFileAsync(TumLogEntry entry, CancellationToken cancellationToken)
+        private static readonly byte[] NewLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine);
+
+        /// <summary>
+        /// Appends a batch of complete JSONL lines and fsyncs once. Not cancellable: entries in the batch were already
+        /// promised to their callers, and a half-written batch is exactly what this must avoid.
+        /// </summary>
+        private async Task PersistBatchToFileAsync(ReadOnlyMemory<byte> lines)
         {
             EnsureStorageDirectoryExists();
             string dateFile = Path.Combine(_options.StorageDirectory, $"tumlog_{DateTime.UtcNow:yyyyMMdd}.jsonl");
-            string jsonLine = JsonSerializer.Serialize(entry, TumLogJsonSerializerContext.Default.TumLogEntry) + Environment.NewLine;
-            byte[] bytes = Encoding.UTF8.GetBytes(jsonLine);
 
-            using var fs = new FileStream(
+            var fs = new FileStream(
                 dateFile,
                 FileMode.Append,
                 FileAccess.Write,
                 FileShare.Read,
-                4096,
-                FileOptions.WriteThrough | FileOptions.Asynchronous);
+                64 * 1024,
+                FileOptions.Asynchronous);
+            long startLength = fs.Length;
+            Exception? failure = null;
+            try
+            {
+                await WriteAndSyncAsync(fs, lines).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
 
-            await fs.WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
-            await fs.FlushAsync(cancellationToken).ConfigureAwait(false);
-            fs.Flush(flushToDisk: true);
+            try
+            {
+                // After a successful Flush(true) nothing is buffered, so closing cannot change what is durable; after a
+                // failure, closing may retry the buffered write and throw again - either way reconciliation still runs.
+                await fs.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Success path: already durable, so reporting failure would orphan acknowledged-on-disk lines.
+            }
+
+            if (failure != null)
+            {
+                // The batch is not acknowledged, so none of its bytes may stay: a later batch chains from the old head
+                // and would leave unlinked lines behind it. Cut the file back to its pre-batch length.
+                ReconcileAfterFailedWrite(dateFile, startLength);
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+        }
+
+        /// <summary>
+        /// Writes the batch and makes it durable (<c>Flush(true)</c>). Overridable so storage failures between the
+        /// write and the fsync can be exercised; implementations must leave durability to this method.
+        /// </summary>
+        protected virtual async Task WriteAndSyncAsync(FileStream stream, ReadOnlyMemory<byte> lines)
+        {
+            await stream.WriteAsync(lines).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+            stream.Flush(flushToDisk: true);
+        }
+
+        /// <summary>Truncates the day file to its pre-batch length; if that fails, appends stay blocked (fail closed).</summary>
+        private void ReconcileAfterFailedWrite(string path, long preBatchLength)
+        {
+            try
+            {
+                using var repair = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                if (repair.Length > preBatchLength)
+                {
+                    repair.SetLength(preBatchLength);
+                    repair.Flush(flushToDisk: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _appendBlockedReason =
+                    $"A failed ledger write could not be rolled back ({ex.Message}); appends are blocked until the ledger file is repaired and the service restarted.";
+            }
         }
     }
 }

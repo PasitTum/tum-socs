@@ -10,6 +10,7 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Server.Middleware;
 
 /// <summary>
@@ -39,7 +40,7 @@ public sealed class GlobalExceptionMiddleware
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Unhandled exception processing {Method} {Path}", context.Request.Method, context.Request.Path);
+            _logger.LogError(ex, "Unhandled exception processing {Method} {Path}", LogText.Sanitize(context.Request.Method), LogText.Sanitize(context.Request.Path.Value));
             await HandleExceptionAsync(context, ex);
         }
     }
@@ -48,7 +49,7 @@ public sealed class GlobalExceptionMiddleware
     {
         if (context.Response.HasStarted)
         {
-            _logger.LogWarning("Response has already started; unable to write RFC 7807 error payload for {Method} {Path}.", context.Request.Method, context.Request.Path);
+            _logger.LogWarning("Response has already started; unable to write RFC 7807 error payload for {Method} {Path}.", LogText.Sanitize(context.Request.Method), LogText.Sanitize(context.Request.Path.Value));
             return;
         }
 
@@ -60,6 +61,7 @@ public sealed class GlobalExceptionMiddleware
             KeyNotFoundException => (HttpStatusCode.NotFound, "Not Found", "The requested resource was not found."),
             UnauthorizedAccessException => (HttpStatusCode.Unauthorized, "Unauthorized", "Authentication or authorization failed."),
             LogStoreUnavailableException => (HttpStatusCode.ServiceUnavailable, "Service Unavailable", "The log store is temporarily unavailable."),
+            Tum.Siem.Domain.Configuration.ControlPlanePersistenceException => (HttpStatusCode.ServiceUnavailable, "Service Unavailable", "Control-plane persistence storage is temporarily unavailable."),
             _ => (HttpStatusCode.InternalServerError, "Internal Server Error", "An unexpected internal error occurred. Reference traceId for support.")
         };
 

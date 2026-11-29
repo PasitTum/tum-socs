@@ -82,6 +82,19 @@ siemConfig:
   ntpServerHost: "time.navy.mi.th"
   corsOrigins:
     - "https://siem.tum-enterprise.internal"
+  # Serve the Swagger/OpenAPI explorer outside Development. Off by default: it publishes the full API surface.
+  # When true, /swagger requires an authenticated Administrator session (Bearer token).
+  enableSwagger: false
+
+# Optional pre-created Kubernetes Secrets for Control-Plane PostgreSQL/Redis & Auth Signing Key
+auth:
+  existingSecret: ""
+  signingKeyKey: "signing-key"
+
+controlPlane:
+  existingSecret: ""
+  postgresKey: "app-database-connection-string"
+  redisKey: "redis-connection-string"
 
 # Embedded ClickHouse Sub-Deployment (Can be disabled if external ClickHouse cluster is used)
 clickhouse:

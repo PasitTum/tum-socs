@@ -6,18 +6,22 @@ import React, { useState } from 'react';
 import { Play, CheckCircle, X } from 'lucide-react';
 import { siemApi } from '../../api/siemApi';
 import type { IngestLogResponse, TumLogEntry } from '../../types/siem';
+import type { Language } from '../../i18n/translations';
 
 interface AttackSimulatorModalProps {
   isOpen: boolean;
   onClose: () => void;
   onAttackInjected?: (response: IngestLogResponse) => void;
+  lang?: Language;
 }
 
 export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
   isOpen,
   onClose,
   onAttackInjected,
+  lang = 'th',
 }) => {
+  const isTh = lang === 'th';
   const [loadingType, setLoadingType] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<IngestLogResponse | null>(null);
   const [simError, setSimError] = useState<string | null>(null);
@@ -30,7 +34,9 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
       title: 'SQL Injection (UNION SELECT)',
       mitre: 'T1190',
       severity: 'Critical',
-      desc: 'ส่งคำขอจำลองที่มีคำสั่ง UNION SELECT เพื่อทดสอบกฎตรวจจับและการคำนวณคะแนนความเสี่ยง',
+      desc: isTh
+        ? 'ส่งคำขอจำลองที่มีคำสั่ง UNION SELECT เพื่อทดสอบกฎตรวจจับและการคำนวณคะแนนความเสี่ยง'
+        : 'Send a synthetic UNION SELECT payload to verify detection rules and risk scoring',
       payload: {
         eventName: 'HTTP.EXPLOIT.SQLI',
         category: 2,
@@ -46,7 +52,9 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
       title: 'MCP Tool Poisoning / Prompt Injection',
       mitre: 'T1059',
       severity: 'Critical',
-      desc: 'ทดสอบการรับเหตุการณ์ความพยายามครอบงำคำสั่งเอเจนต์ผ่านพารามิเตอร์ API',
+      desc: isTh
+        ? 'ทดสอบการรับเหตุการณ์ความพยายามครอบงำคำสั่งเอเจนต์ผ่านพารามิเตอร์ API'
+        : 'Simulate an AI agent instruction override attempt via API parameters',
       payload: {
         eventName: 'AI.AGENT.PROMPT_INJECTION',
         category: 2,
@@ -62,7 +70,9 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
       title: 'Prompt Exfiltration with Thai Citizen ID',
       mitre: 'T1059 / PDPA',
       severity: 'Critical',
-      desc: 'ทดสอบการตรวจจับเหตุการณ์เสี่ยงสูงร่วมกับการปิดบังเลขบัตรประชาชนไทย 13 หลักอัตโนมัติ',
+      desc: isTh
+        ? 'ทดสอบการตรวจจับเหตุการณ์เสี่ยงสูงร่วมกับการปิดบังเลขบัตรประชาชนไทย 13 หลักอัตโนมัติ'
+        : 'Test high-severity prompt exfiltration detection paired with automatic 13-digit Thai ID masking',
       payload: {
         eventName: 'LLM.JAILBREAK.ATTEMPT',
         category: 2,
@@ -78,7 +88,9 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
       title: 'Directory Traversal Probe (/.env / /etc/passwd)',
       mitre: 'T1083',
       severity: 'Warning',
-      desc: 'ทดสอบกฎตรวจจับการสแกนไฟล์สำคัญบนเว็บเซิร์ฟเวอร์',
+      desc: isTh
+        ? 'ทดสอบกฎตรวจจับการสแกนไฟล์สำคัญบนเว็บเซิร์ฟเวอร์'
+        : 'Test detection rules for sensitive web server path traversal probing',
       payload: {
         eventName: 'HTTP.RECON.TRAVERSAL',
         category: 2,
@@ -94,7 +106,9 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
       title: 'Baseline Web Request (PII Sanitization Check)',
       mitre: 'Baseline',
       severity: 'Information',
-      desc: 'ส่งคำขอปกติที่มีเลขบัตรประชาชนไทยและหมายเลขบัตรเครดิตเพื่อตรวจสอบการตัดกำบังก่อนลง WORM',
+      desc: isTh
+        ? 'ส่งคำขอปกติที่มีเลขบัตรประชาชนไทยและหมายเลขบัตรเครดิตเพื่อตรวจสอบการตัดกำบังก่อนลง WORM'
+        : 'Send a baseline request with Thai Citizen ID and PAN card numbers to verify pre-WORM PII masking',
       payload: {
         eventName: 'HTTP.REQUEST.CATALOG',
         category: 1,
@@ -127,10 +141,12 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
         <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-hairline)] bg-[var(--bg-rail)]">
           <div>
             <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-              ชุดจำลองเหตุการณ์โจมตี (Red-Team Test Payloads)
+              {isTh ? 'ชุดจำลองเหตุการณ์โจมตี (Red-Team Test Payloads)' : 'Attack Simulator (Red-Team Test Payloads)'}
             </h3>
             <p className="text-xs text-[var(--ink-secondary)] mt-0.5">
-              ส่งเหตุการณ์จำลองเข้าสู่ /api/logs/ingest เพื่อทดสอบกฎตรวจจับ, Risk Score และการปิดบัง PII
+              {isTh
+                ? 'ส่งเหตุการณ์จำลองเข้าสู่ /api/logs/ingest เพื่อทดสอบกฎตรวจจับ, Risk Score และการปิดบัง PII'
+                : 'Inject synthetic events into /api/logs/ingest to test detection rules, Risk Score, and PII masking'}
             </p>
           </div>
           <button
@@ -183,7 +199,7 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
                   }`}
                 >
                   <Play className={`w-3 h-3 ${isLoading ? 'animate-spin' : 'fill-current'}`} />
-                  <span>{isLoading ? 'กำลังส่ง...' : 'ส่งทดสอบ'}</span>
+                  <span>{isLoading ? (isTh ? 'กำลังส่ง...' : 'Sending...') : isTh ? 'ส่งทดสอบ' : 'Run Test'}</span>
                 </button>
               </div>
             );
@@ -215,7 +231,7 @@ export const AttackSimulatorModal: React.FC<AttackSimulatorModalProps> = ({
             onClick={onClose}
             className="px-3.5 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] text-[var(--ink-primary)] text-xs font-medium cursor-pointer border border-[var(--border-strong)]"
           >
-            ปิดหน้าต่าง
+            {isTh ? 'ปิดหน้าต่าง' : 'Close'}
           </button>
         </div>
       </div>

@@ -24,7 +24,7 @@ namespace Tum.Log
     {
         /// <summary>
         /// Registers TUMLog Application-Layer Logging, AI PII Sanitization, Threat Detection,
-        /// Thai Computer Crime Act Section 26 90-day WORM Merkle chain compliance engine,
+        /// 90-day append-only WORM Merkle chain ledger (aligned with Thai Computer Crime Act Section 26 technical controls),
         /// High-Throughput RingBuffer Ingestor, Columnar Adapters (ClickHouse, DuckDB),
         /// Native Sigma Rule Engine, Dynamic Risk Pipeline (0-100), and Real-time Alert Dispatcher.
         /// </summary>

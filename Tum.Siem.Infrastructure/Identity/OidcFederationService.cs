@@ -27,6 +27,7 @@ using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Identity;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Identity;
 
 /// <summary>
@@ -57,16 +58,6 @@ public sealed class OidcFederationService : IOidcFederationService
         SecurityAlgorithms.EcdsaSha384,
         SecurityAlgorithms.EcdsaSha512
     ];
-
-    private static readonly HashSet<string> BlockedMetadataHosts = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "169.254.169.254",
-        "169.254.170.2",
-        "metadata.google.internal",
-        "metadata.goog",
-        "metadata",
-        "fd00:ec2::254"
-    };
 
     private sealed record PersistedFederationConfig
     {
@@ -190,8 +181,8 @@ public sealed class OidcFederationService : IOidcFederationService
             _logger.LogInformation(
                 "External OIDC federation config updated: enabled={Enabled}, provider={ProviderType}, authority={Authority}",
                 validated.Enabled,
-                validated.ProviderType,
-                validated.Authority);
+                LogText.Sanitize(validated.ProviderType),
+                LogText.Sanitize(validated.Authority));
 
             return Task.FromResult(ToDto(validated));
         }
@@ -664,64 +655,7 @@ public sealed class OidcFederationService : IOidcFederationService
     }
 
     internal static bool IsBlockedSsrfHost(string host)
-    {
-        if (BlockedMetadataHosts.Contains(host))
-        {
-            return true;
-        }
-
-        if (IPAddress.TryParse(host, out var ip))
-        {
-            if (ip.IsIPv4MappedToIPv6)
-            {
-                ip = ip.MapToIPv4();
-            }
-
-            if (IPAddress.IsLoopback(ip))
-            {
-                return false;
-            }
-
-            if (ip.AddressFamily == AddressFamily.InterNetwork)
-            {
-                byte[] b = ip.GetAddressBytes();
-                // Block 169.254.0.0/16 (AWS/GCP/Azure link-local metadata 169.254.169.254, 169.254.170.2)
-                if (b[0] == 169 && b[1] == 254)
-                {
-                    return true;
-                }
-
-                // Block 0.0.0.0/8 (unspecified / local host shortcut)
-                if (b[0] == 0)
-                {
-                    return true;
-                }
-            }
-            else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                byte[] b = ip.GetAddressBytes();
-                // Block IPv6 unspecified ::
-                if (ip.Equals(IPAddress.IPv6None) || ip.Equals(IPAddress.IPv6Any))
-                {
-                    return true;
-                }
-
-                // Block fd00::/8 (Unique Local Address including AWS IPv6 metadata fd00:ec2::254)
-                if (b[0] == 0xfd)
-                {
-                    return true;
-                }
-
-                // Block fe80::/10 (IPv6 link-local)
-                if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80)
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
+        => OutboundHttpSecurity.IsBlockedMetadataOrLinkLocalHost(host);
 
     internal static bool IsExplicitLoopbackHost(string host)
     {
@@ -1750,6 +1684,7 @@ public sealed class OidcFederationService : IOidcFederationService
             }
 
             File.Move(tempPath, _configFilePath, overwrite: true);
+            OutboundHttpSecurity.RestrictUnixFilePermissions(_configFilePath);
         }
         finally
         {

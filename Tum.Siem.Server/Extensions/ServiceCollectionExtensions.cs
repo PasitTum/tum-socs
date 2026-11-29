@@ -17,6 +17,7 @@ namespace Tum.Siem.Server.Extensions;
 public static class ServiceCollectionExtensions
 {
     public const string AuthRateLimitPolicyName = "auth-endpoint-limit";
+    public const string StatusRateLimitPolicyName = "status-endpoint-limit";
 
     public static IServiceCollection AddSiemInfrastructure(
         this IServiceCollection services,
@@ -62,7 +63,7 @@ public static class ServiceCollectionExtensions
             {
                 Title = "TUM-SOC Platform API (Phase 1: SIEM Core)",
                 Version = "v2.0",
-                Description = "Sovereign Enterprise SOC Platform - Phase 1: Real-time SIEM & Security Mesh (Thai CCA Sec 26 & ISO 27001 compliant)",
+                Description = "Sovereign Enterprise SOC Platform - Phase 1: Real-time SIEM & Security Mesh with tamper-evident WORM ledger, PII redaction, and RBAC controls aligned with Thai CCA Sec 26, PDPA, and ISO/IEC 27001 technical workflows",
                 Contact = new OpenApiContact
                 {
                     Name = "TUM Trust Security Engineering",
@@ -148,6 +149,23 @@ public static class ServiceCollectionExtensions
                     _ => new FixedWindowRateLimiterOptions
                     {
                         PermitLimit = authPermitLimit,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0,
+                        AutoReplenishment = true
+                    });
+            });
+
+            int statusPermitLimit = int.TryParse(configuration["Status:RateLimitPerMinute"], out int configuredStatusLimit) && configuredStatusLimit > 0
+                ? configuredStatusLimit
+                : 60;
+            options.AddPolicy(StatusRateLimitPolicyName, httpContext =>
+            {
+                string partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                return RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey,
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = statusPermitLimit,
                         Window = TimeSpan.FromMinutes(1),
                         QueueLimit = 0,
                         AutoReplenishment = true

@@ -12,6 +12,8 @@ using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Identity;
 
+using Tum.Siem.Server.Authentication;
+
 namespace Tum.Siem.Server.Controllers;
 
 /// <summary>
@@ -74,7 +76,7 @@ public sealed class UsersController : ControllerBase
         }
 
         string? actorUsername = ResolveActorUsername();
-        var (user, error) = _authService.CreateUser(request, actorUsername);
+        var (user, error) = _authService.CreateUser(request, actorUsername, ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -119,7 +121,7 @@ public sealed class UsersController : ControllerBase
         }
 
         string? actorUsername = ResolveActorUsername();
-        var (user, error) = _authService.UpdateUser(username, request, actorUsername);
+        var (user, error) = _authService.UpdateUser(username, request, actorUsername, ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -154,7 +156,7 @@ public sealed class UsersController : ControllerBase
     public IActionResult DeleteUser(string username)
     {
         string? actorUsername = ResolveActorUsername();
-        var (deleted, error) = _authService.DeleteUser(username, actorUsername);
+        var (deleted, error) = _authService.DeleteUser(username, actorUsername, ResolveActorAccountId());
         if (!deleted)
         {
             if (error != null && error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -213,7 +215,7 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActorUsername());
+        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActorUsername(), ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -257,7 +259,7 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActorUsername());
+        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActorUsername(), ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -287,17 +289,50 @@ public sealed class UsersController : ControllerBase
     [Authorize(Policy = SiemPermissions.GroupsManage)]
     [HttpPost("groups/{groupId}/members/{username}")]
     [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
     public IActionResult AddUserToGroup(string groupId, string username)
     {
-        var (group, error) = _authService.AddUserToGroup(groupId, username, ResolveActorUsername());
+        string? actorUsername = ResolveActorUsername();
+        if (string.IsNullOrWhiteSpace(actorUsername))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new ProblemDetails
+            {
+                Title = "Actor Identity Required",
+                Detail = "Authenticated actor identity could not be resolved.",
+                Status = StatusCodes.Status403Forbidden
+            });
+        }
+
+        var (group, error) = _authService.AddUserToGroup(groupId, username, actorUsername, ResolveActorAccountId());
         if (error != null)
         {
-            return NotFound(new ProblemDetails
+            if (error.Contains("Privilege escalation blocked", StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new ProblemDetails
+                {
+                    Title = "Privilege Escalation Blocked",
+                    Detail = error,
+                    Status = StatusCodes.Status403Forbidden
+                });
+            }
+
+            if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
+            {
+                return NotFound(new ProblemDetails
+                {
+                    Title = "Group Membership Update Failed",
+                    Detail = error,
+                    Status = StatusCodes.Status404NotFound
+                });
+            }
+
+            return BadRequest(new ProblemDetails
             {
                 Title = "Group Membership Update Failed",
                 Detail = error,
-                Status = StatusCodes.Status404NotFound
+                Status = StatusCodes.Status400BadRequest
             });
         }
 
@@ -314,7 +349,7 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult RemoveUserFromGroup(string groupId, string username)
     {
-        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername());
+        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername(), ResolveActorAccountId());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -348,7 +383,7 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult DeletePermissionGroup(string groupId)
     {
-        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername());
+        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername(), ResolveActorAccountId());
         if (!deleted)
         {
             if (error != null && !error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -376,6 +411,29 @@ public sealed class UsersController : ControllerBase
         });
     }
 
+    /// <summary>
+    /// The caller's name for the local-registry authorization checks in <see cref="IAuthService"/>. A federated
+    /// session is passed as <c>federated:&lt;name&gt;</c>: ':' is not a legal local username, so it can never resolve to
+    /// (and borrow the privileges of) a local account that happens to share the federated name; the service then
+    /// rejects such actors before any local-account lookup (CWE-863).
+    /// </summary>
     private string? ResolveActorUsername()
-        => User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? User?.Identity?.Name;
+    {
+        string? name = User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? User?.Identity?.Name;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return name;
+        }
+
+        bool federated = string.Equals(
+            User?.FindFirstValue(BearerAuthenticationDefaults.AuthSourceClaimType),
+            BearerAuthenticationDefaults.FederatedAuthSource,
+            StringComparison.Ordinal);
+        return federated ? FederatedActorPrefix + name : name;
+    }
+
+    /// <summary>The account incarnation the request authenticated as (local accounts only), checked again at write time.</summary>
+    private string? ResolveActorAccountId() => User?.FindFirstValue(BearerAuthenticationDefaults.AccountIdClaimType);
+
+    internal const string FederatedActorPrefix = "federated:";
 }

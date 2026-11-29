@@ -9,6 +9,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Sigma;
 using Tum.Trust.Security.Infrastructure.Sigma;
 using Tum.Siem.Application.Contracts.Detection;
@@ -139,7 +140,90 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             throw new ArgumentException("YAML rule definition cannot be empty.", nameof(yamlContent));
         }
 
+        return RegisterParsed(SigmaRuleParser.ParseYaml(yamlContent));
+    }
+
+    public const string AiSuggestedTag = "tum.provenance.ai-suggested";
+
+    /// <inheritdoc />
+    public SigmaRule RegisterAiSuggestedFromYaml(string yamlContent)
+    {
+        if (string.IsNullOrWhiteSpace(yamlContent))
+        {
+            throw new ArgumentException("YAML rule definition cannot be empty.", nameof(yamlContent));
+        }
+
         var rule = SigmaRuleParser.ParseYaml(yamlContent);
+        if (rule.Correlation != null)
+        {
+            throw new InvalidOperationException("AI-suggested correlation rules are not accepted; author correlations manually.");
+        }
+
+        if (rule.Selections.Count == 0)
+        {
+            throw new InvalidOperationException("Sigma rule must contain at least one detection selection block.");
+        }
+
+        foreach (var (name, fields) in rule.Selections)
+        {
+            bool wildcardOnly = fields.Count == 0 || fields.Values.All(values =>
+                values.Count == 0 || values.All(v => string.IsNullOrWhiteSpace(v) || v.Trim('*', ' ', '?').Length == 0));
+            if (wildcardOnly)
+            {
+                throw new InvalidOperationException($"AI-suggested rule rejected: selection '{name}' matches anything (wildcard-only values).");
+            }
+        }
+
+        // Sandbox dry-run: compile in an isolated engine and replay benign baseline events; a rule that fires on
+        // them would flood alerts (or match everything) once live.
+        var sandbox = new SigmaRuleEngine();
+        sandbox.RegisterRule(SigmaRuleParser.ParseYaml(yamlContent));
+        if (!sandbox.GetRules().Any())
+        {
+            throw new InvalidOperationException("AI-suggested rule rejected: it does not compile (unmapped field names or an invalid condition).");
+        }
+
+        foreach (var benign in LoadBenignBaseline())
+        {
+            if (sandbox.Evaluate(benign).Count > 0)
+            {
+                throw new InvalidOperationException($"AI-suggested rule rejected: the sandbox dry-run matched a benign baseline event ({benign.EventName}).");
+            }
+        }
+
+        if (!rule.Tags.Contains(AiSuggestedTag, StringComparer.OrdinalIgnoreCase))
+        {
+            rule.Tags.Add(AiSuggestedTag);
+        }
+
+        return RegisterParsed(rule);
+    }
+
+    /// <summary>Approved benign corpus for the AI-rule dry-run, shipped with the rules: <c>{RulesDirectory}/baseline/benign_events.json</c>.</summary>
+    public const string BenignBaselineRelativePath = "baseline/benign_events.json";
+
+    /// <summary>Loads the approved benign corpus; without it the AI gate cannot dry-run, so AI rules are refused (fail closed).</summary>
+    private IReadOnlyList<TumLogEntry> LoadBenignBaseline()
+    {
+        string? rulesDir = ResolveRulesDirectory();
+        string? path = rulesDir == null ? null : Path.Combine(rulesDir, BenignBaselineRelativePath);
+        if (path == null || !File.Exists(path))
+        {
+            throw new InvalidOperationException(
+                $"AI-suggested rule rejected: the benign baseline corpus ({BenignBaselineRelativePath} under the rules directory) is missing, so the dry-run cannot run.");
+        }
+
+        var events = JsonSerializer.Deserialize<List<TumLogEntry>>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        if (events is not { Count: > 0 })
+        {
+            throw new InvalidOperationException($"AI-suggested rule rejected: the benign baseline corpus at {path} is empty.");
+        }
+
+        return events;
+    }
+
+    private SigmaRule RegisterParsed(SigmaRule rule)
+    {
         if (rule.Selections.Count == 0 && rule.Correlation == null)
         {
             throw new InvalidOperationException("Sigma rule must contain at least one detection selection block or a correlation block.");
@@ -781,7 +865,13 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
     private static void AppendCorrelationYaml(StringBuilder sb, SigmaCorrelation correlation)
     {
         sb.AppendLine("correlation:");
-        sb.Append("  type: ").AppendLine(correlation.Type == SigmaCorrelationType.ValueCount ? "value_count" : "event_count");
+        sb.Append("  type: ").AppendLine(correlation.Type switch
+        {
+            SigmaCorrelationType.ValueCount => "value_count",
+            SigmaCorrelationType.Temporal => "temporal",
+            SigmaCorrelationType.TemporalOrdered => "temporal_ordered",
+            _ => "event_count"
+        });
         sb.AppendLine("  rules:");
         foreach (var reference in correlation.Rules)
         {
@@ -804,8 +894,13 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         }
 
         sb.Append("  generate: ").AppendLine(correlation.Generate ? "true" : "false");
-        sb.AppendLine("  condition:");
         var c = correlation.Condition;
+        if (!c.Gt.HasValue && !c.Gte.HasValue && !c.Eq.HasValue && !c.Lt.HasValue && !c.Lte.HasValue)
+        {
+            return; // temporal correlations carry no count condition
+        }
+
+        sb.AppendLine("  condition:");
         if (c.Gt.HasValue) sb.Append("    gt: ").AppendLine(c.Gt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (c.Gte.HasValue) sb.Append("    gte: ").AppendLine(c.Gte.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (c.Eq.HasValue) sb.Append("    eq: ").AppendLine(c.Eq.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));

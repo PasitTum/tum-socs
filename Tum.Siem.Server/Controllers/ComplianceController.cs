@@ -222,21 +222,26 @@ public sealed class ComplianceController : ControllerBase
     [ProducesResponseType(typeof(WormVerifyResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> VerifyWormChain(CancellationToken cancellationToken)
     {
-        bool intact = await _storage.VerifyChainIntegrityAsync(cancellationToken);
-        var entries = await _storage.GetRecentEntriesAsync(500, cancellationToken);
+        // One storage operation: the head hash / Merkle root reported below belong to the ledger state the verdict describes.
+        var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(500, cancellationToken);
+        bool intact = snapshot.ChainIntact;
+        var entries = snapshot.RecentEntries;
+        long total = snapshot.TotalEntryCount
+            ?? (_storage is ILedgerEntryCountProvider counter ? counter.TotalEntryCount : entries.Count);
+        int checkedCount = (int)Math.Min(total, int.MaxValue);
         string headHash = entries.Count > 0 ? entries[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = entries.Count > 0 ? entries[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
 
         string diag = intact
-            ? entries.Count == 0
+            ? checkedCount == 0
                 ? "WORM Ledger อยู่ในสถานะ Genesis (ยังไม่มีข้อมูล Log หรือเพิ่งล้างข้อมูลสะอาด)"
-                : $"ตรวจสอบความสมบูรณ์ของสายโซ่ SHA-256 ผ่านครบทุกบล็อก ({entries.Count} รายการล่าสุด)"
+                : $"ตรวจสอบความสมบูรณ์ของสายโซ่ SHA-256 ผ่านครบทุกบล็อก ({checkedCount} รายการ)"
             : "ตรวจพบความไม่สอดคล้องของสายโซ่แฮช SHA-256 บนดิสก์ (อาจเกิดจากไฟล์ Log รูปแบบเก่าก่อนอัปเกรดโครงสร้างแฮช หรือมีการแก้ไขไฟล์โดยตรง) — ผู้ดูแลระบบสามารถล้างข้อมูลทดสอบคืนสู่ Genesis ได้ที่เมนู 'เครื่องมือปฏิบัติการ -> คลังชุดข้อมูล'";
 
         return Ok(new WormVerifyResponse
         {
             ChainIntact = intact,
-            CheckedEntries = entries.Count,
+            CheckedEntries = checkedCount,
             HeadHash = headHash,
             MerkleRoot = merkleRoot,
             DiagnosticMessage = diag,
@@ -273,8 +278,10 @@ public sealed class ComplianceController : ControllerBase
 
     private async Task<CompliancePolicyResponse> BuildPolicyResponseAsync(CancellationToken cancellationToken)
     {
-        bool intact = await _storage.VerifyChainIntegrityAsync(cancellationToken);
-        var entries = await _storage.GetRecentEntriesAsync(500, cancellationToken);
+        // One storage operation: the head hash / Merkle root reported below belong to the ledger state the verdict describes.
+        var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(500, cancellationToken);
+        bool intact = snapshot.ChainIntact;
+        var entries = snapshot.RecentEntries;
         int redactedEvents = entries.Count(e => e.PiiRedactedCount > 0);
         int redactedElements = entries.Sum(e => e.PiiRedactedCount);
 

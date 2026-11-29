@@ -2,11 +2,12 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Search, Copy, Check, ChevronDown, ChevronRight, Cpu, Briefcase } from 'lucide-react';
 import { siemApi } from '../../api/siemApi';
 import type { EventQueryResult, TumLogEntry } from '../../types/siem';
 import type { Language } from '../../i18n/translations';
+import { TIME_RANGES, TIME_RANGE_STORAGE_KEY, fromUtcFor, loadTimeRange, type TimeRangeKey } from './timeRange';
 
 interface LogExplorerViewProps {
   lang?: Language;
@@ -19,38 +20,56 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   onAnalyzeEvent,
   onCreateIncident,
 }) => {
+  const isTh = lang === 'th';
   const [query, setQuery] = useState<string>('*');
+  const [timeRange, setTimeRange] = useState<TimeRangeKey>(loadTimeRange);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventQueryResult | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
-  const executeSearch = useCallback(async (searchTerm: string) => {
+  // Responses can arrive out of order: only the latest search (by generation) may update result, error or loading.
+  const searchGeneration = useRef(0);
+
+  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange) => {
+    const generation = ++searchGeneration.current;
+    const isLatest = () => generation === searchGeneration.current;
     setLoading(true);
     setError(null);
     try {
-      const data = await siemApi.queryLogs(searchTerm, 100, 0);
-      setResult(data);
+      const data = await siemApi.queryLogs(searchTerm, 100, 0, fromUtcFor(range));
+      if (isLatest()) setResult(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to execute log query');
+      if (isLatest()) setError(err instanceof Error ? err.message : 'Unable to execute log query');
     } finally {
-      setLoading(false);
+      if (isLatest()) setLoading(false);
     }
-  }, []);
+  }, [timeRange]);
+
+  const changeTimeRange = (range: TimeRangeKey) => {
+    setTimeRange(range);
+    try {
+      localStorage.setItem(TIME_RANGE_STORAGE_KEY, range);
+    } catch {
+      // storage unavailable (private mode): the choice just isn't remembered
+    }
+    void executeSearch(query, range);
+  };
 
   useEffect(() => {
-    let active = true;
+    const generations = searchGeneration;
+    const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
     siemApi
-      .queryLogs('*', 100, 0)
+      .queryLogs('*', 100, 0, fromUtcFor(loadTimeRange()))
       .then((data) => {
-        if (active) setResult(data);
+        if (generation === generations.current) setResult(data);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Unable to execute log query');
+        if (generation === generations.current) setError(err instanceof Error ? err.message : 'Unable to execute log query');
       });
     return () => {
-      active = false;
+      generations.current++; // unmounted: drop whatever is still in flight
     };
   }, []);
 
@@ -148,16 +167,32 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="ค้นหา Log ด้วยไวยากรณ์ query (เช่น Severity=Critical, PiiRedactedCount > 0, หรือ *)"
+              placeholder={
+                isTh
+                  ? 'ค้นหา Log ด้วยไวยากรณ์ query (เช่น Severity=Critical, PiiRedactedCount > 0, หรือ *)'
+                  : 'Search logs with query syntax (e.g., Severity=Critical, PiiRedactedCount > 0, or *)'
+              }
               className="w-full pl-9 pr-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none placeholder:text-[var(--ink-muted)]"
             />
           </div>
+          <select
+            aria-label={lang === 'th' ? 'ช่วงเวลา' : 'Time range'}
+            value={timeRange}
+            onChange={(e) => changeTimeRange(e.target.value as TimeRangeKey)}
+            className="px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none cursor-pointer"
+          >
+            {TIME_RANGES.map((r) => (
+              <option key={r.key} value={r.key}>
+                {lang === 'th' ? `ย้อนหลัง ${r.th}` : `Last ${r.en}`}
+              </option>
+            ))}
+          </select>
           <button
             type="submit"
             disabled={loading}
             className="px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
           >
-            {loading ? 'กำลังค้นหา...' : 'สืบค้น Log'}
+            {loading ? (isTh ? 'กำลังค้นหา...' : 'Searching...') : isTh ? 'สืบค้น Log' : 'Search Logs'}
           </button>
         </form>
 
@@ -214,7 +249,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
         <div className="md:hidden divide-y divide-[var(--border-hairline)]">
           {!result || result.items.length === 0 ? (
             <div className="py-10 px-4 text-center text-xs text-[var(--ink-muted)]">
-              ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา
+              {isTh ? 'ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา' : 'No log events matched your query.'}
             </div>
           ) : (
             result.items.map((entry) => {
@@ -371,7 +406,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
               {!result || result.items.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-10 text-center text-[var(--ink-muted)] font-sans">
-                    ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา
+                    {isTh ? 'ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา' : 'No log events matched your query.'}
                   </td>
                 </tr>
               ) : (

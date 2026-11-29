@@ -12,6 +12,7 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Application.Ports.Operations;
+using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Entities.Audit;
 using Tum.Siem.Domain.Entities.Endpoint;
 using Tum.Siem.Domain.Entities.Operations;
@@ -32,6 +33,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
     private readonly IWebAuditService _webAudit;
     private readonly IEndpointDepthService _depthService;
     private readonly TimeProvider _timeProvider;
+    private readonly IControlPlaneStore? _controlPlaneStore;
 
     public ComplianceFrameworksService(
         TumLogOptions tumLogOptions,
@@ -40,7 +42,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         IPostureAndCveService postureCve,
         IWebAuditService webAudit,
         IEndpointDepthService depthService,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IControlPlaneStore? controlPlaneStore = null)
     {
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _wormStorage = wormStorage ?? throw new ArgumentNullException(nameof(wormStorage));
@@ -49,6 +52,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         _webAudit = webAudit ?? throw new ArgumentNullException(nameof(webAudit));
         _depthService = depthService ?? throw new ArgumentNullException(nameof(depthService));
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _controlPlaneStore = controlPlaneStore;
     }
 
     public async Task<MultiFrameworkComplianceResponse> EvaluateAllAsync(CancellationToken cancellationToken = default)
@@ -159,7 +163,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "Req 7",
                     Title = "Restrict Access by Business Need-to-Know (RBAC)",
                     Status = "Pass",
-                    Evidence = "23-permission policy matrix enforced at [Authorize(Policy = ...)] across controllers."
+                    Evidence = "35-permission policy matrix enforced at [Authorize(Policy = ...)] across controllers."
                 },
                 new()
                 {
@@ -241,7 +245,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "§164.312(a)",
                     Title = "Access Control & Unique Operator Identification",
                     Status = "Pass",
-                    Evidence = "Per-operator accounts with 23 granular RBAC permissions and OAuth 2.0/OIDC SSO support."
+                    Evidence = "Per-operator accounts with 35 granular RBAC permissions and OAuth 2.0/OIDC SSO support."
                 },
                 new()
                 {
@@ -311,6 +315,16 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ],
             mappedEvents);
 
+        bool sessionRevocationPersistent = _controlPlaneStore is not null;
+        bool oidcRevocationPersistent = !string.IsNullOrWhiteSpace(_tumLogOptions.StorageDirectory);
+        bool bothRevocationsPersistent = sessionRevocationPersistent && oidcRevocationPersistent;
+        string sessionRevocationMode = sessionRevocationPersistent
+            ? $"PostgreSQL ({_controlPlaneStore!.BackendName}) auth_revoked_tokens"
+            : "in-memory session revocation (resets on restart)";
+        string oidcRevocationMode = oidcRevocationPersistent
+            ? "file-backed oidc_revoked_jtis.json"
+            : "in-memory OIDC JTI revocation (no StorageDirectory)";
+
         var tsc = BuildReport(
             "tsc",
             "SOC 2 (TSC)",
@@ -322,8 +336,10 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     ControlId = "CC6.1",
                     Requirement = "CC6",
                     Title = "Logical Access Security & Token Revocation",
-                    Status = "Pass",
-                    Evidence = "RS256 OAuth 2.0 tokens with persistent revocation list (auth_revoked_tokens / JTI)."
+                    Status = bothRevocationsPersistent ? "Pass" : "Warning",
+                    Evidence = bothRevocationsPersistent
+                        ? $"RS256 OAuth 2.0 & session tokens with persistent revocation registries ({sessionRevocationMode}; {oidcRevocationMode})."
+                        : $"RS256 OAuth 2.0 & session tokens with partial revocation durability: {sessionRevocationMode}; {oidcRevocationMode}."
                 },
                 new()
                 {

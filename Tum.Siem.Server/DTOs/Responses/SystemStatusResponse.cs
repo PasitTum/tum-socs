@@ -19,6 +19,16 @@ public sealed record SystemStatusResponse
     public string GlobalMerkleRoot { get; init; } = string.Empty;
     public int ActiveSigmaRules { get; init; }
     public string? NtpSynchronizedWith { get; init; }
+
+    /// <summary>Last measured offset of the NTP server's clock relative to this host, in milliseconds.</summary>
+    public double? NtpOffsetMs { get; init; }
+
+    public int? NtpStratum { get; init; }
+
+    public DateTimeOffset? NtpCheckedAtUtc { get; init; }
+
+    /// <summary>Why the clock is not reported as synchronized, if it is not.</summary>
+    public string? NtpError { get; init; }
     public int WormRetentionDays { get; init; }
     public DateTimeOffset TimestampUtc { get; init; } = DateTimeOffset.UtcNow;
 }

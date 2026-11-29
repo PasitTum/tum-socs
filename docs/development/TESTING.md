@@ -15,7 +15,7 @@ dotnet build Tum.Socs.sln -c Release
 dotnet test Tum.Socs.sln --configuration Release --no-build
 ```
 
-- Baseline on `develop` (`4d6ab87`): **412 / 412 tests passing** in `Tum.Log.Tests`, including:
+- Baseline on `develop`: **454 / 454 tests passing** in `Tum.Log.Tests`, including:
   - `CleanArchitectureTests` (`5` architecture boundary tests)
   - `TamperProofLogChainBoundedWindowTests`, `LedgerHashVersionTests`, `LedgerPiiScrubberTests`
   - `ClickHouseStorageWiringTests`, `ClickHouseQueryTests`, `ClickHouseSinkAdapterTests`

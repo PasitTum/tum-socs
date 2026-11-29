@@ -1,0 +1,175 @@
+name: TUM OpenSIEM Release Publisher
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override (without leading v, e.g. 2.0.0)'
+        required: false
+        default: '2.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    name: Build, Verify & Package Release Artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      semver: ${{ steps.version.outputs.semver }}
+      tag: ${{ steps.version.outputs.tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve & Validate Release Version
+        id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            RAW_VER="${REF_NAME#v}"
+          else
+            RAW_VER="${INPUT_VERSION:-2.0.0}"
+          fi
+          if echo "$RAW_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            IS_PRE="false"
+          elif echo "$RAW_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'; then
+            IS_PRE="true"
+          else
+            echo "Invalid release version format: $RAW_VER" >&2
+            exit 1
+          fi
+          echo "semver=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'Tum.Siem.Web/package-lock.json'
+
+      - name: Setup Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Build Web Console HUD
+        working-directory: Tum.Siem.Web
+        run: |
+          npm ci
+          npm run lint
+          npx tsc -b --noEmit
+          npm run build
+
+      - name: Restore, Build & Test Solution
+        env:
+          SEMVER: ${{ steps.version.outputs.semver }}
+        run: |
+          dotnet restore Tum.Socs.sln
+          dotnet build Tum.Socs.sln -c Release --no-restore "/p:SiemReleaseVersion=${SEMVER}"
+          dotnet test Tum.Socs.sln -c Release --no-build --verbosity minimal
+
+      - name: Package Release Archives, NuGet & Staged Helm Chart
+        env:
+          SEMVER: ${{ steps.version.outputs.semver }}
+          OWNER_LOWER: ${{ github.repository_owner }}
+        run: |
+          OWNER=$(printf '%s' "$OWNER_LOWER" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/tum-opensiem"
+          mkdir -p release-dist/server-linux-x64 release-dist/agent-linux-x64 release-dist/agent-win-x64 release-dist/assets release-dist/helm-stage
+
+          # Tum.Log SDK retains its own independent VersionPrefix (1.0.0) defined in Tum.Log.csproj.
+          dotnet pack Tum.Log/Tum.Log.csproj -c Release --no-build -o release-dist/assets
+
+          dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r linux-x64 --no-self-contained "/p:SiemReleaseVersion=${SEMVER}" -o release-dist/server-linux-x64
+          cp -r rules release-dist/server-linux-x64/rules
+
+          dotnet publish Tum.Siem.Agent/Tum.Siem.Agent.csproj -c Release -r linux-x64 --no-self-contained "/p:SiemReleaseVersion=${SEMVER}" -o release-dist/agent-linux-x64
+          dotnet publish Tum.Siem.Agent/Tum.Siem.Agent.csproj -c Release -r win-x64 --no-self-contained "/p:SiemReleaseVersion=${SEMVER}" -o release-dist/agent-win-x64
+
+          tar -czf "release-dist/assets/tum-opensiem-server-${SEMVER}-linux-x64.tar.gz" -C release-dist/server-linux-x64 .
+          tar -czf "release-dist/assets/tum-siem-agent-${SEMVER}-linux-x64.tar.gz" -C release-dist/agent-linux-x64 .
+          (cd release-dist/agent-win-x64 && zip -rq "../assets/tum-siem-agent-${SEMVER}-win-x64.zip" .)
+
+          cp -r deploy/helm/tum-opensiem/* release-dist/helm-stage/
+          sed -i "s|repository: tum-trust/tum-opensiem|repository: ${IMAGE}|g" release-dist/helm-stage/values.yaml
+          sed -i "s|tag: \"2.0.0\"|tag: \"${SEMVER}\"|g" release-dist/helm-stage/values.yaml
+          helm lint release-dist/helm-stage
+          helm template tum-opensiem release-dist/helm-stage > /dev/null
+          helm package release-dist/helm-stage --version "${SEMVER}" --app-version "${SEMVER}" -d release-dist/assets
+
+          (cd release-dist/assets && sha256sum * > SHA256SUMS.txt)
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tum-opensiem-release-assets
+          path: release-dist/assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Container Image & GitHub Release
+    needs: build-and-package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download Release Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tum-opensiem-release-assets
+          path: release-assets
+
+      - name: Build & Push Container Image to GHCR
+        env:
+          SEMVER: ${{ needs.build-and-package.outputs.semver }}
+          IS_PRE: ${{ needs.build-and-package.outputs.is_prerelease }}
+          OWNER_LOWER: ${{ github.repository_owner }}
+          CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OWNER=$(printf '%s' "$OWNER_LOWER" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/tum-opensiem"
+          printf '%s' "$CR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          if [ "$IS_PRE" = "true" ]; then
+            docker build --build-arg "SIEM_RELEASE_VERSION=${SEMVER}" -t "${IMAGE}:${SEMVER}" .
+            docker push "${IMAGE}:${SEMVER}"
+          else
+            docker build --build-arg "SIEM_RELEASE_VERSION=${SEMVER}" -t "${IMAGE}:${SEMVER}" -t "${IMAGE}:latest" .
+            docker push "${IMAGE}:${SEMVER}"
+            docker push "${IMAGE}:latest"
+          fi
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.build-and-package.outputs.tag }}
+          IS_PRE: ${{ needs.build-and-package.outputs.is_prerelease }}
+        run: |
+          PRE_FLAG=""
+          [ "$IS_PRE" = "true" ] && PRE_FLAG="--prerelease"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+          else
+            gh release create "$TAG_NAME" release-assets/* --generate-notes --title "$TAG_NAME" ${PRE_FLAG}
+          fi

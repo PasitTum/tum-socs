@@ -29,7 +29,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private readonly string _checkpointPath;
         private readonly int _batchSize;
         private readonly ILogger _logger;
+        private readonly SemaphoreSlim _gate = new(1, 1);
         private bool _initialized;
+        private GateRelease? _pauseLease;   // the live PauseAsync holder; null while a batch (or nobody) owns the gate
+        private bool _resetPending;         // a reset started but has not finished: never resume from the old checkpoint
 
         public ColumnarLedgerReplicator(
             IColumnarSinkAdapter sink,
@@ -44,7 +47,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             if (batchSize < 1) throw new ArgumentOutOfRangeException(nameof(batchSize));
             _batchSize = batchSize;
             _logger = logger ?? (ILogger)NullLogger<ColumnarLedgerReplicator>.Instance;
-            Checkpoint = LoadCheckpoint();
+            _resetPending = File.Exists(ResetMarkerPath);
+            Checkpoint = _resetPending ? null : LoadCheckpoint();
         }
 
         public StorageSinkType SinkType => _sink.SinkType;
@@ -61,10 +65,106 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// </summary>
         public async Task<int> ReplicateBatchAsync(CancellationToken cancellationToken = default)
         {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await ReplicateBatchLockedAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Stops replication until the returned handle is disposed: waits for an in-flight batch to finish and
+        /// keeps new ones from starting. A ledger purge holds this so no batch can re-insert purged rows.
+        /// </summary>
+        public async Task<IAsyncDisposable> PauseAsync(CancellationToken cancellationToken = default)
+        {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return _pauseLease = new GateRelease(this);
+        }
+
+        private string ResetMarkerPath => _checkpointPath + ".reset-pending";
+
+        /// <summary>
+        /// Empties the sink and forgets the checkpoint, so the projection matches a purged ledger and later
+        /// replication starts from the beginning of whatever the ledger then holds. Call only while paused.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">Replication is not paused.</exception>
+        public async Task ResetProjectionAsync(CancellationToken cancellationToken = default)
+        {
+            // A batch also holds the gate; only a live pause lease means no batch can save a stale checkpoint after this.
+            if (Volatile.Read(ref _pauseLease) == null)
+            {
+                throw new InvalidOperationException("Pause replication (PauseAsync) before resetting the projection.");
+            }
+
+            // Durable intent first: if truncation succeeds but the checkpoint cannot be removed (or we crash), the
+            // marker makes both this instance and a restart redo the reset instead of resuming from the old position.
+            // Pending first: if even the marker write fails, the next batch in this process still finishes the reset.
+            _resetPending = true;
+            Checkpoint = null;
+            await CompleteResetAsync(cancellationToken).ConfigureAwait(false);
+            _logger.LogWarning("Reset {Sink} projection and replication checkpoint (ledger purge).", _sink.SinkType);
+        }
+
+        private void WriteResetMarker()
+        {
+            string? dir = Path.GetDirectoryName(ResetMarkerPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            // Flushed to the device before truncation starts: a host crash must not lose the marker while the sink is
+            // already empty and the old checkpoint still on disk.
+            // ponytail: the directory entry is not fsynced (no portable .NET API); add a platform call if that matters.
+            using var marker = new FileStream(ResetMarkerPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            marker.Write(System.Text.Encoding.UTF8.GetBytes(DateTimeOffset.UtcNow.ToString("O")));
+            marker.Flush(flushToDisk: true);
+        }
+
+        private async Task CompleteResetAsync(CancellationToken cancellationToken)
+        {
+            WriteResetMarker();   // durable before every truncate attempt (idempotent rewrite on retries)
+            await _sink.TruncateAsync(cancellationToken).ConfigureAwait(false);
+            File.Delete(_checkpointPath);   // no-op when absent
+            File.Delete(ResetMarkerPath);
+            _resetPending = false;
+        }
+
+        private sealed class GateRelease : IAsyncDisposable
+        {
+            private ColumnarLedgerReplicator? _owner;
+
+            public GateRelease(ColumnarLedgerReplicator owner) => _owner = owner;
+
+            public ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _owner, null) is { } owner)
+                {
+                    Interlocked.CompareExchange(ref owner._pauseLease, null, this);
+                    owner._gate.Release();
+                }
+
+                return ValueTask.CompletedTask;
+            }
+        }
+
+        private async Task<int> ReplicateBatchLockedAsync(CancellationToken cancellationToken)
+        {
             if (!_initialized)
             {
                 await _sink.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 _initialized = true;
+            }
+
+            if (_resetPending)
+            {
+                _logger.LogWarning("Finishing an interrupted {Sink} projection reset before replicating.", _sink.SinkType);
+                await CompleteResetAsync(cancellationToken).ConfigureAwait(false);
             }
 
             var result = await _reader.ReadAsync(Checkpoint, _batchSize, cancellationToken).ConfigureAwait(false);

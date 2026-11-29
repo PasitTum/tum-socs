@@ -485,9 +485,20 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             </div>
           )}
 
-          <p className="text-[11px] text-[var(--ink-muted)] pt-4 border-t border-[var(--border-hairline)]">
-            © 2026 TUM Trust Security Inc.
-          </p>
+          <div className="pt-4 border-t border-[var(--border-hairline)] space-y-1 text-[11px] text-[var(--ink-muted)]">
+            <p>© 2026 TUM Trust Security Inc.</p>
+            <p>
+              AGPL-3.0-or-later ·{' '}
+              <a
+                href="https://github.com/TUMOhm/tum-socs"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline hover:text-[var(--ink-primary)]"
+              >
+                {isTh ? 'ซอร์สโค้ด (Corresponding Source)' : 'Corresponding Source'}
+              </a>
+            </p>
+          </div>
         </div>
       </main>
     </div>

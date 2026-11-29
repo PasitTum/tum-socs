@@ -62,13 +62,30 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             int skipped = 0;
             LedgerPosition? position = from;
 
-            int index = StartIndex(files, from, out long offset);
-            for (; index < files.Count && entries.Count < maxEntries; index++, offset = 0)
+            int index = StartIndex(files, from, out bool resumesInFile);
+            for (; index < files.Count && entries.Count < maxEntries; index++, resumesInFile = false)
             {
                 string name = files[index];
                 string path = Path.Combine(_directory, name);
+
+                // One handle per file: the checkpoint is validated against, read from, and re-fingerprinted from the
+                // same file, so a purge that replaces the path mid-read can't pair one file's offset with another's
+                // fingerprint (which would make the next pass skip the replacement's rows).
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                    ChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+                long offset = 0;
+                if (resumesInFile)
+                {
+                    // Same name but different content (recreated, e.g. after an admin purge) or shorter than the
+                    // checkpoint: the offset belongs to a file that no longer exists, so start this file over.
+                    bool recreated = from!.Fingerprint != null &&
+                                     !string.Equals(from.Fingerprint, ComputeFingerprint(fs), StringComparison.Ordinal);
+                    offset = !recreated && from.Offset <= fs.Length ? from.Offset : 0;
+                }
+
                 var state = new ScanState(maxEntries - entries.Count, offset, entries);
-                bool reachedEnd = await ReadFileAsync(path, state, cancellationToken).ConfigureAwait(false);
+                bool reachedEnd = await ReadFileAsync(fs, state, cancellationToken).ConfigureAwait(false);
                 skipped += state.Skipped;
 
                 // Keep the incoming position when nothing moved (avoids re-hashing on every idle poll).
@@ -76,7 +93,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                                  position.Offset == offset && state.Consumed == offset;
                 position = unchanged
                     ? position
-                    : new LedgerPosition(name, state.Consumed, state.Consumed > 0 ? ComputeFingerprint(path) : null);
+                    : new LedgerPosition(name, state.Consumed, state.Consumed > 0 ? ComputeFingerprint(fs) : null);
 
                 bool isLastFile = index == files.Count - 1;
                 if (!reachedEnd || (state.HasPartialLine && isLastFile))
@@ -92,9 +109,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             return new LedgerReadResult(entries, position, skipped);
         }
 
-        private int StartIndex(List<string> files, LedgerPosition? from, out long offset)
+        /// <param name="resumesInFile">True when the checkpointed file still exists, so its offset must be validated.</param>
+        private static int StartIndex(List<string> files, LedgerPosition? from, out bool resumesInFile)
         {
-            offset = 0;
+            resumesInFile = false;
             if (from == null)
             {
                 return 0;
@@ -103,14 +121,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             int exact = files.FindIndex(f => string.Equals(f, from.FileName, StringComparison.OrdinalIgnoreCase));
             if (exact >= 0)
             {
-                string path = Path.Combine(_directory, files[exact]);
-                long length = new FileInfo(path).Length;
-
-                // Same name but different content (recreated, e.g. after an admin purge) or shorter than the
-                // checkpoint: the offset belongs to a file that no longer exists, so start this file over.
-                bool recreated = from.Fingerprint != null &&
-                                 !string.Equals(from.Fingerprint, ComputeFingerprint(path), StringComparison.Ordinal);
-                offset = !recreated && from.Offset <= length ? from.Offset : 0;
+                resumesInFile = true;
                 return exact;
             }
 
@@ -119,10 +130,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             return later >= 0 ? later : files.Count;
         }
 
-        /// <summary>Hash of the file's first complete line; null if there is none yet.</summary>
-        private static string? ComputeFingerprint(string path)
+        /// <summary>Hash of the open file's first complete line; null if there is none yet. Leaves the stream position unspecified.</summary>
+        private static string? ComputeFingerprint(FileStream fs)
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            fs.Seek(0, SeekOrigin.Begin);
             var buffer = new byte[Math.Min(MaxFingerprintLineBytes, (int)Math.Min(fs.Length, int.MaxValue))];
             int read = 0, n;
             while (read < buffer.Length && (n = fs.Read(buffer, read, buffer.Length - read)) > 0)
@@ -135,10 +146,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         }
 
         /// <returns>True if the end of the file was reached (rather than the entry limit).</returns>
-        private static async Task<bool> ReadFileAsync(string path, ScanState state, CancellationToken cancellationToken)
+        private static async Task<bool> ReadFileAsync(FileStream fs, ScanState state, CancellationToken cancellationToken)
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
-                ChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
             fs.Seek(state.Consumed, SeekOrigin.Begin);
 
             var buffer = new byte[ChunkSize];

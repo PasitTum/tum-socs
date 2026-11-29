@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 
+using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Domain.Entities.Identity;
 namespace Tum.Siem.Application.Ports.Identity;
 
@@ -45,7 +46,10 @@ public interface IOidcProviderService
 
     /// <summary>
     /// Revokes an access token (by jti) or refresh token (revoking its entire token family) per RFC 7009.
+    /// Returns <c>false</c> for a token this provider does not recognize.
     /// </summary>
+    /// <exception cref="OidcRevocationStorageException">The revocation could not be persisted; answer with a
+    /// retryable error (HTTP 503) so the client retries.</exception>
     bool RevokeToken(string? token);
 
     /// <summary>
