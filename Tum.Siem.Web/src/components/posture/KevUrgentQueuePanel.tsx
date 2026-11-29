@@ -7,10 +7,12 @@ import { endpointDepthApi, type KevUrgentQueue } from '../../api/endpointDepthAp
 
 interface KevUrgentQueuePanelProps {
   isTh: boolean;
+  /** Changes whenever fleet findings are reloaded (e.g. after an agent scan), so the queue reloads with them. */
+  refreshKey?: number;
 }
 
 /** CISA KEV urgent queue: actively exploited findings on fleet hosts, overdue first, with the remediation countdown. */
-export const KevUrgentQueuePanel: React.FC<KevUrgentQueuePanelProps> = ({ isTh }) => {
+export const KevUrgentQueuePanel: React.FC<KevUrgentQueuePanelProps> = ({ isTh, refreshKey = 0 }) => {
   const [queue, setQueue] = useState<KevUrgentQueue | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -19,7 +21,10 @@ export const KevUrgentQueuePanel: React.FC<KevUrgentQueuePanelProps> = ({ isTh }
     endpointDepthApi
       .getKevUrgentQueue()
       .then((q) => {
-        if (!cancelled) setQueue(q);
+        if (!cancelled) {
+          setQueue(q);
+          setError(null);
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to load the KEV queue');
@@ -27,7 +32,7 @@ export const KevUrgentQueuePanel: React.FC<KevUrgentQueuePanelProps> = ({ isTh }
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshKey]);
 
   const countdown = (days: number) =>
     days < 0
