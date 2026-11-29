@@ -21,12 +21,12 @@ public sealed class NtpTimeSyncTests : IDisposable
     public void Dispose() => _server.Dispose();
 
     /// <summary>Answers one request like an NTP server whose clock is <paramref name="offset"/> ahead of ours.</summary>
-    private Task ServeOnceAsync(TimeSpan offset, byte stratum = 1, bool echoOriginate = true, byte mode = 4)
+    private Task ServeOnceAsync(TimeSpan offset, byte stratum = 1, bool echoOriginate = true, byte mode = 4, byte leap = 0)
         => Task.Run(async () =>
         {
             var request = await _server.ReceiveAsync();
             var reply = new byte[48];
-            reply[0] = (byte)(0x20 | mode);   // VN = 4
+            reply[0] = (byte)((leap << 6) | 0x20 | mode);   // VN = 4
             reply[1] = stratum;
             if (echoOriginate)
             {
@@ -77,6 +77,26 @@ public sealed class NtpTimeSyncTests : IDisposable
 
         Assert.False(result.Synchronized);
         Assert.Contains("stratum", result.Error);
+    }
+
+    [Fact]
+    public async Task Leap_Indicator_3_Means_Not_Synchronized()
+    {
+        var serve = ServeOnceAsync(TimeSpan.Zero, stratum: 2, leap: 3);
+        var result = await Client().CheckOnceAsync();
+        await serve;
+
+        Assert.False(result.Synchronized);
+        Assert.Contains("leap", result.Error);
+    }
+
+    [Fact]
+    public async Task Unresolvable_Host_Reports_Failure_Without_Throwing()
+    {
+        var result = await new NtpTimeSyncService("0.0.0.0", Port, timeout: TimeSpan.FromSeconds(1)).CheckOnceAsync();
+
+        Assert.False(result.Synchronized);
+        Assert.NotNull(result.Error);
     }
 
     [Fact]

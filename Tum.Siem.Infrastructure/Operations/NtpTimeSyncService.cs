@@ -76,8 +76,10 @@ public sealed class NtpTimeSyncService : BackgroundService, ITimeSyncStatus
         TimeSyncSnapshot snapshot;
         try
         {
-            var (offset, stratum) = await QueryAsync(cancellationToken).ConfigureAwait(false);
-            string? problem = stratum is 0 or > 15
+            var (offset, stratum, leap) = await QueryAsync(cancellationToken).ConfigureAwait(false);
+            string? problem = leap == 3
+                ? "server reported leap indicator 3 (clock not synchronized)"
+                : stratum is 0 or > 15
                 ? $"server reported unsynchronized stratum {stratum}"
                 : offset.Duration() > _maxDrift ? $"clock offset {offset.TotalMilliseconds:F0} ms exceeds {_maxDrift.TotalMilliseconds:F0} ms" : null;
             snapshot = new TimeSyncSnapshot(_server, _time.GetUtcNow(), offset, stratum, problem == null, problem);
@@ -86,7 +88,7 @@ public sealed class NtpTimeSyncService : BackgroundService, ITimeSyncStatus
                 _logger.LogWarning("NTP check against {Server}: {Problem}.", _server, problem);
             }
         }
-        catch (Exception ex) when (ex is SocketException or OperationCanceledException or InvalidDataException && !cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException or InvalidDataException or ArgumentException && !cancellationToken.IsCancellationRequested)
         {
             snapshot = new TimeSyncSnapshot(_server, _time.GetUtcNow(), null, null, false, $"NTP query failed: {ex.GetType().Name}");
             _logger.LogWarning("NTP check against {Server} failed: {Reason}.", _server, ex.GetType().Name);
@@ -97,12 +99,13 @@ public sealed class NtpTimeSyncService : BackgroundService, ITimeSyncStatus
     }
 
     /// <summary>SNTP v4 client request; offset = ((T2 - T1) + (T3 - T4)) / 2 per RFC 4330.</summary>
-    private async Task<(TimeSpan Offset, int Stratum)> QueryAsync(CancellationToken cancellationToken)
+    private async Task<(TimeSpan Offset, int Stratum, int Leap)> QueryAsync(CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_timeout);
 
-        var addresses = await Dns.GetHostAddressesAsync(_server, timeout.Token).ConfigureAwait(false);
+        // WaitAsync bounds the lookup even where the resolver ignores cancellation (blocking getaddrinfo on Unix).
+        var addresses = await Dns.GetHostAddressesAsync(_server, timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
         var address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses.First();
         using var udp = new UdpClient(address.AddressFamily);
 
@@ -125,7 +128,7 @@ public sealed class NtpTimeSyncService : BackgroundService, ITimeSyncStatus
         DateTimeOffset t2 = ReadTimestamp(r.AsSpan(32)); // receive
         DateTimeOffset t3 = ReadTimestamp(r.AsSpan(40)); // transmit
         var offset = TimeSpan.FromTicks(((t2 - t1).Ticks + (t3 - t4).Ticks) / 2);
-        return (offset, r[1]);
+        return (offset, r[1], r[0] >> 6);
     }
 
     /// <summary>Writes an NTP 64-bit timestamp (seconds since 1900 + fraction), big-endian.</summary>

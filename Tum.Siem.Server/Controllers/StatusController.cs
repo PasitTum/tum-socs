@@ -92,7 +92,7 @@ public sealed class StatusController : ControllerBase
             GlobalMerkleRoot = merkleRoot,
             ActiveSigmaRules = _sigmaEngine.ActiveRuleCount,
             // Only claim synchronization from a recent, in-tolerance measurement; otherwise null plus the reason.
-            NtpSynchronizedWith = time is { Synchronized: true } && DateTimeOffset.UtcNow - time.CheckedAtUtc < TimeSpan.FromMinutes(15)
+            NtpSynchronizedWith = time is { Synchronized: true } && DateTimeOffset.UtcNow - time.CheckedAtUtc is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(15)
                 ? time.Server
                 : null,
             NtpOffsetMs = time?.Offset?.TotalMilliseconds,
