@@ -1,0 +1,26 @@
+title: Sign-In Through An Adversary-in-the-Middle Phishing Kit
+id: 8e2f4a6b-1c3d-4e5f-9a7b-2d4c6e8f0a12
+status: experimental
+description: A successful sign-in carries artefacts of reverse-proxy phishing kits (Evilginx, Modlishka, Muraena), which relay the real login and steal the session cookie, defeating MFA.
+level: critical
+tags:
+    - attack.credential_access
+    - attack.t1557
+    - attack.t1539
+    - identity.aitm
+logsource:
+    category: authentication
+    product: tumlog
+detection:
+    selection:
+        EventName:
+            - 'AUTH.SUCCESS'
+            - 'AUTH.MFA_SUCCESS'
+        PayloadSanitized|contains:
+            - 'evilginx'
+            - 'modlishka'
+            - 'muraena'
+            - 'x-evilginx'
+    condition: selection
+falsepositives:
+    - Authorized red-team exercises
