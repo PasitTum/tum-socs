@@ -45,6 +45,13 @@ public sealed class AlertStormShield : IAlertDispatcher
         _time = timeProvider ?? TimeProvider.System;
     }
 
+    /// <summary>Delivery attempts for a storm summary that reached no channel before it is dropped (and logged).</summary>
+    public const int MaxSummaryAttempts = 3;
+
+    // Summaries that reached no channel, retried on the next flush or dispatch.
+    // ponytail: a 0 can't tell a failed channel from "no channel enabled", so retries are bounded instead.
+    private readonly List<(AlertNotification Summary, int Attempts)> _retry = new();
+
     /// <summary>Alerts held back so far (for diagnostics and tests).</summary>
     public long TotalSuppressed { get; private set; }
 
@@ -55,7 +62,7 @@ public sealed class AlertStormShield : IAlertDispatcher
         ArgumentNullException.ThrowIfNull(alert);
         string key = $"{alert.Title}|{alert.ClientIp}|{alert.StandardAction}";
         bool forward;
-        List<AlertNotification> summaries;
+        List<(AlertNotification, int)> summaries;
 
         lock (_lock)
         {
@@ -79,10 +86,7 @@ public sealed class AlertStormShield : IAlertDispatcher
             }
         }
 
-        foreach (var summary in summaries)
-        {
-            await _inner.DispatchAlertAsync(summary, cancellationToken).ConfigureAwait(false);
-        }
+        await SendSummariesAsync(summaries, cancellationToken).ConfigureAwait(false);
 
         // The result is this alert's own delivery count (0 when held back), never the summaries'.
         return forward ? await _inner.DispatchAlertAsync(alert, cancellationToken).ConfigureAwait(false) : 0;
@@ -91,21 +95,47 @@ public sealed class AlertStormShield : IAlertDispatcher
     /// <summary>Sends the summaries of windows that have ended (also done on every dispatch).</summary>
     public async Task FlushExpired(CancellationToken cancellationToken = default)
     {
-        List<AlertNotification> summaries;
+        List<(AlertNotification, int)> summaries;
         lock (_lock)
         {
             summaries = CollectExpiredLocked(_time.GetUtcNow());
         }
 
-        foreach (var summary in summaries)
+        await SendSummariesAsync(summaries, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Sends summaries; one that reached no channel is kept for another attempt (up to <see cref="MaxSummaryAttempts"/>).
+    /// One that reached any channel is never replayed.
+    /// </summary>
+    private async Task SendSummariesAsync(List<(AlertNotification Summary, int Attempts)> summaries, CancellationToken cancellationToken)
+    {
+        foreach (var (summary, attempts) in summaries)
         {
-            await _inner.DispatchAlertAsync(summary, cancellationToken).ConfigureAwait(false);
+            int delivered = 0;
+            try
+            {
+                delivered = await _inner.DispatchAlertAsync(summary, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // treated as not delivered
+            }
+
+            if (delivered == 0 && attempts + 1 < MaxSummaryAttempts)
+            {
+                lock (_lock)
+                {
+                    _retry.Add((summary, attempts + 1));
+                }
+            }
         }
     }
 
-    private List<AlertNotification> CollectExpiredLocked(DateTimeOffset now)
+    private List<(AlertNotification, int)> CollectExpiredLocked(DateTimeOffset now)
     {
-        var summaries = new List<AlertNotification>();
+        var summaries = new List<(AlertNotification, int)>(_retry);
+        _retry.Clear();
         while (_expiry.Count > 0 && now - _expiry.Peek().Start >= Window)
         {
             var (start, key) = _expiry.Dequeue();
@@ -116,7 +146,7 @@ public sealed class AlertStormShield : IAlertDispatcher
 
             if (bucket.Suppressed > 0 && bucket.Sample is { } sample)
             {
-                summaries.Add(new AlertNotification
+                summaries.Add((new AlertNotification
                 {
                     Title = $"Alert storm collapsed: {bucket.Suppressed} more '{sample.Title}'",
                     Description = $"{bucket.Count} identical alerts ('{sample.Title}' from {sample.ClientIp}) in {Window.TotalSeconds:F0} s; the first {BurstPerWindow} were delivered and {bucket.Suppressed} collapsed into this summary. Distinct alerts were not affected.",
@@ -126,7 +156,7 @@ public sealed class AlertStormShield : IAlertDispatcher
                     Environment = sample.Environment,
                     StandardAction = "ALERT_STORM_SUMMARY",
                     MitreTechniques = sample.MitreTechniques
-                });
+                }, 0));
             }
 
             _buckets.Remove(key);
