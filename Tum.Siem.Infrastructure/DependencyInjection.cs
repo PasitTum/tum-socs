@@ -108,6 +108,7 @@ public static class DependencyInjection
             opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
             opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
+            Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts);
         });
 
         // 2. Analytics & Query Engines
@@ -147,6 +148,10 @@ public static class DependencyInjection
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
         services.AddHttpClient();
+        services.AddHttpClient(AiThreatAnalyzerService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddHttpClient(OidcFederationService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(

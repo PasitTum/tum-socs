@@ -23,7 +23,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     /// enforcing 90-day WORM retention under Thai Computer Crime Act B.E. 2560 Section 26.
     /// Fully optimized for .NET 8/10 Native AOT via source-generated JSON serialization.
     /// </summary>
-    public class TamperProofLogChain : ITamperProofLogStorage
+    public class TamperProofLogChain : ITamperProofLogStorage, ILedgerEntryCountProvider
     {
         private const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -45,6 +45,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private long _totalEntryCount;
         private string _lastBlockHash = GenesisHash;
         private string _currentMerkleRoot = GenesisHash;
+        private bool _startupCorruptionDetected;
+
+        /// <inheritdoc />
+        public long TotalEntryCount => Volatile.Read(ref _totalEntryCount);
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TamperProofLogChain"/> class.
@@ -144,6 +148,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 _totalEntryCount = 0;
                 _lastBlockHash = GenesisHash;
                 _currentMerkleRoot = GenesisHash;
+                _startupCorruptionDetected = false;
             }
             finally
             {
@@ -258,7 +263,12 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             string expectedPrev = GenesisHash;
             string rollingMerkle = GenesisHash;
             long diskEntryCount = 0;
-            bool intact = true;
+            bool intact = !_startupCorruptionDetected;
+
+            if (!intact && stopOnFirstBreak)
+            {
+                return false;
+            }
 
             foreach (string file in GetLedgerFilesInOrder())
             {
@@ -343,6 +353,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         _currentMerkleRoot = entry.MerkleRoot;
                         _totalEntryCount++;
                         AddToRecentWindow(entry);
+                    }
+                    else
+                    {
+                        _startupCorruptionDetected = true;
                     }
                 }
             }

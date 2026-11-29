@@ -1686,4 +1686,136 @@ public sealed class OAuth2OidcTests
             CleanupDir(dir);
         }
     }
+
+    [Fact]
+    public void ValidateAccessToken_Should_Enforce_Issuer_Audience_And_Persist_Revocations()
+    {
+        string dir = CreateTempDir("oidc_revocation");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 14, 0, 0, TimeSpan.Zero));
+            var extra = new Dictionary<string, string?> { ["Oidc:Issuer"] = TestIssuer };
+            var (auth, _) = CreateProvider(dir, clock, extra);
+
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Oidc:Issuer"] = TestIssuer
+                })
+                .Build();
+
+            string validToken;
+            string foreignIssuerJwt;
+            string wrongAudienceJwt;
+
+            using (var provider1 = new OidcProviderService(auth, config, timeProvider: clock))
+            {
+                var (verifier, challenge) = CreatePkceS256Pair();
+                var authRes = provider1.AuthorizeWithCredentials(new OAuth2AuthorizeRequest
+                {
+                    ClientId = OidcProviderService.DefaultClientId,
+                    RedirectUri = AllowedRedirectUri,
+                    ResponseType = "code",
+                    CodeChallenge = challenge,
+                    CodeChallengeMethod = "S256",
+                    Username = "admin",
+                    Password = "AdminOidcPassword!2026"
+                }, TestIssuer);
+                Assert.True(authRes.Succeeded);
+
+                var tokenRes = provider1.ExchangeToken(new OAuth2TokenRequest
+                {
+                    GrantType = "authorization_code",
+                    Code = authRes.Value!.Code,
+                    ClientId = OidcProviderService.DefaultClientId,
+                    RedirectUri = AllowedRedirectUri,
+                    CodeVerifier = verifier
+                }, TestIssuer);
+                Assert.True(tokenRes.Succeeded);
+                validToken = tokenRes.Value!.AccessToken;
+
+                var pemPath = Path.Combine(dir, "oidc_signing_key.pem");
+                using var rsa = RSA.Create();
+                rsa.ImportFromPem(File.ReadAllText(pemPath));
+                var creds = new SigningCredentials(new RsaSecurityKey(rsa), SecurityAlgorithms.RsaSha256);
+                var jwtHandler = new JwtSecurityTokenHandler();
+
+                foreignIssuerJwt = jwtHandler.WriteToken(jwtHandler.CreateToken(new SecurityTokenDescriptor
+                {
+                    Issuer = "https://attacker.evil.example",
+                    Audience = OidcProviderService.DefaultClientId,
+                    NotBefore = clock.GetUtcNow().UtcDateTime,
+                    Expires = clock.GetUtcNow().AddMinutes(10).UtcDateTime,
+                    Subject = new ClaimsIdentity(new[]
+                    {
+                        new Claim(JwtRegisteredClaimNames.Sub, "admin"),
+                        new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+                        new Claim("token_use", "access"),
+                        new Claim("auth_source", "local"),
+                        new Claim("preferred_username", "admin")
+                    }),
+                    SigningCredentials = creds
+                }));
+
+                wrongAudienceJwt = jwtHandler.WriteToken(jwtHandler.CreateToken(new SecurityTokenDescriptor
+                {
+                    Issuer = TestIssuer,
+                    Audience = "untrusted-client",
+                    NotBefore = clock.GetUtcNow().UtcDateTime,
+                    Expires = clock.GetUtcNow().AddMinutes(10).UtcDateTime,
+                    Subject = new ClaimsIdentity(new[]
+                    {
+                        new Claim(JwtRegisteredClaimNames.Sub, "admin"),
+                        new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+                        new Claim("token_use", "access"),
+                        new Claim("auth_source", "local"),
+                        new Claim("preferred_username", "admin")
+                    }),
+                    SigningCredentials = creds
+                }));
+
+                string missingAuthSourceJwt = jwtHandler.WriteToken(jwtHandler.CreateToken(new SecurityTokenDescriptor
+                {
+                    Issuer = TestIssuer,
+                    Audience = OidcProviderService.DefaultClientId,
+                    NotBefore = clock.GetUtcNow().UtcDateTime,
+                    Expires = clock.GetUtcNow().AddMinutes(10).UtcDateTime,
+                    Subject = new ClaimsIdentity(new[]
+                    {
+                        new Claim(JwtRegisteredClaimNames.Sub, "admin"),
+                        new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+                        new Claim("token_use", "access"),
+                        new Claim("preferred_username", "admin")
+                    }),
+                    SigningCredentials = creds
+                }));
+
+                var validated = provider1.ValidateAccessToken(validToken);
+                Assert.NotNull(validated);
+                Assert.True(validated!.IsLocalAccount);
+                Assert.Null(provider1.ValidateAccessToken(foreignIssuerJwt));
+                Assert.Null(provider1.ValidateAccessToken(wrongAudienceJwt));
+                Assert.Null(provider1.ValidateAccessToken(missingAuthSourceJwt));
+                Assert.True(provider1.RevokeToken(validToken));
+            }
+
+            // Revoked JTI remains rejected after OidcProviderService restart
+            using (var provider2 = new OidcProviderService(auth, config, timeProvider: clock))
+            {
+                Assert.Null(provider2.ValidateAccessToken(validToken));
+            }
+
+            // Corrupted revocation file fails closed on ValidateAccessToken
+            File.WriteAllText(Path.Combine(dir, "oidc_revoked_jtis.json"), "{corrupt-json");
+            using (var provider3 = new OidcProviderService(auth, config, timeProvider: clock))
+            {
+                Assert.Null(provider3.ValidateAccessToken(validToken));
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }

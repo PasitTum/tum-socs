@@ -226,19 +226,22 @@ public sealed class ComplianceController : ControllerBase
         var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(500, cancellationToken);
         bool intact = snapshot.ChainIntact;
         var entries = snapshot.RecentEntries;
+        int checkedCount = _storage is ILedgerEntryCountProvider counter
+            ? (int)Math.Min(counter.TotalEntryCount, int.MaxValue)
+            : entries.Count;
         string headHash = entries.Count > 0 ? entries[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = entries.Count > 0 ? entries[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
 
         string diag = intact
-            ? entries.Count == 0
+            ? checkedCount == 0
                 ? "WORM Ledger อยู่ในสถานะ Genesis (ยังไม่มีข้อมูล Log หรือเพิ่งล้างข้อมูลสะอาด)"
-                : $"ตรวจสอบความสมบูรณ์ของสายโซ่ SHA-256 ผ่านครบทุกบล็อก ({entries.Count} รายการล่าสุด)"
+                : $"ตรวจสอบความสมบูรณ์ของสายโซ่ SHA-256 ผ่านครบทุกบล็อก ({checkedCount} รายการ)"
             : "ตรวจพบความไม่สอดคล้องของสายโซ่แฮช SHA-256 บนดิสก์ (อาจเกิดจากไฟล์ Log รูปแบบเก่าก่อนอัปเกรดโครงสร้างแฮช หรือมีการแก้ไขไฟล์โดยตรง) — ผู้ดูแลระบบสามารถล้างข้อมูลทดสอบคืนสู่ Genesis ได้ที่เมนู 'เครื่องมือปฏิบัติการ -> คลังชุดข้อมูล'";
 
         return Ok(new WormVerifyResponse
         {
             ChainIntact = intact,
-            CheckedEntries = entries.Count,
+            CheckedEntries = checkedCount,
             HeadHash = headHash,
             MerkleRoot = merkleRoot,
             DiagnosticMessage = diag,

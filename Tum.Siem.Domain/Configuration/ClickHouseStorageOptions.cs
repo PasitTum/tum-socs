@@ -42,27 +42,16 @@ public sealed class ClickHouseStorageOptions
     {
         get
         {
-            string identity = $"{NormalizeEndpointForIdentity(Endpoint)}|{Database}|{Table}";
+            string trimmedEndpoint = Endpoint?.Trim().TrimEnd('/') ?? string.Empty;
+        string normalizedEndpoint = Uri.TryCreate(trimmedEndpoint, UriKind.Absolute, out var endpointUri)
+            ? endpointUri.GetLeftPart(UriPartial.Authority).ToLowerInvariant() + endpointUri.AbsolutePath.TrimEnd('/')
+            : trimmedEndpoint;
+        string identity = $"{normalizedEndpoint}|{Database}|{Table}";
             string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity)));
             return $"clickhouse-{hash[..12].ToLowerInvariant()}.checkpoint.json";
         }
     }
 
-    /// <summary>
-    /// Scheme and host are case-insensitive, so they are lowercased; the path is not (a reverse proxy may route
-    /// <c>/Blue</c> and <c>/blue</c> to different ClickHouse servers), so its case is kept.
-    /// </summary>
-    private static string NormalizeEndpointForIdentity(string? endpoint)
-    {
-        string trimmed = (endpoint ?? string.Empty).Trim().TrimEnd('/');
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
-        {
-            return trimmed;
-        }
-
-        string authority = uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port}";
-        return $"{uri.Scheme.ToLowerInvariant()}://{authority.ToLowerInvariant()}{uri.AbsolutePath.TrimEnd('/')}";
-    }
 
     /// <summary>
     /// Fails start-up if credentials would cross a network in cleartext without an explicit opt-in.

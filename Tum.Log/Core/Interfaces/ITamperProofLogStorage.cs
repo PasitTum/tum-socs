@@ -75,4 +75,16 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         /// <returns>Formatted JSON or markdown compliance audit bundle with Merkle root verification.</returns>
         Task<string> ExportComplianceAuditLogAsync(DateTimeOffset fromUtc, DateTimeOffset toUtc, CancellationToken cancellationToken = default);
     }
+
+    /// <summary>
+    /// Optional extension interface allowing storage engines to expose total persisted ledger entry count
+    /// without materializing all historical entries in memory.
+    /// </summary>
+    public interface ILedgerEntryCountProvider
+    {
+        /// <summary>
+        /// Total number of entries currently recorded in the durable ledger chain.
+        /// </summary>
+        long TotalEntryCount { get; }
+    }
 }

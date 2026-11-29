@@ -24,16 +24,6 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
     private readonly ILogger<DatasetIngestionService> _logger;
     private readonly IReadOnlyList<ColumnarLedgerReplicator> _replicators;
 
-    /// <summary>
-    /// Files the telemetry store owns in the storage directory. The same directory also holds control-plane
-    /// state (users_registry.json, permission_groups.json, ai_provider_config.json, alert_channels.json, ...),
-    /// which a telemetry purge must never touch, so this is an allow-list, not a broad <c>*.json*</c> glob.
-    /// </summary>
-    private static readonly string[] TelemetryFilePatterns =
-    {
-        LedgerFileReader.FilePattern,   // tumlog_*.jsonl: the WORM ledger
-        "*.tumlog*",                    // legacy ledger files
-    };
 
     public DatasetIngestionService(
         IEventIngestionPipeline pipeline,
@@ -165,9 +155,8 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
 
             if (Directory.Exists(storageDir))
             {
-                var files = TelemetryFilePatterns
-                    .SelectMany(pattern => Directory.GetFiles(storageDir, pattern))
-                    .Distinct(StringComparer.OrdinalIgnoreCase);
+                var files = Directory.GetFiles(storageDir, "tumlog_*.jsonl")
+                    .Concat(Directory.GetFiles(storageDir, "*.tumlog*"));
 
                 var failedFiles = new List<string>();
                 foreach (var file in files)

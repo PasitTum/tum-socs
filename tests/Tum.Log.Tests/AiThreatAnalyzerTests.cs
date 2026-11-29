@@ -875,4 +875,49 @@ public sealed class AiThreatAnalyzerTests
             CleanupDir(dir);
         }
     }
+
+    [Fact]
+    public async Task UpdateConfig_Should_Block_Cleartext_Remote_ApiKey_And_LinkLocal_Metadata()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var service = CreateService(dir);
+
+            var cleartextEx = await Assert.ThrowsAsync<AiProviderValidationException>(() =>
+                service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+                {
+                    Enabled = true,
+                    Provider = "openai-compatible",
+                    BaseUrl = "http://ai.corp.internal:8080/v1",
+                    Model = "gpt-4o",
+                    ApiKey = "sk-sensitive-cleartext-key"
+                }));
+            Assert.Contains("HTTPS", cleartextEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            foreach (string ssrfUrl in new[]
+            {
+                "http://169.254.0.1/latest",
+                "http://100.100.100.200/latest/meta-data",
+                "http://0.0.0.0:11434",
+                "http://[fe80::1]:8080",
+                "http://[fd00::1]:8080",
+                "http://user:pass@localhost:11434"
+            })
+            {
+                await Assert.ThrowsAsync<AiProviderValidationException>(() =>
+                    service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+                    {
+                        Enabled = true,
+                        Provider = "ollama",
+                        BaseUrl = ssrfUrl,
+                        Model = "llama3"
+                    }));
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }
