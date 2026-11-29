@@ -55,7 +55,8 @@ public class LogQueryTimeWindowTests
 
         var age = DateTimeOffset.UtcNow - store.Last!.FromUtc!.Value;
         Assert.InRange(age, TimeSpan.FromHours(24) - TimeSpan.FromMinutes(1), TimeSpan.FromHours(24) + TimeSpan.FromMinutes(1));
-        Assert.Null(store.Last.ToUtc);
+        Assert.InRange(DateTimeOffset.UtcNow - store.Last.ToUtc!.Value, TimeSpan.Zero, TimeSpan.FromMinutes(1));   // default end: now
+        Assert.Equal(TimeSpan.FromHours(24), store.Last.ToUtc.Value - store.Last.FromUtc.Value);
     }
 
     [Fact]
@@ -80,6 +81,17 @@ public class LogQueryTimeWindowTests
         await controller.Query(new QueryLogsRequest { ToUtc = to });
 
         Assert.Equal(to - LogsController.DefaultQueryWindow, store.Last!.FromUtc);
+    }
+
+    [Fact]
+    public async Task End_Too_Early_For_The_Default_Window_Is_A_Bad_Request_Not_A_Crash()
+    {
+        var (controller, store) = Create();
+
+        var result = await controller.Query(new QueryLogsRequest { ToUtc = DateTimeOffset.MinValue });
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Null(store.Last);
     }
 
     [Fact]
