@@ -46,7 +46,13 @@ public sealed class SiemServerClient : IDisposable
         }
         else
         {
-            _httpClient = new HttpClient
+            var handler = new SocketsHttpHandler
+            {
+                // CWE-441 defense: never automatically follow HTTP redirects so X-Agent-Token cannot leak cross-origin.
+                AllowAutoRedirect = false,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+            };
+            _httpClient = new HttpClient(handler, disposeHandler: true)
             {
                 Timeout = TimeSpan.FromSeconds(Math.Clamp(options.HttpTimeoutSeconds, 1, 120))
             };

@@ -560,5 +560,29 @@ namespace Tum.Trust.Security.Tests
                 Assert.Equal(1, authFailHandler.CallCount);
             }
         }
+
+        [Fact]
+        public void Validate_Should_Reject_Cleartext_NonLoopback_ServerUrl_Unless_Allowed()
+        {
+            var remoteHttp = new AgentOptions
+            {
+                ServerUrl = "http://siem.internal:5000",
+                AgentId = "agt-1234567890ab",
+                AgentToken = "secret-agent-token-xyz",
+                AllowInsecureTransport = false
+            };
+            Assert.Contains(remoteHttp.Validate(requireServerCredentials: true), e => e.Contains("https://", StringComparison.OrdinalIgnoreCase));
+
+            remoteHttp.AllowInsecureTransport = true;
+            Assert.Empty(remoteHttp.Validate(requireServerCredentials: true));
+
+            var loopbackHttp = new AgentOptions
+            {
+                ServerUrl = "http://localhost:5000",
+                AgentId = "agt-1234567890ab",
+                AgentToken = "secret-agent-token-xyz"
+            };
+            Assert.Empty(loopbackHttp.Validate(requireServerCredentials: true));
+        }
     }
 }

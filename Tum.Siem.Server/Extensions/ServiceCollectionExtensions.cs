@@ -17,6 +17,7 @@ namespace Tum.Siem.Server.Extensions;
 public static class ServiceCollectionExtensions
 {
     public const string AuthRateLimitPolicyName = "auth-endpoint-limit";
+    public const string StatusRateLimitPolicyName = "status-endpoint-limit";
 
     public static IServiceCollection AddSiemInfrastructure(
         this IServiceCollection services,
@@ -148,6 +149,23 @@ public static class ServiceCollectionExtensions
                     _ => new FixedWindowRateLimiterOptions
                     {
                         PermitLimit = authPermitLimit,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0,
+                        AutoReplenishment = true
+                    });
+            });
+
+            int statusPermitLimit = int.TryParse(configuration["Status:RateLimitPerMinute"], out int configuredStatusLimit) && configuredStatusLimit > 0
+                ? configuredStatusLimit
+                : 60;
+            options.AddPolicy(StatusRateLimitPolicyName, httpContext =>
+            {
+                string partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                return RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey,
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = statusPermitLimit,
                         Window = TimeSpan.FromMinutes(1),
                         QueueLimit = 0,
                         AutoReplenishment = true

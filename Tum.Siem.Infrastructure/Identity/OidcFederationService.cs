@@ -1750,6 +1750,7 @@ public sealed class OidcFederationService : IOidcFederationService
             }
 
             File.Move(tempPath, _configFilePath, overwrite: true);
+            OutboundHttpSecurity.RestrictUnixFilePermissions(_configFilePath);
         }
         finally
         {

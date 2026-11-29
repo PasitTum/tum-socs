@@ -112,6 +112,7 @@ public sealed class ComplianceController : ControllerBase
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _piiSanitizer = piiSanitizer ?? throw new ArgumentNullException(nameof(piiSanitizer));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
+        ApplyPersistedPolicyIfPresent(_options);
     }
 
     [Authorize(Policy = SiemPermissions.ComplianceRead)]
@@ -224,19 +225,22 @@ public sealed class ComplianceController : ControllerBase
     {
         bool intact = await _storage.VerifyChainIntegrityAsync(cancellationToken);
         var entries = await _storage.GetRecentEntriesAsync(500, cancellationToken);
+        int checkedCount = _storage is ILedgerEntryCountProvider counter
+            ? (int)Math.Min(counter.TotalEntryCount, int.MaxValue)
+            : entries.Count;
         string headHash = entries.Count > 0 ? entries[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = entries.Count > 0 ? entries[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
 
         string diag = intact
-            ? entries.Count == 0
+            ? checkedCount == 0
                 ? "WORM Ledger อยู่ในสถานะ Genesis (ยังไม่มีข้อมูล Log หรือเพิ่งล้างข้อมูลสะอาด)"
-                : $"ตรวจสอบความสมบูรณ์ของสายโซ่ SHA-256 ผ่านครบทุกบล็อก ({entries.Count} รายการล่าสุด)"
+                : $"ตรวจสอบความสมบูรณ์ของสายโซ่ SHA-256 ผ่านครบทุกบล็อก ({checkedCount} รายการ)"
             : "ตรวจพบความไม่สอดคล้องของสายโซ่แฮช SHA-256 บนดิสก์ (อาจเกิดจากไฟล์ Log รูปแบบเก่าก่อนอัปเกรดโครงสร้างแฮช หรือมีการแก้ไขไฟล์โดยตรง) — ผู้ดูแลระบบสามารถล้างข้อมูลทดสอบคืนสู่ Genesis ได้ที่เมนู 'เครื่องมือปฏิบัติการ -> คลังชุดข้อมูล'";
 
         return Ok(new WormVerifyResponse
         {
             ChainIntact = intact,
-            CheckedEntries = entries.Count,
+            CheckedEntries = checkedCount,
             HeadHash = headHash,
             MerkleRoot = merkleRoot,
             DiagnosticMessage = diag,
@@ -391,6 +395,91 @@ public sealed class ComplianceController : ControllerBase
         catch
         {
             // Non-fatal if storage directory is read-only; live in-memory policy still applies
+        }
+    }
+
+    private static void ApplyPersistedPolicyIfPresent(TumLogOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.StorageDirectory))
+        {
+            return;
+        }
+
+        string path = Path.Combine(options.StorageDirectory, "compliance_policy.json");
+        lock (PolicyLock)
+        {
+            if (!System.IO.File.Exists(path))
+            {
+                return;
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(path));
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    return;
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.EnableAutoPiiMasking), out var autoMask) && autoMask.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.EnableAutoPiiMasking = autoMask.GetBoolean();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.WormRetentionDays), out var retention) &&
+                    retention.TryGetInt32(out int days) &&
+                    days is >= 90 and <= 3650)
+                {
+                    options.WormRetentionDays = days;
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.NtpServerHost), out var ntp) &&
+                    ntp.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(ntp.GetString()))
+                {
+                    options.NtpServerHost = ntp.GetString()!.Trim();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.MaskThaiNationalId), out var maskId) && maskId.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.MaskThaiNationalId = maskId.GetBoolean();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.MaskCreditCard), out var maskCard) && maskCard.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.MaskCreditCard = maskCard.GetBoolean();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.MaskPhoneNumber), out var maskPhone) && maskPhone.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.MaskPhoneNumber = maskPhone.GetBoolean();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.MaskEmailAddress), out var maskEmail) && maskEmail.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.MaskEmailAddress = maskEmail.GetBoolean();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.MaskPassportNumber), out var maskPass) && maskPass.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.MaskPassportNumber = maskPass.GetBoolean();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.MaskBearerToken), out var maskJwt) && maskJwt.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.MaskBearerToken = maskJwt.GetBoolean();
+                }
+
+                if (root.TryGetProperty(nameof(TumLogOptions.MaskSecretsAndPasswords), out var maskSec) && maskSec.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    options.MaskSecretsAndPasswords = maskSec.GetBoolean();
+                }
+            }
+            catch
+            {
+                // Keep configured options if persisted policy JSON is malformed or temporarily unreadable.
+            }
         }
     }
 }

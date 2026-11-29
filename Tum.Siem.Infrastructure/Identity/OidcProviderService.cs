@@ -45,6 +45,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
     private const string TokenUseClaim = "token_use";
     private const string AccessTokenUse = "access";
     private const string IdTokenUse = "id";
+    private const string AuthSourceClaim = "auth_source";
+    private const string RevokedJtisFileName = "oidc_revoked_jtis.json";
+    private const string IssuedIssuersFileName = "oidc_issued_issuers.json";
 
     private static readonly string[] DefaultCallbackPaths =
     [
@@ -117,10 +120,15 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     private readonly ConcurrentDictionary<string, AuthorizationCodeEntry> _authorizationCodes = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedJtis = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _issuedIssuers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, RefreshTokenEntry> _refreshTokens = new(StringComparer.Ordinal);
     private readonly HashSet<string> _revokedFamilies = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<(string Jti, DateTimeOffset ExpiresAtUtc)>> _familyAccessJtis = new(StringComparer.Ordinal);
     private readonly object _refreshLock = new();
+    private readonly object _persistenceLock = new();
+    private readonly string? _configuredIssuer;
+    private readonly string? _revokedJtisFilePath;
+    private readonly string? _issuedIssuersFilePath;
     private bool _disposed;
 
     public OidcProviderService(
@@ -141,7 +149,21 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         _allowedOrigins = ResolveAllowedOrigins(configuration, siemOptions?.Value);
         _staticAllowedRedirectUris = ResolveStaticRedirectUris(configuration, _allowedOrigins);
 
+        string? configuredIssuerRaw = configuration["Oidc:Issuer"];
+        if (!string.IsNullOrWhiteSpace(configuredIssuerRaw))
+        {
+            _configuredIssuer = NormalizeIssuer(configuredIssuerRaw);
+            _issuedIssuers[_configuredIssuer] = 0;
+        }
+
         string? storageDirectory = ResolveStorageDirectory(configuration, siemOptions?.Value);
+        if (!string.IsNullOrWhiteSpace(storageDirectory))
+        {
+            _revokedJtisFilePath = Path.Combine(storageDirectory, RevokedJtisFileName);
+            _issuedIssuersFilePath = Path.Combine(storageDirectory, IssuedIssuersFileName);
+            LoadPersistedTokenMetadata();
+        }
+
         _signingRsa = LoadOrCreateSigningKey(storageDirectory);
 
         RSAParameters publicParams = _signingRsa.ExportParameters(includePrivateParameters: false);
@@ -377,8 +399,10 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 IssuerSigningKey = _publicSigningKey,
                 RequireSignedTokens = true,
                 ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
-                ValidateIssuer = false,
-                ValidateAudience = false,
+                ValidateIssuer = true,
+                IssuerValidator = (issuer, _, _) => ValidateTokenIssuer(issuer),
+                ValidateAudience = true,
+                ValidAudiences = _allowedClientIds,
                 ValidateLifetime = true,
                 RequireExpirationTime = true,
                 ClockSkew = TimeSpan.Zero,
@@ -420,6 +444,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             string role = principal.FindFirst("role")?.Value ?? string.Empty;
             string department = principal.FindFirst("department")?.Value ?? string.Empty;
             string scope = principal.FindFirst("scope")?.Value ?? string.Empty;
+            bool isLocalAccount = string.Equals(principal.FindFirst(AuthSourceClaim)?.Value, "local", StringComparison.Ordinal);
 
             List<string> permissions = ExtractPermissions(principal);
 
@@ -433,6 +458,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 Jti = jti,
                 Scope = scope,
                 Permissions = permissions,
+                IsLocalAccount = isLocalAccount,
                 IssuedAtUtc = new DateTimeOffset(jwt.ValidFrom, TimeSpan.Zero),
                 ExpiresAtUtc = new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero)
             };
@@ -479,8 +505,10 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 IssuerSigningKey = _publicSigningKey,
                 RequireSignedTokens = true,
                 ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
-                ValidateIssuer = false,
-                ValidateAudience = false,
+                ValidateIssuer = true,
+                IssuerValidator = (issuer, _, _) => ValidateTokenIssuer(issuer),
+                ValidateAudience = true,
+                ValidAudiences = _allowedClientIds,
                 ValidateLifetime = false,
                 RequireExpirationTime = true
             };
@@ -500,6 +528,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             PruneExpiredRevokedJtis(now);
             DateTimeOffset expiresAtUtc = new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero);
             _revokedJtis[jti] = expiresAtUtc > now ? expiresAtUtc : now.AddMinutes(5);
+            PersistRevokedJtis();
             _logger.LogInformation("Revoked OIDC JWT jti '{Jti}' via RFC 7009.", jti);
             return true;
         }
@@ -822,6 +851,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         DateTimeOffset now = _timeProvider.GetUtcNow();
         DateTimeOffset accessExp = now.AddSeconds(_accessTokenLifetimeSeconds);
         string issuer = NormalizeIssuer(issuerBaseUrl);
+        RecordIssuedIssuer(issuer);
         string accessJti = Guid.NewGuid().ToString("N");
         string idJti = Guid.NewGuid().ToString("N");
         IReadOnlyList<string> permissions = user.Permissions is { Count: > 0 }
@@ -837,6 +867,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             new(JwtRegisteredClaimNames.Jti, accessJti),
             new(JwtRegisteredClaimNames.Iat, now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
             new(TokenUseClaim, AccessTokenUse),
+            new(AuthSourceClaim, user.IsLocalAccount ? "local" : "federated"),
             new("scope", scope),
             new("role", user.Role),
             new("preferred_username", user.Username),
@@ -952,6 +983,11 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             foreach (var (jti, exp) in jtis)
             {
                 _revokedJtis[jti] = exp > now ? exp : now.AddMinutes(5);
+            }
+
+            if (jtis.Count > 0)
+            {
+                PersistRevokedJtis();
             }
         }
 
@@ -1403,5 +1439,180 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         return Path.IsPathRooted(trimmed)
             ? trimmed
             : Path.Combine(AppContext.BaseDirectory, trimmed);
+    }
+
+    private string ValidateTokenIssuer(string? issuer)
+    {
+        if (string.IsNullOrWhiteSpace(issuer) ||
+            !Uri.TryCreate(issuer.Trim(), UriKind.Absolute, out var uri) ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new SecurityTokenInvalidIssuerException("Token issuer is missing or malformed.");
+        }
+
+        string normalized = NormalizeIssuer(issuer);
+        if (_configuredIssuer != null)
+        {
+            if (!string.Equals(normalized, _configuredIssuer, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new SecurityTokenInvalidIssuerException($"Token issuer '{normalized}' does not match configured issuer.");
+            }
+
+            return normalized;
+        }
+
+        if (!_issuedIssuers.IsEmpty)
+        {
+            if (!_issuedIssuers.ContainsKey(normalized))
+            {
+                throw new SecurityTokenInvalidIssuerException($"Token issuer '{normalized}' is not recognized by this provider.");
+            }
+
+            return normalized;
+        }
+
+        throw new SecurityTokenInvalidIssuerException("Token issuer cannot be verified because no issuer has been configured or issued.");
+    }
+
+    private void RecordIssuedIssuer(string issuer)
+    {
+        if (string.IsNullOrWhiteSpace(issuer))
+        {
+            return;
+        }
+
+        if (_issuedIssuers.TryAdd(issuer, 0) && _issuedIssuersFilePath != null)
+        {
+            PersistIssuedIssuers();
+        }
+    }
+
+    private void LoadPersistedTokenMetadata()
+    {
+        lock (_persistenceLock)
+        {
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            if (_revokedJtisFilePath != null && File.Exists(_revokedJtisFilePath))
+            {
+                try
+                {
+                    string json = File.ReadAllText(_revokedJtisFilePath, Encoding.UTF8);
+                    var persisted = JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset>>(json);
+                    if (persisted != null)
+                    {
+                        foreach (var kvp in persisted)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kvp.Key) && kvp.Value > now)
+                            {
+                                _revokedJtis[kvp.Key] = kvp.Value;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to load persisted OIDC revoked JTI list from {Path}.", _revokedJtisFilePath);
+                }
+            }
+
+            if (_issuedIssuersFilePath != null && File.Exists(_issuedIssuersFilePath))
+            {
+                try
+                {
+                    string json = File.ReadAllText(_issuedIssuersFilePath, Encoding.UTF8);
+                    var issuers = JsonSerializer.Deserialize<List<string>>(json);
+                    if (issuers != null)
+                    {
+                        foreach (string iss in issuers)
+                        {
+                            if (!string.IsNullOrWhiteSpace(iss))
+                            {
+                                _issuedIssuers[NormalizeIssuer(iss)] = 0;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to load persisted OIDC issuers from {Path}.", _issuedIssuersFilePath);
+                }
+            }
+        }
+    }
+
+    private void PersistRevokedJtis()
+    {
+        if (_revokedJtisFilePath == null)
+        {
+            return;
+        }
+
+        lock (_persistenceLock)
+        {
+            try
+            {
+                DateTimeOffset now = _timeProvider.GetUtcNow();
+                var active = _revokedJtis
+                    .Where(kvp => kvp.Value > now)
+                    .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
+                WriteJsonAtomically(_revokedJtisFilePath, active);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to persist OIDC revoked JTI list to {Path}.", _revokedJtisFilePath);
+            }
+        }
+    }
+
+    private void PersistIssuedIssuers()
+    {
+        if (_issuedIssuersFilePath == null)
+        {
+            return;
+        }
+
+        lock (_persistenceLock)
+        {
+            try
+            {
+                WriteJsonAtomically(_issuedIssuersFilePath, _issuedIssuers.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList());
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to persist OIDC issuers to {Path}.", _issuedIssuersFilePath);
+            }
+        }
+    }
+
+    private static void WriteJsonAtomically<T>(string targetPath, T payload)
+    {
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, targetPath, overwrite: true);
+            OutboundHttpSecurity.RestrictUnixFilePermissions(targetPath);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+        }
     }
 }

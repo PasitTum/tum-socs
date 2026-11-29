@@ -71,22 +71,6 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
-    private static readonly HashSet<string> BlockedMetadataHosts = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "169.254.169.254",
-        "169.254.170.2",
-        "metadata.google.internal",
-        "metadata.goog",
-        "fd00:ec2::254"
-    };
-
-    private static readonly IPAddress[] BlockedMetadataIps =
-    {
-        IPAddress.Parse("169.254.169.254"),
-        IPAddress.Parse("169.254.170.2"),
-        IPAddress.Parse("fd00:ec2::254")
-    };
-
     private static readonly Regex UntrustedDelimiterRegex = new(
         @"</?\s*untrusted_telemetry_evidence\s*>",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
@@ -543,6 +527,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         CancellationToken cancellationToken)
     {
         int maxTokens = maxTokensOverride ?? config.MaxTokens;
+        ValidateBaseUrl(config.BaseUrl, !string.IsNullOrWhiteSpace(config.ApiKey));
         string endpoint = ResolveCompletionEndpoint(config.Provider, config.BaseUrl, config.Model);
 
         using var request = BuildProviderHttpRequest(config, endpoint, systemPrompt, userPrompt, maxTokens);
@@ -1230,6 +1215,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             resolvedApiKey = existing.ApiKey;
         }
 
+        ValidateBaseUrl(baseUrl, !string.IsNullOrWhiteSpace(resolvedApiKey));
+
         return new PersistedAiConfig
         {
             Enabled = request.Enabled,
@@ -1245,6 +1232,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     }
 
     internal static void ValidateBaseUrl(string baseUrl)
+        => ValidateBaseUrl(baseUrl, hasApiKey: false);
+
+    internal static void ValidateBaseUrl(string baseUrl, bool hasApiKey)
     {
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
@@ -1254,6 +1244,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
         {
             throw new AiProviderValidationException($"BaseUrl '{baseUrl}' is not a valid absolute URI.");
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            throw new AiProviderValidationException("BaseUrl must not contain embedded userinfo credentials.");
         }
 
         if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
@@ -1272,33 +1267,18 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             throw new AiProviderValidationException($"BaseUrl host '{host}' is blocked by SSRF cloud metadata protection.");
         }
+
+        if (hasApiKey &&
+            string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !IsLocalEndpoint(baseUrl))
+        {
+            throw new AiProviderValidationException(
+                "Plain HTTP BaseUrl with an API key is only allowed for localhost/loopback endpoints; use HTTPS for remote AI providers.");
+        }
     }
 
     internal static bool IsBlockedMetadataHost(string host)
-    {
-        if (BlockedMetadataHosts.Contains(host))
-        {
-            return true;
-        }
-
-        if (IPAddress.TryParse(host, out var ip))
-        {
-            if (ip.IsIPv4MappedToIPv6)
-            {
-                ip = ip.MapToIPv4();
-            }
-
-            foreach (var blocked in BlockedMetadataIps)
-            {
-                if (ip.Equals(blocked))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
+        => OutboundHttpSecurity.IsBlockedMetadataOrLinkLocalHost(host);
 
     internal static bool IsLocalEndpoint(string? baseUrl)
     {
@@ -1431,6 +1411,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
 
             File.Move(tempPath, _configFilePath, overwrite: true);
+            OutboundHttpSecurity.RestrictUnixFilePermissions(_configFilePath);
         }
         finally
         {

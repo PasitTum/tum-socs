@@ -1064,21 +1064,23 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Username '{username}' already exists.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
             // Privilege escalation defense: non-admin callers cannot create Admin accounts or assign permissions they do not possess
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
                 if (string.Equals(canonicalRole, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
                 {
                     return (null, "Privilege escalation blocked: Non-administrators cannot create Administrator accounts.");
                 }
 
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                var unheld = resolvedPermissions.Where(p => !actorEffective.Contains(p)).ToList();
-                if (unheld.Count > 0)
+                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, resolvedPermissions, "assign");
+                if (permEscalationError != null)
                 {
-                    return (null, $"Privilege escalation blocked: Caller cannot assign permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                    return (null, permEscalationError);
                 }
             }
 
@@ -1238,12 +1240,20 @@ public sealed class AuthService : IAuthService, IDisposable
                     ? SiemPermissions.GetDefaultPermissionsForRole(resolvedRole)
                     : existing.Permissions);
 
-            // Privilege escalation defense: non-admin callers cannot promote accounts to Admin or grant permissions they do not possess
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim(), out var actorUser) &&
-                !IsAdministrator(actorUser.Role))
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
             {
-                if (IsAdministrator(resolvedRole) && !IsAdministrator(existing.Role))
+                return (null, actorError);
+            }
+
+            // Privilege escalation defense: non-admin callers cannot modify Admin accounts, promote to Admin, or grant unheld permissions
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
+            {
+                if (IsAdministrator(existing.Role))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator accounts.");
+                }
+
+                if (IsAdministrator(resolvedRole))
                 {
                     return (null, "Privilege escalation blocked: Non-administrators cannot promote accounts to Administrator.");
                 }
@@ -1254,11 +1264,10 @@ public sealed class AuthService : IAuthService, IDisposable
                     var addedPermissions = resolvedPermissions.Where(p => !existingSet.Contains(p)).ToList();
                     if (addedPermissions.Count > 0)
                     {
-                        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                        var unheld = addedPermissions.Where(p => !actorEffective.Contains(p)).ToList();
-                        if (unheld.Count > 0)
+                        string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, addedPermissions, "assign");
+                        if (permEscalationError != null)
                         {
-                            return (null, $"Privilege escalation blocked: Caller cannot assign permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                            return (null, permEscalationError);
                         }
                     }
                 }
@@ -1453,6 +1462,16 @@ public sealed class AuthService : IAuthService, IDisposable
                 CountActiveUsersWithPermissionLocked(SiemPermissions.UsersManage) <= 1)
             {
                 return (false, "Cannot delete the last active account with 'users:manage' permission.");
+            }
+
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (false, actorError);
+            }
+
+            if (actorUser != null && !IsAdministrator(actorUser.Role) && IsAdministrator(existing.Role))
+            {
+                return (false, "Privilege escalation blocked: Non-administrators cannot delete Administrator accounts.");
             }
 
             if (_controlPlaneStore != null)
@@ -1668,16 +1687,18 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Member user '{missingUser}' not found.");
             }
 
-            // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold (Sourcery CR-08)
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
             {
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                var unheld = normalizedPerms.Where(p => !actorEffective.Contains(p)).ToList();
-                if (unheld.Count > 0)
+                return (null, actorError);
+            }
+
+            // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold (Sourcery CR-08)
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
+            {
+                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, normalizedPerms, "delegate");
+                if (permEscalationError != null)
                 {
-                    return (null, $"Privilege escalation blocked: Caller cannot delegate permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                    return (null, permEscalationError);
                 }
             }
 
@@ -1747,16 +1768,18 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Member user '{missingUser}' not found.");
             }
 
-            // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
             {
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                var unheld = normalizedPerms.Where(p => !actorEffective.Contains(p)).ToList();
-                if (unheld.Count > 0)
+                return (null, actorError);
+            }
+
+            // Privilege escalation defense: non-admin callers cannot delegate or mutate permissions they do not hold
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
+            {
+                string? targetPermError = ValidateNonAdminPermissionDelegationLocked(actorUser, existing.Permissions.Concat(normalizedPerms), "delegate");
+                if (targetPermError != null)
                 {
-                    return (null, $"Privilege escalation blocked: Caller cannot delegate permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                    return (null, targetPermError);
                 }
             }
 
@@ -1867,7 +1890,25 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Permission group '{groupId}' not found.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
             string targetUser = username.Trim();
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
+            {
+                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, group.Permissions, "modify membership of");
+                if (permEscalationError != null)
+                {
+                    return (null, permEscalationError);
+                }
+
+                if (_users.TryGetValue(targetUser, out var memberUser) && IsAdministrator(memberUser.Role))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator group memberships.");
+                }
+            }
             var nextMembers = group.MemberUsernames
                 .Where(m => !string.Equals(m, targetUser, StringComparison.OrdinalIgnoreCase))
                 .ToList();
@@ -1924,6 +1965,25 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, $"Permission group '{key}' not found.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (false, actorError);
+            }
+
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
+            {
+                string? permEscalationError = ValidateNonAdminPermissionDelegationLocked(actorUser, existing.Permissions, "delete");
+                if (permEscalationError != null)
+                {
+                    return (false, permEscalationError);
+                }
+
+                if (existing.MemberUsernames.Any(m => _users.TryGetValue(m, out var memberUser) && IsAdministrator(memberUser.Role)))
+                {
+                    return (false, "Privilege escalation blocked: Non-administrators cannot delete groups containing Administrator accounts.");
+                }
+            }
+
             if (existing.Permissions.Contains(SiemPermissions.UsersManage))
             {
                 _groups.Remove(key);
@@ -1967,14 +2027,51 @@ public sealed class AuthService : IAuthService, IDisposable
         return true;
     }
 
-    private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
+    private bool TryResolveActorAuthorityLocked(string? actorUsername, out UserRecord? actorUser, out string? error)
     {
+        actorUser = null;
+        error = null;
+
         if (string.IsNullOrWhiteSpace(actorUsername))
         {
-            return null;
+            return true;
         }
 
-        if (!_users.TryGetValue(actorUsername.Trim(), out var actorUser) || IsAdministrator(actorUser.Role))
+        if (!_users.TryGetValue(actorUsername.Trim(), out var resolved) || !resolved.IsActive)
+        {
+            error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' is not an active local user.";
+            return false;
+        }
+
+        actorUser = resolved;
+        return true;
+    }
+
+    private string? ValidateNonAdminPermissionDelegationLocked(
+        UserRecord actorUser,
+        IEnumerable<string> permissions,
+        string actionVerb)
+    {
+        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+        var unheld = permissions
+            .Where(p => !string.IsNullOrWhiteSpace(p) && !actorEffective.Contains(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+
+        return unheld.Count > 0
+            ? $"Privilege escalation blocked: Caller cannot {actionVerb} permission(s) they do not hold: {string.Join(", ", unheld)}."
+            : null;
+    }
+
+    private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
+    {
+        if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+        {
+            return actorError;
+        }
+
+        if (actorUser == null || IsAdministrator(actorUser.Role))
         {
             return null;
         }

@@ -834,4 +834,56 @@ public sealed class RbacPermissionsTests
             CleanupDir(dir);
         }
     }
+
+    [Fact]
+    public void NonAdmin_And_Unknown_Actor_Should_Be_Blocked_From_Admin_Modifications()
+    {
+        var bootstrap = new[]
+        {
+            new AuthBootstrapUser { Username = "admin", Password = "AdminPassword!2026", Role = AdminUserRoles.Administrator },
+            new AuthBootstrapUser { Username = "delegated", Password = "DelegatedPassword!2026", Role = AdminUserRoles.SocAnalyst, Permissions = new[] { SiemPermissions.UsersRead, SiemPermissions.UsersManage, SiemPermissions.GroupsManage, SiemPermissions.LogsRead } }
+        };
+        using var auth = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, bootstrap);
+
+        var (_, adminGrpErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "super-group",
+            Name = "Super Group",
+            Permissions = new[] { SiemPermissions.SettingsManage },
+            MemberUsernames = new[] { "admin" }
+        }, "admin");
+        Assert.Null(adminGrpErr);
+
+        // Non-admin with users:manage must NOT reset Admin password or modify Admin accounts
+        var (pwRes, pwErr) = auth.UpdateUser("admin", new UpdateUserRequest { NewPassword = "HijackedPassword!2026" }, "delegated");
+        Assert.Null(pwRes);
+        Assert.Contains("Privilege escalation blocked", pwErr!, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(auth.Authenticate(new LoginRequest { Username = "admin", Password = "AdminPassword!2026" }));
+        Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "HijackedPassword!2026" }));
+
+        // Non-admin must NOT modify or delete high-privilege groups
+        var (_, delGrpErr) = auth.DeletePermissionGroup("super-group", "delegated");
+        Assert.Contains("Privilege escalation blocked", delGrpErr!, StringComparison.OrdinalIgnoreCase);
+
+        // Unknown / unregistered actor must fail closed on mutations
+        var (_, unkCreateErr) = auth.CreateUser(new CreateUserRequest { Username = "newuser", Password = "NewPassword!2026", Role = AdminUserRoles.SocAnalyst }, "ghost.actor");
+        Assert.Contains("Privilege escalation blocked", unkCreateErr!, StringComparison.OrdinalIgnoreCase);
+
+        var (_, unkUpdateErr) = auth.UpdateUser("delegated", new UpdateUserRequest { FullName = "Spoofed" }, "ghost.actor");
+        Assert.Contains("Privilege escalation blocked", unkUpdateErr!, StringComparison.OrdinalIgnoreCase);
+
+        // UsersController.AddUserToGroup returns 403 Forbidden (never 404) on privilege escalation
+        var controller = new Tum.Siem.Server.Controllers.UsersController(auth)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(new[] { new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Name, "delegated") }, "Bearer"))
+                }
+            }
+        };
+        var forbidResult = Assert.IsType<Microsoft.AspNetCore.Mvc.ObjectResult>(controller.AddUserToGroup("super-group", "delegated"));
+        Assert.Equal(Microsoft.AspNetCore.Http.StatusCodes.Status403Forbidden, forbidResult.StatusCode);
+    }
 }

@@ -2,14 +2,17 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Server.DTOs.Responses;
+using Tum.Siem.Server.Extensions;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -41,12 +44,23 @@ public sealed class StatusController : ControllerBase
     /// <summary>
     /// Checks the operational status, Merkle integrity seal, control-plane backend health, and active rule engine metrics.
     /// </summary>
+    private static readonly TimeSpan IntegrityCacheTtl = TimeSpan.FromSeconds(5);
+    private static readonly ConditionalWeakTable<ITamperProofLogStorage, IntegrityCacheEntry> IntegrityCache = new();
+
+    private sealed class IntegrityCacheEntry
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public DateTimeOffset LastCheckedUtc = DateTimeOffset.MinValue;
+        public bool LastResult;
+    }
+
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.StatusRateLimitPolicyName)]
     [HttpGet]
     [ProducesResponseType(typeof(SystemStatusResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetStatus(CancellationToken cancellationToken)
     {
-        bool intact = await _storage.VerifyChainIntegrityAsync();
+        bool intact = await GetCachedChainIntegrityAsync(cancellationToken);
         var recent = await _storage.GetRecentEntriesAsync(1);
         string lastHash = recent.Count > 0 ? recent[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = recent.Count > 0 ? recent[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
@@ -77,5 +91,32 @@ public sealed class StatusController : ControllerBase
         };
 
         return Ok(response);
+    }
+
+    private async Task<bool> GetCachedChainIntegrityAsync(CancellationToken cancellationToken)
+    {
+        var entry = IntegrityCache.GetOrCreateValue(_storage);
+        if (DateTimeOffset.UtcNow - entry.LastCheckedUtc < IntegrityCacheTtl)
+        {
+            return entry.LastResult;
+        }
+
+        await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (DateTimeOffset.UtcNow - entry.LastCheckedUtc < IntegrityCacheTtl)
+            {
+                return entry.LastResult;
+            }
+
+            bool verified = await _storage.VerifyChainIntegrityAsync(cancellationToken).ConfigureAwait(false);
+            entry.LastResult = verified;
+            entry.LastCheckedUtc = DateTimeOffset.UtcNow;
+            return verified;
+        }
+        finally
+        {
+            entry.Gate.Release();
+        }
     }
 }

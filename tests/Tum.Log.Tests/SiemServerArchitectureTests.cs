@@ -825,9 +825,17 @@ detection:
                     Assert.Equal(item.RecordCount, loadItemResult.IngestedCount);
                 }
 
+                // Control-plane JSON files inside StorageDirectory must survive purge
+                string usersFile = Path.Combine(testDir, "users_registry.json");
+                string policyFile = Path.Combine(testDir, "compliance_policy.json");
+                await File.WriteAllTextAsync(usersFile, "{}");
+                await File.WriteAllTextAsync(policyFile, "{}");
+
                 var purgeResult = await datasetService.PurgeAllDataAsync();
                 Assert.True(purgeResult.Success);
                 Assert.Empty(Directory.GetFiles(testDir, "*.jsonl"));
+                Assert.True(File.Exists(usersFile));
+                Assert.True(File.Exists(policyFile));
             }
             finally
             {
@@ -1139,6 +1147,147 @@ detection:
                 {
                     try { Directory.Delete(tempStorage, true); } catch { }
                 }
+            }
+        }
+
+        [Fact]
+        public async Task Compliance_Persistence_WormCount_StartupCorruption_StatusRateLimit_And_503_Should_Hold()
+        {
+            string testDir = CreateTempStorageDirectory();
+            try
+            {
+                // 1. Compliance policy persistence across ComplianceController restart + CheckedEntries > 500
+                var opts1 = new TumLogOptions { StorageDirectory = testDir, EnableAutoPiiMasking = true, WormRetentionDays = 90 };
+                var chain = new TamperProofLogChain(opts1);
+                var pii = new TumPiiSanitizer();
+                var controller1 = new ComplianceController(opts1, pii, chain);
+
+                var putRes = await controller1.UpdatePolicy(new UpdateCompliancePolicyRequest
+                {
+                    EnableAutoPiiMasking = false,
+                    WormRetentionDays = 365,
+                    NtpServerHost = "time.nist.gov",
+                    MaskThaiNationalId = false
+                }, CancellationToken.None);
+                Assert.IsType<OkObjectResult>(putRes);
+
+                var opts2 = new TumLogOptions { StorageDirectory = testDir, EnableAutoPiiMasking = true, WormRetentionDays = 90 };
+                var controller2 = new ComplianceController(opts2, pii, chain);
+                var getRes = Assert.IsType<OkObjectResult>(await controller2.GetPolicy(CancellationToken.None));
+                var loadedPolicy = Assert.IsType<CompliancePolicyResponse>(getRes.Value);
+                Assert.False(loadedPolicy.EnableAutoPiiMasking);
+                Assert.Equal(365, loadedPolicy.WormRetentionDays);
+                Assert.Equal("time.nist.gov", loadedPolicy.NtpServerHost);
+
+                for (int i = 0; i < 550; i++)
+                {
+                    await chain.AppendEntryAsync(new TumLogEntry
+                    {
+                        EventName = "WORM.COUNT.TEST",
+                        Category = LogCategory.AuditTrail,
+                        PayloadSanitized = $"Entry {i}"
+                    });
+                }
+
+                var verifyRes = Assert.IsType<OkObjectResult>(await controller2.VerifyWormChain(CancellationToken.None));
+                var verifyDto = Assert.IsType<WormVerifyResponse>(verifyRes.Value);
+                Assert.True(verifyDto.ChainIntact);
+                Assert.Equal(550, verifyDto.CheckedEntries);
+
+                // 2. Truncated/corrupt non-empty line in persisted ledger triggers startup corruption detection
+                string ledgerFile = Directory.GetFiles(testDir, "tumlog_*.jsonl").Single();
+                await File.AppendAllTextAsync(ledgerFile, "{corrupt-truncated-line\n");
+                var restartedChain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = testDir });
+                Assert.False(await restartedChain.VerifyChainIntegrityAsync());
+
+                // 3. StatusController.GetStatus enforces StatusRateLimitPolicyName
+                var statusMethod = typeof(StatusController).GetMethod(nameof(StatusController.GetStatus));
+                var rateLimitAttr = statusMethod!.GetCustomAttribute<Microsoft.AspNetCore.RateLimiting.EnableRateLimitingAttribute>();
+                Assert.NotNull(rateLimitAttr);
+                Assert.Equal(ServiceCollectionExtensions.StatusRateLimitPolicyName, rateLimitAttr!.PolicyName);
+
+                // 4. GlobalExceptionMiddleware maps ControlPlanePersistenceException to HTTP 503
+                var middleware = new Tum.Siem.Server.Middleware.GlobalExceptionMiddleware(
+                    _ => throw new Tum.Siem.Domain.Configuration.ControlPlanePersistenceException("PostgreSQL unavailable"),
+                    NullLogger<Tum.Siem.Server.Middleware.GlobalExceptionMiddleware>.Instance,
+                    new TestHostEnvironment { EnvironmentName = "Production" });
+                var httpContext = new DefaultHttpContext();
+                httpContext.Response.Body = new MemoryStream();
+                await middleware.InvokeAsync(httpContext);
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, httpContext.Response.StatusCode);
+
+                // 5. Disabled local user with valid OIDC JWT access token fails closed on HTTP pipeline
+                string oidcDir = CreateTempStorageDirectory();
+                WebApplication? oidcApp = null;
+                try
+                {
+                    var oidcBuilder = WebApplication.CreateBuilder();
+                    oidcBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+                    oidcBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                    {
+                        ["Siem:StorageDirectory"] = oidcDir,
+                        ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_test",
+                        ["Oidc:Issuer"] = "https://siem.tum.local",
+                        ["Auth:SigningKey"] = "IntegrationTest-Signing-Key-Long-Secret-32-Bytes!!",
+                        ["Auth:AdminPassword"] = "IntegrationAdmin!2026"
+                    });
+                    oidcBuilder.Services.AddSiemInfrastructure(oidcBuilder.Configuration);
+                    oidcBuilder.Services.AddMvcCore().AddApplicationPart(typeof(UsersController).Assembly);
+                    oidcApp = oidcBuilder.Build();
+                    oidcApp.UseSiemPipeline();
+                    await oidcApp.StartAsync();
+
+                    var appAuth = oidcApp.Services.GetRequiredService<Tum.Siem.Application.Ports.Identity.IAuthService>();
+                    var appOidc = oidcApp.Services.GetRequiredService<Tum.Siem.Application.Ports.Identity.IOidcProviderService>();
+                    Assert.Null(appAuth.CreateUser(new Tum.Siem.Domain.Entities.Identity.CreateUserRequest
+                    {
+                        Username = "oidc.temp",
+                        Password = "TempPassword!2026",
+                        Role = Tum.Siem.Domain.Entities.Identity.AdminUserRoles.SocAnalyst
+                    }, "admin").Error);
+
+                    string verifier = Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                    string challenge = Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+                    var authCodeRes = appOidc.AuthorizeWithCredentials(new Tum.Siem.Domain.Entities.Identity.OAuth2AuthorizeRequest
+                    {
+                        ClientId = Tum.Siem.Infrastructure.Identity.OidcProviderService.DefaultClientId,
+                        RedirectUri = "http://localhost:5173/auth/callback",
+                        ResponseType = "code",
+                        CodeChallenge = challenge,
+                        CodeChallengeMethod = "S256",
+                        Username = "oidc.temp",
+                        Password = "TempPassword!2026"
+                    }, "https://siem.tum.local");
+                    var tokRes = appOidc.ExchangeToken(new Tum.Siem.Domain.Entities.Identity.OAuth2TokenRequest
+                    {
+                        GrantType = "authorization_code",
+                        Code = authCodeRes.Value!.Code,
+                        ClientId = Tum.Siem.Infrastructure.Identity.OidcProviderService.DefaultClientId,
+                        RedirectUri = "http://localhost:5173/auth/callback",
+                        CodeVerifier = verifier
+                    }, "https://siem.tum.local");
+
+                    using var apiClient = new HttpClient { BaseAddress = new Uri(oidcApp.Urls.First()) };
+                    apiClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokRes.Value!.AccessToken);
+                    Assert.Equal(HttpStatusCode.OK, (await apiClient.GetAsync("/api/logs/live")).StatusCode);
+
+                    Assert.Null(appAuth.UpdateUser("oidc.temp", new Tum.Siem.Domain.Entities.Identity.UpdateUserRequest { IsActive = false }, "admin").Error);
+                    Assert.Equal(HttpStatusCode.Unauthorized, (await apiClient.GetAsync("/api/logs/live")).StatusCode);
+                }
+                finally
+                {
+                    if (oidcApp != null)
+                    {
+                        await oidcApp.StopAsync();
+                        await oidcApp.DisposeAsync();
+                    }
+
+                    DeleteTempStorageDirectory(oidcDir);
+                }
+            }
+            finally
+            {
+                DeleteTempStorageDirectory(testDir);
             }
         }
     }
