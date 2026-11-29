@@ -30,6 +30,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             int baseIndent = lines.Where(l => !l.Text.StartsWith("-", StringComparison.Ordinal)).Select(l => l.Indent).DefaultIfEmpty(lines[0].Indent).Min();
             string? listKey = null;
             bool inCondition = false;
+            bool hasType = false;
 
             foreach (var (indent, text) in lines)
             {
@@ -44,9 +45,13 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
 
                 SplitKeyValue(text, out string key, out string value);
-                if (indent > baseIndent && inCondition)
+                if (indent > baseIndent)
                 {
-                    SetConditionProperty(correlation, key, value);
+                    if (inCondition)
+                    {
+                        SetConditionProperty(correlation, key, value);
+                    }
+
                     continue;
                 }
 
@@ -56,6 +61,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 {
                     case "type":
                         correlation.Type = ParseType(value);
+                        hasType = true;
                         break;
                     case "rules":
                     case "group-by":
@@ -76,7 +82,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         correlation.Timespan = ParseTimespan(value);
                         break;
                     case "field":
-                        correlation.Field = value;
+                        correlation.Field = Unquote(value);
                         break;
                     case "generate":
                         correlation.Generate = ParseBool(value);
@@ -89,10 +95,9 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         else
                         {
                             // Inline map: { gte: 20, lt: 100 } or { field: UserId, gte: 3 }
-                            foreach (string pair in value.Trim('{', '}').Split(','))
+                            foreach (string pair in SplitTopLevel(value.Trim().TrimStart('{').TrimEnd('}')))
                             {
-                                if (pair.Trim().Length == 0) continue;
-                                SplitKeyValue(pair.Trim(), out string op, out string bound);
+                                SplitKeyValue(pair, out string op, out string bound);
                                 SetConditionProperty(correlation, op, bound);
                             }
                         }
@@ -101,13 +106,80 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
+            if (!hasType)
+            {
+                throw new ArgumentException("correlation.type is required and must be 'event_count' or 'value_count'.");
+            }
+
             return correlation;
+        }
+
+        /// <summary>Parses a single-line flow YAML <c>correlation: { ... }</c> mapping.</summary>
+        public static SigmaCorrelation ParseYamlInline(string inlineMapping)
+        {
+            string trimmed = inlineMapping.Trim();
+            if (!trimmed.StartsWith("{", StringComparison.Ordinal) || !trimmed.EndsWith("}", StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Inline correlation value must be a YAML flow mapping '{ ... }'.");
+            }
+
+            var pseudoLines = new List<(int Indent, string Text)>();
+            foreach (string entry in SplitTopLevel(trimmed.Substring(1, trimmed.Length - 2)))
+            {
+                pseudoLines.Add((0, entry));
+            }
+
+            return ParseYamlBlock(pseudoLines);
+        }
+
+        private static IEnumerable<string> SplitTopLevel(string text)
+        {
+            int braceDepth = 0;
+            int bracketDepth = 0;
+            char quote = '\0';
+            int start = 0;
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (quote != '\0')
+                {
+                    if (quote == '"' && c == '\\' && i + 1 < text.Length)
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    if (c == quote)
+                    {
+                        quote = '\0';
+                    }
+
+                    continue;
+                }
+
+                if (c is '\'' or '"') quote = c;
+                else if (c == '{') braceDepth++;
+                else if (c == '}') braceDepth = Math.Max(0, braceDepth - 1);
+                else if (c == '[') bracketDepth++;
+                else if (c == ']') bracketDepth = Math.Max(0, bracketDepth - 1);
+                else if (c == ',' && braceDepth == 0 && bracketDepth == 0)
+                {
+                    string item = text.Substring(start, i - start).Trim();
+                    if (item.Length > 0) yield return item;
+                    start = i + 1;
+                }
+            }
+
+            string tail = text.Substring(start).Trim();
+            if (tail.Length > 0) yield return tail;
         }
 
         /// <summary>Parses a JSON <c>correlation</c> object.</summary>
         public static SigmaCorrelation ParseJson(JsonElement obj)
         {
             var correlation = new SigmaCorrelation();
+            bool hasType = false;
             foreach (var prop in obj.EnumerateObject())
             {
                 string key = prop.Name.ToLowerInvariant();
@@ -116,6 +188,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 {
                     case "type":
                         correlation.Type = ParseType(v.GetString() ?? string.Empty);
+                        hasType = true;
                         break;
                     case "rules":
                     case "group-by":
@@ -158,6 +231,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
+            if (!hasType)
+            {
+                throw new ArgumentException("correlation.type is required and must be 'event_count' or 'value_count'.");
+            }
+
             return correlation;
         }
 
@@ -170,6 +248,45 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return "correlation.timespan must be a positive duration such as 5m";
             if (!correlation.Condition.HasLowerBound)
                 return "correlation.condition needs gt, gte or eq (absence of events cannot be detected in streaming mode)";
+
+            long minRequired = 0;
+            if (correlation.Condition.Gt.HasValue)
+            {
+                minRequired = Math.Max(minRequired, correlation.Condition.Gt.Value == long.MaxValue ? long.MaxValue : correlation.Condition.Gt.Value + 1);
+            }
+
+            if (correlation.Condition.Gte.HasValue)
+            {
+                minRequired = Math.Max(minRequired, correlation.Condition.Gte.Value);
+            }
+
+            if (correlation.Condition.Eq.HasValue)
+            {
+                minRequired = Math.Max(minRequired, correlation.Condition.Eq.Value);
+            }
+
+            long maxAllowed = long.MaxValue;
+            if (correlation.Condition.Lt.HasValue)
+            {
+                maxAllowed = Math.Min(maxAllowed, correlation.Condition.Lt.Value == long.MinValue ? long.MinValue : correlation.Condition.Lt.Value - 1);
+            }
+
+            if (correlation.Condition.Lte.HasValue)
+            {
+                maxAllowed = Math.Min(maxAllowed, correlation.Condition.Lte.Value);
+            }
+
+            if (correlation.Condition.Eq.HasValue)
+            {
+                maxAllowed = Math.Min(maxAllowed, correlation.Condition.Eq.Value);
+            }
+
+            if (minRequired > maxAllowed || !correlation.Condition.IsSatisfiedBy(minRequired))
+                return "correlation.condition bounds cannot be satisfied by any count";
+
+            if (minRequired > SigmaCorrelationEngine.MaxRetainedEventsPerGroup)
+                return $"correlation.condition threshold ({minRequired}) exceeds per-group retention limit ({SigmaCorrelationEngine.MaxRetainedEventsPerGroup})";
+
             foreach (string field in correlation.GroupBy)
             {
                 if (!SigmaFieldMap.TryResolve(field, out _))

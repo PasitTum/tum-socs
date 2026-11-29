@@ -605,9 +605,132 @@ detection:
             var hits = engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.2.2.2", UserId = "user-3", TimestampUtc = T0.AddSeconds(25) });
             Assert.Single(hits);
 
-            // Advance past 1m so "same-user" and "user-2" expire cleanly; adding only "user-4" leaves 2 distinct values ("user-3", "user-4").
-            var afterExpiry = engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.2.2.2", UserId = "user-4", TimestampUtc = T0.AddSeconds(82) });
-            Assert.Empty(afterExpiry);
+            // Use a fresh group to test distinct-value expiry before a threshold match resets state.
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.3.3.3", UserId = "user-1", TimestampUtc = T0.AddSeconds(9) }));
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.3.3.3", UserId = "user-2", TimestampUtc = T0.AddSeconds(20) }));
+            // At 72s, user-1 (9s) expired (< 12s), leaving user-2 + user-3 (count = 2 < 3).
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.3.3.3", UserId = "user-3", TimestampUtc = T0.AddSeconds(72) }));
+            // At 73s, user-2 (20s >= 13s), user-3 (72s), and user-4 (73s) are all live (count = 3 -> fires).
+            var expiryHits = engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.3.3.3", UserId = "user-4", TimestampUtc = T0.AddSeconds(73) });
+            Assert.Single(expiryHits);
+        }
+
+        [Fact]
+        public void Parser_And_Validation_Enforce_Type_Nested_Keys_Bounds_Flow_And_Escapes()
+        {
+            // Missing type in YAML and JSON must fail explicitly.
+            Assert.Throws<ArgumentException>(() => SigmaRuleParser.ParseYaml("""
+                title: Missing Type
+                id: missing-type
+                correlation:
+                    rules: [a]
+                    timespan: 1m
+                    condition: { gte: 2 }
+                """));
+            Assert.Throws<ArgumentException>(() => SigmaRuleParser.ParseJson("""
+                { "title": "Missing Type", "correlation": { "rules": ["a"], "timespan": "1m", "condition": { "gte": 2 } } }
+                """));
+
+            // Nested unknown mapping (x-metadata.generate: true) must NOT overwrite top-level correlation.generate.
+            var nested = SigmaRuleParser.ParseYaml("""
+                title: Nested Meta Ignored
+                id: nested-meta
+                correlation:
+                    type: event_count
+                    rules: [a]
+                    x-metadata:
+                        generate: true
+                    timespan: 1m
+                    condition: { gte: 2 }
+                """);
+            Assert.False(nested.Correlation!.Generate);
+
+            // Inline correlation flow mapping on 'correlation:' line parses completely.
+            var inline = SigmaRuleParser.ParseYaml("""
+                title: Flow Correlation
+                id: flow-corr
+                correlation: { type: event_count, rules: [a], group-by: [ClientIp], timespan: 5m, condition: { gte: 3 } }
+                """);
+            Assert.NotNull(inline.Correlation);
+            Assert.Equal(3, inline.Correlation!.Condition.Gte);
+
+            // Escaped quote inside double-quoted scalar keeps '#' content.
+            var escaped = SigmaRuleParser.ParseYaml("""
+                title: Escaped Quote
+                id: esc-quote
+                detection:
+                    selection:
+                        PayloadSanitized|contains:
+                            - "say \" #42"
+                    condition: selection
+                """);
+            Assert.Contains("say \\\" #42", escaped.Selections["selection"]["PayloadSanitized|contains"]);
+
+            // Unsatisfiable range & exceeding MaxRetainedEventsPerGroup rejected cleanly.
+            var emptyRange = new SigmaCorrelation
+            {
+                Rules = { "r" },
+                Timespan = TimeSpan.FromMinutes(1),
+                Condition = new SigmaCorrelationCondition { Gte = 5, Lt = 5 }
+            };
+            Assert.NotNull(SigmaCorrelationParser.Validate(emptyRange));
+
+            var aboveCap = new SigmaCorrelation
+            {
+                Rules = { "r" },
+                Timespan = TimeSpan.FromMinutes(1),
+                Condition = new SigmaCorrelationCondition { Gte = 100_001 }
+            };
+            Assert.NotNull(SigmaCorrelationParser.Validate(aboveCap));
+        }
+
+        [Fact]
+        public void NegativeOffset_MinDate_And_DuplicateNameCollision_Work_Safely()
+        {
+            string ruleA = """
+                title: Rule A
+                id: rule-a
+                name: auth-a
+                detection:
+                    selection:
+                        EventName: AUTH.A
+                    condition: selection
+                """;
+            string ruleB = """
+                title: Rule B Collision
+                id: rule-b
+                name: rule-a
+                detection:
+                    selection:
+                        EventName: AUTH.B
+                    condition: selection
+                """;
+            string corrA = """
+                title: Suppress Rule A Only
+                id: corr-only-a
+                correlation:
+                    type: event_count
+                    rules:
+                        - auth-a
+                    timespan: 5m
+                    condition:
+                        gte: 2
+                    generate: false
+                """;
+
+            var engine = new SigmaRuleEngine();
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(ruleA));
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(ruleB));
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(corrA));
+
+            // Negative-offset 0001-01-01T00:00:00-01:00 converts safely to UTC without ArgumentOutOfRangeException.
+            var earlyHits = engine.Evaluate(new TumLogEntry
+            {
+                EventName = "AUTH.B",
+                TimestampUtc = new DateTimeOffset(1, 1, 1, 0, 0, 0, TimeSpan.FromHours(-1))
+            });
+            // Rule B has Name="rule-a" == Rule A's Id, but suppressing Rule A must NOT suppress Rule B!
+            Assert.Single(earlyHits, h => h.RuleId == "rule-b");
         }
     }
 

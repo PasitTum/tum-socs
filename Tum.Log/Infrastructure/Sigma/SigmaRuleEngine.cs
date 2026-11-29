@@ -325,16 +325,16 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
-            // Capture suppression & correlation state from a single atomic snapshot so concurrent removal cannot drop base matches.
-            var correlated = _correlations.Process(entry, matchedIdentifiers, out var suppressedCanonicalIds);
-            if (correlated.Count == 0 && suppressedCanonicalIds.Count == 0)
+            // Capture suppression & correlation state from a single atomic snapshot so concurrent removal or toggle cannot desync base matches.
+            var correlated = _correlations.Process(entry, matchedIdentifiers, out var suppressedSnapshot);
+            if (correlated.Count == 0 && suppressedSnapshot.Ids.Count == 0 && suppressedSnapshot.Aliases.Count == 0)
             {
                 return matchedEntries.Select(x => x.Match).ToList();
             }
 
             // Correlation matches first: they are the higher-signal finding (alert titles use the first match).
             correlated.AddRange(matchedEntries
-                .Where(x => !SigmaCorrelationEngine.IsRuleSuppressed(x.Rule, suppressedCanonicalIds))
+                .Where(x => !SigmaCorrelationEngine.IsRuleSuppressed(x.Rule, suppressedSnapshot))
                 .Select(x => x.Match));
             return correlated;
         }

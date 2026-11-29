@@ -73,7 +73,15 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                                 rule.Name = val;
                                 break;
                             case "correlation":
-                                currentSection = "correlation";
+                                if (val.Length > 0)
+                                {
+                                    rule.Correlation = SigmaCorrelationParser.ParseYamlInline(val);
+                                    currentSection = string.Empty;
+                                }
+                                else
+                                {
+                                    currentSection = "correlation";
+                                }
                                 break;
                             case "id":
                                 rule.Id = val;
@@ -198,9 +206,9 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         }
 
         /// <summary>
-        /// Parses one or more Sigma rules from a single or multi-document YAML string (separated by '---').
+        /// Splits a single or multi-document YAML string (separated by '---' or '...') into non-empty documents.
         /// </summary>
-        public static IReadOnlyList<SigmaRule> ParseYamlDocuments(string yaml)
+        public static IReadOnlyList<string> SplitYamlDocuments(string yaml)
         {
             if (string.IsNullOrWhiteSpace(yaml))
             {
@@ -232,6 +240,15 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 documents.Add(current.ToString());
             }
 
+            return documents;
+        }
+
+        /// <summary>
+        /// Parses one or more Sigma rules from a single or multi-document YAML string (separated by '---').
+        /// </summary>
+        public static IReadOnlyList<SigmaRule> ParseYamlDocuments(string yaml)
+        {
+            var documents = SplitYamlDocuments(yaml);
             var results = new List<SigmaRule>();
             foreach (var doc in documents)
             {
@@ -461,6 +478,18 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 char c = line[i];
                 if (quote != '\0')
                 {
+                    if (quote == '"' && c == '\\' && i + 1 < line.Length)
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    if (quote == '\'' && c == '\'' && i + 1 < line.Length && line[i + 1] == '\'')
+                    {
+                        i++;
+                        continue;
+                    }
+
                     if (c == quote) quote = '\0';
                 }
                 else if (c is '\'' or '"')

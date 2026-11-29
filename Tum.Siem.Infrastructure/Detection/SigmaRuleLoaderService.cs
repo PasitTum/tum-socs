@@ -393,14 +393,58 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         List<SigmaRuleImportedItemDto> imported,
         List<SigmaRuleImportErrorDto> errors)
     {
-        IReadOnlyList<SigmaRule> parsedRules = isJson
-            ? SigmaRuleParser.ParseJson(content)
-            : SigmaRuleParser.ParseYamlDocuments(content);
+        var parsedRules = new List<(string Label, SigmaRule Rule)>();
+        if (isJson)
+        {
+            var jsonRules = SigmaRuleParser.ParseJson(content);
+            for (int i = 0; i < jsonRules.Count; i++)
+            {
+                string label = jsonRules.Count > 1 ? $"{sourceName} [#{i + 1}]" : sourceName;
+                parsedRules.Add((label, jsonRules[i]));
+            }
+        }
+        else
+        {
+            var rawDocs = SigmaRuleParser.SplitYamlDocuments(content);
+            int nonEmptyCount = 0;
+            foreach (var doc in rawDocs)
+            {
+                if (!string.IsNullOrWhiteSpace(doc)) nonEmptyCount++;
+            }
+
+            int docIndex = 0;
+            foreach (var doc in rawDocs)
+            {
+                if (string.IsNullOrWhiteSpace(doc)) continue;
+                docIndex++;
+                string label = nonEmptyCount > 1 ? $"{sourceName} [#{docIndex}]" : sourceName;
+                try
+                {
+                    var rule = SigmaRuleParser.ParseYaml(doc);
+                    if (!string.IsNullOrWhiteSpace(rule.Title) || rule.Selections.Count > 0 || rule.Correlation != null)
+                    {
+                        parsedRules.Add((label, rule));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(new SigmaRuleImportErrorDto
+                    {
+                        SourceFile = label,
+                        Error = ex.Message
+                    });
+                }
+            }
+
+            if (parsedRules.Count == 0 && errors.Count == 0)
+            {
+                throw new ArgumentException("No valid Sigma rule documents were found in YAML content.");
+            }
+        }
 
         for (int i = 0; i < parsedRules.Count; i++)
         {
-            var rule = parsedRules[i];
-            string label = parsedRules.Count > 1 ? $"{sourceName} [#{i + 1}]" : sourceName;
+            var (label, rule) = parsedRules[i];
 
             if (string.IsNullOrWhiteSpace(rule.Title))
             {
