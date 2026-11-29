@@ -933,4 +933,50 @@ public sealed class RbacPermissionsTests
         Assert.Contains("no longer holds", createErr!, StringComparison.Ordinal);
         Assert.Contains("no longer holds", auth.DeletePermissionGroup("readers", "delegated").Error!, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Replicas_Sharing_A_Registry_Keep_Each_Others_Users_And_Deletions()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "registry_replicas_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "replica-merge-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+
+            // Both replicas are running, each with the registry as it was when it started.
+            var replicaA = new AuthService(NullLogger<AuthService>.Instance, config);
+            var replicaB = new AuthService(NullLogger<AuthService>.Instance, config);
+
+            CreateUserRequest User(string name) => new()
+            {
+                Username = name, Password = "ReplicaPass!2026", FullName = name, Role = AdminUserRoles.SocAnalyst
+            };
+
+            Assert.Null(replicaA.CreateUser(User("made.on.a")).Error);
+            Assert.Null(replicaB.CreateUser(User("made.on.b")).Error);       // B never loaded made.on.a
+            Assert.Null(replicaA.CreateUser(User("doomed")).Error);
+            Assert.Null(replicaA.CreateUser(User("third")).Error);            // B still has an older snapshot
+            Assert.True(replicaA.DeleteUser("doomed", "admin").Deleted);
+            Assert.Null(replicaB.CreateUser(User("made.on.b.later")).Error);  // must not resurrect "doomed"
+
+            var restarted = new AuthService(NullLogger<AuthService>.Instance, config);
+            foreach (var name in new[] { "made.on.a", "made.on.b", "third", "made.on.b.later" })
+            {
+                Assert.NotNull(restarted.Authenticate(new LoginRequest { Username = name, Password = "ReplicaPass!2026" }));
+            }
+
+            Assert.Null(restarted.Authenticate(new LoginRequest { Username = "doomed", Password = "ReplicaPass!2026" }));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

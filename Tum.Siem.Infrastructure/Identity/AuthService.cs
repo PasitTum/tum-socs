@@ -145,6 +145,10 @@ public sealed class AuthService : IAuthService, IDisposable
         public DateTimeOffset UpdatedAtUtc { get; init; }
     }
 
+    // Registry contents as of the last load or write (fingerprint per username): the base of the three-way merge
+    // that keeps one replica's write from dropping changes another replica made since.
+    private readonly Dictionary<string, string> _syncedUsers = new(StringComparer.OrdinalIgnoreCase);
+    private bool _registryLockHeld;
     private readonly Dictionary<string, UserRecord> _users = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, PermissionGroupRecord> _groups = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedTokens = new(StringComparer.Ordinal);
@@ -347,7 +351,21 @@ public sealed class AuthService : IAuthService, IDisposable
             // Replicas sharing the registry seed under one cross-process lock: the second one reads what the first
             // wrote and adopts its account identities instead of minting its own.
             using FileStream? registryLock = AcquireRegistryLock();
+            _registryLockHeld = registryLock != null;
+            try
+            {
+                InitializeLocalAccountsUnderRegistryLock();
+            }
+            finally
+            {
+                _registryLockHeld = false;
+            }
+        }
+    }
 
+    private void InitializeLocalAccountsUnderRegistryLock()
+    {
+        {
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
             bool registryNeedsWrite = LoadPersistedUsersLocked(out bool registryLoadFailed);
             _registryLoadFailed = registryLoadFailed;
@@ -657,11 +675,30 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private bool LoadPersistedUsersLocked(out bool loadFailed)
     {
-        loadFailed = false;
-        bool backfilled = false;
-        if (string.IsNullOrWhiteSpace(_registryFilePath) || !File.Exists(_registryFilePath))
+        var records = ReadRegistryLocked(out loadFailed, out bool backfilled);
+        if (records == null)
         {
             return false;
+        }
+
+        foreach (var record in records)
+        {
+            _users[record.Username] = record;
+        }
+
+        RememberSyncedUsersLocked(records);
+        return backfilled;
+    }
+
+    /// <summary>The registry file's users, <c>null</c> if there is no file (or it failed to load: see <paramref name="loadFailed"/>).</summary>
+    private List<UserRecord>? ReadRegistryLocked(out bool loadFailed, out bool backfilled)
+    {
+        loadFailed = false;
+        backfilled = false;
+        var records = new List<UserRecord>();
+        if (string.IsNullOrWhiteSpace(_registryFilePath) || !File.Exists(_registryFilePath))
+        {
+            return null;
         }
 
         try
@@ -671,7 +708,7 @@ public sealed class AuthService : IAuthService, IDisposable
             if (persisted == null)
             {
                 loadFailed = true;
-                return false;
+                return null;
             }
 
             foreach (var entry in persisted)
@@ -716,7 +753,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 backfilled |= entry.CreatedAtUtc == default;
                 DateTimeOffset updated = entry.UpdatedAtUtc == default ? created : entry.UpdatedAtUtc;
 
-                _users[username] = new UserRecord(
+                records.Add(new UserRecord(
                     Username: username,
                     Salt: salt,
                     PasswordHash: hash,
@@ -726,24 +763,73 @@ public sealed class AuthService : IAuthService, IDisposable
                     IsActive: entry.IsActive,
                     Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2),
                     CreatedAtUtc: created,
-                    UpdatedAtUtc: updated);
+                    UpdatedAtUtc: updated));
             }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to load persisted users registry from {Path}.", _registryFilePath);
             loadFailed = true;
-            return false;
+            return null;
         }
 
-        return backfilled;
+        return records;
+    }
+
+    private string Fingerprint(UserRecord user) => JsonSerializer.Serialize(ToPersisted(user), RegistryJsonOptions);
+
+    private void RememberSyncedUsersLocked(IEnumerable<UserRecord> users)
+    {
+        _syncedUsers.Clear();
+        foreach (var user in users)
+        {
+            _syncedUsers[user.Username] = Fingerprint(user);
+        }
+    }
+
+    /// <summary>
+    /// Three-way merge against the registry on disk, under the registry lock: a user this process changed (added,
+    /// updated or deleted) since its last sync keeps its in-memory state; every other user takes what is on disk, so
+    /// accounts another replica created, changed or removed meanwhile survive this write.
+    /// </summary>
+    private void MergeRegistryChangesLocked()
+    {
+        var disk = ReadRegistryLocked(out bool loadFailed, out _);
+        if (loadFailed)
+        {
+            throw new InvalidOperationException(
+                $"The users registry at {_registryFilePath} cannot be read; refusing to overwrite it with this process's snapshot.");
+        }
+
+        var onDisk = (disk ?? new List<UserRecord>()).ToDictionary(u => u.Username, StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(onDisk.Keys, StringComparer.OrdinalIgnoreCase);
+        names.UnionWith(_syncedUsers.Keys);
+        names.UnionWith(_users.Keys);
+        foreach (string name in names)
+        {
+            string? ours = _users.TryGetValue(name, out var mine) ? Fingerprint(mine) : null;
+            string? synced = _syncedUsers.TryGetValue(name, out var s) ? s : null;
+            if (!string.Equals(ours, synced, StringComparison.Ordinal))
+            {
+                continue;   // changed here: this write carries it
+            }
+
+            if (onDisk.TryGetValue(name, out var theirs))
+            {
+                _users[name] = theirs;
+            }
+            else
+            {
+                _users.Remove(name);
+            }
+        }
     }
 
     /// <summary>
     /// Exclusive lock shared by every process using this registry (FileShare.None maps to flock on Unix), or
     /// <c>null</c> without a file registry. Failing to get it fails start-up: seeding without it would let replicas
     /// mint different identities for the same bootstrap account. ponytail: advisory lock file, 60 s bounded wait;
-    /// needs a shared filesystem with working locks. Later user writes persist the in-memory snapshot (single writer).
+    /// needs a shared filesystem with working locks. Every user write takes it too and merges the latest file first.
     /// </summary>
     private FileStream? AcquireRegistryLock()
     {
@@ -778,7 +864,10 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private List<PersistedUserRecord> BuildUsersSnapshotLocked() => _users.Values
         .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
-        .Select(u => new PersistedUserRecord
+        .Select(ToPersisted)
+        .ToList();
+
+    private static PersistedUserRecord ToPersisted(UserRecord u) => new()
         {
             SchemaVersion = 2,
             Username = u.Username,
@@ -791,8 +880,7 @@ public sealed class AuthService : IAuthService, IDisposable
             Permissions = u.Permissions.ToList(),
             CreatedAtUtc = u.CreatedAtUtc,
             UpdatedAtUtc = u.UpdatedAtUtc
-        })
-        .ToList();
+        };
 
     private void PersistUsersAtomicallyLocked()
     {
@@ -809,6 +897,11 @@ public sealed class AuthService : IAuthService, IDisposable
             Directory.CreateDirectory(dir);
         }
 
+        // Same cross-process lock as start-up seeding, and the latest file merged in: the lock alone would still let
+        // a stale snapshot replace users another replica wrote.
+        using FileStream? registryLock = _registryLockHeld ? null : AcquireRegistryLock();
+        MergeRegistryChangesLocked();
+
         var snapshot = BuildUsersSnapshotLocked();
         string tempPath = $"{_registryFilePath}.{Guid.NewGuid():N}.tmp";
         try
@@ -816,6 +909,7 @@ public sealed class AuthService : IAuthService, IDisposable
             byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(snapshot, RegistryJsonOptions));
             WriteTempFileDurably(tempPath, bytes);
             File.Move(tempPath, _registryFilePath, overwrite: true);
+            RememberSyncedUsersLocked(_users.Values);
         }
         finally
         {
@@ -850,6 +944,8 @@ public sealed class AuthService : IAuthService, IDisposable
         EnsureParentDirectory(_registryFilePath);
         EnsureParentDirectory(_groupsFilePath);
 
+        using FileStream? registryLock = _registryLockHeld ? null : AcquireRegistryLock();
+        MergeRegistryChangesLocked();
         byte[] usersBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(BuildUsersSnapshotLocked(), RegistryJsonOptions));
         byte[] groupsBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(BuildGroupsSnapshotLocked(), RegistryJsonOptions));
         string writtenGroupsHash = Convert.ToHexString(SHA256.HashData(groupsBytes)).ToLowerInvariant();
@@ -869,6 +965,7 @@ public sealed class AuthService : IAuthService, IDisposable
             File.Move(usersTemp, _registryFilePath, overwrite: true);
             movedUsers = true;
             File.Move(groupsTemp, _groupsFilePath, overwrite: true);
+            RememberSyncedUsersLocked(_users.Values);
 
             _lastGroupsFileSnapshotHash = writtenGroupsHash;
             EnsureGroupsWatcherLocked();
