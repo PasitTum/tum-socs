@@ -115,6 +115,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     private PersistedAiConfig _currentConfig;
     private bool _storeLoaded;
+    private readonly AiNetworkPolicy _networkPolicy;
 
     public AiThreatAnalyzerService(
         IHttpClientFactory httpClientFactory,
@@ -139,6 +140,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         _configFilePath = Path.Combine(baseDir, ConfigFileName);
         _bootstrapConfig = BuildBootstrapConfig(configuration);
+        _networkPolicy = AiNetworkPolicy.FromConfiguration(configuration);
 
         if (_controlPlaneStore == null)
         {
@@ -172,6 +174,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             EnsureStoreLoadedLocked();
             DateTimeOffset now = DateTimeOffset.UtcNow;
             var next = BuildValidatedConfig(request, _currentConfig, now);
+            EnsureNetworkAllowed(next.BaseUrl);
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertAiConfig(new ControlPlaneAiConfigRecord
@@ -200,7 +203,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 LogText.Sanitize(next.Provider),
                 LogText.Sanitize(next.Model),
                 next.Enabled,
-                IsLocalEndpoint(next.BaseUrl));
+                IsLocal(next.BaseUrl));
 
             return Task.FromResult(ToResponse(next));
         }
@@ -220,7 +223,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
 
         string endpoint = ResolveCompletionEndpoint(effectiveConfig.Provider, effectiveConfig.BaseUrl, effectiveConfig.Model);
-        bool isLocal = IsLocalEndpoint(effectiveConfig.BaseUrl);
+        EnsureNetworkAllowed(effectiveConfig.BaseUrl);
+        bool isLocal = IsLocal(effectiveConfig.BaseUrl);
         var sw = Stopwatch.StartNew();
 
         if (string.IsNullOrWhiteSpace(effectiveConfig.Model))
@@ -567,13 +571,21 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
             if (!response.IsSuccessStatusCode)
             {
-                string snippet = SanitizeErrorSnippet(responseBody);
                 int statusCode = (int)response.StatusCode >= 500 || response.StatusCode == HttpStatusCode.TooManyRequests
                     ? 503
                     : 502;
+                // The upstream body can echo internal details (stack traces, hostnames, prompts, or API keys): redact key and log server-side only.
+                string redactedBody = string.IsNullOrEmpty(config.ApiKey)
+                    ? responseBody
+                    : responseBody.Replace(config.ApiKey, "[REDACTED_KEY]", StringComparison.Ordinal);
+                _logger.LogWarning(
+                    "AI provider {Provider} returned HTTP {Status}: {Snippet}",
+                    LogText.Sanitize(config.Provider),
+                    (int)response.StatusCode,
+                    LogText.Sanitize(SanitizeErrorSnippet(redactedBody)));
                 throw new AiProviderUpstreamException(
                     statusCode,
-                    $"AI provider '{config.Provider}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}): {snippet}");
+                    $"AI provider '{config.Provider}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}). Details are in the server log.");
             }
 
             return ExtractModelText(config.Provider, responseBody);
@@ -902,7 +914,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         };
     }
 
-    private static AiThreatAnalysisResponse ParseModelAnalysisOutput(
+    private AiThreatAnalysisResponse ParseModelAnalysisOutput(
         string rawModelOutput,
         PersistedAiConfig config,
         int eventsAnalyzedCount,
@@ -911,7 +923,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             rawModelOutput,
             config.Provider,
             config.Model,
-            IsLocalEndpoint(config.BaseUrl),
+            IsLocal(config.BaseUrl),
             eventsAnalyzedCount,
             latencyMs);
 
@@ -1343,6 +1355,48 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         return IPAddress.IsLoopback(ip);
     }
 
+    /// <summary>Local for display and key requirements: loopback/RFC 1918 literals, localhost, or an allowlisted private host.</summary>
+    private bool IsLocal(string? baseUrl)
+        => IsLocalEndpoint(baseUrl) ||
+           (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) && _networkPolicy.IsAllowlistedHost(uri.DnsSafeHost));
+
+    /// <summary>
+    /// Save/test-time check of the private-network policy (the SSRF handler enforces it again on every connection).
+    /// Names are resolved here so the operator gets a clear error; a name that does not resolve now is left to the
+    /// connection-time check rather than blocking the save.
+    /// </summary>
+    private void EnsureNetworkAllowed(string baseUrl)
+    {
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
+        {
+            return;
+        }
+
+        string host = uri.DnsSafeHost.Trim().TrimEnd('.');
+        IPAddress[] addresses;
+        if (IPAddress.TryParse(host, out var literal))
+        {
+            addresses = [literal];
+        }
+        else
+        {
+            try
+            {
+                addresses = Dns.GetHostAddresses(host);
+            }
+            catch (System.Net.Sockets.SocketException)
+            {
+                return;
+            }
+        }
+
+        if (addresses.Any(a => !_networkPolicy.IsAllowed(host, a)))
+        {
+            throw new AiProviderValidationException(
+                $"BaseUrl host '{host}' is on a private network. Add it to Ai:AllowedPrivateHosts (TUM_AI_ALLOWED_PRIVATE_HOSTS) to allow it.");
+        }
+    }
+
     internal static bool IsLocalEndpoint(string? baseUrl)
     {
         if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
@@ -1411,7 +1465,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         return $"{trimmed[..3]}...{trimmed[^4..]}";
     }
 
-    private static bool IsConfigured(PersistedAiConfig config)
+    private bool IsConfigured(PersistedAiConfig config)
     {
         if (!config.Enabled ||
             string.IsNullOrWhiteSpace(config.BaseUrl) ||
@@ -1420,17 +1474,17 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return false;
         }
 
-        bool isLocal = IsLocalEndpoint(config.BaseUrl);
+        bool isLocal = IsLocal(config.BaseUrl);
         bool hasApiKey = !string.IsNullOrWhiteSpace(config.ApiKey);
         return string.Equals(config.Provider, AiProviders.Ollama, StringComparison.OrdinalIgnoreCase) ||
                isLocal ||
                hasApiKey;
     }
 
-    private static AiProviderConfigResponse ToResponse(PersistedAiConfig config)
+    private AiProviderConfigResponse ToResponse(PersistedAiConfig config)
     {
         bool hasApiKey = !string.IsNullOrWhiteSpace(config.ApiKey);
-        bool isLocal = IsLocalEndpoint(config.BaseUrl);
+        bool isLocal = IsLocal(config.BaseUrl);
 
         return new AiProviderConfigResponse
         {
