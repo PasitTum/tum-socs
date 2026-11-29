@@ -54,8 +54,11 @@ internal static class OutboundHttpSecurity
         if (ip.AddressFamily == AddressFamily.InterNetwork)
         {
             byte[] b = ip.GetAddressBytes();
-            // 169.254.0.0/16 (AWS/GCP/Azure link-local IMDS) or 0.0.0.0/8 (unspecified/this-network)
-            return (b[0] == 169 && b[1] == 254) || b[0] == 0;
+            // 169.254.0.0/16 (AWS/GCP/Azure link-local IMDS), 0.0.0.0/8 (unspecified/this-network),
+            // or 100.100.100.200 (Alibaba Cloud ECS instance metadata service)
+            return (b[0] == 169 && b[1] == 254) ||
+                   b[0] == 0 ||
+                   (b[0] == 100 && b[1] == 100 && b[2] == 100 && b[3] == 200);
         }
 
         if (ip.AddressFamily == AddressFamily.InterNetworkV6)
@@ -73,11 +76,17 @@ internal static class OutboundHttpSecurity
         return false;
     }
 
+    /// <summary>
+    /// Creates an SSRF-hardened <see cref="SocketsHttpHandler"/> with HTTP redirects and ambient OS/env
+    /// proxies disabled (<see cref="SocketsHttpHandler.UseProxy"/> = <c>false</c>) so DNS resolution and
+    /// metadata/link-local IP blocking apply directly to the target host rather than a proxy server.
+    /// </summary>
     public static SocketsHttpHandler CreateSsrfProtectedHandler()
     {
         return new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
+            UseProxy = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             ConnectCallback = async (context, cancellationToken) =>
             {
@@ -108,7 +117,12 @@ internal static class OutboundHttpSecurity
                         await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), cancellationToken).ConfigureAwait(false);
                         return new NetworkStream(socket, ownsSocket: true);
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (OperationCanceledException)
+                    {
+                        socket.Dispose();
+                        throw;
+                    }
+                    catch (Exception ex)
                     {
                         socket.Dispose();
                         lastError = ex;

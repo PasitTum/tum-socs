@@ -1280,13 +1280,20 @@ public sealed class AuthService : IAuthService, IDisposable
                     return (null, $"Permission group '{missingGroup}' does not exist.");
                 }
 
-                var newlyAddedGroups = request.GroupIds
-                    .Where(g => !string.IsNullOrWhiteSpace(g))
-                    .Select(g => g.Trim())
-                    .Where(gid => !_groups.TryGetValue(gid, out var grp) ||
-                                  !grp.MemberUsernames.Contains(existing.Username, StringComparer.OrdinalIgnoreCase))
+                var currentGroups = new HashSet<string>(
+                    _groups.Values
+                        .Where(g => g.MemberUsernames.Contains(existing.Username, StringComparer.OrdinalIgnoreCase))
+                        .Select(g => g.GroupId),
+                    StringComparer.OrdinalIgnoreCase);
+                var targetGroups = new HashSet<string>(
+                    request.GroupIds.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()),
+                    StringComparer.OrdinalIgnoreCase);
+                var changedGroups = currentGroups
+                    .Union(targetGroups)
+                    .Where(gid => currentGroups.Contains(gid) != targetGroups.Contains(gid))
                     .ToList();
-                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, newlyAddedGroups);
+
+                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, changedGroups);
                 if (groupEscalationError != null)
                 {
                     return (null, groupEscalationError);
@@ -1700,6 +1707,11 @@ public sealed class AuthService : IAuthService, IDisposable
                 {
                     return (null, permEscalationError);
                 }
+
+                if (ContainsAdministratorLocked(members))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot add Administrator accounts to permission groups.");
+                }
             }
 
             DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -1781,6 +1793,11 @@ public sealed class AuthService : IAuthService, IDisposable
                 {
                     return (null, targetPermError);
                 }
+
+                if (ContainsAdministratorLocked(existing.MemberUsernames) || ContainsAdministratorLocked(members))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot modify groups containing Administrator accounts.");
+                }
             }
 
             // Check if updating permissions or members removes the last active manager
@@ -1847,6 +1864,13 @@ public sealed class AuthService : IAuthService, IDisposable
             if (groupEscalationError != null)
             {
                 return (null, groupEscalationError);
+            }
+
+            if (TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out _) &&
+                actorUser != null && !IsAdministrator(actorUser.Role) &&
+                IsAdministrator(user.Role))
+            {
+                return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator group memberships.");
             }
 
             if (!group.MemberUsernames.Contains(user.Username, StringComparer.OrdinalIgnoreCase))
@@ -1978,7 +2002,7 @@ public sealed class AuthService : IAuthService, IDisposable
                     return (false, permEscalationError);
                 }
 
-                if (existing.MemberUsernames.Any(m => _users.TryGetValue(m, out var memberUser) && IsAdministrator(memberUser.Role)))
+                if (ContainsAdministratorLocked(existing.MemberUsernames))
                 {
                     return (false, "Privilege escalation blocked: Non-administrators cannot delete groups containing Administrator accounts.");
                 }
@@ -2025,6 +2049,21 @@ public sealed class AuthService : IAuthService, IDisposable
 
         missingGroupId = null;
         return true;
+    }
+
+    private bool ContainsAdministratorLocked(IEnumerable<string> usernames)
+    {
+        foreach (string rawUsername in usernames)
+        {
+            if (!string.IsNullOrWhiteSpace(rawUsername) &&
+                _users.TryGetValue(rawUsername.Trim(), out var memberUser) &&
+                IsAdministrator(memberUser.Role))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private bool TryResolveActorAuthorityLocked(string? actorUsername, out UserRecord? actorUser, out string? error)

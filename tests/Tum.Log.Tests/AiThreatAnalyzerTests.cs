@@ -898,6 +898,7 @@ public sealed class AiThreatAnalyzerTests
             foreach (string ssrfUrl in new[]
             {
                 "http://169.254.0.1/latest",
+                "http://100.100.100.200/latest/meta-data",
                 "http://0.0.0.0:11434",
                 "http://[fe80::1]:8080",
                 "http://[fd00::1]:8080",

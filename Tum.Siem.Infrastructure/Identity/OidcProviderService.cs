@@ -129,6 +129,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
     private readonly string? _configuredIssuer;
     private readonly string? _revokedJtisFilePath;
     private readonly string? _issuedIssuersFilePath;
+    private volatile bool _revocationStoreCorrupted;
     private bool _disposed;
 
     public OidcProviderService(
@@ -384,6 +385,11 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     public OidcTokenPrincipal? ValidateAccessToken(string? token)
     {
+        if (_revocationStoreCorrupted)
+        {
+            return null;
+        }
+
         string? rawToken = ExtractBearerToken(token);
         if (string.IsNullOrEmpty(rawToken))
         {
@@ -444,7 +450,13 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             string role = principal.FindFirst("role")?.Value ?? string.Empty;
             string department = principal.FindFirst("department")?.Value ?? string.Empty;
             string scope = principal.FindFirst("scope")?.Value ?? string.Empty;
-            bool isLocalAccount = string.Equals(principal.FindFirst(AuthSourceClaim)?.Value, "local", StringComparison.Ordinal);
+            string? authSource = principal.FindFirst(AuthSourceClaim)?.Value;
+            if (!string.Equals(authSource, "local", StringComparison.Ordinal) &&
+                !string.Equals(authSource, "federated", StringComparison.Ordinal))
+            {
+                return null;
+            }
+            bool isLocalAccount = string.Equals(authSource, "local", StringComparison.Ordinal);
 
             List<string> permissions = ExtractPermissions(principal);
 
@@ -527,8 +539,13 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
             PruneExpiredRevokedJtis(now);
             DateTimeOffset expiresAtUtc = new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero);
-            _revokedJtis[jti] = expiresAtUtc > now ? expiresAtUtc : now.AddMinutes(5);
-            PersistRevokedJtis();
+            DateTimeOffset effectiveExp = expiresAtUtc > now ? expiresAtUtc : now.AddMinutes(5);
+            _revokedJtis[jti] = effectiveExp;
+            if (!PersistRevokedJtis())
+            {
+                _revokedJtis.TryRemove(new KeyValuePair<string, DateTimeOffset>(jti, effectiveExp));
+                return false;
+            }
             _logger.LogInformation("Revoked OIDC JWT jti '{Jti}' via RFC 7009.", jti);
             return true;
         }
@@ -850,7 +867,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
         DateTimeOffset accessExp = now.AddSeconds(_accessTokenLifetimeSeconds);
-        string issuer = NormalizeIssuer(issuerBaseUrl);
+        string issuer = _configuredIssuer ?? NormalizeIssuer(issuerBaseUrl);
         RecordIssuedIssuer(issuer);
         string accessJti = Guid.NewGuid().ToString("N");
         string idJti = Guid.NewGuid().ToString("N");
@@ -1500,7 +1517,12 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 {
                     string json = File.ReadAllText(_revokedJtisFilePath, Encoding.UTF8);
                     var persisted = JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset>>(json);
-                    if (persisted != null)
+                    if (persisted == null)
+                    {
+                        _revocationStoreCorrupted = true;
+                        _logger.LogError("Persisted OIDC revoked JTI list at {Path} deserialized as null; failing closed on OIDC access token validation.", _revokedJtisFilePath);
+                    }
+                    else
                     {
                         foreach (var kvp in persisted)
                         {
@@ -1513,7 +1535,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to load persisted OIDC revoked JTI list from {Path}.", _revokedJtisFilePath);
+                    _revocationStoreCorrupted = true;
+                    _logger.LogError(ex, "Failed to load persisted OIDC revoked JTI list from {Path}; failing closed on OIDC access token validation.", _revokedJtisFilePath);
                 }
             }
 
@@ -1542,11 +1565,11 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         }
     }
 
-    private void PersistRevokedJtis()
+    private bool PersistRevokedJtis()
     {
         if (_revokedJtisFilePath == null)
         {
-            return;
+            return true;
         }
 
         lock (_persistenceLock)
@@ -1558,10 +1581,13 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     .Where(kvp => kvp.Value > now)
                     .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
                 WriteJsonAtomically(_revokedJtisFilePath, active);
+                _revocationStoreCorrupted = false;
+                return true;
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Failed to persist OIDC revoked JTI list to {Path}.", _revokedJtisFilePath);
+                return false;
             }
         }
     }

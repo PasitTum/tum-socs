@@ -112,7 +112,6 @@ public sealed class ComplianceController : ControllerBase
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _piiSanitizer = piiSanitizer ?? throw new ArgumentNullException(nameof(piiSanitizer));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
-        ApplyPersistedPolicyIfPresent(_options);
     }
 
     [Authorize(Policy = SiemPermissions.ComplianceRead)]
@@ -395,91 +394,6 @@ public sealed class ComplianceController : ControllerBase
         catch
         {
             // Non-fatal if storage directory is read-only; live in-memory policy still applies
-        }
-    }
-
-    private static void ApplyPersistedPolicyIfPresent(TumLogOptions options)
-    {
-        if (string.IsNullOrWhiteSpace(options.StorageDirectory))
-        {
-            return;
-        }
-
-        string path = Path.Combine(options.StorageDirectory, "compliance_policy.json");
-        lock (PolicyLock)
-        {
-            if (!System.IO.File.Exists(path))
-            {
-                return;
-            }
-
-            try
-            {
-                using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(path));
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object)
-                {
-                    return;
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.EnableAutoPiiMasking), out var autoMask) && autoMask.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.EnableAutoPiiMasking = autoMask.GetBoolean();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.WormRetentionDays), out var retention) &&
-                    retention.TryGetInt32(out int days) &&
-                    days is >= 90 and <= 3650)
-                {
-                    options.WormRetentionDays = days;
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.NtpServerHost), out var ntp) &&
-                    ntp.ValueKind == JsonValueKind.String &&
-                    !string.IsNullOrWhiteSpace(ntp.GetString()))
-                {
-                    options.NtpServerHost = ntp.GetString()!.Trim();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.MaskThaiNationalId), out var maskId) && maskId.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.MaskThaiNationalId = maskId.GetBoolean();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.MaskCreditCard), out var maskCard) && maskCard.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.MaskCreditCard = maskCard.GetBoolean();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.MaskPhoneNumber), out var maskPhone) && maskPhone.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.MaskPhoneNumber = maskPhone.GetBoolean();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.MaskEmailAddress), out var maskEmail) && maskEmail.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.MaskEmailAddress = maskEmail.GetBoolean();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.MaskPassportNumber), out var maskPass) && maskPass.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.MaskPassportNumber = maskPass.GetBoolean();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.MaskBearerToken), out var maskJwt) && maskJwt.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.MaskBearerToken = maskJwt.GetBoolean();
-                }
-
-                if (root.TryGetProperty(nameof(TumLogOptions.MaskSecretsAndPasswords), out var maskSec) && maskSec.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    options.MaskSecretsAndPasswords = maskSec.GetBoolean();
-                }
-            }
-            catch
-            {
-                // Keep configured options if persisted policy JSON is malformed or temporarily unreadable.
-            }
         }
     }
 }

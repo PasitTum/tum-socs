@@ -861,9 +861,23 @@ public sealed class RbacPermissionsTests
         Assert.NotNull(auth.Authenticate(new LoginRequest { Username = "admin", Password = "AdminPassword!2026" }));
         Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "HijackedPassword!2026" }));
 
-        // Non-admin must NOT modify or delete high-privilege groups
+        // Non-admin must NOT modify or delete high-privilege groups or strip ordinary users from high-priv groups
         var (_, delGrpErr) = auth.DeletePermissionGroup("super-group", "delegated");
         Assert.Contains("Privilege escalation blocked", delGrpErr!, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Null(auth.CreateUser(new CreateUserRequest { Username = "ordinary", Password = "OrdinaryPassword!2026", Role = AdminUserRoles.ComplianceAuditor }, "admin").Error);
+        Assert.Null(auth.AddUserToGroup("super-group", "ordinary", "admin").Error);
+        var (_, stripGrpErr) = auth.UpdateUser("ordinary", new UpdateUserRequest { GroupIds = Array.Empty<string>() }, "delegated");
+        Assert.Contains("Privilege escalation blocked", stripGrpErr!, StringComparison.OrdinalIgnoreCase);
+
+        var (_, adminMemberGrpErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "non-admin-grp-with-admin",
+            Name = "Non Admin Grp With Admin",
+            Permissions = new[] { SiemPermissions.LogsRead },
+            MemberUsernames = new[] { "admin" }
+        }, "delegated");
+        Assert.Contains("Privilege escalation blocked", adminMemberGrpErr!, StringComparison.OrdinalIgnoreCase);
 
         // Unknown / unregistered actor must fail closed on mutations
         var (_, unkCreateErr) = auth.CreateUser(new CreateUserRequest { Username = "newuser", Password = "NewPassword!2026", Role = AdminUserRoles.SocAnalyst }, "ghost.actor");

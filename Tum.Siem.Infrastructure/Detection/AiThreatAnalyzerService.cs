@@ -1270,7 +1270,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         if (hasApiKey &&
             string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-            !IsLocalEndpoint(baseUrl))
+            !IsExplicitLoopbackEndpoint(uri))
         {
             throw new AiProviderValidationException(
                 "Plain HTTP BaseUrl with an API key is only allowed for localhost/loopback endpoints; use HTTPS for remote AI providers.");
@@ -1279,6 +1279,28 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     internal static bool IsBlockedMetadataHost(string host)
         => OutboundHttpSecurity.IsBlockedMetadataOrLinkLocalHost(host);
+
+    private static bool IsExplicitLoopbackEndpoint(Uri uri)
+    {
+        string host = uri.DnsSafeHost.Trim().TrimEnd('.');
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!IPAddress.TryParse(host, out var ip))
+        {
+            return false;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        return IPAddress.IsLoopback(ip);
+    }
 
     internal static bool IsLocalEndpoint(string? baseUrl)
     {

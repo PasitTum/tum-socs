@@ -108,6 +108,7 @@ public static class DependencyInjection
             opts.StorageDirectory = storageDirectory;
             opts.NtpServerHost = siemOptions.NtpServerHost;
             opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
+            Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts);
         });
 
         // 2. Analytics & Query Engines

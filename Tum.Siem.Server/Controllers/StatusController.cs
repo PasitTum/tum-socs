@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -47,11 +48,12 @@ public sealed class StatusController : ControllerBase
     private static readonly TimeSpan IntegrityCacheTtl = TimeSpan.FromSeconds(5);
     private static readonly ConditionalWeakTable<ITamperProofLogStorage, IntegrityCacheEntry> IntegrityCache = new();
 
+    private sealed record IntegritySnapshot(bool Intact, long VerifiedAtTimestamp);
+
     private sealed class IntegrityCacheEntry
     {
         public readonly SemaphoreSlim Gate = new(1, 1);
-        public DateTimeOffset LastCheckedUtc = DateTimeOffset.MinValue;
-        public bool LastResult;
+        public volatile IntegritySnapshot? Snapshot;
     }
 
     [AllowAnonymous]
@@ -96,22 +98,23 @@ public sealed class StatusController : ControllerBase
     private async Task<bool> GetCachedChainIntegrityAsync(CancellationToken cancellationToken)
     {
         var entry = IntegrityCache.GetOrCreateValue(_storage);
-        if (DateTimeOffset.UtcNow - entry.LastCheckedUtc < IntegrityCacheTtl)
+        var snapshot = entry.Snapshot;
+        if (snapshot != null && Stopwatch.GetElapsedTime(snapshot.VerifiedAtTimestamp) < IntegrityCacheTtl)
         {
-            return entry.LastResult;
+            return snapshot.Intact;
         }
 
         await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (DateTimeOffset.UtcNow - entry.LastCheckedUtc < IntegrityCacheTtl)
+            snapshot = entry.Snapshot;
+            if (snapshot != null && Stopwatch.GetElapsedTime(snapshot.VerifiedAtTimestamp) < IntegrityCacheTtl)
             {
-                return entry.LastResult;
+                return snapshot.Intact;
             }
 
             bool verified = await _storage.VerifyChainIntegrityAsync(cancellationToken).ConfigureAwait(false);
-            entry.LastResult = verified;
-            entry.LastCheckedUtc = DateTimeOffset.UtcNow;
+            entry.Snapshot = new IntegritySnapshot(verified, Stopwatch.GetTimestamp());
             return verified;
         }
         finally

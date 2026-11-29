@@ -1172,6 +1172,7 @@ detection:
                 Assert.IsType<OkObjectResult>(putRes);
 
                 var opts2 = new TumLogOptions { StorageDirectory = testDir, EnableAutoPiiMasking = true, WormRetentionDays = 90 };
+                Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts2);
                 var controller2 = new ComplianceController(opts2, pii, chain);
                 var getRes = Assert.IsType<OkObjectResult>(await controller2.GetPolicy(CancellationToken.None));
                 var loadedPolicy = Assert.IsType<CompliancePolicyResponse>(getRes.Value);

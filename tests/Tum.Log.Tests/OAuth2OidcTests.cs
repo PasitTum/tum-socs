@@ -1752,6 +1752,7 @@ public sealed class OAuth2OidcTests
                         new Claim(JwtRegisteredClaimNames.Sub, "admin"),
                         new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
                         new Claim("token_use", "access"),
+                        new Claim("auth_source", "local"),
                         new Claim("preferred_username", "admin")
                     }),
                     SigningCredentials = creds
@@ -1761,6 +1762,23 @@ public sealed class OAuth2OidcTests
                 {
                     Issuer = TestIssuer,
                     Audience = "untrusted-client",
+                    NotBefore = clock.GetUtcNow().UtcDateTime,
+                    Expires = clock.GetUtcNow().AddMinutes(10).UtcDateTime,
+                    Subject = new ClaimsIdentity(new[]
+                    {
+                        new Claim(JwtRegisteredClaimNames.Sub, "admin"),
+                        new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+                        new Claim("token_use", "access"),
+                        new Claim("auth_source", "local"),
+                        new Claim("preferred_username", "admin")
+                    }),
+                    SigningCredentials = creds
+                }));
+
+                string missingAuthSourceJwt = jwtHandler.WriteToken(jwtHandler.CreateToken(new SecurityTokenDescriptor
+                {
+                    Issuer = TestIssuer,
+                    Audience = OidcProviderService.DefaultClientId,
                     NotBefore = clock.GetUtcNow().UtcDateTime,
                     Expires = clock.GetUtcNow().AddMinutes(10).UtcDateTime,
                     Subject = new ClaimsIdentity(new[]
@@ -1778,6 +1796,7 @@ public sealed class OAuth2OidcTests
                 Assert.True(validated!.IsLocalAccount);
                 Assert.Null(provider1.ValidateAccessToken(foreignIssuerJwt));
                 Assert.Null(provider1.ValidateAccessToken(wrongAudienceJwt));
+                Assert.Null(provider1.ValidateAccessToken(missingAuthSourceJwt));
                 Assert.True(provider1.RevokeToken(validToken));
             }
 
@@ -1785,6 +1804,13 @@ public sealed class OAuth2OidcTests
             using (var provider2 = new OidcProviderService(auth, config, timeProvider: clock))
             {
                 Assert.Null(provider2.ValidateAccessToken(validToken));
+            }
+
+            // Corrupted revocation file fails closed on ValidateAccessToken
+            File.WriteAllText(Path.Combine(dir, "oidc_revoked_jtis.json"), "{corrupt-json");
+            using (var provider3 = new OidcProviderService(auth, config, timeProvider: clock))
+            {
+                Assert.Null(provider3.ValidateAccessToken(validToken));
             }
         }
         finally
