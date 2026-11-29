@@ -484,10 +484,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         diskEntryCount++;
 
                         rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
-                        if (!TryComputeEntryHash(entry, out string expectedEntryHash) ||
-                            !string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) ||
-                            !string.Equals(entry.TamperProofHash, expectedEntryHash, StringComparison.Ordinal) ||
-                            !string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
+                        if (!IsLinkedEntry(entry, expectedPrev, rollingMerkle))
                         {
                             intact = false;
                         }
@@ -566,8 +563,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// <inheritdoc />
         /// <remarks>Reads the ledger files directly, so it is not limited by the recent-entry cache. Unparsable lines
         /// are skipped (verification reports them). ponytail: a full-file scan per call; only start-up uses it.</remarks>
+        /// <summary>
+        /// Streams only the verified prefix of the ledger: replay stops at the first record whose hash, previous-hash
+        /// link or Merkle root does not check out (or that cannot be parsed, or downgrades from keyed hashing), so an
+        /// edited record can never seed state such as correlation windows. Losing the rest of a tampered ledger only
+        /// loses warm-up, never invents events.
+        /// </summary>
         public IEnumerable<TumLogEntry> ReadSealedEntries()
         {
+            string expectedPrev = GenesisHash;
+            string rollingMerkle = GenesisHash;
+            bool keyedSeen = false;
             foreach (string file in GetLedgerFilesInOrder())
             {
                 using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
@@ -576,13 +582,36 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 string? line;
                 while ((line = reader.ReadLine()) != null)
                 {
-                    if (!string.IsNullOrWhiteSpace(line) && TryParse(line) is { } entry)
+                    if (string.IsNullOrWhiteSpace(line))
                     {
-                        yield return entry;
+                        continue;
                     }
+
+                    var entry = TryParse(line);
+                    if (entry == null)
+                    {
+                        yield break;
+                    }
+
+                    rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
+                    if (!IsLinkedEntry(entry, expectedPrev, rollingMerkle) || (keyedSeen && entry.HashVersion != KeyedHashVersion))
+                    {
+                        yield break;
+                    }
+
+                    keyedSeen |= entry.HashVersion == KeyedHashVersion;
+                    expectedPrev = entry.TamperProofHash;
+                    yield return entry;
                 }
             }
         }
+
+        /// <summary>The entry's own hash re-derives, it links to the previous one, and its Merkle root is the rolling one.</summary>
+        private bool IsLinkedEntry(TumLogEntry entry, string expectedPrev, string rollingMerkle)
+            => TryComputeEntryHash(entry, out string expectedEntryHash) &&
+               string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) &&
+               string.Equals(entry.TamperProofHash, expectedEntryHash, StringComparison.Ordinal) &&
+               string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal);
 
         private IEnumerable<string> GetLedgerFilesInOrder()
         {

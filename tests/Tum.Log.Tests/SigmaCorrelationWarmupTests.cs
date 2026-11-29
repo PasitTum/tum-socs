@@ -166,4 +166,31 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
         var engine = new SigmaRuleEngine();
         Assert.Equal(0, engine.WarmUpCorrelations(new[] { Fail(DateTimeOffset.UtcNow) }, DateTimeOffset.UtcNow));
     }
+
+    [Fact]
+    public async Task Edited_Ledger_Records_Are_Not_Replayed_Into_Correlation_Windows()
+    {
+        // Three benign records are sealed; an attacker rewrites the first two into failed logins, keeping their stored
+        // hashes and the tail untouched. Replay must stop at the first record that no longer verifies.
+        var now = DateTimeOffset.UtcNow;
+        var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
+        foreach (var at in new[] { now.AddMinutes(-3), now.AddMinutes(-2), now.AddMinutes(-1) })
+        {
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = Guid.NewGuid().ToString("N"), EventName = "HTTP.REQUEST", ClientIp = "198.51.100.7", TimestampUtc = at });
+        }
+
+        string file = Directory.GetFiles(_dir, "tumlog_*.jsonl").Single();
+        var lines = File.ReadAllLines(file);
+        for (int i = 0; i < 2; i++)
+        {
+            lines[i] = lines[i].Replace("HTTP.REQUEST", "AUTH.FAILED", StringComparison.Ordinal);
+        }
+
+        File.WriteAllLines(file, lines);
+
+        var restartedChain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
+        var engine = NewEngine();
+        Assert.Equal(0, engine.WarmUpCorrelations(restartedChain.ReadSealedEntries(), now));
+        Assert.False(Fires(engine, Fail(now)));   // the two forged failures did not count
+    }
 }
