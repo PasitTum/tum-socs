@@ -9,6 +9,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Sigma;
 using Tum.Trust.Security.Infrastructure.Sigma;
 using Tum.Siem.Application.Contracts.Detection;
@@ -139,7 +140,75 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             throw new ArgumentException("YAML rule definition cannot be empty.", nameof(yamlContent));
         }
 
+        return RegisterParsed(SigmaRuleParser.ParseYaml(yamlContent));
+    }
+
+    public const string AiSuggestedTag = "tum.provenance.ai-suggested";
+
+    /// <inheritdoc />
+    public SigmaRule RegisterAiSuggestedFromYaml(string yamlContent)
+    {
+        if (string.IsNullOrWhiteSpace(yamlContent))
+        {
+            throw new ArgumentException("YAML rule definition cannot be empty.", nameof(yamlContent));
+        }
+
         var rule = SigmaRuleParser.ParseYaml(yamlContent);
+        if (rule.Correlation != null)
+        {
+            throw new InvalidOperationException("AI-suggested correlation rules are not accepted; author correlations manually.");
+        }
+
+        if (rule.Selections.Count == 0)
+        {
+            throw new InvalidOperationException("Sigma rule must contain at least one detection selection block.");
+        }
+
+        foreach (var (name, fields) in rule.Selections)
+        {
+            bool wildcardOnly = fields.Count == 0 || fields.Values.All(values =>
+                values.Count == 0 || values.All(v => string.IsNullOrWhiteSpace(v) || v.Trim('*', ' ', '?').Length == 0));
+            if (wildcardOnly)
+            {
+                throw new InvalidOperationException($"AI-suggested rule rejected: selection '{name}' matches anything (wildcard-only values).");
+            }
+        }
+
+        // Sandbox dry-run: compile in an isolated engine and replay benign baseline events; a rule that fires on
+        // them would flood alerts (or match everything) once live.
+        var sandbox = new SigmaRuleEngine();
+        sandbox.RegisterRule(SigmaRuleParser.ParseYaml(yamlContent));
+        if (!sandbox.GetRules().Any())
+        {
+            throw new InvalidOperationException("AI-suggested rule rejected: it does not compile (unmapped field names or an invalid condition).");
+        }
+
+        foreach (var benign in BenignBaselineEvents())
+        {
+            if (sandbox.Evaluate(benign).Count > 0)
+            {
+                throw new InvalidOperationException($"AI-suggested rule rejected: the sandbox dry-run matched a benign baseline event ({benign.EventName}).");
+            }
+        }
+
+        if (!rule.Tags.Contains(AiSuggestedTag, StringComparer.OrdinalIgnoreCase))
+        {
+            rule.Tags.Add(AiSuggestedTag);
+        }
+
+        return RegisterParsed(rule);
+    }
+
+    private static IEnumerable<TumLogEntry> BenignBaselineEvents()
+    {
+        yield return new TumLogEntry();
+        yield return new TumLogEntry { EventName = "SYSTEM.HEARTBEAT", Severity = "Information", ClientIp = "10.0.0.10", PayloadSanitized = "ok" };
+        yield return new TumLogEntry { EventName = "HTTP.REQUEST", Severity = "Information", ClientIp = "10.0.0.11", HttpMethod = "GET", RequestPath = "/", StatusCode = 200, PayloadSanitized = "GET / HTTP/1.1 200" };
+        yield return new TumLogEntry { EventName = "AUTH.SUCCESS", Severity = "Information", ClientIp = "10.0.0.12", UserId = "alice", PayloadSanitized = "Accepted publickey for alice" };
+    }
+
+    private SigmaRule RegisterParsed(SigmaRule rule)
+    {
         if (rule.Selections.Count == 0 && rule.Correlation == null)
         {
             throw new InvalidOperationException("Sigma rule must contain at least one detection selection block or a correlation block.");

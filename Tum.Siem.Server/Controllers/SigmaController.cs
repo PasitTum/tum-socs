@@ -92,7 +92,8 @@ public sealed class SigmaController : ControllerBase
     [Consumes("text/plain", "application/x-yaml", "application/json")]
     [ProducesResponseType(typeof(RegisterSigmaRuleResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    public async Task<IActionResult> RegisterRule()
+    /// <param name="origin">"ai-suggested" routes the rule through the stricter AI gate (dry-run, wildcard check, provenance tag).</param>
+    public async Task<IActionResult> RegisterRule([FromQuery] string? origin = null)
     {
         using var reader = new StreamReader(Request.Body);
         string yaml = await reader.ReadToEndAsync();
@@ -109,7 +110,9 @@ public sealed class SigmaController : ControllerBase
 
         try
         {
-            var rule = _ruleLoader.RegisterFromYaml(yaml);
+            var rule = string.Equals(origin, "ai-suggested", StringComparison.OrdinalIgnoreCase)
+                ? _ruleLoader.RegisterAiSuggestedFromYaml(yaml)
+                : _ruleLoader.RegisterFromYaml(yaml);
             return Ok(new RegisterSigmaRuleResponse
             {
                 Message = "Rule registered and compiled successfully",
