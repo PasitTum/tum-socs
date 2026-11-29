@@ -89,11 +89,15 @@ public class LogQueryTimeWindowTests
         var (controller, store) = Create();
 
         var result = await controller.Query(new QueryLogsRequest { ToUtc = DateTimeOffset.MinValue });
-        var offsetResult = await controller.Query(new QueryLogsRequest { ToUtc = new DateTimeOffset(1, 1, 1, 12, 0, 0, TimeSpan.FromHours(-12)) });
 
         Assert.IsType<BadRequestObjectResult>(result);
-        Assert.IsType<BadRequestObjectResult>(offsetResult);
         Assert.Null(store.Last);
+
+        // Same instant basis for the check and the subtraction: 12:00-12:00 is 24h after MinValue in UTC, so the window
+        // is representable (it used to throw, subtracting 24h from the 12:00 clock time).
+        var offsetEnd = new DateTimeOffset(1, 1, 1, 12, 0, 0, TimeSpan.FromHours(-12));
+        Assert.IsType<OkObjectResult>(await controller.Query(new QueryLogsRequest { ToUtc = offsetEnd }));
+        Assert.Equal(DateTimeOffset.MinValue, store.Last!.FromUtc);
     }
 
     [Fact]
