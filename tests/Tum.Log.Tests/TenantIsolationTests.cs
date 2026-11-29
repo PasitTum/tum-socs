@@ -169,4 +169,31 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         Assert.Equal(2, (await platform.GetFromJsonAsync<AgentFleetSummaryResponse>("/api/agents"))!.TotalAgents);
         Assert.Equal(HttpStatusCode.NotFound, (await acme.DeleteAsync($"/api/agents/{platformAgent.Agent.AgentId}")).StatusCode);
     }
+
+    [Fact]
+    public async Task Incidents_And_Alert_Channels_Are_Kept_Per_Tenant()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+
+        Assert.True((await acme.PostAsJsonAsync("/api/incidents", new CreateIncidentRequest { Title = "ACME-INCIDENT", Severity = "High" })).IsSuccessStatusCode);
+        Assert.True((await platform.PostAsJsonAsync("/api/incidents", new CreateIncidentRequest { Title = "PLATFORM-INCIDENT", Severity = "High" })).IsSuccessStatusCode);
+        Assert.True((await acme.PostAsJsonAsync("/api/alerts/channels", new CreateAlertChannelRequest { Name = "acme-hook", EndpointUrl = "https://hooks.example.com/acme" })).IsSuccessStatusCode);
+
+        string acmeIncidents = await acme.GetStringAsync("/api/incidents");
+        string platformIncidents = await platform.GetStringAsync("/api/incidents");
+        Assert.Contains("ACME-INCIDENT", acmeIncidents, StringComparison.Ordinal);
+        Assert.DoesNotContain("PLATFORM-INCIDENT", acmeIncidents, StringComparison.Ordinal);
+        Assert.Contains("PLATFORM-INCIDENT", platformIncidents, StringComparison.Ordinal);
+        Assert.DoesNotContain("ACME-INCIDENT", platformIncidents, StringComparison.Ordinal);
+
+        Assert.Contains("acme-hook", await acme.GetStringAsync("/api/alerts/channels"), StringComparison.Ordinal);
+        Assert.DoesNotContain("acme-hook", await platform.GetStringAsync("/api/alerts/channels"), StringComparison.Ordinal);
+
+        // The tenant's records are files in its own directory, not the platform's.
+        string acmeDir = Path.Combine(_dir, "tenants", "acme");
+        Assert.Contains(Directory.GetFiles(acmeDir), f => !f.EndsWith(".jsonl", StringComparison.Ordinal) && File.ReadAllText(f).Contains("ACME-INCIDENT", StringComparison.Ordinal));
+        Assert.DoesNotContain(Directory.GetFiles(_dir), f => File.ReadAllText(f).Contains("ACME-INCIDENT", StringComparison.Ordinal));
+    }
 }
