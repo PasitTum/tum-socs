@@ -152,6 +152,13 @@ public sealed class EndpointDepthController : ControllerBase
         return Ok(_depthService.GetFleetVulnerabilitySummary());
     }
 
+    [Authorize(Policy = SiemPermissions.PostureRead)]
+    [HttpGet("/api/posture/shadow-ai")]
+    public IActionResult GetFleetShadowAi()
+    {
+        return Ok(_depthService.GetFleetShadowAiSummary());
+    }
+
     [Authorize(Policy = SiemPermissions.AgentsRead)]
     [HttpGet("/api/agent-groups")]
     public IActionResult GetGroups()

@@ -169,6 +169,37 @@ export interface AgentRecentLogRow {
   payloadSanitized: string;
 }
 
+export interface ShadowAiFinding {
+  agentId: string;
+  hostname: string;
+  runtime: string;
+  category: string;
+  severity: string;
+  riskScore: number;
+  pid?: number | null;
+  processName?: string | null;
+  executablePath?: string | null;
+  commandLine?: string | null;
+  listeningAddress?: string | null;
+  listeningPort?: number | null;
+  protocol?: string | null;
+  isExposedNonLoopback: boolean;
+  mitreTechnique: string;
+  evidence: string;
+  detectedAtUtc: string;
+}
+
+export interface FleetShadowAiSummaryResponse {
+  totalAgentsScanned: number;
+  agentsWithShadowAi: number;
+  totalFindings: number;
+  exposedNonLoopbackCount: number;
+  criticalCount: number;
+  highCount: number;
+  warningCount: number;
+  findings: ShadowAiFinding[];
+}
+
 export interface AgentExploreDetailResponse {
   agent: AgentItem;
   inventory?: AgentInventorySnapshot | null;
@@ -176,6 +207,7 @@ export interface AgentExploreDetailResponse {
   latestVulnerabilityScan?: AgentVulnerabilityScanResult | null;
   recentFimEvents: FimAlertRecord[];
   recentLogs: AgentRecentLogRow[];
+  shadowAiFindings?: ShadowAiFinding[];
 }
 
 export interface DeployWizardStep {
@@ -234,6 +266,9 @@ export const endpointDepthApi = {
 
   getFleetVulnerabilities: () =>
     fetchJson<FleetVulnerabilitySummaryResponse>('/api/vulnerabilities/fleet'),
+
+  getFleetShadowAi: () =>
+    fetchJson<FleetShadowAiSummaryResponse>('/api/posture/shadow-ai'),
 
   getAgentGroups: () =>
     fetchJson<AgentGroupItem[]>('/api/agent-groups'),

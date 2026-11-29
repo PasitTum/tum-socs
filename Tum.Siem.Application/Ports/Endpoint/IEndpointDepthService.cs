@@ -27,6 +27,7 @@ public interface IEndpointDepthService
 
     Task<AgentVulnerabilityScanResult?> ScanAgentVulnerabilitiesAsync(string agentId, CancellationToken cancellationToken = default);
     FleetVulnerabilitySummaryResponse GetFleetVulnerabilitySummary();
+    FleetShadowAiSummaryResponse GetFleetShadowAiSummary();
 
     IReadOnlyList<AgentGroupDto> GetGroups();
     AgentGroupDto CreateGroup(UpsertAgentGroupRequest request);

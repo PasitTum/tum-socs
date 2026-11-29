@@ -22,6 +22,7 @@ import {
   Network,
   Package,
   FileCheck2,
+  Bot,
 } from 'lucide-react';
 import {
   operationsApi,
@@ -35,6 +36,7 @@ import {
   type AgentExploreDetailResponse,
   type AgentGroupItem,
   type DeployAgentWizardResponse,
+  type FleetShadowAiSummaryResponse,
 } from '../../api/endpointDepthApi';
 import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
@@ -108,8 +110,10 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Wave A: Sub-tabs (Fleet, Deploy Wizard, Agent Groups) & Explore Agent Detail
-  const [subView, setSubView] = useState<'fleet' | 'wizard' | 'groups'>('fleet');
+  const [subView, setSubView] = useState<'fleet' | 'wizard' | 'groups' | 'shadow-ai'>('fleet');
   const [groups, setGroups] = useState<AgentGroupItem[]>([]);
+  const [shadowAiSummary, setShadowAiSummary] = useState<FleetShadowAiSummaryResponse | null>(null);
+  const [shadowAiLoading, setShadowAiLoading] = useState(false);
   const [wizardOs, setWizardOs] = useState<'linux' | 'windows' | 'macos'>('linux');
   const [wizardGroup, setWizardGroup] = useState<string>('default');
   const [wizardData, setWizardData] = useState<DeployAgentWizardResponse | null>(null);
@@ -121,7 +125,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
   const [exploreAgentId, setExploreAgentId] = useState<string | null>(null);
   const [exploreDetail, setExploreDetail] = useState<AgentExploreDetailResponse | null>(null);
   const [exploreLoading, setExploreLoading] = useState<boolean>(false);
-  const [exploreTab, setExploreTab] = useState<'packages' | 'ports' | 'processes' | 'nics' | 'fim' | 'logs'>('packages');
+  const [exploreTab, setExploreTab] = useState<'packages' | 'ports' | 'processes' | 'nics' | 'fim' | 'logs' | 'shadow-ai'>('packages');
   const [scanningCve, setScanningCve] = useState<boolean>(false);
   const [cveNotice, setCveNotice] = useState<string | null>(null);
 
@@ -160,6 +164,18 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
     }
   }, []);
 
+  const loadShadowAi = useCallback(async () => {
+    setShadowAiLoading(true);
+    try {
+      const summary = await endpointDepthApi.getFleetShadowAi();
+      setShadowAiSummary(summary);
+    } catch {
+      // Non-fatal fallback
+    } finally {
+      setShadowAiLoading(false);
+    }
+  }, []);
+
   const loadWizard = useCallback(async (os: string, group: string) => {
     if (!canManageAgents) return;
     try {
@@ -173,9 +189,10 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
   useEffect(() => {
     const timer = setTimeout(() => {
       void loadGroups();
+      void loadShadowAi();
     }, 0);
     return () => clearTimeout(timer);
-  }, [loadGroups]);
+  }, [loadGroups, loadShadowAi]);
 
   useEffect(() => {
     if (subView === 'wizard') {
@@ -434,7 +451,175 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
           <Layers className="w-3.5 h-3.5" />
           <span>{isTh ? `กลุ่มเครื่อง (${groups.length})` : `Agent Groups (${groups.length})`}</span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSubView('shadow-ai');
+            void loadShadowAi();
+          }}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium cursor-pointer border ${
+            subView === 'shadow-ai'
+              ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+              : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
+          }`}
+        >
+          <Bot className="w-3.5 h-3.5" />
+          <span>
+            {isTh
+              ? `AI Shadow IT (${shadowAiSummary?.totalFindings ?? 0})`
+              : `AI Shadow IT (${shadowAiSummary?.totalFindings ?? 0})`}
+          </span>
+          {(shadowAiSummary?.exposedNonLoopbackCount ?? 0) > 0 && (
+            <span className="stamp stamp-critical ml-0.5">
+              {shadowAiSummary!.exposedNonLoopbackCount} {isTh ? 'เปิดพอร์ต' : 'EXPOSED'}
+            </span>
+          )}
+        </button>
       </div>
+
+      {subView === 'shadow-ai' && (
+        <section className="dispatch-surface p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
+                {isTh
+                  ? 'การค้นพบ Local LLM / MCP Server และ AI Shadow IT'
+                  : 'AI Shadow IT & Local LLM / MCP Discovery'}
+              </h2>
+              <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                {isTh
+                  ? 'ตรวจจับ Local LLM Daemons (Ollama, vLLM, llama.cpp), MCP Servers และ AI Agent Runtimes ที่เปิดพอร์ตบน Endpoint'
+                  : 'Detects unauthorized local LLM daemons, MCP servers, and AI agent frameworks across fleet endpoints.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadShadowAi()}
+              disabled={shadowAiLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs font-medium text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${shadowAiLoading ? 'animate-spin' : ''}`} />
+              <span>{isTh ? 'รีเฟรช' : 'Refresh'}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="dispatch-well p-3">
+              <div className="text-[11px] text-[var(--ink-muted)]">
+                {isTh ? 'เครื่องที่พบ Shadow AI' : 'Agents With Shadow AI'}
+              </div>
+              <div className="text-xl font-semibold font-tabular text-[var(--ink-primary)] mt-1">
+                {shadowAiSummary ? `${shadowAiSummary.agentsWithShadowAi} / ${shadowAiSummary.totalAgentsScanned}` : '—'}
+              </div>
+            </div>
+            <div className="dispatch-well p-3">
+              <div className="text-[11px] text-[var(--ink-muted)]">
+                {isTh ? 'Runtime / MCP ที่พบทั้งหมด' : 'Discovered Runtimes'}
+              </div>
+              <div className="text-xl font-semibold font-tabular text-[var(--state-warning)] mt-1">
+                {shadowAiSummary ? shadowAiSummary.totalFindings : '—'}
+              </div>
+            </div>
+            <div className="dispatch-well p-3">
+              <div className="text-[11px] text-[var(--ink-muted)]">
+                {isTh ? 'เปิดพอร์ตออกนอกเครื่อง (Critical)' : 'Exposed Non-Loopback'}
+              </div>
+              <div className="text-xl font-semibold font-tabular text-[var(--state-critical)] mt-1">
+                {shadowAiSummary ? shadowAiSummary.exposedNonLoopbackCount : '—'}
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs font-tabular">
+              <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                <tr>
+                  <th className="py-2 px-3">{isTh ? 'ระดับ' : 'Severity'}</th>
+                  <th className="py-2 px-3">{isTh ? 'เครื่อง (Host)' : 'Host'}</th>
+                  <th className="py-2 px-3">{isTh ? 'AI Runtime / ประเภท' : 'Runtime'}</th>
+                  <th className="py-2 px-3">{isTh ? 'พอร์ตที่ฟัง' : 'Binding'}</th>
+                  <th className="py-2 px-3">MITRE</th>
+                  <th className="py-2 px-3">{isTh ? 'หลักฐาน' : 'Evidence'}</th>
+                  <th className="py-2 px-3 text-right">{isTh ? 'สำรวจ' : 'Action'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {(shadowAiSummary?.findings ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-[var(--ink-muted)]">
+                      {isTh
+                        ? 'ยังไม่พบ Local LLM หรือ MCP Server ในข้อมูล Inventory ล่าสุด'
+                        : 'No unauthorized local LLM daemons or MCP servers detected in current fleet inventory.'}
+                    </td>
+                  </tr>
+                ) : (
+                  shadowAiSummary!.findings.map((f, idx) => (
+                    <tr key={`${f.agentId}-${f.runtime}-${f.pid ?? 'none'}-${f.listeningPort ?? idx}`}>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <span
+                          className={`stamp ${
+                            f.severity === 'Critical'
+                              ? 'stamp-critical'
+                              : f.severity === 'High'
+                              ? 'stamp-warning'
+                              : 'stamp-info'
+                          }`}
+                        >
+                          {f.severity}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <div className="font-semibold text-[var(--ink-primary)]">{f.hostname}</div>
+                        <div className="text-[11px] text-[var(--ink-muted)]">{f.agentId}</div>
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <div className="font-semibold text-[var(--ink-primary)]">{f.runtime}</div>
+                        <div className="text-[11px] text-[var(--ink-muted)]">{f.category}</div>
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        {f.listeningPort ? (
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[var(--accent-dispatch)]">
+                              {f.listeningAddress}:{f.listeningPort}
+                            </span>
+                            {f.isExposedNonLoopback && (
+                              <span className="stamp stamp-critical">
+                                {isTh ? 'เปิดนอกเครื่อง' : 'EXPOSED'}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[var(--ink-muted)]">stdio / local</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <span className="stamp stamp-info">{f.mitreTechnique}</span>
+                      </td>
+                      <td className="py-2 px-3 text-[var(--ink-secondary)] break-all max-w-md">
+                        {f.evidence}
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExploreTab('shadow-ai');
+                            void handleOpenExplore(f.agentId);
+                          }}
+                          className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--ink-primary)] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="w-3 h-3 text-[var(--accent-dispatch)]" />
+                          <span>{isTh ? 'ดูเครื่อง' : 'Explore'}</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {subView === 'wizard' && canManageAgents && (
         <section className="dispatch-surface p-4 sm:p-5 space-y-4">
@@ -1112,6 +1297,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
                   { id: 'nics', label: `Interfaces (${exploreDetail.inventory?.networkInterfaces.length ?? 0})`, icon: Network },
                   { id: 'fim', label: `FIM Files (${exploreDetail.fimSnapshot?.files.length ?? 0})`, icon: FileCheck2 },
                   { id: 'logs', label: `Recent Logs (${exploreDetail.recentLogs.length})`, icon: Terminal },
+                  { id: 'shadow-ai', label: `Shadow AI (${exploreDetail.shadowAiFindings?.length ?? 0})`, icon: Bot },
                 ].map((t) => {
                   const Icon = t.icon;
                   return (
@@ -1280,6 +1466,63 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ lang, user }) => {
                             </td>
                             <td className="py-1.5 px-3 whitespace-nowrap font-semibold text-[var(--ink-primary)]">{l.eventName}</td>
                             <td className="py-1.5 px-3 text-[var(--ink-secondary)] break-all">{l.payloadSanitized}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {exploreTab === 'shadow-ai' && (
+                <div className="overflow-x-auto max-h-72">
+                  <table className="w-full text-left border-collapse text-xs font-tabular">
+                    <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
+                      <tr>
+                        <th className="py-2 px-3">{isTh ? 'ระดับ' : 'Severity'}</th>
+                        <th className="py-2 px-3">Runtime</th>
+                        <th className="py-2 px-3">{isTh ? 'พอร์ต' : 'Binding'}</th>
+                        <th className="py-2 px-3">MITRE</th>
+                        <th className="py-2 px-3">{isTh ? 'หลักฐาน' : 'Evidence'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {(exploreDetail.shadowAiFindings ?? []).length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-6 text-center text-[var(--ink-muted)]">
+                            {isTh
+                              ? 'ไม่พบ Local LLM หรือ MCP Server บนเครื่องนี้'
+                              : 'No local LLM daemons or MCP servers detected on this agent.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        exploreDetail.shadowAiFindings!.map((f, idx) => (
+                          <tr key={`${f.runtime}-${f.pid ?? 'none'}-${f.listeningPort ?? idx}`}>
+                            <td className="py-1.5 px-3 whitespace-nowrap">
+                              <span
+                                className={`stamp ${
+                                  f.severity === 'Critical'
+                                    ? 'stamp-critical'
+                                    : f.severity === 'High'
+                                    ? 'stamp-warning'
+                                    : 'stamp-info'
+                                }`}
+                              >
+                                {f.severity}
+                              </span>
+                            </td>
+                            <td className="py-1.5 px-3 whitespace-nowrap font-semibold text-[var(--ink-primary)]">
+                              {f.runtime}
+                            </td>
+                            <td className="py-1.5 px-3 whitespace-nowrap text-[var(--accent-dispatch)]">
+                              {f.listeningPort
+                                ? `${f.listeningAddress}:${f.listeningPort}`
+                                : 'stdio / local'}
+                            </td>
+                            <td className="py-1.5 px-3 whitespace-nowrap">
+                              <span className="stamp stamp-info">{f.mitreTechnique}</span>
+                            </td>
+                            <td className="py-1.5 px-3 text-[var(--ink-secondary)] break-all">{f.evidence}</td>
                           </tr>
                         ))
                       )}

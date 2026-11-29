@@ -30,6 +30,8 @@ public sealed record InventoryProcessDto
     public int Pid { get; init; }
     public string Name { get; init; } = string.Empty;
     public double WorkingSetMb { get; init; }
+    public string? ExecutablePath { get; init; }
+    public string? CommandLine { get; init; }
 }
 
 public sealed record InventoryNetworkInterfaceDto
@@ -209,6 +211,39 @@ public sealed record AgentRecentLogRowDto
     public string PayloadSanitized { get; init; } = string.Empty;
 }
 
+public sealed record ShadowAiFindingDto
+{
+    public string AgentId { get; init; } = string.Empty;
+    public string Hostname { get; init; } = string.Empty;
+    public string Runtime { get; init; } = string.Empty;
+    public string Category { get; init; } = string.Empty; // LocalLlmDaemon | McpServer | AgentFramework
+    public string Severity { get; init; } = "Warning"; // Critical | High | Warning
+    public int RiskScore { get; init; }
+    public int? Pid { get; init; }
+    public string? ProcessName { get; init; }
+    public string? ExecutablePath { get; init; }
+    public string? CommandLine { get; init; }
+    public string? ListeningAddress { get; init; }
+    public int? ListeningPort { get; init; }
+    public string? Protocol { get; init; }
+    public bool IsExposedNonLoopback { get; init; }
+    public string MitreTechnique { get; init; } = "T1588.002";
+    public string Evidence { get; init; } = string.Empty;
+    public DateTimeOffset DetectedAtUtc { get; init; }
+}
+
+public sealed record FleetShadowAiSummaryResponse
+{
+    public int TotalAgentsScanned { get; init; }
+    public int AgentsWithShadowAi { get; init; }
+    public int TotalFindings { get; init; }
+    public int ExposedNonLoopbackCount { get; init; }
+    public int CriticalCount { get; init; }
+    public int HighCount { get; init; }
+    public int WarningCount { get; init; }
+    public IReadOnlyList<ShadowAiFindingDto> Findings { get; init; } = Array.Empty<ShadowAiFindingDto>();
+}
+
 public sealed record AgentExploreDetailResponse
 {
     public AgentSummaryDto Agent { get; init; } = new();
@@ -217,6 +252,7 @@ public sealed record AgentExploreDetailResponse
     public AgentVulnerabilityScanResult? LatestVulnerabilityScan { get; init; }
     public IReadOnlyList<FimAlertRecordDto> RecentFimEvents { get; init; } = Array.Empty<FimAlertRecordDto>();
     public IReadOnlyList<AgentRecentLogRowDto> RecentLogs { get; init; } = Array.Empty<AgentRecentLogRowDto>();
+    public IReadOnlyList<ShadowAiFindingDto> ShadowAiFindings { get; init; } = Array.Empty<ShadowAiFindingDto>();
 }
 
 public sealed record DeployWizardStepDto

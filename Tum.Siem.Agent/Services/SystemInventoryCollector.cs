@@ -7,6 +7,8 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using Tum.Siem.Agent.Models;
 
@@ -167,11 +169,15 @@ public sealed class SystemInventoryCollector
                     try
                     {
                         double mb = Math.Round(proc.WorkingSet64 / (1024.0 * 1024.0), 2);
+                        string? exePath = TryGetExecutablePath(proc);
+                        string? cmdLine = TryGetSanitizedCommandLine(proc.Id);
                         items.Add(new AgentProcessItem
                         {
                             Pid = proc.Id,
                             Name = proc.ProcessName,
-                            WorkingSetMb = mb
+                            WorkingSetMb = mb,
+                            ExecutablePath = exePath,
+                            CommandLine = cmdLine
                         });
                     }
                     catch
@@ -394,5 +400,73 @@ public sealed class SystemInventoryCollector
             .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
             .Take(MaxPackages)
             .ToList();
+    }
+
+    private static readonly Regex SecretFlagRegex = new(
+        @"(?i)(--?(?:api[-_]?key|token|secret|password|auth)\s*[=\s]\s*|Bearer\s+|(?:OPENAI|ANTHROPIC|GEMINI|HF|HUGGINGFACE)[A-Z0-9_]*=)(\S+)",
+        RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(50));
+
+    private static string? TryGetExecutablePath(Process proc)
+    {
+        try
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                string exeLink = $"/proc/{proc.Id}/exe";
+                if (File.Exists(exeLink))
+                {
+                    FileSystemInfo? target = File.ResolveLinkTarget(exeLink, returnFinalTarget: true);
+                    return target?.FullName;
+                }
+            }
+
+            return proc.MainModule?.FileName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? TryGetSanitizedCommandLine(int pid)
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux())
+            {
+                return null;
+            }
+
+            string cmdlinePath = $"/proc/{pid}/cmdline";
+            if (!File.Exists(cmdlinePath))
+            {
+                return null;
+            }
+
+            byte[] bytes = File.ReadAllBytes(cmdlinePath);
+            if (bytes.Length == 0)
+            {
+                return null;
+            }
+
+            string raw = Encoding.UTF8.GetString(bytes).Replace('\0', ' ').Trim();
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            return SanitizeCommandLine(raw);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string SanitizeCommandLine(string raw)
+    {
+        string masked = SecretFlagRegex.Replace(raw, "$1[REDACTED]");
+        return masked.Length <= 512 ? masked : masked[..512];
     }
 }

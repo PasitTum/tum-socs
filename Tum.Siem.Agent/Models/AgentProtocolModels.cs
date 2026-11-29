@@ -210,6 +210,8 @@ public sealed record AgentProcessItem
     public int Pid { get; init; }
     public string Name { get; init; } = string.Empty;
     public double WorkingSetMb { get; init; }
+    public string? ExecutablePath { get; init; }
+    public string? CommandLine { get; init; }
 }
 
 /// <summary>

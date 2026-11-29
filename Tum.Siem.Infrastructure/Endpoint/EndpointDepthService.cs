@@ -121,7 +121,45 @@ public sealed class EndpointDepthService : IEndpointDepthService
             PersistDictionaryAtomically(InventoryStoreFileName, _inventories);
         }
 
+        EmitShadowAiWormTelemetry(snapshot);
+
         return snapshot;
+    }
+
+    private void EmitShadowAiWormTelemetry(AgentInventorySnapshotDto snapshot)
+    {
+        var findings = ShadowAiDiscoveryEvaluator.Evaluate(snapshot);
+        if (findings.Count == 0) return;
+
+        foreach (var finding in findings.Take(20))
+        {
+            try
+            {
+                _wormStorage.AppendEntryAsync(new TumLogEntry
+                {
+                    ApplicationName = $"agent:{snapshot.Hostname}",
+                    Environment = "Production",
+                    EventName = finding.IsExposedNonLoopback
+                        ? "SHADOW_AI.EXPOSED_ENDPOINT"
+                        : "SHADOW_AI.LOCAL_RUNTIME_DETECTED",
+                    Category = LogCategory.AuditTrail,
+                    Severity = finding.Severity,
+                    ClientIp = finding.ListeningAddress ?? "127.0.0.1",
+                    TimestampUtc = _timeProvider.GetUtcNow(),
+                    StandardAction = "SHADOW_AI.DISCOVERY",
+                    PayloadSanitized =
+                        $"runtime={finding.Runtime} category={finding.Category} mitre={finding.MitreTechnique} " +
+                        $"exposedNonLoopback={finding.IsExposedNonLoopback} pid={finding.Pid?.ToString() ?? "n/a"} " +
+                        $"port={finding.ListeningPort?.ToString() ?? "none"} evidence={finding.Evidence}"
+                }).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Failed writing Shadow AI WORM telemetry for agent '{AgentId}' runtime '{Runtime}'.",
+                    snapshot.AgentId, finding.Runtime);
+            }
+        }
     }
 
     public AgentInventorySnapshotDto? GetInventory(string agentId)
@@ -363,7 +401,8 @@ public sealed class EndpointDepthService : IEndpointDepthService
             FimSnapshot = fimSnapshot,
             LatestVulnerabilityScan = cveScan,
             RecentFimEvents = agentFimEvents,
-            RecentLogs = agentLogs
+            RecentLogs = agentLogs,
+            ShadowAiFindings = ShadowAiDiscoveryEvaluator.Evaluate(inventory)
         };
     }
 
@@ -512,6 +551,46 @@ public sealed class EndpointDepthService : IEndpointDepthService
             LowCount = scans.Sum(s => s.LowCount),
             AgentSummaries = scans,
             Findings = allFindings
+        };
+    }
+
+    public FleetShadowAiSummaryResponse GetFleetShadowAiSummary()
+    {
+        List<AgentInventorySnapshotDto> snapshots;
+        lock (_lock)
+        {
+            snapshots = _inventories.Values.ToList();
+        }
+
+        var allFindings = new List<ShadowAiFindingDto>();
+        int agentsWithShadowAi = 0;
+
+        foreach (var snapshot in snapshots)
+        {
+            var findings = ShadowAiDiscoveryEvaluator.Evaluate(snapshot);
+            if (findings.Count > 0)
+            {
+                agentsWithShadowAi++;
+                allFindings.AddRange(findings);
+            }
+        }
+
+        var ordered = allFindings
+            .OrderByDescending(f => f.RiskScore)
+            .ThenBy(f => f.Hostname, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(f => f.Runtime, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return new FleetShadowAiSummaryResponse
+        {
+            TotalAgentsScanned = snapshots.Count,
+            AgentsWithShadowAi = agentsWithShadowAi,
+            TotalFindings = ordered.Count,
+            ExposedNonLoopbackCount = ordered.Count(f => f.IsExposedNonLoopback),
+            CriticalCount = ordered.Count(f => string.Equals(f.Severity, "Critical", StringComparison.OrdinalIgnoreCase)),
+            HighCount = ordered.Count(f => string.Equals(f.Severity, "High", StringComparison.OrdinalIgnoreCase)),
+            WarningCount = ordered.Count(f => string.Equals(f.Severity, "Warning", StringComparison.OrdinalIgnoreCase)),
+            Findings = ordered
         };
     }
 
