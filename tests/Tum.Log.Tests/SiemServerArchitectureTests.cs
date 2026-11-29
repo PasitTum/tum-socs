@@ -376,6 +376,8 @@ detection:
             var config = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
+                    // Own directory: seeded accounts are persisted, so a shared default would leak between tests.
+                    ["Siem:StorageDirectory"] = Path.Combine(Path.GetTempPath(), "auth_cfg_" + Guid.NewGuid().ToString("N")),
                     ["Auth:SigningKey"] = "unit-test-signing-key-at-least-32-bytes-long!!",
                     ["Auth:AdminPassword"] = "StrongTestAdmin#2026!",
                     ["Auth:AnalystPassword"] = "StrongTestAnalyst#2026!"
@@ -400,7 +402,9 @@ detection:
         [Fact]
         public void AuthService_Should_Fail_Closed_When_No_Bootstrap_Accounts_Configured()
         {
-            var emptyConfig = new ConfigurationBuilder().Build();
+            var emptyConfig = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["Siem:StorageDirectory"] = Path.Combine(Path.GetTempPath(), "auth_empty_" + Guid.NewGuid().ToString("N")) })
+                .Build();
             var auth = new AuthService(NullLogger<AuthService>.Instance, emptyConfig);
 
             Assert.Empty(auth.GetUsers());

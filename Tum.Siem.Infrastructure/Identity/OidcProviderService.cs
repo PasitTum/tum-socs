@@ -133,6 +133,10 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
     private readonly ConcurrentDictionary<string, byte> _persistedIssuers = new(StringComparer.OrdinalIgnoreCase);
     private volatile bool _revocationStoreCorrupted;
     private long _revokedJtisFileStamp = long.MinValue;
+    private long _issuersFileStamp = long.MinValue;
+    private volatile bool _revocationPersistPending;
+    private long _nextPendingPersistAttemptTicks;
+    private const string AccountIdClaim = "aid";
     private bool _disposed;
 
     public OidcProviderService(
@@ -330,7 +334,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             Permissions = loginResult.User.Permissions is { Count: > 0 }
                 ? loginResult.User.Permissions
                 : ResolvePermissionsForRole(loginResult.User.Role),
-            IsLocalAccount = true
+            IsLocalAccount = true,
+            AccountId = loginResult.User.AccountId
         };
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -389,7 +394,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     public OidcTokenPrincipal? ValidateAccessToken(string? token)
     {
+        RetryPendingRevocationPersist();
         SyncRevocationsFromDisk();
+        SyncIssuersFromDisk();
         if (_revocationStoreCorrupted)
         {
             return null;
@@ -462,6 +469,11 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 return null;
             }
             bool isLocalAccount = string.Equals(authSource, "local", StringComparison.Ordinal);
+            string? accountId = principal.FindFirst(AccountIdClaim)?.Value;
+            if (isLocalAccount && string.IsNullOrWhiteSpace(accountId))
+            {
+                return null; // local tokens are bound to an account incarnation
+            }
 
             List<string> permissions = ExtractPermissions(principal);
 
@@ -476,6 +488,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 Scope = scope,
                 Permissions = permissions,
                 IsLocalAccount = isLocalAccount,
+                AccountId = isLocalAccount ? accountId : null,
                 IssuedAtUtc = new DateTimeOffset(jwt.ValidFrom, TimeSpan.Zero),
                 ExpiresAtUtc = new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero)
             };
@@ -498,6 +511,14 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             return false;
         }
 
+        // A revocation acknowledged with 503 earlier is still unwritten: any retry (even after the refresh token it
+        // came from has expired and is no longer found) must persist it before success is reported.
+        if (_revocationPersistPending && !PersistRevokedJtis())
+        {
+            throw new OidcRevocationStorageException();
+        }
+
+        SyncIssuersFromDisk();
         DateTimeOffset now = _timeProvider.GetUtcNow();
         string tokenHash = ComputeSha256Hex(rawToken);
 
@@ -692,6 +713,13 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 "PKCE S256 code_verifier verification failed.");
         }
 
+        if (entry.User.IsLocalAccount && !IsCurrentLocalAccount(entry.User))
+        {
+            return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
+                "invalid_grant",
+                "The account that authorized this code is disabled or no longer exists.");
+        }
+
         string familyId = Guid.NewGuid().ToString("N");
         var tokens = MintTokenBundle(
             user: entry.User,
@@ -789,8 +817,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     "User account is disabled or no longer exists.");
             }
 
-            // A family authenticated before this account was created belongs to a deleted account with the same name.
-            if (entryAuthTimeUtc.ToUnixTimeSeconds() < currentAccount.CreatedAtUtc.ToUnixTimeSeconds())
+            // The family is bound to the account incarnation that authenticated, not to the username.
+            if (!string.Equals(snapshotUser.AccountId, currentAccount.AccountId, StringComparison.Ordinal))
             {
                 return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
                     "invalid_grant",
@@ -905,6 +933,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             new(JwtRegisteredClaimNames.Iat, now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
             new(TokenUseClaim, AccessTokenUse),
             new(AuthSourceClaim, user.IsLocalAccount ? "local" : "federated"),
+            new(AccountIdClaim, user.IsLocalAccount ? user.AccountId ?? string.Empty : string.Empty),
             new("scope", scope),
             new("role", user.Role),
             new("preferred_username", user.Username),
@@ -1035,6 +1064,15 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             familyId,
             reason);
         return persisted;
+    }
+
+    /// <summary>True if the local account behind a grant still exists, is active, and is the same incarnation.</summary>
+    private bool IsCurrentLocalAccount(OidcUserIdentity user)
+    {
+        var current = _authService.GetUsers().FirstOrDefault(u =>
+            string.Equals(u.Username, user.Username, StringComparison.OrdinalIgnoreCase));
+        return current is { IsActive: true } &&
+               string.Equals(current.AccountId, user.AccountId, StringComparison.Ordinal);
     }
 
     private bool ValidateTokenLifetime(DateTime? notBefore, DateTime? expires, TimeSpan clockSkew)
@@ -1503,23 +1541,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             return normalized;
         }
 
-        // Another replica on the shared volume may have issued for this issuer: reload before rejecting. Only tokens
-        // whose signature already verified get here, so forged tokens cannot drive these reads.
-        if (!_issuedIssuers.ContainsKey(normalized) && _issuedIssuersFilePath != null)
-        {
-            lock (_persistenceLock)
-            {
-                try
-                {
-                    MergeIssuersFromFileLocked(_issuedIssuersFilePath);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to reload persisted OIDC issuers from {Path}.", _issuedIssuersFilePath);
-                }
-            }
-        }
-
+        // Memory only: this callback can run for tokens whose signature has not verified. Issuers other replicas
+        // wrote are picked up by SyncIssuersFromDisk before validation starts.
         if (_issuedIssuers.ContainsKey(normalized))
         {
             return normalized;
@@ -1554,12 +1577,14 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             {
                 try
                 {
+                    // Stamp first: a write landing between stamp and read is then re-read on the next sync, never skipped.
+                    long stamp = FileStamp(_revokedJtisFilePath);
                     if (ReadRevokedJtisFile(_revokedJtisFilePath) is { } persisted)
                     {
                         MergeRevokedJtis(persisted, now);
                     }
 
-                    _revokedJtisFileStamp = FileStamp(_revokedJtisFilePath);
+                    _revokedJtisFileStamp = stamp;
                 }
                 catch (Exception ex)
                 {
@@ -1572,7 +1597,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             {
                 try
                 {
+                    long stamp = FileStamp(_issuedIssuersFilePath);
                     MergeIssuersFromFileLocked(_issuedIssuersFilePath);
+                    _issuersFileStamp = stamp;
                 }
                 catch (Exception ex)
                 {
@@ -1616,8 +1643,73 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
     /// <summary>ponytail: change detection by mtime + length; a same-tick rewrite of equal length is seen on the next change.</summary>
     private static long FileStamp(string path)
     {
+        if (Directory.Exists(path))
+        {
+            return -1; // occupied by a directory: unreadable, never "unchanged since missing"
+        }
+
         var info = new FileInfo(path);
         return info.Exists ? info.LastWriteTimeUtc.Ticks ^ (info.Length << 1) : 0;
+    }
+
+    /// <summary>Picks up issuers other replicas wrote (cheap stat; reads only when the file changed).</summary>
+    private void SyncIssuersFromDisk()
+    {
+        string? path = _issuedIssuersFilePath;
+        if (path == null || _configuredIssuer != null)
+        {
+            return;
+        }
+
+        long stamp;
+        try
+        {
+            stamp = FileStamp(path);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        if (stamp == Interlocked.Read(ref _issuersFileStamp))
+        {
+            return;
+        }
+
+        lock (_persistenceLock)
+        {
+            try
+            {
+                MergeIssuersFromFileLocked(path);
+                Interlocked.Exchange(ref _issuersFileStamp, stamp); // only after a successful read
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to reload persisted OIDC issuers from {Path}.", path);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Retries an unwritten revocation (one answered with 503) without waiting for the client: a logout retry may
+    /// never reach the endpoint, because this process already rejects the revoked token. Throttled to every 5 s.
+    /// </summary>
+    private void RetryPendingRevocationPersist()
+    {
+        if (!_revocationPersistPending)
+        {
+            return;
+        }
+
+        long nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+        long next = Interlocked.Read(ref _nextPendingPersistAttemptTicks);
+        if (nowTicks < next ||
+            Interlocked.CompareExchange(ref _nextPendingPersistAttemptTicks, nowTicks + TimeSpan.TicksPerSecond * 5, next) != next)
+        {
+            return;
+        }
+
+        PersistRevokedJtis();
     }
 
     /// <summary>
@@ -1661,14 +1753,15 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     MergeRevokedJtis(persisted, _timeProvider.GetUtcNow());
                     _revocationStoreCorrupted = false;
                 }
+
+                // Only a successful read counts as synchronized; a failed one is retried on the next request.
+                Interlocked.Exchange(ref _revokedJtisFileStamp, stamp);
             }
             catch (Exception ex)
             {
                 _revocationStoreCorrupted = true;
                 _logger.LogError(ex, "Persisted OIDC revoked JTI list at {Path} is unreadable; failing closed on OIDC access token validation.", path);
             }
-
-            Interlocked.Exchange(ref _revokedJtisFileStamp, stamp);
         }
     }
 
@@ -1707,10 +1800,12 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 }
 
                 Interlocked.Exchange(ref _revokedJtisFileStamp, FileStamp(_revokedJtisFilePath));
+                _revocationPersistPending = false;
                 return true;
             }
             catch (Exception ex)
             {
+                _revocationPersistPending = true;
                 _logger.LogWarning(ex, "Failed to persist OIDC revoked JTI list to {Path}.", _revokedJtisFilePath);
                 return false;
             }
@@ -1765,6 +1860,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
                 var all = _issuedIssuers.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
                 WriteJsonAtomically(_issuedIssuersFilePath, all);
+                Interlocked.Exchange(ref _issuersFileStamp, FileStamp(_issuedIssuersFilePath));
                 foreach (string issuer in all)
                 {
                     _persistedIssuers[issuer] = 0;

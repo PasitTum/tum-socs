@@ -114,7 +114,16 @@ public sealed class AuthService : IAuthService, IDisposable
         string Department,
         string Jti,
         long Iat,
-        long Exp);
+        long Exp,
+        string? Aid = null);
+
+    /// <summary>
+    /// Account incarnation id: the creation instant in microseconds. Immutable for an account, new for a recreated
+    /// username, and stable through the JSON registry and Postgres (timestamptz keeps microseconds).
+    /// ponytail: derived, not stored; a delete + recreate inside the same microsecond would collide.
+    /// </summary>
+    private static string AccountIdOf(UserRecord user)
+        => "acct-" + (user.CreatedAtUtc.UtcTicks / 10).ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     private sealed record PermissionGroupRecord(
         string GroupId,
@@ -336,7 +345,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
-            LoadPersistedUsersLocked();
+            bool registryNeedsWrite = LoadPersistedUsersLocked();
 
             foreach (var u in _pendingBootstrapUsers)
             {
@@ -369,7 +378,23 @@ public sealed class AuthService : IAuthService, IDisposable
                     (u.Department ?? string.Empty).Trim(),
                     isActive: true,
                     permissions: SiemPermissions.ResolveEffectivePermissions(role, u.Permissions));
+                registryNeedsWrite = true;
             }
+
+            // Persist seeded (or back-filled) accounts now: their creation instant is their identity, and an
+            // in-memory-only seed would get a new one at the next start, signing every session out.
+            if (registryNeedsWrite && !string.IsNullOrWhiteSpace(_registryFilePath))
+            {
+                try
+                {
+                    PersistUsersAtomicallyLocked();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to persist seeded accounts to {Path}; sessions will not survive a restart until a user write succeeds.", _registryFilePath);
+                }
+            }
+
             LoadPersistedGroupsLocked();
             if (_users.Count == 0)
             {
@@ -610,11 +635,13 @@ public sealed class AuthService : IAuthService, IDisposable
         UpdatedAtUtc = user.UpdatedAtUtc
     };
 
-    private void LoadPersistedUsersLocked()
+    /// <returns><c>true</c> if a loaded record had to be back-filled (no creation time) and should be written back.</returns>
+    private bool LoadPersistedUsersLocked()
     {
+        bool backfilled = false;
         if (string.IsNullOrWhiteSpace(_registryFilePath) || !File.Exists(_registryFilePath))
         {
-            return;
+            return false;
         }
 
         try
@@ -623,7 +650,7 @@ public sealed class AuthService : IAuthService, IDisposable
             var persisted = JsonSerializer.Deserialize<List<PersistedUserRecord>>(json, RegistryJsonOptions);
             if (persisted == null)
             {
-                return;
+                return false;
             }
 
             foreach (var entry in persisted)
@@ -665,6 +692,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
                 DateTimeOffset now = _timeProvider.GetUtcNow();
                 DateTimeOffset created = entry.CreatedAtUtc == default ? now : entry.CreatedAtUtc;
+                backfilled |= entry.CreatedAtUtc == default;
                 DateTimeOffset updated = entry.UpdatedAtUtc == default ? created : entry.UpdatedAtUtc;
 
                 _users[username] = new UserRecord(
@@ -683,7 +711,10 @@ public sealed class AuthService : IAuthService, IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to load persisted users registry from {Path}.", _registryFilePath);
+            return false;
         }
+
+        return backfilled;
     }
 
     private List<PersistedUserRecord> BuildUsersSnapshotLocked() => _users.Values
@@ -924,7 +955,8 @@ public sealed class AuthService : IAuthService, IDisposable
             FullName = user.FullName,
             Role = user.Role,
             Department = user.Department,
-            Permissions = effectivePermissions
+            Permissions = effectivePermissions,
+            AccountId = AccountIdOf(user)
         };
 
         string token = IssueSignedToken(profile);
@@ -967,8 +999,9 @@ public sealed class AuthService : IAuthService, IDisposable
             effectivePermissions = currentUser != null ? ResolveEffectivePermissionsForUserLocked(currentUser) : Array.Empty<string>();
         }
 
-        // A token issued before this account was created belongs to a deleted account that had the same username.
-        if (currentUser == null || !currentUser.IsActive || payload.Iat < currentUser.CreatedAtUtc.ToUnixTimeSeconds())
+        // Bound to the account incarnation that logged in: a token of a deleted account (or one minted before account
+        // binding existed) never authenticates a recreated account with the same username.
+        if (currentUser == null || !currentUser.IsActive || !string.Equals(payload.Aid, AccountIdOf(currentUser), StringComparison.Ordinal))
         {
             return null;
         }
@@ -979,7 +1012,8 @@ public sealed class AuthService : IAuthService, IDisposable
             FullName = currentUser.FullName,
             Role = currentUser.Role,
             Department = currentUser.Department,
-            Permissions = effectivePermissions
+            Permissions = effectivePermissions,
+            AccountId = AccountIdOf(currentUser)
         };
     }
 
@@ -1651,7 +1685,8 @@ public sealed class AuthService : IAuthService, IDisposable
             .Select(g => new UserGroupRefDto { GroupId = g.GroupId, Name = g.Name })
             .ToArray(),
         CreatedAtUtc = user.CreatedAtUtc,
-        UpdatedAtUtc = user.UpdatedAtUtc
+        UpdatedAtUtc = user.UpdatedAtUtc,
+        AccountId = AccountIdOf(user)
     };
 
     private IReadOnlyList<string> ResolveEffectivePermissionsForUserLocked(UserRecord user)
@@ -2564,7 +2599,8 @@ public sealed class AuthService : IAuthService, IDisposable
             Department: profile.Department,
             Jti: Guid.NewGuid().ToString("N"),
             Iat: nowUnix,
-            Exp: nowUnix + _tokenLifetimeSeconds);
+            Exp: nowUnix + _tokenLifetimeSeconds,
+            Aid: profile.AccountId);
 
         byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         using var hmac = new HMACSHA256(_tokenSigningSecret);
