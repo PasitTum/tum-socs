@@ -108,7 +108,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 _appendBlockedReason =
                     "The ledger contains HMAC-keyed (v3) entries but no LedgerHmacKey is configured; refusing to append unkeyed entries.";
             }
-            else if (!string.Equals(ComputeEntryHash(tail), tail.TamperProofHash, StringComparison.Ordinal))
+            else if (!TryComputeEntryHash(tail, out string tailHash) || !string.Equals(tailHash, tail.TamperProofHash, StringComparison.Ordinal))
             {
                 _appendBlockedReason =
                     "The ledger's latest keyed entry does not verify under the configured LedgerHmacKey (wrong key, or the tail was altered); refusing to append.";
@@ -201,6 +201,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 _lastBlockHash = GenesisHash;
                 _currentMerkleRoot = GenesisHash;
                 _startupCorruptionDetected = false;
+                _appendBlockedReason = null;   // the keyed history it protected is gone
             }
             finally
             {
