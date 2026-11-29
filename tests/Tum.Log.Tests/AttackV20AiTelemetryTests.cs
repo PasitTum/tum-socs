@@ -110,6 +110,17 @@ public class AttackV20AiTelemetryTests
     }
 
     [Fact]
+    public void A_Brace_In_The_Suffix_Does_Not_Break_Decoding()
+    {
+        var entry = LogDecoderPipeline.CreateDefault().DecodeToEntry(Egress + " correlation={id-42}");
+
+        Assert.Equal("AI.EGRESS", entry.EventName);
+        Assert.Contains("egress_volume=high", entry.PayloadSanitized, StringComparison.Ordinal);
+        Assert.Contains("correlation", entry.PayloadSanitized, StringComparison.Ordinal);
+        Assert.Contains(Engine().Evaluate(entry), m => m.RuleId == "9a4c1e7f-5b28-4d63-9f0e-3b7d2a8c6e45");
+    }
+
+    [Fact]
     public void Text_After_The_Json_Cannot_Forge_Fields()
     {
         string json = ToolCall.Replace("\"authorized\":false", "\"authorized\":true", StringComparison.Ordinal)

@@ -82,12 +82,15 @@ namespace Tum.Log.Infrastructure.Decoders
             }
 
             string trimmed = rawLog.Trim();
-            int end = trimmed.LastIndexOf('}');
-            string trailing = trimmed[(end + 1)..].Trim();   // e.g. a correlation suffix after the JSON object
             JsonDocument doc;
+            string trailing;   // e.g. a correlation suffix after the JSON object (which may itself contain braces)
             try
             {
-                doc = JsonDocument.Parse(trimmed[..(end + 1)], new JsonDocumentOptions { MaxDepth = 16 });
+                // The first complete JSON value ends where the reader stops; everything after it is the suffix.
+                byte[] bytes = Encoding.UTF8.GetBytes(trimmed);
+                var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { MaxDepth = 16 });
+                doc = JsonDocument.ParseValue(ref reader);
+                trailing = Encoding.UTF8.GetString(bytes, (int)reader.BytesConsumed, bytes.Length - (int)reader.BytesConsumed).Trim();
             }
             catch (JsonException)
             {
