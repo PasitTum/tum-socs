@@ -1,6 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.IO;
@@ -17,7 +17,7 @@ using Xunit;
 namespace Tum.Trust.Security.Tests;
 
 /// <summary>
-/// TS-27: the ClickHouse write/query path against a real server (CI job "ClickHouse Integration").
+/// The ClickHouse write/query path against a real server (CI job "ClickHouse Integration").
 /// Set TUM_TEST_CLICKHOUSE_ENDPOINT (e.g. http://localhost:8123) to run; without it each test returns immediately,
 /// so the regular suite stays self-contained. Every test uses its own table and drops it afterwards.
 /// </summary>
