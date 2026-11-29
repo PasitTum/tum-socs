@@ -206,7 +206,8 @@ public static class DependencyInjection
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IResidencyGuardService>(sp => new ResidencyGuardService(
             sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<IAiThreatAnalyzerService>(),
-            sp.GetRequiredService<IAlertChannelManagerService>(), sp.GetRequiredService<ITamperProofLogStorage>()));
+            sp.GetRequiredService<IAlertChannelManagerService>(), sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetService<TimeProvider>(), sp.GetService<TumLogOptions>()));
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),

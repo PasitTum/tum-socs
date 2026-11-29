@@ -49,6 +49,13 @@ public sealed record ResidencyRollupResponse
 {
     public string Region { get; init; } = string.Empty;
     public DateTimeOffset GeneratedAtUtc { get; init; }
+
+    /// <summary>Ledger entries the rollup was computed from (the storage's newest-entries window).</summary>
+    public int EntriesSampled { get; init; }
+    public DateTimeOffset? OldestSampledUtc { get; init; }
+
+    /// <summary>True when the read held the whole ledger; otherwise the daily counts are partial (lower bounds).</summary>
+    public bool Complete { get; init; }
     public bool LedgerChainIntact { get; init; }
     public IReadOnlyList<ResidencyRollupDayDto> Days { get; init; } = Array.Empty<ResidencyRollupDayDto>();
 

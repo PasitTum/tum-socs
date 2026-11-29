@@ -74,11 +74,20 @@ public sealed class ResidencyGuardTests : IAsyncLifetime
         try { Directory.Delete(_dir, true); } catch { }
     }
 
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    /// <summary>Midday, so fixture timestamps a few minutes earlier never cross midnight.</summary>
+    private static readonly DateTimeOffset Noon = new(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
+
     private ResidencyGuardService Service(Dictionary<string, string?> settings, string aiBaseUrl = "http://localhost:11434", params AlertChannelDto[] channels)
         => new(new ConfigurationBuilder().AddInMemoryCollection(settings).Build(),
             Stub<IAiThreatAnalyzerService>(new AiProviderConfigResponse { Enabled = true, BaseUrl = aiBaseUrl }),
             Stub<IAlertChannelManagerService>(channels.ToList()),
-            _app!.Services.GetRequiredService<ITamperProofLogStorage>());
+            _app!.Services.GetRequiredService<ITamperProofLogStorage>(),
+            new FixedClock(Noon));
 
     [Fact]
     public void Cross_Region_And_Unclassified_Destinations_Are_Flagged_Before_Data_Flows()
@@ -105,6 +114,13 @@ public sealed class ResidencyGuardTests : IAsyncLifetime
         Assert.NotEmpty(check.OrganizationalObligations);
     }
 
+    [Theory]
+    [InlineData("http://[fd00::1]:11434")]
+    [InlineData("http://[fe80::1]:11434")]
+    [InlineData("http://10.1.2.3:11434")]
+    public void Private_IPv4_And_IPv6_Endpoints_Are_Local(string url)
+        => Assert.Equal("local", Service(new() { ["Siem:Residency:HomeRegion"] = "TH" }, url).Check().Destinations.Single().Region);
+
     [Fact]
     public void A_Local_Ai_Endpoint_Stays_In_Region()
     {
@@ -117,7 +133,7 @@ public sealed class ResidencyGuardTests : IAsyncLifetime
     public async Task The_Rollup_Carries_Only_Allowlisted_Aggregates_And_Keyed_Actor_Counts()
     {
         var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
-        var now = DateTimeOffset.UtcNow;
+        var now = Noon;
         await storage.AppendEntryAsync(new TumLogEntry { EventName = "AUTH.FAILED", Severity = "High", Category = LogCategory.SecurityThreat, UserId = "somchai", ClientIp = "203.0.113.77", PayloadSanitized = "login failed for somchai", TimestampUtc = now.AddMinutes(-5) });
         await storage.AppendEntryAsync(new TumLogEntry { EventName = "AUTH.FAILED", Severity = "High", Category = LogCategory.SecurityThreat, UserId = "somchai", ClientIp = "203.0.113.77", PayloadSanitized = "again", TimestampUtc = now.AddMinutes(-4) });
         await storage.AppendEntryAsync(new TumLogEntry { EventName = "HTTP.REQUEST", Severity = "custom-sev", ClientIp = "198.51.100.8", PiiRedactedCount = 2, TimestampUtc = now.AddMinutes(-3) });
@@ -130,6 +146,8 @@ public sealed class ResidencyGuardTests : IAsyncLifetime
         Assert.Equal(2, today.PiiRedactions);
         Assert.Equal(3, today.UniqueActors);                                     // somchai, 203.0.113.77, 198.51.100.8
         Assert.Equal(1, today.BySeverity["Other"]);                              // free-form severity never crosses as-is
+        Assert.True(rollup.Complete);                                             // a small ledger is read whole
+        Assert.Equal(3, rollup.EntriesSampled);
 
         string json = JsonSerializer.Serialize(rollup);
         foreach (string identity in new[] { "somchai", "203.0.113.77", "198.51.100.8", "login failed", "custom-sev" })
