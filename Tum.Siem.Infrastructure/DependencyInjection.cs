@@ -206,7 +206,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<IConfiguration>(),
             sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<IAlertDispatcher>()));
         services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
             sp.GetRequiredService<TumLogOptions>(),
             sp.GetRequiredService<IHttpClientFactory>(),
