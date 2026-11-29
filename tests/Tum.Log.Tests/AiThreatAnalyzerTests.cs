@@ -1683,6 +1683,41 @@ public sealed class AiThreatAnalyzerTests
     }
 
     [Fact]
+    public async Task An_Api_Key_Echoed_In_An_Upstream_Error_Is_Redacted_From_The_Server_Log()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            const string key = "sk-proj-echoedSecretKey1234567890";
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent($"{{\"error\":\"invalid api key {key}\"}}")
+            }));
+            var logger = new WarningLogCapture<AiThreatAnalyzerService>();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                logger);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m", ApiKey = key });
+
+            await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+            Assert.NotEmpty(logger.Lines);
+            Assert.DoesNotContain(logger.Lines, l => l.Contains(key, StringComparison.Ordinal));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task Credentials_In_An_Upstream_Error_Body_Are_Redacted_From_The_Server_Log()
     {
         string dir = CreateTempDir();
