@@ -79,6 +79,38 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task More_Than_One_Batch_Of_Queued_Appends_All_Complete()
+        {
+            const int n = 5000;   // several times MaxGroupCommitEntries queued at once
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
+
+            var all = Task.WhenAll(Enumerable.Range(0, n).Select(i => chain.AppendEntryAsync(Entry(i))));
+            Assert.Same(all, await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(60))));
+
+            Assert.Equal(n, chain.TotalEntryCount);
+            Assert.True(await chain.VerifyChainIntegrityAsync());
+        }
+
+        [Fact]
+        public async Task A_Receipt_That_Cannot_Be_Built_Fails_The_Whole_Batch_Before_Anything_Is_Written()
+        {
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
+            await chain.AppendEntryAsync(Entry(0));
+
+            // Retention expiry overflows DateTimeOffset.MaxValue for this entry.
+            var poisoned = new TumLogEntry { LogId = "poisoned", EventName = "TEST.EVENT", TimestampUtc = DateTimeOffset.MaxValue.AddDays(-1) };
+            var poisonedAppend = chain.AppendEntryAsync(poisoned);
+            Assert.Same(poisonedAppend, await Task.WhenAny(poisonedAppend, Task.Delay(TimeSpan.FromSeconds(30))));   // not stranded
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => poisonedAppend);
+            Assert.Equal(1, chain.TotalEntryCount);
+            Assert.Equal(1, LedgerLines(_dir));
+
+            await chain.AppendEntryAsync(Entry(2));
+            Assert.Equal(2, chain.TotalEntryCount);
+            Assert.True(await chain.VerifyChainIntegrityAsync());
+        }
+
+        [Fact]
         public async Task An_Append_Cancelled_Before_It_Is_Batched_Is_Not_Written()
         {
             var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });

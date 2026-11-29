@@ -176,10 +176,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             try
             {
-                // Another holder may have sealed this entry in its batch while we waited for the lock.
-                if (!pending.Completion.Task.IsCompleted)
+                // Another holder may have sealed this entry in its batch while we waited for the lock. Otherwise seal until
+                // it is: one batch takes at most MaxGroupCommitEntries, and this entry may be queued behind more than that.
+                while (!pending.Completion.Task.IsCompleted && await SealPendingBatchLockedAsync().ConfigureAwait(false))
                 {
-                    await SealPendingBatchLockedAsync().ConfigureAwait(false);
                 }
             }
             finally
@@ -191,7 +191,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         }
 
         /// <summary>Seals up to <see cref="MaxGroupCommitEntries"/> queued appends with one write + fsync. Caller holds <see cref="_lock"/>.</summary>
-        private async Task SealPendingBatchLockedAsync()
+        /// <returns><c>false</c> if nothing was queued.</returns>
+        private async Task<bool> SealPendingBatchLockedAsync()
         {
             var batch = new List<PendingAppend>();
             while (batch.Count < MaxGroupCommitEntries && _pendingAppends.TryDequeue(out var next))
@@ -204,12 +205,13 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             if (batch.Count == 0)
             {
-                return;
+                return false;
             }
 
             // Chain the batch in queue order against a provisional head; the real head moves only after the fsync.
             string lastHash = _lastBlockHash;
             string merkleRoot = _currentMerkleRoot;
+            var receipts = new List<TamperProofReceipt>(batch.Count);
             try
             {
                 var buffer = new MemoryStream();
@@ -225,6 +227,18 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
                     JsonSerializer.Serialize(buffer, e, TumLogJsonSerializerContext.Default.TumLogEntry);
                     buffer.Write(NewLineBytes);
+
+                    // Built before persisting: anything that can throw must fail the whole batch, not strand callers.
+                    receipts.Add(new TamperProofReceipt
+                    {
+                        LogId = e.LogId,
+                        EntryHashSha256 = e.TamperProofHash,
+                        PreviousEntryHashSha256 = e.PreviousEntryHash,
+                        MerkleRootSha256 = e.MerkleRoot,
+                        NtpTimestampUtc = e.TimestampUtc,
+                        IsChainIntact = true,
+                        WormRetentionExpiresUtc = e.TimestampUtc.AddDays(_options.WormRetentionDays)
+                    });
                 }
 
                 // Persist durably to WORM disk storage BEFORE mutating in-memory head state (fail closed)
@@ -238,28 +252,20 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     item.Completion.TrySetException(ex);
                 }
 
-                return;
+                return true;
             }
 
             _currentMerkleRoot = merkleRoot;
             _lastBlockHash = lastHash;
             Interlocked.Increment(ref _sealedBatchCount);
-            foreach (var item in batch)
+            for (int i = 0; i < batch.Count; i++)
             {
-                var e = item.Entry;
                 _totalEntryCount++;
-                AddToRecentWindow(e);
-                item.Completion.TrySetResult(new TamperProofReceipt
-                {
-                    LogId = e.LogId,
-                    EntryHashSha256 = e.TamperProofHash,
-                    PreviousEntryHashSha256 = e.PreviousEntryHash,
-                    MerkleRootSha256 = e.MerkleRoot,
-                    NtpTimestampUtc = e.TimestampUtc,
-                    IsChainIntact = true,
-                    WormRetentionExpiresUtc = e.TimestampUtc.AddDays(_options.WormRetentionDays)
-                });
+                AddToRecentWindow(batch[i].Entry);
+                batch[i].Completion.TrySetResult(receipts[i]);
             }
+
+            return true;
         }
 
         /// <inheritdoc />
