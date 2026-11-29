@@ -468,7 +468,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         // The source of the first event that carried an injection (its original, pre-placeholder address).
         int first = Enumerable.Range(0, quarantined.Count).FirstOrDefault(i => original[i] != quarantined[i]);
-        string clientIp = original.Count > 0 ? original[first].ClientIp : string.Empty;
+        // From the quarantined copy: an address field that was itself an injection is a placeholder there, never raw text.
+        string clientIp = quarantined.Count > 0 ? quarantined[first].ClientIp : string.Empty;
         try
         {
             await _alertDispatcher.DispatchAlertAsync(new AlertNotification
@@ -518,7 +519,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             ClientIp = Check(e.ClientIp, "clientIp")!,
             HttpMethod = Check(e.HttpMethod, "httpMethod"),
             RequestPath = Check(e.RequestPath, "requestPath"),
-            PayloadSanitized = Check(e.PayloadSanitized, "payloadSanitized")!
+            PayloadSanitized = Check(e.PayloadSanitized, "payloadSanitized")!,
+            TamperProofHash = Check(e.TamperProofHash, "tamperProofHash")
         };
     }
 
