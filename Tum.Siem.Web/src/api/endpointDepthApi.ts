@@ -5,6 +5,33 @@
 import { TOKEN_STORAGE_KEY } from './oidcApi';
 import type { AgentItem } from './operationsApi';
 
+export interface KevUrgentItem {
+  agentId: string;
+  hostname: string;
+  cveId: string;
+  packageName: string;
+  installedVersion: string;
+  fixedVersion?: string | null;
+  vulnerabilityName: string;
+  dateAdded: string;
+  dueDate: string;
+  daysRemaining: number;
+  overdue: boolean;
+  knownRansomwareUse: boolean;
+  requiredAction: string;
+}
+
+export interface KevUrgentQueue {
+  catalogVersion: string;
+  catalogEntryCount: number;
+  catalogSyncedAtUtc?: string | null;
+  affectedHostCount: number;
+  overdueCount: number;
+  items: KevUrgentItem[];
+  /** Hosts whose stored scan predates alias capture: rescan them so GHSA/OSV findings can match KEV CVEs. */
+  rescanRecommendedHosts?: string[];
+}
+
 export interface AiShadowItFinding {
   agentId: string;
   hostname: string;
@@ -241,6 +268,9 @@ export const endpointDepthApi = {
     fetchJson<AgentVulnerabilityScanResult>(`/api/agents/${encodeURIComponent(agentId)}/vulnerabilities/scan`, {
       method: 'POST',
     }),
+
+  getKevUrgentQueue: () =>
+    fetchJson<KevUrgentQueue>('/api/vulnerabilities/kev'),
 
   getAiRuntimeFindings: () =>
     fetchJson<AiShadowItFinding[]>('/api/agents/ai-runtimes'),
