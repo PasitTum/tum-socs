@@ -483,9 +483,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return string.Empty;
         }
 
-        // Site policy first (it may add masking rules), then the mandatory egress profile, which runtime masking
-        // toggles cannot switch off.
-        var (sanitized, _) = _piiSanitizer.SanitizeText(input);
+        // The mandatory egress profile runs on the raw input first: the site sanitizer's JSON secret rule stops at an
+        // escaped quote and would leave the tail of a value behind. Then site policy (it may add masking rules), then
+        // the egress profile again over whatever site policy produced. Runtime masking toggles cannot switch it off.
+        var (sanitized, _) = _piiSanitizer.SanitizeText(AiEgressRedactor.Redact(input));
         sanitized = AiEgressRedactor.Redact(sanitized);
         return UntrustedDelimiterRegex.Replace(sanitized, "[REDACTED_DELIMITER]");
     }
@@ -594,7 +595,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     "AI provider {Provider} returned HTTP {Status}: {Snippet}",
                     LogText.Sanitize(config.Provider),
                     (int)response.StatusCode,
-                    LogText.Sanitize(SanitizeErrorSnippet(redactedBody)));
+                    LogText.Sanitize(SanitizeErrorSnippet(AiEgressRedactor.Redact(redactedBody)))); // credentials too (CWE-532)
                 throw new AiProviderUpstreamException(
                     statusCode,
                     $"AI provider '{config.Provider}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}). Details are in the server log.");
