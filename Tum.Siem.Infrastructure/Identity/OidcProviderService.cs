@@ -160,6 +160,13 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         string? configuredIssuerRaw = configuration["Oidc:Issuer"];
         if (!string.IsNullOrWhiteSpace(configuredIssuerRaw))
         {
+            // Same rules the token validator applies: never advertise or sign with an issuer it would then reject.
+            if (!IsWellFormedIssuer(configuredIssuerRaw))
+            {
+                throw new InvalidOperationException(
+                    $"Oidc:Issuer '{configuredIssuerRaw.Trim()}' must be an absolute http(s) URI without user info (e.g. https://siem.example.com).");
+            }
+
             _configuredIssuer = NormalizeIssuer(configuredIssuerRaw);
             _issuedIssuers[_configuredIssuer] = 0;
         }
@@ -1027,7 +1034,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 FullName = user.FullName,
                 Role = user.Role,
                 Department = user.Department ?? string.Empty,
-                Permissions = permissions
+                Permissions = permissions,
+                // Same identity as the token's aid claim and the password-login profile; empty for federated accounts.
+                AccountId = user.IsLocalAccount ? user.AccountId ?? string.Empty : string.Empty
             }
         };
     }
@@ -1519,13 +1528,16 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             : Path.Combine(AppContext.BaseDirectory, trimmed);
     }
 
+    private static bool IsWellFormedIssuer(string? issuer)
+        => !string.IsNullOrWhiteSpace(issuer) &&
+           Uri.TryCreate(issuer.Trim(), UriKind.Absolute, out var uri) &&
+           string.IsNullOrEmpty(uri.UserInfo) &&
+           (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
+
     private string ValidateTokenIssuer(string? issuer)
     {
-        if (string.IsNullOrWhiteSpace(issuer) ||
-            !Uri.TryCreate(issuer.Trim(), UriKind.Absolute, out var uri) ||
-            !string.IsNullOrEmpty(uri.UserInfo) ||
-            (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-             !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        if (!IsWellFormedIssuer(issuer))
         {
             throw new SecurityTokenInvalidIssuerException("Token issuer is missing or malformed.");
         }
@@ -1749,12 +1761,22 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
             try
             {
-                if (ReadRevokedJtisFile(path) is { } persisted)
+                var persisted = ReadRevokedJtisFile(path);
+                if (persisted == null && _revocationStoreCorrupted)
+                {
+                    // The history this process could not read is gone, not recovered: absence proves nothing about
+                    // earlier revocations. Stay closed until a readable file is restored (or a restart with a rotated
+                    // signing key makes every earlier token invalid anyway).
+                    _logger.LogError("OIDC revoked JTI list at {Path} disappeared while quarantined; still failing closed. Restore the file or rotate the OIDC signing key and restart.", path);
+                    return;
+                }
+
+                if (persisted != null)
                 {
                     MergeRevokedJtis(persisted, _timeProvider.GetUtcNow());
                 }
 
-                // A clean read (a missing file is first-run state) lifts the quarantine; an unreadable file threw above.
+                // A clean read lifts the quarantine (a missing file is first-run state only if never quarantined).
                 _revocationStoreCorrupted = false;
 
                 // Only a successful read counts as synchronized; a failed one is retried on the next request.
