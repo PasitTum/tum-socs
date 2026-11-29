@@ -935,7 +935,7 @@ public sealed class AiThreatAnalyzerTests
                 }));
             Assert.Contains("HTTPS", cleartextEx.Message, StringComparison.OrdinalIgnoreCase);
 
-            // TS-21 / CWE-201: a stored key never follows a changed destination.
+            // CWE-201: a stored key never follows a changed destination.
             await AssertStoredKeyIsBoundToItsDestination(dir);
 
             foreach (string ssrfUrl in new[]

@@ -28,7 +28,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             // Strip control sequences, then terminate with explicit CR/LF Replace so static analyzers (CodeQL cs/log-forging)
             // recognize the sanitizer.
-            string stripped = new string(value.Where(ch => !char.IsControl(ch)).ToArray());
+            string stripped = new string(value.Where(ch => !char.IsControl(ch) && ch is not ('\u2028' or '\u2029')).ToArray());
             return stripped
                 .Replace("\r", string.Empty, StringComparison.Ordinal)
                 .Replace("\n", string.Empty, StringComparison.Ordinal);
