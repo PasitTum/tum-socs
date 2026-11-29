@@ -3,6 +3,8 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Hosting;
@@ -34,7 +36,8 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
     private static readonly Regex IdPattern = new("^[a-z0-9][a-z0-9-]{1,62}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
-    private readonly Dictionary<string, SoarPlaybookDto> _playbooks = new(StringComparer.Ordinal);
+    private Dictionary<string, SoarPlaybookDto> _playbooks = new(StringComparer.Ordinal);   // replaced only after a successful save
+    private readonly HashSet<string> _escalating = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SoarRunDto> _runs = new(StringComparer.Ordinal);
     private readonly object _lock = new();
     private readonly string _storePath;
@@ -81,8 +84,10 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         Validate(playbook);
         lock (_lock)
         {
-            _playbooks[playbook.Id] = playbook;
-            Save();
+            // Persist first; the live set changes only when the file commit succeeded.
+            var candidate = new Dictionary<string, SoarPlaybookDto>(_playbooks, StringComparer.Ordinal) { [playbook.Id] = playbook };
+            Save(candidate);
+            _playbooks = candidate;
         }
 
         Audit("SOAR.PLAYBOOK_SAVED", actor, $"playbook={playbook.Id} enabled={playbook.Enabled} requiresApproval={playbook.RequiresApproval} steps={string.Join(",", playbook.Steps.Select(s => s.Action))}");
@@ -94,10 +99,13 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         bool removed;
         lock (_lock)
         {
-            removed = _playbooks.Remove(id);
+            removed = _playbooks.ContainsKey(id);
             if (removed)
             {
-                Save();
+                var candidate = new Dictionary<string, SoarPlaybookDto>(_playbooks, StringComparer.Ordinal);
+                candidate.Remove(id);
+                Save(candidate);
+                _playbooks = candidate;
             }
         }
 
@@ -144,25 +152,41 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
                 AlertSeverity = alert.SeverityBand.ToString(),
                 ClientIp = alert.ClientIp,
                 UserId = alert.LogEntry?.UserId,
-                Host = alert.LogEntry?.ApplicationName,
+                Host = HostOf(alert.LogEntry),
+                Definition = playbook,
+                DefinitionSha256 = DefinitionDigest(playbook),
                 Status = playbook.RequiresApproval ? SoarRunStatuses.AwaitingApproval : SoarRunStatuses.Running,
                 CreatedAtUtc = now,
                 SlaDueUtc = now.AddMinutes(playbook.SlaMinutes)
             };
+            bool admitted;
             lock (_lock)
             {
                 if (_runs.Count >= MaxRuns)
                 {
-                    foreach (var old in _runs.Values.Where(r => r.Status != SoarRunStatuses.AwaitingApproval).OrderBy(r => r.CreatedAtUtc).Take(MaxRuns / 10).Select(r => r.Id).ToList())
+                    // Only finished runs may be evicted; awaiting and running ones are live work.
+                    foreach (var old in _runs.Values.Where(r => r.Status is SoarRunStatuses.Completed or SoarRunStatuses.Failed or SoarRunStatuses.Rejected)
+                                 .OrderBy(r => r.CreatedAtUtc).Take(MaxRuns / 10).Select(r => r.Id).ToList())
                     {
                         _runs.Remove(old);
                     }
                 }
 
-                _runs[run.Id] = run;
+                admitted = _runs.Count < MaxRuns;
+                if (admitted)
+                {
+                    _runs[run.Id] = run;
+                }
             }
 
-            Audit("SOAR.RUN_CREATED", null, $"run={run.Id} playbook={playbook.Id} alert=\"{run.AlertTitle}\" status={run.Status}");
+            if (!admitted)
+            {
+                // Bounded admission: the backlog of live runs is full. The alert itself was already delivered.
+                Audit("SOAR.RUN_DROPPED", null, $"playbook={playbook.Id} alert=\"{run.AlertTitle}\" reason=run backlog full ({MaxRuns} live runs)");
+                continue;
+            }
+
+            Audit("SOAR.RUN_CREATED", null, $"run={run.Id} playbook={playbook.Id} definitionSha256={run.DefinitionSha256} alert=\"{run.AlertTitle}\" status={run.Status}");
             if (!playbook.RequiresApproval)
             {
                 await ExecuteAsync(run, playbook, cancellationToken).ConfigureAwait(false);
@@ -190,7 +214,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         }
 
         SoarRunDto run;
-        SoarPlaybookDto? playbook;
+        SoarRunDto previous;
         lock (_lock)
         {
             if (!_runs.TryGetValue(runId, out var current))
@@ -203,7 +227,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
                 throw new InvalidOperationException($"SOAR run '{runId}' is not awaiting approval ({current.Status}).");
             }
 
-            playbook = _playbooks.GetValueOrDefault(current.PlaybookId);
+            previous = current;
             run = current with
             {
                 Status = approve ? SoarRunStatuses.Running : SoarRunStatuses.Rejected,
@@ -213,27 +237,25 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
             _runs[runId] = run;
         }
 
-        // The decision is durable before any step runs.
-        await _ledger.AppendEntryAsync(AuditEntry(approve ? "SOAR.APPROVED" : "SOAR.REJECTED", actor,
-            $"run={run.Id} playbook={run.PlaybookId} justification=\"{reason}\""), CancellationToken.None).ConfigureAwait(false);
-
-        if (!approve)
+        // The decision is durable before any step runs. If the ledger refuses it, the run goes back to awaiting approval
+        // (nothing executed) so the decision can be retried; a retry after an uncertain write records the attempt again.
+        try
         {
-            return run;
+            await _ledger.AppendEntryAsync(AuditEntry(approve ? "SOAR.APPROVED" : "SOAR.REJECTED", actor,
+                $"run={run.Id} playbook={run.PlaybookId} definitionSha256={run.DefinitionSha256} justification=\"{reason}\""), CancellationToken.None).ConfigureAwait(false);
         }
-
-        if (playbook == null)
+        catch
         {
-            run = run with { Status = SoarRunStatuses.Failed, Results = [new SoarStepResultDto { Detail = "The playbook was deleted before approval." }] };
             lock (_lock)
             {
-                _runs[runId] = run;
+                _runs[runId] = previous;
             }
 
-            return run;
+            throw;
         }
 
-        return await ExecuteAsync(run, playbook, cancellationToken).ConfigureAwait(false);
+        // Executes the definition the alert triggered and the approver saw, not whatever the playbook says now.
+        return approve ? await ExecuteAsync(run, run.Definition, cancellationToken).ConfigureAwait(false) : run;
     }
 
     private async Task<SoarRunDto> ExecuteAsync(SoarRunDto run, SoarPlaybookDto playbook, CancellationToken cancellationToken)
@@ -321,30 +343,53 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         List<SoarRunDto> overdue;
         lock (_lock)
         {
-            overdue = _runs.Values.Where(r => r.Status == SoarRunStatuses.AwaitingApproval && !r.Escalated && now > r.SlaDueUtc).ToList();
-            foreach (var r in overdue)
-            {
-                _runs[r.Id] = r with { Escalated = true };
-            }
+            overdue = _runs.Values.Where(r => r.Status == SoarRunStatuses.AwaitingApproval && !r.Escalated && now > r.SlaDueUtc && !_escalating.Contains(r.Id)).ToList();
+            _escalating.UnionWith(overdue.Select(r => r.Id));   // in flight: a concurrent check won't send it twice
         }
 
+        int escalated = 0;
         foreach (var r in overdue)
         {
-            Audit("SOAR.ESCALATED", null, $"run={r.Id} playbook={r.PlaybookId} slaDue={r.SlaDueUtc:O}");
-            if (_notifier != null)
+            int delivered = 0;
+            try
             {
-                await _notifier.DispatchAlertAsync(new AlertNotification
+                if (_notifier != null)
                 {
+                    delivered = await _notifier.DispatchAlertAsync(new AlertNotification
+                    {
                     Title = $"SOAR approval overdue: {r.PlaybookName}",
                     Description = $"Run {r.Id} for '{r.AlertTitle}' has waited past its {r.SlaDueUtc:u} approval deadline.",
                     SeverityBand = RiskSeverityBand.Critical,
                     ClientIp = r.ClientIp ?? "0.0.0.0",
-                    StandardAction = "SOAR_SLA_ESCALATION"
-                }, cancellationToken).ConfigureAwait(false);
+                        StandardAction = "SOAR_SLA_ESCALATION:" + r.Id   // per run, so the storm shield never folds escalations together
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "SOAR escalation for run {Run} failed; it stays eligible.", r.Id);
+            }
+            finally
+            {
+                lock (_lock)
+                {
+                    _escalating.Remove(r.Id);
+                    // Marked only once a channel took it; otherwise the next check tries again.
+                    if (delivered > 0 && _runs.TryGetValue(r.Id, out var current) && current.Status == SoarRunStatuses.AwaitingApproval)
+                    {
+                        _runs[r.Id] = current with { Escalated = true };
+                    }
+                }
+            }
+
+            if (delivered > 0)
+            {
+                escalated++;
+                Audit("SOAR.ESCALATED", null, $"run={r.Id} playbook={r.PlaybookId} slaDue={r.SlaDueUtc:O}");
             }
         }
 
-        return overdue.Count;
+        return escalated;
     }
 
     private static bool Matches(SoarTriggerDto trigger, AlertNotification alert)
@@ -411,10 +456,20 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         }
     }
 
-    private void Save()
+    /// <summary>
+    /// Host identity for isolate-host: only an agent-sourced entry ("agent:{hostname}") names a host. Other sources put
+    /// a process or provider name there (sshd, nginx, syslog), which must never become an isolation target.
+    /// </summary>
+    public static string? HostOf(TumLogEntry? entry)
+        => entry?.ApplicationName is { } app && app.StartsWith("agent:", StringComparison.OrdinalIgnoreCase) && app.Length > 6 ? app[6..] : null;
+
+    private static string DefinitionDigest(SoarPlaybookDto p)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(p, Json)))).ToLowerInvariant();
+
+    private void Save(Dictionary<string, SoarPlaybookDto> playbooks)
     {
         string tmp = _storePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(_playbooks.Values.ToList(), Json));
+        File.WriteAllText(tmp, JsonSerializer.Serialize(playbooks.Values.ToList(), Json));
         File.Move(tmp, _storePath, overwrite: true);
     }
 

@@ -7,7 +7,10 @@ namespace Tum.Siem.Domain.Entities.Operations;
 /// <summary>Containment action kinds a playbook step may take.</summary>
 public static class SoarActionKinds
 {
-    /// <summary>Ask the integration (EDR/agent) behind the webhook to network-isolate the host.</summary>
+    /// <summary>
+    /// Ask the integration (EDR/agent) behind the webhook to network-isolate the host. The host comes only from an
+    /// agent-sourced alert (agent:{hostname}); any other alert has no host and the step fails.
+    /// </summary>
     public const string IsolateHost = "isolate-host";
 
     /// <summary>Ask the identity integration behind the webhook to revoke the user's sessions and tokens.</summary>
@@ -105,6 +108,15 @@ public sealed record SoarRunDto
     public string? DecidedBy { get; init; }
     public string? Justification { get; init; }
     public IReadOnlyList<SoarStepResultDto> Results { get; init; } = Array.Empty<SoarStepResultDto>();
+
+    /// <summary>
+    /// The playbook definition as it was when the alert triggered this run. Approval executes exactly this snapshot:
+    /// later edits to the playbook never change what an approver approves.
+    /// </summary>
+    public SoarPlaybookDto Definition { get; init; } = new();
+
+    /// <summary>SHA-256 of <see cref="Definition"/>, recorded in the run, decision and step audit entries.</summary>
+    public string DefinitionSha256 { get; init; } = string.Empty;
 }
 
 public sealed record SoarDecisionRequest
