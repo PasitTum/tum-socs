@@ -158,6 +158,54 @@ public sealed class PersonaReportTests : IAsyncLifetime
         });
     }
 
+    [Theory]
+    [InlineData("payments-prod", "Revenue")]
+    [InlineData("hr-portal", "Personal data")]
+    [InlineData("factory", "Factory")]
+    [InlineData("remote-workstations", "Internal")]          // "ot" inside "remote" is not a factory
+    [InlineData("shared-tools", "Internal")]                 // "hr" inside "shared" is not personal data
+    public async Task Business_Areas_Match_Whole_Group_Tokens(string group, string area)
+    {
+        var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        var kev = new KevUrgentQueueResponse { AffectedHostCount = 1, Items = [new KevUrgentItem { AgentId = "a1", Hostname = "h1", CveId = "CVE-2026-1", PackageName = "p", InstalledVersion = "1", DueDate = DateOnly.FromDateTime(DateTime.UtcNow) }] };
+        var fleet = new StubFleet([new() { AgentId = "a1", Hostname = "h1", AgentGroup = group, Status = AgentStatusValues.Active }]);
+
+        var report = await new PersonaReportService(storage, new StubKev(kev), fleet, _app.Services.GetRequiredService<ISigmaRuleEngine>()).BuildAsync(30);
+
+        Assert.Equal(area, Assert.Single(report.ItOps.Assets).BusinessArea);
+    }
+
+    [Fact]
+    public async Task Only_Personal_Data_Leaks_Count_And_Trends_Are_Withheld_Without_Full_History()
+    {
+        var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        var now = DateTimeOffset.UtcNow;
+        await storage.AppendEntryAsync(new TumLogEntry { EventName = "HTTP.RESPONSE", TimestampUtc = now.AddHours(-1), OutboundLeaks =
+        [
+            new OutboundLeakDetection { LeakType = OutboundLeakType.PiiLeakagePrevented },
+            new OutboundLeakDetection { LeakType = OutboundLeakType.DatabaseErrorSuppressed },
+        ] });
+        for (int i = 0; i < 5; i++)
+        {
+            await storage.AppendEntryAsync(new TumLogEntry { EventName = "HTTP.REQUEST", Severity = "High", TimestampUtc = now.AddMinutes(-i) });
+        }
+
+        var kev = new KevUrgentQueueResponse();
+        var fleet = new StubFleet([]);
+        var rules = _app.Services.GetRequiredService<ISigmaRuleEngine>();
+
+        var full = await new PersonaReportService(storage, new StubKev(kev), fleet, rules).BuildAsync(30);
+        Assert.Equal(1, full.Executive.Kpis.Single(k => k.Key == "data-leaks-caught").Value);
+        Assert.True(full.Technical.SampleCoversBothPeriods);
+
+        // A storage window of 3 entries can't reach back over the previous 30 days: no trend is claimed.
+        var partial = await new PersonaReportService(storage, new StubKev(kev), fleet, rules, logOptions: new TumLogOptions { RecentEntryCacheSize = 3 }).BuildAsync(30);
+        Assert.False(partial.Technical.SampleCoversBothPeriods);
+        Assert.Equal(3, partial.Technical.EntriesSampled);
+        Assert.Null(partial.Executive.Kpis.Single(k => k.Key == "serious-alerts").PreviousValue);
+        Assert.Contains(partial.Executive.Brief, b => b.Contains("no comparison", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task The_Report_Endpoint_Is_Readable_With_Compliance_Read()
     {

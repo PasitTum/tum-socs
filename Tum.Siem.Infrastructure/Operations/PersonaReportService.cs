@@ -17,8 +17,9 @@ namespace Tum.Siem.Infrastructure.Operations;
 /// Executive, IT-ops and technical-appendix layouts of the same telemetry: the WORM ledger (serious events, data-leak
 /// blocks, chain integrity), the KEV urgent queue, the agent fleet and the active rules. The executive layout speaks in
 /// business outcomes with risk-appetite traffic lights; the appendix keeps the raw rule ids, techniques and hashes.
-/// ponytail: periods are measured over the most recent <see cref="SampleSize"/> ledger entries; a ClickHouse
-/// aggregate query is the upgrade path for exact month-over-month figures at high volume. Thresholds are constants.
+/// ponytail: periods are measured over the newest ledger entries the storage serves (its recent-entry window, at
+/// most <see cref="SampleSize"/>); the response states how many were read and whether they cover both periods, and
+/// trends are withheld when they don't. A ClickHouse aggregate is the upgrade path for exact figures at high volume.
 /// </summary>
 public sealed class PersonaReportService : IPersonaReportService
 {
@@ -30,9 +31,13 @@ public sealed class PersonaReportService : IPersonaReportService
     private readonly IAgentFleetService _fleet;
     private readonly ISigmaRuleEngine _rules;
     private readonly TimeProvider _time;
+    private readonly int _readLimit;
 
-    public PersonaReportService(ITamperProofLogStorage storage, IKevPrioritizerService kev, IAgentFleetService fleet, ISigmaRuleEngine rules, TimeProvider? timeProvider = null)
+    public PersonaReportService(ITamperProofLogStorage storage, IKevPrioritizerService kev, IAgentFleetService fleet, ISigmaRuleEngine rules,
+        TimeProvider? timeProvider = null, TumLogOptions? logOptions = null)
     {
+        // The storage serves at most its recent-entry window: ask for exactly that, so "fewer than asked" means "all there is".
+        _readLimit = Math.Min(SampleSize, Math.Max(1, logOptions?.RecentEntryCacheSize ?? new TumLogOptions().RecentEntryCacheSize));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _kev = kev ?? throw new ArgumentNullException(nameof(kev));
         _fleet = fleet ?? throw new ArgumentNullException(nameof(fleet));
@@ -46,7 +51,10 @@ public sealed class PersonaReportService : IPersonaReportService
         DateTimeOffset now = _time.GetUtcNow();
         DateTimeOffset start = now.AddDays(-days), previousStart = now.AddDays(-2 * days);
 
-        var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(SampleSize, cancellationToken).ConfigureAwait(false);
+        var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(_readLimit, cancellationToken).ConfigureAwait(false);
+        int sampled = snapshot.RecentEntries.Count;
+        DateTimeOffset? oldest = sampled == 0 ? null : snapshot.RecentEntries.Min(e => e.TimestampUtc);
+        bool coversBothPeriods = sampled < _readLimit || oldest <= previousStart;
         var current = snapshot.RecentEntries.Where(e => e.TimestampUtc > start && e.TimestampUtc <= now).ToList();
         var previous = snapshot.RecentEntries.Where(e => e.TimestampUtc > previousStart && e.TimestampUtc <= start).ToList();
         var kev = _kev.GetUrgentQueue();
@@ -54,20 +62,20 @@ public sealed class PersonaReportService : IPersonaReportService
         var activeRules = _rules.GetRules().Where(r => r.Enabled).ToList();
 
         int serious = current.Count(IsSerious), seriousBefore = previous.Count(IsSerious);
-        int leaks = current.Sum(e => e.OutboundLeaks?.Count ?? 0), leaksBefore = previous.Sum(e => e.OutboundLeaks?.Count ?? 0);
+        int leaks = current.Sum(PiiLeaks), leaksBefore = previous.Sum(PiiLeaks);
         int reporting = fleet.Agents.Count(a => a.Status == AgentStatusValues.Active);
         double coverage = fleet.Agents.Count == 0 ? 100 : Math.Round(100.0 * reporting / fleet.Agents.Count, 1);
 
         var kpis = new List<ReportKpiDto>
         {
-            Kpi("serious-alerts", "Serious security alerts", serious, seriousBefore, Rag(serious, 5, 20),
+            Kpi("serious-alerts", "Serious security alerts", serious, coversBothPeriods ? seriousBefore : null, Rag(serious, 5, 20),
                 serious == 0 ? "No serious attack activity was detected." : $"{serious} events needed urgent attention from the security team."),
             Kpi("overdue-patches", "Overdue fixes for actively exploited flaws", kev.OverdueCount, null, Rag(kev.OverdueCount, 0, 2),
                 kev.OverdueCount == 0 ? "Every known-exploited weakness is inside its fix deadline." : "Attackers are already using these weaknesses, and their fix deadline has passed."),
             Kpi("exposed-systems", "Systems exposed to actively exploited flaws", kev.AffectedHostCount, null, Rag(kev.AffectedHostCount, 0, 2),
                 kev.AffectedHostCount == 0 ? "No system runs software that attackers are known to exploit." : $"{kev.AffectedHostCount} systems run software attackers are known to exploit."),
-            Kpi("data-leaks-blocked", "Personal-data leaks stopped", leaks, leaksBefore, Rag(leaks, 0, 3),
-                leaks == 0 ? "No attempt to send personal data out was seen." : "Personal data was about to leave the company and was stopped; the source should be fixed."),
+            Kpi("data-leaks-caught", "Personal-data leaks caught and redacted", leaks, coversBothPeriods ? leaksBefore : null, Rag(leaks, 0, 3),
+                leaks == 0 ? "No personal data was seen in outgoing responses." : "Personal data showed up in outgoing responses and was redacted from the record; the source should be fixed."),
             Kpi("monitoring-coverage", "Systems under active monitoring (%)", coverage, null, coverage >= 95 ? ReportStatus.Green : coverage >= 80 ? ReportStatus.Amber : ReportStatus.Red,
                 $"{reporting} of {fleet.Agents.Count} enrolled systems are reporting; silent systems are blind spots.", display: $"{coverage.ToString("0.#", CultureInfo.InvariantCulture)}%"),
             Kpi("audit-trail", "Tamper-proof audit trail intact", snapshot.ChainIntact ? 1 : 0, null, snapshot.ChainIntact ? ReportStatus.Green : ReportStatus.Red,
@@ -86,7 +94,7 @@ public sealed class PersonaReportService : IPersonaReportService
                 "serious-alerts" => $"Confirm the security team has capacity to handle {serious} serious alerts, or approve outside help.",
                 "overdue-patches" => $"Approve emergency maintenance windows to fix {kev.OverdueCount} overdue, actively exploited weaknesses.",
                 "exposed-systems" => $"Prioritise patching or isolating the {kev.AffectedHostCount} exposed systems over planned change work.",
-                "data-leaks-blocked" => "Ask the owning teams to stop personal data being sent out from the affected systems (privacy-law exposure).",
+                "data-leaks-caught" => "Ask the owning teams to stop personal data appearing in the affected systems' responses (privacy-law exposure).",
                 "monitoring-coverage" => $"Require the {fleet.Agents.Count - reporting} silent systems to be reconnected or retired.",
                 "audit-trail" => "Order an investigation of the audit trail failure before using it as evidence.",
                 _ => "Fund additional attack detections."
@@ -103,7 +111,8 @@ public sealed class PersonaReportService : IPersonaReportService
         }
 
         int red = kpis.Count(k => k.Status == ReportStatus.Red), amber = kpis.Count(k => k.Status == ReportStatus.Amber);
-        string trend = seriousBefore == 0 ? (serious == 0 ? "no change" : "new this period")
+        string trend = !coversBothPeriods ? "no comparison: the stored history doesn't cover the previous period"
+            : seriousBefore == 0 ? (serious == 0 ? "no change" : "new this period")
             : serious > seriousBefore ? $"up {Pct(serious, seriousBefore):0}%" : serious < seriousBefore ? $"down {-Pct(serious, seriousBefore):0}%" : "no change";
 
         var assets = ItOps(kev, fleet);
@@ -121,7 +130,7 @@ public sealed class PersonaReportService : IPersonaReportService
                 assets.Count(a => a.BusinessArea != "Internal") is var critical and > 0
                     ? $"{critical} of the affected systems support revenue, factory or personal-data services."
                     : "None of the affected systems support revenue, factory or personal-data services.",
-                leaks == 0 ? "No personal data was caught leaving the company." : $"{leaks} attempts to send personal data out were stopped.",
+                leaks == 0 ? "No personal data was seen in outgoing responses." : $"Personal data showed up in outgoing responses {leaks} times and was redacted from the record.",
                 snapshot.ChainIntact ? "The tamper-proof evidence record is intact." : "The tamper-proof evidence record failed its integrity check."
             ],
             DecisionsRequired = decisions
@@ -135,12 +144,17 @@ public sealed class PersonaReportService : IPersonaReportService
             ItOps = new ItOpsReportDto { Assets = assets },
             Technical = new TechnicalAppendixDto
             {
+                EntriesSampled = sampled,
+                OldestSampledUtc = oldest,
+                SampleCoversBothPeriods = coversBothPeriods,
                 LedgerChainIntact = snapshot.ChainIntact,
                 EventsInWindow = current.Count,
                 Findings = Findings(current.Where(IsSerious).OrderByDescending(e => e.TimestampUtc).Take(MaxFindings).ToList(), activeRules)
             }
         };
     }
+
+    private static int PiiLeaks(TumLogEntry e) => e.OutboundLeaks?.Count(l => l.LeakType == OutboundLeakType.PiiLeakagePrevented) ?? 0;
 
     private static bool IsSerious(TumLogEntry e)
         => e.Category == LogCategory.SecurityThreat || e.Severity is "Critical" or "High";
@@ -163,20 +177,27 @@ public sealed class PersonaReportService : IPersonaReportService
     };
 
     /// <summary>Business area from the agent group (asset criticality tag): revenue, factory, personal data or internal.</summary>
+    private static readonly char[] TagSeparators = ['-', '_', '.', ' ', '/', ':'];
+
+    /// <summary>
+    /// Business area from the agent group (asset criticality tag), matched on whole tokens of the group name
+    /// ("payments-prod" -> Revenue, "hr-portal" -> Personal data, "remote-workstations" -> Internal).
+    /// </summary>
     private static (string Area, string Impact) BusinessAreaOf(string group)
     {
-        string g = group.ToLowerInvariant();
-        if (new[] { "revenue", "payment", "ecommerce", "pos", "billing" }.Any(g.Contains))
+        var tokens = group.ToLowerInvariant().Split(TagSeparators, StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        bool Any(params string[] words) => words.Any(tokens.Contains);
+        if (Any("revenue", "payment", "payments", "ecommerce", "pos", "billing", "checkout"))
         {
             return ("Revenue", "Customer payments and sales could stop or be defrauded.");
         }
 
-        if (new[] { "factory", "plant", "ot", "scada", "production" }.Any(g.Contains))
+        if (Any("factory", "plant", "ot", "scada", "ics", "production"))
         {
             return ("Factory", "Production lines could halt.");
         }
 
-        if (new[] { "pii", "hr", "customer", "crm", "patient" }.Any(g.Contains))
+        if (Any("pii", "hr", "customer", "customers", "crm", "patient", "patients"))
         {
             return ("Personal data", "Personal data could be exposed (privacy-law breach notification).");
         }
