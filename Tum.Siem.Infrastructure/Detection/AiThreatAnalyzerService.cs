@@ -351,6 +351,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string systemPrompt = BuildSystemPrompt(language);
         string userPrompt = BuildUserPrompt(sanitizedEvents, sanitizedQuestion, language);
 
+        // Every untrusted field went through SanitizeUntrustedText; verify the assembled prompt anyway and never send
+        // one that still carries a credential pattern.
+        bool piiSanitizedBeforeSend = !AiEgressRedactor.ContainsSecret(userPrompt);
+        if (!piiSanitizedBeforeSend)
+        {
+            throw new AiProviderValidationException("Analysis aborted: the prompt still contained a credential pattern after redaction.");
+        }
+
         var sw = Stopwatch.StartNew();
         string rawModelOutput = await InvokeProviderAsync(
             config,
@@ -364,7 +372,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             rawModelOutput,
             config,
             sanitizedEvents.Count,
-            sw.ElapsedMilliseconds);
+            sw.ElapsedMilliseconds,
+            piiSanitizedBeforeSend);
 
         if (_controlPlaneStore != null)
         {
@@ -474,7 +483,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return string.Empty;
         }
 
+        // Site policy first (it may add masking rules), then the mandatory egress profile, which runtime masking
+        // toggles cannot switch off.
         var (sanitized, _) = _piiSanitizer.SanitizeText(input);
+        sanitized = AiEgressRedactor.Redact(sanitized);
         return UntrustedDelimiterRegex.Replace(sanitized, "[REDACTED_DELIMITER]");
     }
 
@@ -861,7 +873,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string model,
         bool isLocalEndpoint,
         int eventsAnalyzedCount,
-        long latencyMs)
+        long latencyMs,
+        bool piiSanitizedBeforeSend)
     {
         string cleaned = StripMarkdownCodeFences(rawModelOutput);
 
@@ -875,7 +888,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     Provider = provider,
                     Model = model,
                     IsLocalEndpoint = isLocalEndpoint,
-                    PiiSanitizedBeforeSend = true,
+                    PiiSanitizedBeforeSend = piiSanitizedBeforeSend,
                     EventsAnalyzedCount = eventsAnalyzedCount,
                     LatencyMs = latencyMs,
                     AnalyzedAtUtc = DateTimeOffset.UtcNow,
@@ -898,7 +911,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             Provider = provider,
             Model = model,
             IsLocalEndpoint = isLocalEndpoint,
-            PiiSanitizedBeforeSend = true,
+            PiiSanitizedBeforeSend = piiSanitizedBeforeSend,
             EventsAnalyzedCount = eventsAnalyzedCount,
             LatencyMs = latencyMs,
             AnalyzedAtUtc = DateTimeOffset.UtcNow,
@@ -918,14 +931,16 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string rawModelOutput,
         PersistedAiConfig config,
         int eventsAnalyzedCount,
-        long latencyMs) =>
+        long latencyMs,
+        bool piiSanitizedBeforeSend) =>
         ParseModelAnalysisOutput(
             rawModelOutput,
             config.Provider,
             config.Model,
             IsLocal(config.BaseUrl),
             eventsAnalyzedCount,
-            latencyMs);
+            latencyMs,
+            piiSanitizedBeforeSend);
 
     private static readonly string[] AllowedSeverities = ["Critical", "High", "Medium", "Low", "Informational"];
     private static readonly string[] AllowedConfidences = ["High", "Medium", "Low"];

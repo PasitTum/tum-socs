@@ -132,7 +132,8 @@ public sealed class AiThreatAnalyzerTests
         string storageDir,
         HttpMessageHandler? handler = null,
         IEnumerable<TumLogEntry>? entries = null,
-        Dictionary<string, string?>? configValues = null)
+        Dictionary<string, string?>? configValues = null,
+        TumPiiSanitizer? sanitizer = null)
     {
         handler ??= new StubHttpMessageHandler((_, _, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -142,7 +143,7 @@ public sealed class AiThreatAnalyzerTests
 
         var factory = new StubHttpClientFactory(handler);
         var storage = new InMemoryLogStorageStub(entries);
-        var sanitizer = new TumPiiSanitizer();
+        sanitizer ??= new TumPiiSanitizer();
         var options = Options.Create(new SiemServerOptions { StorageDirectory = storageDir });
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(configValues ?? new Dictionary<string, string?>())
@@ -994,6 +995,68 @@ public sealed class AiThreatAnalyzerTests
                         Model = "llama3"
                     }));
             }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task AI_Egress_Redacts_PII_And_Credentials_Even_When_Masking_Is_Switched_Off()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string thaiId = BuildValidThaiNationalId();
+            string[] secrets =
+            {
+                thaiId,
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",                  // PEM body
+                "opaqueBearerToken1234567890",
+                "Zm9vOmJhcmJhemJhcg==",                                     // Basic credentials
+                "hunter2SuperSecret",
+                "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+                "AKIAIOSFODNN7EXAMPLE",
+                "ghp_" + new string('a', 36),
+                "AIza" + new string('B', 35),
+            };
+            string payload =
+                $"cid={thaiId} -----BEGIN RSA PRIVATE KEY-----\n{secrets[1]}\n-----END RSA PRIVATE KEY----- " +
+                $"Authorization: Bearer {secrets[2]} Authorization: Basic {secrets[3]} password={secrets[4]} " +
+                $"openai={secrets[5]} aws={secrets[6]} gh={secrets[7]} gcp={secrets[8]}";
+
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+
+            // Site policy has masking switched off entirely: AI egress must still be scrubbed.
+            var maskingOff = new TumPiiSanitizer(new TumLogOptions { EnableAutoPiiMasking = false });
+            var service = CreateService(dir, handler, sanitizer: maskingOff);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "ollama",
+                BaseUrl = "http://localhost:11434",
+                Model = "llama3.1:8b"
+            });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Language = "en",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", Severity = "High", ClientIp = "203.0.113.9", PayloadSanitized = payload }
+            });
+
+            string body = Assert.Single(handler.Requests).Body;
+            foreach (string secret in secrets)
+            {
+                Assert.DoesNotContain(secret, body, StringComparison.Ordinal);
+            }
+
+            Assert.Contains("[REDACTED_PRIVATE_KEY]", body, StringComparison.Ordinal);
+            Assert.True(result.PiiSanitizedBeforeSend);
         }
         finally
         {
