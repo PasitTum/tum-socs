@@ -369,4 +369,39 @@ public sealed class WebAuditTests
             CleanupDir(dir);
         }
     }
+
+    [Theory]
+    [InlineData("/api/ai/analyze")]
+    [InlineData("/api/ai/test")]
+    public async Task AI_Calls_Are_Mirrored_To_The_WORM_Ledger(string path)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "webaudit_ai_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var worm = new TamperProofLogChain(new TumLogOptions { StorageDirectory = dir });
+            var svc = new WebAuditService(Options.Create(new SiemServerOptions { StorageDirectory = dir }), NullLogger<WebAuditService>.Instance, worm);
+
+            var record = await svc.RecordAsync(new WebAuditEventRecord
+            {
+                EventType = "WEB_API_MUTATION",
+                Username = "bob",
+                UserRole = "SOCAnalyst",
+                HttpMethod = "POST",
+                RequestPath = path,
+                StatusCode = 200,
+                ClientIp = "10.0.0.5",
+                Outcome = WebAuditOutcomes.Success,
+                ActionSummary = $"POST {path} -> HTTP 200",
+                ActionDescription = "AI analysis: provider=ollama model=m local=True events=1 piiSanitized=True promptSha256=abc"
+            });
+
+            Assert.True(record.WormMirrored);
+            Assert.Contains(await worm.GetRecentEntriesAsync(10), e => e.UserId == "bob");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

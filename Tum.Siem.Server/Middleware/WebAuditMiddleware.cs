@@ -27,6 +27,9 @@ public sealed class WebAuditMiddleware
     public const string AuditActorUsernameKey = "AuditActorUsername";
     public const string AuditActorRoleKey = "AuditActorRole";
 
+    /// <summary>Optional controller-supplied description (no secrets or raw telemetry) that replaces the generic one.</summary>
+    public const string AuditDetailKey = "AuditDetail";
+
     private static readonly HashSet<string> SensitiveQueryKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "code",
@@ -147,6 +150,10 @@ public sealed class WebAuditMiddleware
         string? sessionId = ResolveSessionId(context);
         bool isPolling = IsBackgroundPolling(method, safePath, statusCode);
         var (description, targetResource) = DescribeAction(method, safePath, maskedQuery, statusCode);
+        if (context.Items.TryGetValue(AuditDetailKey, out object? detail) && detail is string detailText && !string.IsNullOrWhiteSpace(detailText))
+        {
+            description = StripControlChars(detailText) ?? description;
+        }
         string severity = ClassifySeverity(statusCode, eventType, method, category);
         string summary = $"{method} {safePath} -> HTTP {statusCode} ({durationMs:F1}ms)";
 
