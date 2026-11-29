@@ -8,7 +8,7 @@ namespace Tum.Trust.Security.Core.Models.Logging
 {
     /// <summary>
     /// Represents a cryptographic tamper-proof receipt verifying the integrity of a log entry
-    /// and its position within the immutable SHA-256 Merkle chain under Thai Computer Crime Act Sec 26.
+    /// and its position within the append-only SHA-256 Merkle chain (supporting Thai Computer Crime Act Sec 26 controls).
     /// </summary>
     public class TamperProofReceipt
     {
@@ -33,7 +33,7 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public string MerkleRootSha256 { get; set; } = string.Empty;
 
         /// <summary>
-        /// Gets or sets the Stratum 1 NTP reference time stamped at entry creation.
+        /// Gets or sets the UTC reference timestamp recorded at entry creation (associated with the configured NTP reference host metadata; host-level OS time sync must be configured externally).
         /// </summary>
         public DateTimeOffset NtpTimestampUtc { get; set; } = DateTimeOffset.UtcNow;
 

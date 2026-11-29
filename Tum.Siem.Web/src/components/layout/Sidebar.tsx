@@ -247,6 +247,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         )}
+
+        <div className="pt-2 border-t border-[var(--border-hairline)] text-[10px] text-[var(--ink-muted)] flex items-center justify-between gap-2">
+          <span>AGPL-3.0-or-later</span>
+          <a
+            href="https://github.com/TUMOhm/tum-socs"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline hover:text-[var(--ink-primary)] truncate"
+          >
+            {lang === 'th' ? 'ซอร์สโค้ด' : 'Source'}
+          </a>
+        </div>
       </div>
     </div>
   );

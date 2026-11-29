@@ -1,3 +1,8 @@
+// Copyright (c) 2026 TUM Trust Security
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
+
 using Tum.Log.Core.Models.Ebpf;
 
 namespace Tum.Log.Core.Interfaces;

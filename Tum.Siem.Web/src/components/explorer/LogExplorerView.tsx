@@ -19,6 +19,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   onAnalyzeEvent,
   onCreateIncident,
 }) => {
+  const isTh = lang === 'th';
   const [query, setQuery] = useState<string>('*');
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -148,7 +149,11 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="ค้นหา Log ด้วยไวยากรณ์ query (เช่น Severity=Critical, PiiRedactedCount > 0, หรือ *)"
+              placeholder={
+                isTh
+                  ? 'ค้นหา Log ด้วยไวยากรณ์ query (เช่น Severity=Critical, PiiRedactedCount > 0, หรือ *)'
+                  : 'Search logs with query syntax (e.g., Severity=Critical, PiiRedactedCount > 0, or *)'
+              }
               className="w-full pl-9 pr-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none placeholder:text-[var(--ink-muted)]"
             />
           </div>
@@ -157,7 +162,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
             disabled={loading}
             className="px-4 py-2 rounded-[3px] bg-[var(--accent-dispatch)] hover:bg-[var(--accent-dispatch-hover)] text-[var(--accent-dispatch-ink)] font-semibold text-xs cursor-pointer transition-colors disabled:opacity-50"
           >
-            {loading ? 'กำลังค้นหา...' : 'สืบค้น Log'}
+            {loading ? (isTh ? 'กำลังค้นหา...' : 'Searching...') : isTh ? 'สืบค้น Log' : 'Search Logs'}
           </button>
         </form>
 
@@ -214,7 +219,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
         <div className="md:hidden divide-y divide-[var(--border-hairline)]">
           {!result || result.items.length === 0 ? (
             <div className="py-10 px-4 text-center text-xs text-[var(--ink-muted)]">
-              ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา
+              {isTh ? 'ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา' : 'No log events matched your query.'}
             </div>
           ) : (
             result.items.map((entry) => {
@@ -371,7 +376,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
               {!result || result.items.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-10 text-center text-[var(--ink-muted)] font-sans">
-                    ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา
+                    {isTh ? 'ไม่พบข้อมูลเหตุการณ์ที่ตรงกับเงื่อนไขการค้นหา' : 'No log events matched your query.'}
                   </td>
                 </tr>
               ) : (

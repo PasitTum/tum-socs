@@ -7,7 +7,7 @@ using System;
 namespace Tum.Trust.Security.Core.Models.Dashboard
 {
     /// <summary>
-    /// Regulatory and legal compliance posture report verifying Thai Computer Crime Act Sec 26, PDPA, and ISO 27001.
+    /// Technical compliance posture summary reporting WORM chain verification, PII sanitization, and configured audit metadata aligned with Thai Computer Crime Act Sec 26, PDPA, and ISO/IEC 27001 workflows.
     /// </summary>
     public class ComplianceAuditSummary
     {
@@ -15,8 +15,8 @@ namespace Tum.Trust.Security.Core.Models.Dashboard
         public string StandardName { get; set; } = "Thai Computer Crime Act B.E. 2560 Section 26 & PDPA B.E. 2562 & ISO/IEC 27001 (A.12.4)";
         public bool ComputerCrimeActSec26Compliant { get; set; } = true;
         public bool ThaiPdpaCompliant { get; set; } = true;
-        public bool Iso27001Compliant { get; set; } = true;
-        public bool NtpStratum1Synchronized { get; set; } = true;
+        public bool Iso27001Compliant { get; set; } = false;
+        public bool NtpStratum1Synchronized { get; set; } = false;
         public string NtpServerHost { get; set; } = "time.navy.mi.th";
         public string ImmutableWormChainHead { get; set; } = string.Empty;
         public string GlobalMerkleRoot { get; set; } = string.Empty;

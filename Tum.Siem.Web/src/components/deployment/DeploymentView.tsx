@@ -540,7 +540,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = nul
                 }`}
               >
                 <div className="absolute top-0 right-0 bg-[var(--state-warning)] text-black font-bold text-[9px] px-2 py-0.5 rounded-bl">
-                  OCSC / ก.พ. READY
+                  {lang === 'th' ? 'OCSC / ก.พ. READY' : 'OCSC / CIVIL SERVICE READY'}
                 </div>
                 <div className="flex items-center justify-between mb-2">
                   <Boxes className={`w-5 h-5 ${config.tier === 3 ? 'text-[var(--accent-dispatch)]' : 'text-[var(--ink-secondary)]'}`} />

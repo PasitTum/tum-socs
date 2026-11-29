@@ -226,7 +226,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IPostureAndCveService>(),
             sp.GetRequiredService<IWebAuditService>(),
             sp.GetRequiredService<IEndpointDepthService>(),
-            sp.GetService<TimeProvider>()));
+            sp.GetService<TimeProvider>(),
+            sp.GetService<IControlPlaneStore>()));
         services.AddSingleton<ICloudConnectorsService>(sp => new CloudConnectorsService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),

@@ -65,7 +65,7 @@ git checkout -b feature/gh-<issue>-<short-description>
 # or: git checkout -b feature/<short-description>
 # (internal maintainers/bots may optionally use: git checkout -b feature/TS-<id>-<short-description>)
 
-# 3. Build and run full .NET verification suite (412+ tests)
+# 3. Build and run full .NET verification suite (454 tests)
 dotnet build Tum.Socs.sln -c Release
 dotnet test Tum.Socs.sln --configuration Release --no-build
 
