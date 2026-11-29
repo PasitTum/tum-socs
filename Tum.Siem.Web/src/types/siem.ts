@@ -390,6 +390,8 @@ export interface AiThreatAnalysisResult {
   recommendedActions: string[];
   suggestedRuleYaml?: string | null;
   rawModelOutput: string;
+  /** Telemetry fields withheld from the model as possible prompt injection ("logId:field (rules)"). */
+  quarantinedFields?: string[];
 }
 
 
