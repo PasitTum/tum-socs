@@ -1003,75 +1003,70 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null)
     {
-        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
-        {
-            return (null, preAuthError);
-        }
-
-        if (request == null)
-        {
-            return (null, "User creation payload is required.");
-        }
-
-        string username = (request.Username ?? string.Empty).Trim();
-        if (!ValidUsernameRegex.IsMatch(username))
-        {
-            return (null, "Username must be 3 to 64 characters and contain only letters, digits, '.', '_', or '-'.");
-        }
-
-        if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < MinPasswordLength)
-        {
-            return (null, $"Password must be at least {MinPasswordLength} characters long.");
-        }
-
-        if (!AdminUserRoles.TryNormalize(request.Role, out string canonicalRole))
-        {
-            return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
-        }
-
-        string fullName = string.IsNullOrWhiteSpace(request.FullName) ? username : request.FullName.Trim();
-        if (fullName.Length > 128)
-        {
-            return (null, "FullName cannot exceed 128 characters.");
-        }
-
-        string department = (request.Department ?? string.Empty).Trim();
-        if (department.Length > 128)
-        {
-            return (null, "Department cannot exceed 128 characters.");
-        }
-
-        IReadOnlyList<string> resolvedPermissions;
-        if (request.Permissions == null)
-        {
-            resolvedPermissions = SiemPermissions.GetDefaultPermissionsForRole(canonicalRole);
-        }
-        else
-        {
-            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-            {
-                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-            }
-
-            if (normalizedPerms.Count == 0)
-            {
-                return (null, "At least one valid permission must be assigned, or omit permissions to inherit the role template.");
-            }
-
-            resolvedPermissions = normalizedPerms;
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (_users.ContainsKey(username))
-            {
-                return (null, $"Username '{username}' already exists.");
-            }
-
             if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
+            }
+
+            if (request == null)
+            {
+                return (null, "User creation payload is required.");
+            }
+
+            string username = (request.Username ?? string.Empty).Trim();
+            if (!ValidUsernameRegex.IsMatch(username))
+            {
+                return (null, "Username must be 3 to 64 characters and contain only letters, digits, '.', '_', or '-'.");
+            }
+
+            if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < MinPasswordLength)
+            {
+                return (null, $"Password must be at least {MinPasswordLength} characters long.");
+            }
+
+            if (!AdminUserRoles.TryNormalize(request.Role, out string canonicalRole))
+            {
+                return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
+            }
+
+            string fullName = string.IsNullOrWhiteSpace(request.FullName) ? username : request.FullName.Trim();
+            if (fullName.Length > 128)
+            {
+                return (null, "FullName cannot exceed 128 characters.");
+            }
+
+            string department = (request.Department ?? string.Empty).Trim();
+            if (department.Length > 128)
+            {
+                return (null, "Department cannot exceed 128 characters.");
+            }
+
+            IReadOnlyList<string> resolvedPermissions;
+            if (request.Permissions == null)
+            {
+                resolvedPermissions = SiemPermissions.GetDefaultPermissionsForRole(canonicalRole);
+            }
+            else
+            {
+                if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+                {
+                    return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+                }
+
+                if (normalizedPerms.Count == 0)
+                {
+                    return (null, "At least one valid permission must be assigned, or omit permissions to inherit the role template.");
+                }
+
+                resolvedPermissions = normalizedPerms;
+            }
+
+            if (_users.ContainsKey(username))
+            {
+                return (null, $"Username '{username}' already exists.");
             }
 
             // Privilege escalation defense: non-admin callers cannot create Admin accounts or assign permissions they do not possess
@@ -1172,72 +1167,72 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername)
     {
-        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
-        {
-            return (null, preAuthError);
-        }
-
-        if (string.IsNullOrWhiteSpace(username))
-        {
-            return (null, "Username is required.");
-        }
-
-        if (request == null)
-        {
-            return (null, "User update payload is required.");
-        }
-
-        string trimmedUsername = username.Trim();
-
-        string? nextRole = null;
-        if (request.Role != null)
-        {
-            if (!AdminUserRoles.TryNormalize(request.Role, out string normalizedRole))
-            {
-                return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
-            }
-
-            nextRole = normalizedRole;
-        }
-
-        IReadOnlyList<string>? explicitPermissions = null;
-        if (request.Permissions != null)
-        {
-            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-            {
-                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-            }
-
-            if (normalizedPerms.Count == 0)
-            {
-                return (null, "At least one valid permission must be assigned to a user account.");
-            }
-
-            explicitPermissions = normalizedPerms;
-        }
-
-        string? passwordToReset = !string.IsNullOrEmpty(request.NewPassword)
-            ? request.NewPassword
-            : (!string.IsNullOrEmpty(request.Password) ? request.Password : null);
-
-        if (passwordToReset != null && (string.IsNullOrWhiteSpace(passwordToReset) || passwordToReset.Length < MinPasswordLength))
-        {
-            return (null, $"Password must be at least {MinPasswordLength} characters long.");
-        }
-
-        if (request.FullName != null && request.FullName.Trim().Length > 128)
-        {
-            return (null, "FullName cannot exceed 128 characters.");
-        }
-
-        if (request.Department != null && request.Department.Trim().Length > 128)
-        {
-            return (null, "Department cannot exceed 128 characters.");
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                return (null, "Username is required.");
+            }
+
+            if (request == null)
+            {
+                return (null, "User update payload is required.");
+            }
+
+            string trimmedUsername = username.Trim();
+
+            string? nextRole = null;
+            if (request.Role != null)
+            {
+                if (!AdminUserRoles.TryNormalize(request.Role, out string normalizedRole))
+                {
+                    return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
+                }
+
+                nextRole = normalizedRole;
+            }
+
+            IReadOnlyList<string>? explicitPermissions = null;
+            if (request.Permissions != null)
+            {
+                if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+                {
+                    return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+                }
+
+                if (normalizedPerms.Count == 0)
+                {
+                    return (null, "At least one valid permission must be assigned to a user account.");
+                }
+
+                explicitPermissions = normalizedPerms;
+            }
+
+            string? passwordToReset = !string.IsNullOrEmpty(request.NewPassword)
+                ? request.NewPassword
+                : (!string.IsNullOrEmpty(request.Password) ? request.Password : null);
+
+            if (passwordToReset != null && (string.IsNullOrWhiteSpace(passwordToReset) || passwordToReset.Length < MinPasswordLength))
+            {
+                return (null, $"Password must be at least {MinPasswordLength} characters long.");
+            }
+
+            if (request.FullName != null && request.FullName.Trim().Length > 128)
+            {
+                return (null, "FullName cannot exceed 128 characters.");
+            }
+
+            if (request.Department != null && request.Department.Trim().Length > 128)
+            {
+                return (null, "Department cannot exceed 128 characters.");
+            }
+
             if (!_users.TryGetValue(trimmedUsername, out var existing))
             {
                 return (null, $"User '{trimmedUsername}' not found.");
@@ -1249,11 +1244,6 @@ public sealed class AuthService : IAuthService, IDisposable
                 ?? (nextRole != null && !string.Equals(nextRole, existing.Role, StringComparison.OrdinalIgnoreCase)
                     ? SiemPermissions.GetDefaultPermissionsForRole(resolvedRole)
                     : existing.Permissions);
-
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
-            {
-                return (null, actorError);
-            }
 
             // Privilege escalation defense: non-admin callers cannot modify Admin accounts, promote to Admin, or grant unheld permissions
             if (actorUser != null && !IsAdministrator(actorUser.Role))
@@ -1654,44 +1644,44 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername)
     {
-        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
-        {
-            return (null, preAuthError);
-        }
-
-        if (request == null || string.IsNullOrWhiteSpace(request.Name))
-        {
-            return (null, "Group name is required.");
-        }
-
-        string name = request.Name.Trim();
-        if (name.Length < 2 || name.Length > 80)
-        {
-            return (null, "Group name must be 2 to 80 characters.");
-        }
-
-        string description = (request.Description ?? string.Empty).Trim();
-        if (description.Length > 256)
-        {
-            return (null, "Description cannot exceed 256 characters.");
-        }
-
-        string groupId = string.IsNullOrWhiteSpace(request.GroupId)
-            ? GenerateGroupId(name)
-            : request.GroupId.Trim().ToLowerInvariant();
-        if (!ValidGroupIdRegex.IsMatch(groupId))
-        {
-            return (null, "GroupId must start with a-z/0-9 and use 2 to 48 lowercase alphanumeric, '-' or '_' characters.");
-        }
-
-        if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-        {
-            return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
+            if (request == null || string.IsNullOrWhiteSpace(request.Name))
+            {
+                return (null, "Group name is required.");
+            }
+
+            string name = request.Name.Trim();
+            if (name.Length < 2 || name.Length > 80)
+            {
+                return (null, "Group name must be 2 to 80 characters.");
+            }
+
+            string description = (request.Description ?? string.Empty).Trim();
+            if (description.Length > 256)
+            {
+                return (null, "Description cannot exceed 256 characters.");
+            }
+
+            string groupId = string.IsNullOrWhiteSpace(request.GroupId)
+                ? GenerateGroupId(name)
+                : request.GroupId.Trim().ToLowerInvariant();
+            if (!ValidGroupIdRegex.IsMatch(groupId))
+            {
+                return (null, "GroupId must start with a-z/0-9 and use 2 to 48 lowercase alphanumeric, '-' or '_' characters.");
+            }
+
+            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+            {
+                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+            }
+
             if (_groups.ContainsKey(groupId) || _groups.Values.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
                 return (null, $"Permission group '{name}' ({groupId}) already exists.");
@@ -1700,11 +1690,6 @@ public sealed class AuthService : IAuthService, IDisposable
             if (!TryNormalizeMembersLocked(request.MemberUsernames, out var members, out string? missingUser))
             {
                 return (null, $"Member user '{missingUser}' not found.");
-            }
-
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
-            {
-                return (null, actorError);
             }
 
             // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold (Sourcery CR-08)
@@ -1739,37 +1724,37 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername)
     {
-        if (!TryResolveActorAuthority(actorUsername, out string? preAuthError))
-        {
-            return (null, preAuthError);
-        }
-
-        if (string.IsNullOrWhiteSpace(groupId) || request == null)
-        {
-            return (null, "GroupId and request payload are required.");
-        }
-
-        string key = groupId.Trim().ToLowerInvariant();
-        string name = (request.Name ?? string.Empty).Trim();
-        if (name.Length < 2 || name.Length > 80)
-        {
-            return (null, "Group name must be 2 to 80 characters.");
-        }
-
-        string description = (request.Description ?? string.Empty).Trim();
-        if (description.Length > 256)
-        {
-            return (null, "Description cannot exceed 256 characters.");
-        }
-
-        if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-        {
-            return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
+            if (string.IsNullOrWhiteSpace(groupId) || request == null)
+            {
+                return (null, "GroupId and request payload are required.");
+            }
+
+            string key = groupId.Trim().ToLowerInvariant();
+            string name = (request.Name ?? string.Empty).Trim();
+            if (name.Length < 2 || name.Length > 80)
+            {
+                return (null, "Group name must be 2 to 80 characters.");
+            }
+
+            string description = (request.Description ?? string.Empty).Trim();
+            if (description.Length > 256)
+            {
+                return (null, "Description cannot exceed 256 characters.");
+            }
+
+            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+            {
+                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+            }
+
             if (!_groups.TryGetValue(key, out var existing))
             {
                 return (null, $"Permission group '{key}' not found.");
@@ -1786,11 +1771,6 @@ public sealed class AuthService : IAuthService, IDisposable
                 !TryNormalizeMembersLocked(request.MemberUsernames, out members, out string? missingUser))
             {
                 return (null, $"Member user '{missingUser}' not found.");
-            }
-
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
-            {
-                return (null, actorError);
             }
 
             // Privilege escalation defense: non-admin callers cannot delegate or mutate permissions they do not hold
@@ -2045,21 +2025,6 @@ public sealed class AuthService : IAuthService, IDisposable
 
         missingGroupId = null;
         return true;
-    }
-
-    private bool TryResolveActorAuthority(string? actorUsername, out string? error)
-    {
-        error = null;
-        if (string.IsNullOrWhiteSpace(actorUsername))
-        {
-            return true;
-        }
-
-        lock (_usersLock)
-        {
-            EnsureStoreLoadedLocked();
-            return TryResolveActorAuthorityLocked(actorUsername, out _, out error);
-        }
     }
 
     private bool TryResolveActorAuthorityLocked(string? actorUsername, out UserRecord? actorUser, out string? error)
