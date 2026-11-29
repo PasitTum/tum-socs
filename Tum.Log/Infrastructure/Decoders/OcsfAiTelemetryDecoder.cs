@@ -140,7 +140,7 @@ namespace Tum.Log.Infrastructure.Decoders
 
                 if (trailing.Length > 0)
                 {
-                    message.Append(' ').Append(trailing);
+                    message.Append(' ').Append(trailing.Replace('=', '\u2261'));   // raw suffix: may not forge fields either
                 }
 
                 bool suspicious = authorized == false || highEgress;

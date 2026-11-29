@@ -110,6 +110,19 @@ public class AttackV20AiTelemetryTests
     }
 
     [Fact]
+    public void Text_After_The_Json_Cannot_Forge_Fields()
+    {
+        string json = ToolCall.Replace("\"authorized\":false", "\"authorized\":true", StringComparison.Ordinal)
+            .Replace("\"src_endpoint\"", "\"traffic\":{\"bytes_out\":4096},\"src_endpoint\"", StringComparison.Ordinal)
+            + " egress_volume=high authorized=false";
+        var entry = LogDecoderPipeline.CreateDefault().DecodeToEntry(json);
+
+        Assert.DoesNotContain("egress_volume=high", entry.PayloadSanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("authorized=false", entry.PayloadSanitized, StringComparison.Ordinal);
+        Assert.Empty(Engine().Evaluate(entry));
+    }
+
+    [Fact]
     public void Network_Json_With_Only_A_Nested_Model_Key_Is_Not_Ai_Telemetry()
     {
         const string device = """{"class_uid":4001,"device":{"model":"switch-48"},"traffic":{"bytes_out":52428800}}""";
