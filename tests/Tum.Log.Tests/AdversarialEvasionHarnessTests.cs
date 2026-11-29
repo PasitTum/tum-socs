@@ -220,16 +220,25 @@ public sealed class AdversarialEvasionHarnessTests
         string baselinePath = RepoPath("tests", "Tum.Log.Tests", "Fixtures", "adversarial-baseline.json");
         if (Environment.GetEnvironmentVariable("TUM_ADVERSARIAL_RECORD") == "1")
         {
-            File.WriteAllText(baselinePath, JsonSerializer.Serialize(new { knownBypasses = observed }, new JsonSerializerOptions { WriteIndented = true }) + "\n");
-            _output.WriteLine($"Recorded {observed.Count} known bypasses to {baselinePath}");
+            // A mutator every Sigma seed bypasses is recorded once as "sigma|*|<mutator>", so new corpus rows
+            // don't fail on a class that is already a known gap.
+            int sigmaSeeds = results["sigma"].Cases / TextMutators.Length;
+            var whole = observed.Where(b => b.StartsWith("sigma|", StringComparison.Ordinal))
+                .GroupBy(b => b.Split('|')[2]).Where(g => g.Count() == sigmaSeeds).Select(g => g.Key).ToHashSet();
+            var recorded = observed.Where(b => !(b.StartsWith("sigma|", StringComparison.Ordinal) && whole.Contains(b.Split('|')[2])))
+                .Concat(whole.Select(m => $"sigma|*|{m}")).OrderBy(b => b, StringComparer.Ordinal).ToList();
+            File.WriteAllText(baselinePath, JsonSerializer.Serialize(new { knownBypasses = recorded }, new JsonSerializerOptions { WriteIndented = true }) + "\n");
+            _output.WriteLine($"Recorded {recorded.Count} known-bypass entries to {baselinePath}");
             return;
         }
 
         var known = JsonDocument.Parse(File.ReadAllText(baselinePath)).RootElement.GetProperty("knownBypasses")
             .EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
 
-        var regressions = observed.Where(b => !known.Contains(b)).ToList();
-        var fixedNow = known.Where(b => !observed.Contains(b)).OrderBy(b => b, StringComparer.Ordinal).ToList();
+        static string Wildcard(string b) => b.StartsWith("sigma|", StringComparison.Ordinal) ? $"sigma|*|{b.Split('|')[2]}" : b;
+        var regressions = observed.Where(b => !known.Contains(b) && !known.Contains(Wildcard(b))).ToList();
+        var fixedNow = known.Where(k => !observed.Contains(k) && !observed.Any(b => Wildcard(b) == k))
+            .OrderBy(b => b, StringComparer.Ordinal).ToList();
         Assert.True(regressions.Count == 0, "New bypasses (regression):\n" + string.Join("\n", regressions));
         Assert.True(fixedNow.Count == 0, "No longer bypassing - remove from adversarial-baseline.json (ratchet):\n" + string.Join("\n", fixedNow));
 
