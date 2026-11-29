@@ -18,6 +18,7 @@ public static class ServiceCollectionExtensions
 {
     public const string AuthRateLimitPolicyName = "auth-endpoint-limit";
     public const string StatusRateLimitPolicyName = "status-endpoint-limit";
+    public const string AiRateLimitPolicyName = "ai-endpoint-limit";
 
     public static IServiceCollection AddSiemInfrastructure(
         this IServiceCollection services,
@@ -132,7 +133,7 @@ public static class ServiceCollectionExtensions
                 var problem = new ProblemDetails
                 {
                     Title = "Too Many Requests",
-                    Detail = "Authentication rate limit exceeded. Please retry later.",
+                    Detail = "Rate limit exceeded. Please retry later.",
                     Status = StatusCodes.Status429TooManyRequests
                 };
                 await context.HttpContext.Response.WriteAsJsonAsync(
@@ -149,6 +150,26 @@ public static class ServiceCollectionExtensions
                     _ => new FixedWindowRateLimiterOptions
                     {
                         PermitLimit = authPermitLimit,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0,
+                        AutoReplenishment = true
+                    });
+            });
+
+            // AI calls spend provider tokens: per caller (user, else client IP), Ai:RateLimitPerMinute (default 10).
+            int aiPermitLimit = int.TryParse(configuration["Ai:RateLimitPerMinute"], out int configuredAiLimit) && configuredAiLimit > 0
+                ? configuredAiLimit
+                : 10;
+            options.AddPolicy(AiRateLimitPolicyName, httpContext =>
+            {
+                string partitionKey = httpContext.User?.Identity?.IsAuthenticated == true && !string.IsNullOrEmpty(httpContext.User.Identity.Name)
+                    ? "user:" + httpContext.User.Identity.Name
+                    : "ip:" + (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+                return RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey,
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = aiPermitLimit,
                         Window = TimeSpan.FromMinutes(1),
                         QueueLimit = 0,
                         AutoReplenishment = true

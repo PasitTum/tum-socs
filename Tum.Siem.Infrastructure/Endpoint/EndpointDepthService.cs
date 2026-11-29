@@ -469,7 +469,8 @@ public sealed class EndpointDepthService : IEndpointDepthService
                     Ecosystem = pkgRes.Ecosystem,
                     Severity = vuln.Severity,
                     Summary = vuln.Summary,
-                    ReferenceUrl = vuln.ReferenceUrl
+                    ReferenceUrl = vuln.ReferenceUrl,
+                    Aliases = vuln.Aliases
                 });
             }
         }
