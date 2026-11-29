@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -339,6 +340,275 @@ detection:
 
             Assert.Empty(engine.Evaluate(unrelated));
         }
+
+        [Theory]
+        [InlineData("yaml_block")]
+        [InlineData("yaml_inline")]
+        [InlineData("json")]
+        public void ValueCount_Accepts_SigmaV2_Condition_Field_Syntaxes(string format)
+        {
+            string corrDoc = format switch
+            {
+                "yaml_block" => """
+                    title: Spray via condition block
+                    id: corr-vc-block
+                    correlation:
+                        type: value_count
+                        rules:
+                            - base-rule
+                        group-by:
+                            - ClientIp
+                        timespan: 5m
+                        condition:
+                            field: UserId
+                            gte: 3
+                    """,
+                "yaml_inline" => """
+                    title: Spray via inline condition
+                    id: corr-vc-inline
+                    correlation:
+                        type: value_count
+                        rules:
+                            - base-rule
+                        group-by:
+                            - ClientIp
+                        timespan: 5m
+                        condition: { field: UserId, gte: 3 }
+                    """,
+                _ => """
+                    {
+                      "title": "Spray via JSON condition",
+                      "id": "corr-vc-json",
+                      "correlation": {
+                        "type": "value_count",
+                        "rules": ["base-rule"],
+                        "group-by": ["ClientIp"],
+                        "timespan": "5m",
+                        "condition": { "field": "UserId", "gte": 3 }
+                      }
+                    }
+                    """
+            };
+
+            string baseYaml = """
+                title: Base Auth Failure
+                id: 11111111-1111-1111-1111-111111111111
+                name: base-rule
+                detection:
+                    selection:
+                        EventName: AUTH.LOGIN_FAILED
+                    condition: selection
+                """;
+
+            var engine = new SigmaRuleEngine();
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(baseYaml));
+            SigmaRule corrRule = format == "json"
+                ? SigmaRuleParser.ParseJson(corrDoc).Single()
+                : SigmaRuleParser.ParseYaml(corrDoc);
+            engine.RegisterRule(corrRule);
+
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.0.0.5", UserId = "alice", TimestampUtc = T0 }));
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.0.0.5", UserId = "bob", TimestampUtc = T0.AddSeconds(10) }));
+            var hits = engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.0.0.5", UserId = "carol", TimestampUtc = T0.AddSeconds(20) });
+
+            Assert.Contains(hits, h => h.RuleId.StartsWith("corr-vc-", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public void Canonical_Suppression_Suppresses_Referenced_Rule_Using_Alias_Or_Id()
+        {
+            string baseYaml = """
+                title: Aliased Auth Rule
+                id: uuid-123
+                name: auth_fail
+                detection:
+                    selection:
+                        EventName: AUTH.LOGIN_FAILED
+                    condition: selection
+                """;
+            string corr1 = """
+                title: Suppressing Correlation
+                id: corr-suppress
+                correlation:
+                    type: event_count
+                    rules:
+                        - auth_fail
+                    group-by:
+                        - ClientIp
+                    timespan: 5m
+                    condition:
+                        gte: 2
+                    generate: false
+                """;
+            string corr2 = """
+                title: Generating Id Correlation
+                id: corr-keep
+                correlation:
+                    type: event_count
+                    rules:
+                        - uuid-123
+                    group-by:
+                        - ClientIp
+                    timespan: 5m
+                    condition:
+                        gte: 2
+                    generate: true
+                """;
+
+            var engine = new SigmaRuleEngine();
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(baseYaml));
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(corr1));
+
+            var e1 = new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.1.1.1", TimestampUtc = T0 };
+            var e2 = new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.1.1.1", TimestampUtc = T0.AddSeconds(5) };
+
+            // Suppressed by alias even though base match emits Id "uuid-123".
+            Assert.Empty(engine.Evaluate(e1));
+            var hits = engine.Evaluate(e2);
+            var hit = Assert.Single(hits);
+            Assert.Equal("corr-suppress", hit.RuleId);
+
+            // Adding a generate:true rule via canonical Id un-suppresses the alias consistently.
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(corr2));
+            var e3 = new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.1.1.1", TimestampUtc = T0.AddSeconds(10) };
+            var afterUnsuppress = engine.Evaluate(e3);
+            Assert.Contains(afterUnsuppress, h => h.RuleId == "uuid-123");
+        }
+
+        [Fact]
+        public void Extreme_Timespan_In_Parser_Throws_ArgumentException_Instead_Of_Overflow()
+        {
+            string yaml = """
+                title: Overflow Timespan
+                id: corr-overflow
+                correlation:
+                    type: event_count
+                    rules:
+                        - base
+                    timespan: 100000000d
+                    condition:
+                        gte: 1
+                """;
+
+            Assert.Throws<ArgumentException>(() => SigmaRuleParser.ParseYaml(yaml));
+        }
+
+        [Fact]
+        public void MinValue_Timestamps_And_GroupKey_Delimiters_Do_Not_Overflow_Or_Collide()
+        {
+            string baseYaml = """
+                title: Base MinValue Rule
+                id: base-min
+                detection:
+                    selection:
+                        EventName: AUTH.LOGIN_FAILED
+                    condition: selection
+                """;
+            string corrYaml = """
+                title: GroupKey Isolation Correlation
+                id: corr-groupkey
+                correlation:
+                    type: event_count
+                    rules:
+                        - base-min
+                    group-by:
+                        - ClientIp
+                        - UserId
+                    timespan: 5m
+                    condition:
+                        gte: 2
+                    generate: false
+                """;
+
+            var engine = new SigmaRuleEngine();
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(baseYaml));
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(corrYaml));
+
+            // Boundary DateTimeOffset.MinValue must not throw ArgumentOutOfRangeException when subtracting window.
+            var minHits = engine.Evaluate(new TumLogEntry
+            {
+                EventName = "AUTH.LOGIN_FAILED",
+                ClientIp = "a\u001fb",
+                UserId = "c",
+                TimestampUtc = DateTimeOffset.MinValue
+            });
+            Assert.Empty(minHits);
+
+            // Different tuple split around ASCII US / pipe must remain isolated.
+            var secondBucketHits = engine.Evaluate(new TumLogEntry
+            {
+                EventName = "AUTH.LOGIN_FAILED",
+                ClientIp = "a",
+                UserId = "b\u001fc",
+                TimestampUtc = DateTimeOffset.MinValue.AddSeconds(1)
+            });
+            Assert.Empty(secondBucketHits);
+        }
+
+        [Fact]
+        public void OutOfOrder_Within_Window_Counts_While_Stale_Late_Events_Are_Dropped()
+        {
+            var engine = Engine(BaseRule(), Correlation(gte: 3, generate: false, timespan: TimeSpan.FromMinutes(1)));
+
+            Assert.Empty(engine.Evaluate(Fail("10.0.0.9", 120)));
+            // Stale out-of-order event strictly before [T0+60s, T0+120s] must be dropped.
+            Assert.Empty(engine.Evaluate(Fail("10.0.0.9", 10)));
+            Assert.Empty(engine.Evaluate(Fail("10.0.0.9", 100)));
+            // Still only 2 in-window events so far -> adding a third fires!
+            var hits = engine.Evaluate(Fail("10.0.0.9", 110));
+            Assert.Single(hits);
+        }
+
+        [Fact]
+        public void Repeated_Single_Value_Flood_Does_Not_Trigger_ValueCount_And_Handles_Eviction()
+        {
+            string baseYaml = """
+                title: Base Spray Rule
+                id: base-spray
+                detection:
+                    selection:
+                        EventName: AUTH.LOGIN_FAILED
+                    condition: selection
+                """;
+            string corrYaml = """
+                title: Distinct User Spray
+                id: corr-spray
+                correlation:
+                    type: value_count
+                    rules:
+                        - base-spray
+                    group-by:
+                        - ClientIp
+                    timespan: 1m
+                    condition:
+                        field: UserId
+                        gte: 3
+                    generate: false
+                """;
+
+            var engine = new SigmaRuleEngine();
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(baseYaml));
+            engine.RegisterRule(SigmaRuleParser.ParseYaml(corrYaml));
+
+            for (int i = 0; i < 10; i++)
+            {
+                Assert.Empty(engine.Evaluate(new TumLogEntry
+                {
+                    EventName = "AUTH.LOGIN_FAILED",
+                    ClientIp = "10.2.2.2",
+                    UserId = "same-user",
+                    TimestampUtc = T0.AddSeconds(i)
+                }));
+            }
+
+            Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.2.2.2", UserId = "user-2", TimestampUtc = T0.AddSeconds(20) }));
+            var hits = engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.2.2.2", UserId = "user-3", TimestampUtc = T0.AddSeconds(25) });
+            Assert.Single(hits);
+
+            // Advance past 1m so "same-user" and "user-2" expire cleanly; adding only "user-4" leaves 2 distinct values ("user-3", "user-4").
+            var afterExpiry = engine.Evaluate(new TumLogEntry { EventName = "AUTH.LOGIN_FAILED", ClientIp = "10.2.2.2", UserId = "user-4", TimestampUtc = T0.AddSeconds(82) });
+            Assert.Empty(afterExpiry);
+        }
     }
 
     public class SigmaCorrelationLoaderTests : IDisposable
@@ -415,6 +685,36 @@ correlation:
 
             var ex = Assert.Throws<InvalidOperationException>(() => loader.RegisterFromYaml(invalid));
             Assert.Contains("absence", ex.Message);
+        }
+
+        [Fact]
+        public void Custom_ValueCount_Correlation_Persists_And_Reloads_Condition_Field()
+        {
+            var (_, loader) = Create();
+            string customYaml = """
+                title: Custom ValueCount Rule
+                id: custom-vc-roundtrip
+                correlation:
+                    type: value_count
+                    rules:
+                        - f6a7b8c9-d0e1-2345-fabc-456789012345
+                    group-by:
+                        - ClientIp
+                    timespan: 5m
+                    condition:
+                        field: UserId
+                        gte: 3
+                """;
+
+            loader.RegisterFromYaml(customYaml);
+
+            var (engine2, loader2) = Create();
+            loader2.LoadAllRules();
+
+            var reloaded = Assert.Single(engine2.GetRules(), r => r.Id == "custom-vc-roundtrip");
+            Assert.NotNull(reloaded.Correlation);
+            Assert.Equal("UserId", reloaded.Correlation!.Field);
+            Assert.Equal(3, reloaded.Correlation.Condition.Gte);
         }
     }
 }

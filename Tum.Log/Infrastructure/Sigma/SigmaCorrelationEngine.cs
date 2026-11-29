@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
 using System.Collections.Generic;
@@ -11,15 +12,19 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 {
     /// <summary>
     /// Streaming evaluation of Sigma correlation rules. For every event that matched a referenced rule, the
-    /// event is added to a sliding window (by event time) for its group-by key; when the aggregate meets the
-    /// condition, one correlation match is produced and that group's window restarts, so a sustained burst
-    /// alerts once per threshold crossing rather than on every further event.
+    /// event is added to a bounded event-time sliding window <c>[Newest - Timespan, Newest]</c> for its group-by key;
+    /// out-of-order arrivals within the active window are counted, while events older than <c>Newest - Timespan</c>
+    /// exceed allowed lateness and are dropped without modifying window state. When the aggregate satisfies the condition,
+    /// one correlation match is produced and that group's window restarts so sustained bursts alert once per crossing.
     /// Memory is bounded per correlation by <see cref="MaxGroupsPerCorrelation"/>.
     /// </summary>
     internal sealed class SigmaCorrelationEngine
     {
         /// <summary>Distinct group keys tracked per correlation; expired groups are evicted first, then the oldest.</summary>
         public const int MaxGroupsPerCorrelation = 50_000;
+
+        /// <summary>Upper bound on queued events within a single group window to prevent unbounded growth if timestamps stall.</summary>
+        private const int MaxRetainedEventsPerGroup = 100_000;
 
         private readonly object _lock = new();
         private readonly Dictionary<string, CorrelationState> _states = new(StringComparer.OrdinalIgnoreCase);
@@ -41,21 +46,21 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         }
 
         /// <summary>Adds or replaces a correlation rule (replacing resets its windows).</summary>
-        public void Register(SigmaRule rule)
+        public void Register(SigmaRule rule, IReadOnlyDictionary<string, string>? aliasToCanonicalId = null)
         {
             lock (_lock)
             {
                 _states[rule.Id] = new CorrelationState(rule);
-                RefreshSuppressionUnderLock();
+                RefreshSuppressionUnderLock(aliasToCanonicalId);
             }
         }
 
-        public bool Remove(string ruleId)
+        public bool Remove(string ruleId, IReadOnlyDictionary<string, string>? aliasToCanonicalId = null)
         {
             lock (_lock)
             {
                 bool removed = _states.Remove(ruleId);
-                RefreshSuppressionUnderLock();
+                RefreshSuppressionUnderLock(aliasToCanonicalId);
                 return removed;
             }
         }
@@ -65,46 +70,38 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             lock (_lock)
             {
                 _states.Clear();
-                RefreshSuppressionUnderLock();
+                RefreshSuppressionUnderLock(null);
             }
         }
 
-        /// <summary>Call after a correlation rule's <see cref="SigmaRule.Enabled"/> flag changes.</summary>
-        public void RefreshSuppression()
+        /// <summary>Call after a correlation rule's <see cref="SigmaRule.Enabled"/> flag or base rule identities change.</summary>
+        public void RefreshSuppression(IReadOnlyDictionary<string, string>? aliasToCanonicalId = null)
         {
-            lock (_lock) RefreshSuppressionUnderLock();
+            lock (_lock) RefreshSuppressionUnderLock(aliasToCanonicalId);
         }
 
         /// <summary>
-        /// Rule ids/names whose own matches are not reported: referenced by at least one enabled correlation
-        /// with <c>generate: false</c> (Sigma's default) and by none with <c>generate: true</c>.
+        /// Snapshots both the current suppressed canonical rule set and active correlation rules under a single lock
+        /// acquisition, then evaluates incoming matches consistently against that same correlation state.
         /// </summary>
-        public bool IsSuppressed(string? ruleIdOrName)
+        public List<SigmaMatchResult> Process(
+            TumLogEntry entry,
+            ICollection<string> matchedRuleIdentifiers,
+            out HashSet<string> suppressedCanonicalIds)
         {
-            if (string.IsNullOrEmpty(ruleIdOrName)) return false;
-            var snapshot = _suppressed;
-            return snapshot.Contains(ruleIdOrName);
-        }
-
-        /// <summary>
-        /// Feeds one event into every enabled correlation that references a rule it matched.
-        /// </summary>
-        /// <param name="entry">The event.</param>
-        /// <param name="matchedRuleIdentifiers">Ids and names of the detection rules this event matched.</param>
-        public List<SigmaMatchResult> Process(TumLogEntry entry, ICollection<string> matchedRuleIdentifiers)
-        {
-            var results = new List<SigmaMatchResult>();
-            if (matchedRuleIdentifiers.Count == 0)
-            {
-                return results;
-            }
-
             List<CorrelationState> states;
             lock (_lock)
             {
+                suppressedCanonicalIds = _suppressed;
+                if (matchedRuleIdentifiers.Count == 0 || _states.Count == 0)
+                {
+                    return new List<SigmaMatchResult>();
+                }
+
                 states = _states.Values.ToList();
             }
 
+            var results = new List<SigmaMatchResult>();
             foreach (var state in states)
             {
                 if (!state.Rule.Enabled || !state.Correlation.Rules.Any(matchedRuleIdentifiers.Contains))
@@ -122,7 +119,14 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             return results;
         }
 
-        private void RefreshSuppressionUnderLock()
+        public static bool IsRuleSuppressed(SigmaRule rule, HashSet<string> suppressedSnapshot)
+        {
+            if (suppressedSnapshot.Count == 0) return false;
+            if (suppressedSnapshot.Contains(rule.Id)) return true;
+            return !string.IsNullOrWhiteSpace(rule.Name) && suppressedSnapshot.Contains(rule.Name!);
+        }
+
+        private void RefreshSuppressionUnderLock(IReadOnlyDictionary<string, string>? aliasToCanonicalId)
         {
             var suppressed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var generated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -130,12 +134,23 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 foreach (string reference in state.Correlation.Rules)
                 {
-                    (state.Correlation.Generate ? generated : suppressed).Add(reference);
+                    string canonical = aliasToCanonicalId != null && aliasToCanonicalId.TryGetValue(reference, out var resolved)
+                        ? resolved
+                        : reference;
+                    (state.Correlation.Generate ? generated : suppressed).Add(canonical);
                 }
             }
 
             suppressed.ExceptWith(generated);
             _suppressed = suppressed;
+        }
+
+        internal static DateTimeOffset SafeSubtractWindow(DateTimeOffset timestamp, TimeSpan window)
+        {
+            if (window <= TimeSpan.Zero) return timestamp;
+            return (timestamp - DateTimeOffset.MinValue) <= window
+                ? DateTimeOffset.MinValue
+                : timestamp - window;
         }
 
         private sealed class CorrelationState
@@ -166,17 +181,24 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     if (!_groups.TryGetValue(key, out var group))
                     {
                         EnsureCapacity(entry.TimestampUtc);
-                        group = new GroupWindow();
+                        group = new GroupWindow(Correlation.Type == SigmaCorrelationType.ValueCount);
                         _groups[key] = group;
+                    }
+                    else if (group.Count > 0)
+                    {
+                        // Explicit bounded lateness: events older than [Newest - Timespan] are outside the active window.
+                        DateTimeOffset activeStart = SafeSubtractWindow(group.Newest, Correlation.Timespan);
+                        if (entry.TimestampUtc < activeStart)
+                        {
+                            return null;
+                        }
                     }
 
                     group.Add(entry.TimestampUtc, value);
-                    group.EvictBefore(group.Newest - Correlation.Timespan);
+                    DateTimeOffset windowStart = SafeSubtractWindow(group.Newest, Correlation.Timespan);
+                    group.EvictBefore(windowStart);
 
-                    long aggregate = Correlation.Type == SigmaCorrelationType.EventCount
-                        ? group.Count
-                        : group.DistinctValueCount();
-
+                    long aggregate = group.Aggregate;
                     if (!Correlation.Condition.IsSatisfiedBy(aggregate))
                     {
                         return null;
@@ -208,13 +230,13 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 var values = Correlation.GroupBy
                     .Select(field =>
                     {
-                        SigmaFieldMap.TryGetValue(entry, field, out string? v); // validated at registration
+                        SigmaFieldMap.TryGetValue(entry, field, out string? v);
                         return (field, v);
                     })
                     .ToList();
 
-                // Unit separator keeps keys unambiguous even if a value contains ", " or "=".
-                string key = string.Join("\u001f", values.Select(p => p.v ?? "\u0000"));
+                // Length-prefixed tokens keep null ("N") and arbitrary string values unambiguous.
+                string key = string.Join("|", values.Select(p => p.v == null ? "N" : $"S{p.v.Length}:{p.v}"));
                 string display = string.Join(", ", values.Select(p => $"{p.field}={p.v}"));
                 return (key, display);
             }
@@ -226,7 +248,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     return;
                 }
 
-                var horizon = now - Correlation.Timespan;
+                DateTimeOffset horizon = SafeSubtractWindow(now, Correlation.Timespan);
                 foreach (string expired in _groups.Where(g => g.Value.Newest < horizon).Select(g => g.Key).ToList())
                 {
                     _groups.Remove(expired);
@@ -242,23 +264,98 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
         private sealed class GroupWindow
         {
-            private readonly List<(DateTimeOffset Timestamp, string? Value)> _items = new();
+            private readonly bool _isValueCount;
+            private readonly PriorityQueue<DateTimeOffset, DateTimeOffset>? _eventTimestamps;
+            private readonly Dictionary<string, DateTimeOffset>? _latestValueTimestamps;
+            private readonly PriorityQueue<(string Value, DateTimeOffset Timestamp), DateTimeOffset>? _valueQueue;
+
+            public GroupWindow(bool isValueCount)
+            {
+                _isValueCount = isValueCount;
+                if (isValueCount)
+                {
+                    _latestValueTimestamps = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+                    _valueQueue = new PriorityQueue<(string Value, DateTimeOffset Timestamp), DateTimeOffset>();
+                }
+                else
+                {
+                    _eventTimestamps = new PriorityQueue<DateTimeOffset, DateTimeOffset>();
+                }
+            }
 
             public DateTimeOffset Newest { get; private set; } = DateTimeOffset.MinValue;
 
-            public int Count => _items.Count;
+            public int Count => _isValueCount
+                ? _latestValueTimestamps!.Count
+                : _eventTimestamps!.Count;
+
+            public long Aggregate => Count;
 
             public void Add(DateTimeOffset timestamp, string? value)
             {
-                _items.Add((timestamp, value));
                 if (timestamp > Newest) Newest = timestamp;
+
+                if (_isValueCount)
+                {
+                    if (string.IsNullOrEmpty(value))
+                    {
+                        return;
+                    }
+
+                    if (_latestValueTimestamps!.TryGetValue(value, out DateTimeOffset existingTs))
+                    {
+                        if (timestamp <= existingTs)
+                        {
+                            return;
+                        }
+                    }
+
+                    _latestValueTimestamps[value] = timestamp;
+                    _valueQueue!.Enqueue((value, timestamp), timestamp);
+
+                    // Compact superseded entries periodically so memory stays O(distinctValues).
+                    if (_valueQueue.Count > (_latestValueTimestamps.Count * 2) + 64)
+                    {
+                        _valueQueue.Clear();
+                        foreach (var kvp in _latestValueTimestamps)
+                        {
+                            _valueQueue.Enqueue((kvp.Key, kvp.Value), kvp.Value);
+                        }
+                    }
+
+                    return;
+                }
+
+                if (_eventTimestamps!.Count >= MaxRetainedEventsPerGroup)
+                {
+                    _eventTimestamps.Dequeue();
+                }
+
+                _eventTimestamps.Enqueue(timestamp, timestamp);
             }
 
-            /// <summary>Drops events older than the window start; tolerates out-of-order arrival.</summary>
-            public void EvictBefore(DateTimeOffset windowStart) => _items.RemoveAll(i => i.Timestamp < windowStart);
+            /// <summary>Evicts events older than <paramref name="windowStart"/> in amortized O(log N) per event.</summary>
+            public void EvictBefore(DateTimeOffset windowStart)
+            {
+                if (_isValueCount)
+                {
+                    while (_valueQueue!.TryPeek(out var item, out DateTimeOffset ts) && ts < windowStart)
+                    {
+                        _valueQueue.Dequeue();
+                        if (_latestValueTimestamps!.TryGetValue(item.Value, out DateTimeOffset currentTs) && currentTs == item.Timestamp)
+                        {
+                            _latestValueTimestamps.Remove(item.Value);
+                        }
+                    }
 
-            public long DistinctValueCount()
-                => _items.Where(i => !string.IsNullOrEmpty(i.Value)).Select(i => i.Value!).Distinct(StringComparer.OrdinalIgnoreCase).LongCount();
+                    return;
+                }
+
+                while (_eventTimestamps!.TryPeek(out _, out DateTimeOffset ts) && ts < windowStart)
+                {
+                    _eventTimestamps.Dequeue();
+                }
+            }
         }
     }
 }

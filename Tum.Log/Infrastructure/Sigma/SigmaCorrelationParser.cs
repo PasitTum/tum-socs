@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
 using System.Collections.Generic;
@@ -45,7 +46,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 SplitKeyValue(text, out string key, out string value);
                 if (indent > baseIndent && inCondition)
                 {
-                    SetConditionBound(correlation.Condition, key, value);
+                    SetConditionProperty(correlation, key, value);
                     continue;
                 }
 
@@ -87,12 +88,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         }
                         else
                         {
-                            // Inline map: { gte: 20, lt: 100 }
+                            // Inline map: { gte: 20, lt: 100 } or { field: UserId, gte: 3 }
                             foreach (string pair in value.Trim('{', '}').Split(','))
                             {
                                 if (pair.Trim().Length == 0) continue;
                                 SplitKeyValue(pair.Trim(), out string op, out string bound);
-                                SetConditionBound(correlation.Condition, op, bound);
+                                SetConditionProperty(correlation, op, bound);
                             }
                         }
 
@@ -146,7 +147,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     case "condition" when v.ValueKind == JsonValueKind.Object:
                         foreach (var bound in v.EnumerateObject())
                         {
-                            SetConditionBound(correlation.Condition, bound.Name.ToLowerInvariant(), bound.Value.ToString());
+                            string boundName = bound.Name.ToLowerInvariant();
+                            string boundValue = bound.Value.ValueKind == JsonValueKind.String
+                                ? (bound.Value.GetString() ?? string.Empty)
+                                : bound.Value.ToString();
+                            SetConditionProperty(correlation, boundName, boundValue);
                         }
 
                         break;
@@ -189,12 +194,19 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             if (v.Length >= 2 &&
                 long.TryParse(v.AsSpan(0, v.Length - 1), NumberStyles.None, CultureInfo.InvariantCulture, out long n) && n > 0)
             {
-                switch (v[^1])
+                try
                 {
-                    case 's': return TimeSpan.FromSeconds(n);
-                    case 'm': return TimeSpan.FromMinutes(n);
-                    case 'h': return TimeSpan.FromHours(n);
-                    case 'd': return TimeSpan.FromDays(n);
+                    switch (v[^1])
+                    {
+                        case 's': return TimeSpan.FromSeconds(n);
+                        case 'm': return TimeSpan.FromMinutes(n);
+                        case 'h': return TimeSpan.FromHours(n);
+                        case 'd': return TimeSpan.FromDays(n);
+                    }
+                }
+                catch (OverflowException ex)
+                {
+                    throw new ArgumentException($"Correlation timespan '{value}' exceeds the maximum representable TimeSpan.", ex);
                 }
             }
 
@@ -209,6 +221,17 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 $"Correlation type '{value}' is not supported yet; supported types are event_count and value_count."),
             _ => throw new ArgumentException($"Unknown correlation type '{value}'.")
         };
+
+        private static void SetConditionProperty(SigmaCorrelation correlation, string key, string value)
+        {
+            if (string.Equals(key, "field", StringComparison.Ordinal))
+            {
+                correlation.Field = Unquote(value);
+                return;
+            }
+
+            SetConditionBound(correlation.Condition, key, value);
+        }
 
         private static void SetConditionBound(SigmaCorrelationCondition condition, string op, string value)
         {

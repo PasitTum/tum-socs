@@ -80,11 +80,13 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return false;
             }
 
+            string trimmedId = ruleId.Trim();
             lock (_lock)
             {
                 int removed = _rules.RemoveAll(r =>
-                    string.Equals(r.Rule.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
-                if (_correlations.Remove(ruleId.Trim()))
+                    string.Equals(r.Rule.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
+                var aliasMap = BuildAliasMapUnderLock();
+                if (_correlations.Remove(trimmedId, aliasMap))
                 {
                     removed++;
                 }
@@ -92,7 +94,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 if (removed > 0)
                 {
                     RebuildIndicesUnderLock();
-                    _logger.LogInformation("Removed Sigma rule '{RuleId}' (remaining active: {Count})", ruleId, _rules.Count(r => r.Rule.Enabled));
+                    _correlations.RefreshSuppression(aliasMap);
+                    _logger.LogInformation("Removed Sigma rule '{RuleId}' (remaining active: {Count})", SanitizeForLog(trimmedId), _rules.Count(r => r.Rule.Enabled));
                     return true;
                 }
 
@@ -108,20 +111,22 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return false;
             }
 
+            string trimmedId = ruleId.Trim();
             lock (_lock)
             {
+                var aliasMap = BuildAliasMapUnderLock();
                 var correlation = _correlations.Rules.FirstOrDefault(r =>
-                    string.Equals(r.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
+                    string.Equals(r.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
                 if (correlation != null)
                 {
                     correlation.Enabled = enabled;
-                    _correlations.RefreshSuppression();
-                    _logger.LogInformation("Set Sigma correlation rule '{RuleId}' enabled={Enabled}", ruleId, enabled);
+                    _correlations.RefreshSuppression(aliasMap);
+                    _logger.LogInformation("Set Sigma correlation rule '{RuleId}' enabled={Enabled}", SanitizeForLog(trimmedId), enabled);
                     return true;
                 }
 
                 var target = _rules.FirstOrDefault(r =>
-                    string.Equals(r.Rule.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase));
+                    string.Equals(r.Rule.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
                 if (target == null)
                 {
                     return false;
@@ -131,7 +136,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 RebuildIndicesUnderLock();
                 _logger.LogInformation(
                     "Set Sigma rule '{RuleId}' enabled={Enabled} (active: {ActiveCount}/{TotalCount})",
-                    ruleId,
+                    SanitizeForLog(trimmedId),
                     enabled,
                     _rules.Count(r => r.Rule.Enabled),
                     _rules.Count);
@@ -168,23 +173,25 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     {
                         _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
                         RebuildIndicesUnderLock();
+                        _correlations.RefreshSuppression(BuildAliasMapUnderLock());
                     }
-                    _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}) because it contains unmapped fields or invalid condition.", rule.Title, rule.Id);
+                    _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}) because it contains unmapped fields or invalid condition.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id));
                     return;
                 }
 
                 lock (_lock)
                 {
                     _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
-                    _correlations.Remove(rule.Id);
                     _rules.Add(new CompiledSigmaRule { Rule = rule, Evaluator = evaluator });
                     RebuildIndicesUnderLock();
+                    var aliasMap = BuildAliasMapUnderLock();
+                    _correlations.Remove(rule.Id, aliasMap);
                 }
-                _logger.LogInformation("Compiled and registered Sigma rule '{Title}' ({Id})", rule.Title, rule.Id);
+                _logger.LogInformation("Compiled and registered Sigma rule '{Title}' ({Id})", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id));
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to compile Sigma rule '{Title}' ({Id}): {Message}", rule.Title, rule.Id, ex.Message);
+                _logger.LogError(ex, "Failed to compile Sigma rule '{Title}' ({Id}): {Message}", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id), SanitizeForLog(ex.Message));
                 throw;
             }
         }
@@ -196,26 +203,32 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
                 RebuildIndicesUnderLock();
+                var aliasMap = BuildAliasMapUnderLock();
                 if (problem != null)
                 {
-                    _correlations.Remove(rule.Id);
+                    _correlations.Remove(rule.Id, aliasMap);
                 }
                 else
                 {
-                    _correlations.Register(rule);
+                    _correlations.Register(rule, aliasMap);
                 }
             }
 
             if (problem != null)
             {
-                _logger.LogWarning("Rejected Sigma correlation rule '{Title}' ({Id}): {Problem}.", rule.Title, rule.Id, problem);
+                _logger.LogWarning("Rejected Sigma correlation rule '{Title}' ({Id}): {Problem}.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id), SanitizeForLog(problem));
                 return;
             }
 
             var c = rule.Correlation!;
             _logger.LogInformation(
                 "Registered Sigma correlation rule '{Title}' ({Id}): {Type} over {Timespan} by [{GroupBy}] when {Condition}",
-                rule.Title, rule.Id, c.Type, c.Timespan, string.Join(", ", c.GroupBy), c.Condition);
+                SanitizeForLog(rule.Title),
+                SanitizeForLog(rule.Id),
+                c.Type,
+                c.Timespan,
+                SanitizeForLog(string.Join(", ", c.GroupBy)),
+                SanitizeForLog(c.Condition.ToString()));
         }
 
         /// <inheritdoc />
@@ -279,9 +292,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
-            var matches = new List<SigmaMatchResult>();
+            var matchedEntries = new List<(SigmaRule Rule, SigmaMatchResult Match)>();
             var matchedIdentifiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var suppressedMatches = new HashSet<SigmaMatchResult>();
             for (int i = 0; i < candidates.Count; i++)
             {
                 var item = candidates[i];
@@ -295,7 +307,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                             matchedIdentifiers.Add(item.Rule.Name!);
                         }
 
-                        matches.Add(new SigmaMatchResult
+                        var matchResult = new SigmaMatchResult
                         {
                             RuleId = item.Rule.Id,
                             RuleTitle = item.Rule.Title,
@@ -303,29 +315,27 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                             MitreTechniques = item.Rule.GetMitreTechniques(),
                             LogId = entry.LogId,
                             MatchedAtUtc = DateTimeOffset.UtcNow
-                        });
-
-                        if (_correlations.IsSuppressed(item.Rule.Id) || _correlations.IsSuppressed(item.Rule.Name))
-                        {
-                            suppressedMatches.Add(matches[matches.Count - 1]);
-                        }
+                        };
+                        matchedEntries.Add((item.Rule, matchResult));
                     }
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Error evaluating Sigma rule '{Title}': {Message}", item.Rule.Title, ex.Message);
+                    _logger.LogWarning(ex, "Error evaluating Sigma rule '{Title}': {Message}", SanitizeForLog(item.Rule.Title), SanitizeForLog(ex.Message));
                 }
             }
 
-            // Correlations see every match (including suppressed ones); suppression only affects what is reported.
-            var correlated = _correlations.Process(entry, matchedIdentifiers);
-            if (correlated.Count == 0 && suppressedMatches.Count == 0)
+            // Capture suppression & correlation state from a single atomic snapshot so concurrent removal cannot drop base matches.
+            var correlated = _correlations.Process(entry, matchedIdentifiers, out var suppressedCanonicalIds);
+            if (correlated.Count == 0 && suppressedCanonicalIds.Count == 0)
             {
-                return matches;
+                return matchedEntries.Select(x => x.Match).ToList();
             }
 
             // Correlation matches first: they are the higher-signal finding (alert titles use the first match).
-            correlated.AddRange(matches.Where(m => !suppressedMatches.Contains(m)));
+            correlated.AddRange(matchedEntries
+                .Where(x => !SigmaCorrelationEngine.IsRuleSuppressed(x.Rule, suppressedCanonicalIds))
+                .Select(x => x.Match));
             return correlated;
         }
 
@@ -339,6 +349,31 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 _universalRules.Clear();
                 _correlations.Clear();
             }
+        }
+
+        private Dictionary<string, string> BuildAliasMapUnderLock()
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var compiled in _rules)
+            {
+                map[compiled.Rule.Id] = compiled.Rule.Id;
+                if (!string.IsNullOrWhiteSpace(compiled.Rule.Name))
+                {
+                    map[compiled.Rule.Name!] = compiled.Rule.Id;
+                }
+            }
+
+            return map;
+        }
+
+        private static string SanitizeForLog(string? input)
+        {
+            if (string.IsNullOrEmpty(input))
+            {
+                return string.Empty;
+            }
+
+            return new string(input.Where(ch => !char.IsControl(ch)).ToArray());
         }
 
         private void RebuildIndicesUnderLock()
