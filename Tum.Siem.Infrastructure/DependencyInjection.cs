@@ -280,6 +280,7 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<CloudConnectorsService>>(),
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 

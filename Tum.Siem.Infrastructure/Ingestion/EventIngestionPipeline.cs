@@ -9,6 +9,7 @@ using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Configuration;
 
 using Tum.Trust.Security.Infrastructure.Logging;
@@ -27,6 +28,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly ISmartSamplingGovernor _governor;
     private readonly SiemServerOptions _options;
     private readonly ILogger<EventIngestionPipeline> _logger;
+    private readonly ICanaryTokenService? _canaries;
 
     public EventIngestionPipeline(
         ITumLogEngine engine,
@@ -36,8 +38,10 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         IAlertDispatcher alertDispatcher,
         IOptions<SiemServerOptions> options,
         ILogger<EventIngestionPipeline> logger,
-        ISmartSamplingGovernor? governor = null)
+        ISmartSamplingGovernor? governor = null,
+        ICanaryTokenService? canaries = null)
     {
+        _canaries = canaries;
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _sigma = sigma ?? throw new ArgumentNullException(nameof(sigma));
         _riskEngine = riskEngine ?? throw new ArgumentNullException(nameof(riskEngine));
@@ -52,9 +56,17 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     {
         ArgumentNullException.ThrowIfNull(entry);
 
+        // 0. Canary check on the raw event: masking below may redact a canary secret, and sampling must never hide one.
+        var canary = _canaries?.FindIn(string.Join("\n", entry.PayloadSanitized, entry.RequestPath, entry.UserId, entry.EventName));
+
         // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
         // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
         var processed = await _engine.LogAsync(entry);
+        if (canary != null)
+        {
+            await _canaries!.ReportTriggerAsync(canary, "telemetry", processed.ClientIp, $"event {processed.LogId} {processed.EventName}", cancellationToken);
+        }
+
         return EvaluateSealed(processed);
     }
 
