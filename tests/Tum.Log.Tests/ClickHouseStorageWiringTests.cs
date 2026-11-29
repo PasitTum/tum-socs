@@ -530,6 +530,22 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Verification_Snapshot_Captures_Its_Count_And_Detached_Entries()
+        {
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
+            var entry = new TumLogEntry { LogId = "e1" };
+            await chain.AppendEntryAsync(entry);
+
+            var snapshot = await chain.VerifyChainWithRecentEntriesAsync(10);
+            string sealedHash = snapshot.RecentEntries[0].TamperProofHash;
+            await chain.AppendEntryAsync(entry);              // re-appending mutates the caller's object in place
+
+            Assert.Equal(1, snapshot.TotalEntryCount);
+            Assert.Equal(sealedHash, snapshot.RecentEntries[0].TamperProofHash);
+            Assert.NotSame(entry, snapshot.RecentEntries[0]);
+        }
+
+        [Fact]
         public async Task Purge_Fails_Without_Touching_The_Ledger_When_The_Projection_Cannot_Be_Emptied()
         {
             var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
@@ -544,10 +560,12 @@ namespace Tum.Trust.Security.Tests
             Assert.False(result.Success);
             Assert.NotEmpty(Directory.GetFiles(Dir, LedgerFileReader.FilePattern));
             Assert.True(File.Exists(CheckpointPath));
-            // The replicator is released again after the failed purge.
+            // The replicator is released again after the failed purge. The interrupted reset is finished first and the
+            // retained ledger re-synced from its start (safe: idempotent sink), never resumed from the old checkpoint.
             sink.FailTruncate = false;
             await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo2" });
-            Assert.Equal(1, await replicator.ReplicateBatchAsync());
+            Assert.Equal(2, await replicator.ReplicateBatchAsync());
+            Assert.Equal(new[] { "demo1", "demo2" }, sink.Written.Select(e => e.LogId));
         }
 
         [Fact]
@@ -569,6 +587,40 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal(1, await batch);
             await pause.DisposeAsync();                       // idempotent: must not over-release the gate
             Assert.Equal(0, await replicator.ReplicateBatchAsync());
+        }
+
+        [Fact]
+        public async Task Reset_Is_Refused_While_A_Batch_Is_In_Flight()
+        {
+            WriteLedger("20261101", "a1");
+            var sink = new FakeSink { IngestGate = new TaskCompletionSource() };
+            var replicator = Create(sink);
+
+            var batch = replicator.ReplicateBatchAsync();   // owns the gate, but is not a pause
+            await Assert.ThrowsAsync<InvalidOperationException>(() => replicator.ResetProjectionAsync());
+            Assert.Equal(0, sink.TruncateCalls);
+
+            sink.IngestGate.SetResult();
+            Assert.Equal(1, await batch);
+        }
+
+        [Fact]
+        public async Task Interrupted_Reset_Is_Finished_On_Restart_Instead_Of_Resuming_From_The_Old_Checkpoint()
+        {
+            WriteLedger("20261101", "a1", "a2");
+            var sink = new FakeSink();
+            Assert.Equal(2, await Create(sink, batchSize: 10).ReplicateBatchAsync());
+            Assert.True(File.Exists(CheckpointPath));
+
+            // Crash after the reset intent was recorded and the store emptied, before the checkpoint was removed.
+            File.WriteAllText(CheckpointPath + ".reset-pending", "x");
+            await sink.TruncateAsync();
+
+            var restarted = Create(sink, batchSize: 10);
+            Assert.Null(restarted.Checkpoint);
+            Assert.Equal(2, await restarted.ReplicateBatchAsync());
+            Assert.Equal(new[] { "a1", "a2" }, sink.Written.Select(e => e.LogId));
+            Assert.False(File.Exists(CheckpointPath + ".reset-pending"));
         }
 
         private sealed class FakeSink : IColumnarSinkAdapter
@@ -595,11 +647,15 @@ namespace Tum.Trust.Security.Tests
                 return Task.CompletedTask;
             }
 
-            public Task<int> IngestBatchAsync(IReadOnlyList<TumLogEntry> batch, CancellationToken cancellationToken = default)
+            /// <summary>When set, ingestion waits on it (to hold a batch in flight).</summary>
+            public TaskCompletionSource? IngestGate { get; set; }
+
+            public async Task<int> IngestBatchAsync(IReadOnlyList<TumLogEntry> batch, CancellationToken cancellationToken = default)
             {
                 if (FailIngestTimes-- > 0) throw new HttpRequestException("store down");
+                if (IngestGate != null) await IngestGate.Task;
                 lock (_gate) _written.AddRange(batch);
-                return Task.FromResult(batch.Count);
+                return batch.Count;
             }
 
             public string GetSchemaDefinitionSql() => string.Empty;

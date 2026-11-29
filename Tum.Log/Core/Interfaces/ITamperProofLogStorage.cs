@@ -17,7 +17,8 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
     /// <summary>A chain-integrity verdict together with the newest entries of the state that was verified.</summary>
     /// <param name="ChainIntact">True if the whole chain verified.</param>
     /// <param name="RecentEntries">Newest entries of the verified state, newest first (empty for a genesis ledger).</param>
-    public sealed record LedgerVerificationSnapshot(bool ChainIntact, IReadOnlyList<TumLogEntry> RecentEntries);
+    /// <param name="TotalEntryCount">Entries in the verified state, when the store knows it (captured with the verdict).</param>
+    public sealed record LedgerVerificationSnapshot(bool ChainIntact, IReadOnlyList<TumLogEntry> RecentEntries, long? TotalEntryCount = null);
 
     public interface ITamperProofLogStorage
     {

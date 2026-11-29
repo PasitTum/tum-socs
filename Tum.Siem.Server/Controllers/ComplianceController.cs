@@ -226,9 +226,9 @@ public sealed class ComplianceController : ControllerBase
         var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(500, cancellationToken);
         bool intact = snapshot.ChainIntact;
         var entries = snapshot.RecentEntries;
-        int checkedCount = _storage is ILedgerEntryCountProvider counter
-            ? (int)Math.Min(counter.TotalEntryCount, int.MaxValue)
-            : entries.Count;
+        long total = snapshot.TotalEntryCount
+            ?? (_storage is ILedgerEntryCountProvider counter ? counter.TotalEntryCount : entries.Count);
+        int checkedCount = (int)Math.Min(total, int.MaxValue);
         string headHash = entries.Count > 0 ? entries[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = entries.Count > 0 ? entries[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
 

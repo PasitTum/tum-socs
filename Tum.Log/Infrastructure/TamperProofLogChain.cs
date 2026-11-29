@@ -216,7 +216,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             try
             {
                 bool intact = await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
-                return new LedgerVerificationSnapshot(intact, RecentEntriesLocked(recentCount));
+                // Detached copies: the snapshot must keep describing the verified state even if a caller re-appends
+                // one of these entry objects later (append mutates hash fields in place).
+                var recent = RecentEntriesLocked(recentCount)
+                    .Select(e => JsonSerializer.Deserialize(
+                        JsonSerializer.Serialize(e, TumLogJsonSerializerContext.Default.TumLogEntry),
+                        TumLogJsonSerializerContext.Default.TumLogEntry)!)
+                    .ToArray();
+                return new LedgerVerificationSnapshot(intact, recent, _totalEntryCount);
             }
             finally
             {
