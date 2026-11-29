@@ -4,6 +4,7 @@
 
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Entities.Detection;
@@ -26,6 +27,7 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
     private const int BlastRadiusSample = 2_000;
 
     private readonly Dictionary<string, ContainmentProposalDto> _proposals = new(StringComparer.Ordinal);
+    private readonly List<TumLogEntry> _auditBacklog = new();
     private readonly object _lock = new();
     private readonly ITamperProofLogStorage _storage;
     private readonly IContainmentExecutor? _executor;
@@ -59,7 +61,8 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
                 RequestedBy = requestedBy,
                 ProposedAtUtc = now,
                 AnalysisPromptSha256 = analysis.PromptSha256,
-                RecommendationDigest = Sha256($"{p.Action}|{p.Target}|{p.Reason}|{analysis.PromptSha256}"),
+                // Structured (JSON) input, so field boundaries are unambiguous ("ops|svc" + "review" != "ops" + "svc|review").
+                RecommendationDigest = Sha256(JsonSerializer.Serialize(new[] { p.Action, p.Target, p.Reason, analysis.PromptSha256 })),
                 BlastRadiusEventCount = touched,
                 BlastRadius = p.Action switch
                 {
@@ -124,6 +127,9 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
             throw new ArgumentException($"A justification of {MinJustificationLength}-{MaxJustificationLength} characters is required.");
         }
 
+        await FlushAuditBacklogAsync().ConfigureAwait(false);
+
+        ContainmentProposalDto pending;
         ContainmentProposalDto proposal;
         lock (_lock)
         {
@@ -138,6 +144,7 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
             }
 
             // Claimed under the lock: a concurrent second decision sees it as decided.
+            pending = current;
             proposal = current with
             {
                 Status = approve ? ContainmentStatuses.ApprovedAwaitingExecutor : ContainmentStatuses.Rejected,
@@ -148,6 +155,24 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
             _proposals[id] = proposal;
         }
 
+        // 1. The decision is durable before anything is dispatched. If the ledger refuses it, the claim is released so
+        //    the operator can retry; nothing has been executed. Not bound to the request token.
+        try
+        {
+            await _storage.AppendEntryAsync(AuditEntry(proposal, approve ? "CONTAINMENT.APPROVED" : "CONTAINMENT.REJECTED", "decision recorded"), CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_lock)
+            {
+                _proposals[id] = pending;
+            }
+
+            throw;
+        }
+
+        // 2. Execute (approval only). An interrupted execution may have partly run: it is marked for reconciliation,
+        //    never re-executed automatically, and the proposal stays decided.
         if (approve)
         {
             if (_executor == null)
@@ -156,21 +181,27 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
             }
             else
             {
-                ContainmentExecutionResult result;
                 try
                 {
-                    result = await _executor.ExecuteAsync(proposal, cancellationToken).ConfigureAwait(false);
+                    var result = await _executor.ExecuteAsync(proposal, cancellationToken).ConfigureAwait(false);
+                    proposal = proposal with
+                    {
+                        Status = result.Succeeded ? ContainmentStatuses.Executed : ContainmentStatuses.ExecutionFailed,
+                        Outcome = LogText.Sanitize(result.Detail)
+                    };
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (OperationCanceledException)
                 {
-                    result = new ContainmentExecutionResult(false, $"Executor error: {ex.Message}");
+                    proposal = proposal with
+                    {
+                        Status = ContainmentStatuses.ExecutionInterrupted,
+                        Outcome = "Execution was interrupted and may have partly run; reconcile with the SOAR backend before acting again."
+                    };
                 }
-
-                proposal = proposal with
+                catch (Exception ex)
                 {
-                    Status = result.Succeeded ? ContainmentStatuses.Executed : ContainmentStatuses.ExecutionFailed,
-                    Outcome = LogText.Sanitize(result.Detail)
-                };
+                    proposal = proposal with { Status = ContainmentStatuses.ExecutionFailed, Outcome = LogText.Sanitize($"Executor error: {ex.Message}") };
+                }
             }
         }
         else
@@ -183,23 +214,76 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
             _proposals[id] = proposal;
         }
 
-        await _storage.AppendEntryAsync(new TumLogEntry
+        // 3. The outcome. If the ledger refuses it now, it is kept and written on the next decision (no re-execution).
+        var outcome = AuditEntry(proposal, "CONTAINMENT.OUTCOME", proposal.Outcome ?? string.Empty);
+        try
         {
-            EventName = approve ? "CONTAINMENT.APPROVED" : "CONTAINMENT.REJECTED",
-            StandardAction = approve ? "CONTAINMENT.APPROVED" : "CONTAINMENT.REJECTED",
-            Category = LogCategory.AuditTrail,
-            Severity = "Warning",
-            ApplicationName = "TUM-SIEM-Containment",
-            UserId = actor,
-            TimestampUtc = proposal.DecidedAtUtc ?? _time.GetUtcNow(),
-            PayloadSanitized =
-                $"proposal={proposal.Id} action={proposal.Action} target={LogText.Sanitize(proposal.Target)} status={proposal.Status} " +
-                $"digest={proposal.RecommendationDigest} analysisPromptSha256={proposal.AnalysisPromptSha256} " +
-                $"justification=\"{reason}\" outcome=\"{proposal.Outcome}\""
-        }, cancellationToken).ConfigureAwait(false);
+            await _storage.AppendEntryAsync(outcome, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_lock)
+            {
+                _auditBacklog.Add(outcome);
+            }
+        }
 
         return proposal;
     }
+
+    /// <summary>Outcome records the ledger refused earlier; retried before each decision.</summary>
+    public int PendingAuditRecords
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _auditBacklog.Count;
+            }
+        }
+    }
+
+    private async Task FlushAuditBacklogAsync()
+    {
+        List<TumLogEntry> backlog;
+        lock (_lock)
+        {
+            backlog = _auditBacklog.ToList();
+            _auditBacklog.Clear();
+        }
+
+        for (int i = 0; i < backlog.Count; i++)
+        {
+            try
+            {
+                await _storage.AppendEntryAsync(backlog[i], CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                lock (_lock)
+                {
+                    _auditBacklog.InsertRange(0, backlog.Skip(i));
+                }
+
+                return;
+            }
+        }
+    }
+
+    private TumLogEntry AuditEntry(ContainmentProposalDto p, string eventName, string note) => new()
+    {
+        EventName = eventName,
+        StandardAction = eventName,
+        Category = LogCategory.AuditTrail,
+        Severity = "Warning",
+        ApplicationName = "TUM-SIEM-Containment",
+        UserId = p.DecidedBy,
+        TimestampUtc = _time.GetUtcNow(),
+        PayloadSanitized =
+            $"proposal={p.Id} action={p.Action} target={LogText.Sanitize(p.Target)} status={p.Status} " +
+            $"digest={p.RecommendationDigest} analysisPromptSha256={p.AnalysisPromptSha256} " +
+            $"justification=\"{p.Justification}\" note=\"{LogText.Sanitize(note)}\""
+    };
 
     private static bool Touches(string action, string target, TumLogEntry e) => action switch
     {

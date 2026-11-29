@@ -197,4 +197,130 @@ public sealed class ContainmentApprovalTests : IAsyncLifetime
         Assert.Equal(ContainmentStatuses.ApprovedAwaitingExecutor, decided.Status);
         Assert.Contains("not executed", decided.Outcome, StringComparison.Ordinal);
     }
+
+    /// <summary>Wraps the real ledger; AppendEntryAsync throws while <see cref="FailAppends"/> is set.</summary>
+    public class FlakyLedger : DispatchProxy
+    {
+        public ITamperProofLogStorage Inner { get; set; } = null!;
+        public bool FailAppends { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (FailAppends && targetMethod!.Name == nameof(ITamperProofLogStorage.AppendEntryAsync))
+            {
+                throw new IOException("ledger unavailable");
+            }
+
+            try
+            {
+                return targetMethod!.Invoke(Inner, args);
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException != null)
+            {
+                throw ex.InnerException;
+            }
+        }
+    }
+
+    private sealed class CancelingExecutor : IContainmentExecutor
+    {
+        public int Calls { get; private set; }
+        public Task<ContainmentExecutionResult> ExecuteAsync(ContainmentProposalDto proposal, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            throw new OperationCanceledException();
+        }
+    }
+
+    private (ITamperProofLogStorage Ledger, FlakyLedger Control) Flaky()
+    {
+        var ledger = DispatchProxy.Create<ITamperProofLogStorage, FlakyLedger>();
+        var control = (FlakyLedger)(object)ledger;
+        control.Inner = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        return (ledger, control);
+    }
+
+    [Fact]
+    public async Task The_Digest_Separates_Fields_Unambiguously()
+    {
+        var service = new ContainmentApprovalService(_app!.Services.GetRequiredService<ITamperProofLogStorage>());
+        var analysis = new AiThreatAnalysisResponse
+        {
+            PromptSha256 = "p",
+            ContainmentProposals =
+            [
+                new ContainmentProposalDto { Action = ContainmentActionKinds.RevokeSession, Target = "ops|svc", Reason = "review" },
+                new ContainmentProposalDto { Action = ContainmentActionKinds.RevokeSession, Target = "ops", Reason = "svc|review" },
+            ]
+        };
+        var registered = (await service.RegisterAsync(analysis, "analyst")).ContainmentProposals;
+        Assert.NotEqual(registered[0].RecommendationDigest, registered[1].RecommendationDigest);
+    }
+
+    [Fact]
+    public async Task A_Refused_Decision_Record_Releases_The_Claim_And_Executes_Nothing()
+    {
+        var (ledger, control) = Flaky();
+        var executor = new RecordingExecutor();
+        var service = new ContainmentApprovalService(ledger, executor);
+        string id = (await service.RegisterAsync(Parse(ModelOutput), "analyst")).ContainmentProposals[0].Id;
+
+        control.FailAppends = true;
+        await Assert.ThrowsAsync<IOException>(() => service.ApproveAsync(id, "analyst", "Confirmed in the WAF logs"));
+        Assert.Empty(executor.Executed);
+        Assert.Equal(ContainmentStatuses.Pending, service.List().Single(p => p.Id == id).Status);   // retryable
+
+        control.FailAppends = false;
+        var decided = await service.ApproveAsync(id, "analyst", "Confirmed in the WAF logs");
+        Assert.Equal(ContainmentStatuses.Executed, decided.Status);
+        Assert.Single(executor.Executed);
+    }
+
+    [Fact]
+    public async Task A_Refused_Outcome_Record_Is_Kept_And_Written_Later_Without_Re_Executing()
+    {
+        var (ledger, control) = Flaky();
+
+        // The decision record is written, then the ledger goes away for the outcome record only.
+        var flakyExecutor = new FlakyAfterExecute(control);
+        var service2 = new ContainmentApprovalService(ledger, flakyExecutor);
+        var p2 = (await service2.RegisterAsync(Parse(ModelOutput), "analyst")).ContainmentProposals;
+        var decided = await service2.ApproveAsync(p2[0].Id, "analyst", "Confirmed in the WAF logs");
+        Assert.Equal(ContainmentStatuses.Executed, decided.Status);
+        Assert.Equal(1, service2.PendingAuditRecords);                          // outcome kept, not lost
+
+        control.FailAppends = false;
+        await service2.RejectAsync(p2[1].Id, "analyst", "Shared account; rotate instead");   // next decision flushes it
+        Assert.Equal(0, service2.PendingAuditRecords);
+        Assert.Equal(1, flakyExecutor.Calls);                                   // the action never ran twice
+    }
+
+    private sealed class FlakyAfterExecute(FlakyLedger control) : IContainmentExecutor
+    {
+        public int Calls { get; private set; }
+        public Task<ContainmentExecutionResult> ExecuteAsync(ContainmentProposalDto proposal, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            control.FailAppends = true;                                         // the ledger goes away after the action ran
+            return Task.FromResult(new ContainmentExecutionResult(true, "ran"));
+        }
+    }
+
+    [Fact]
+    public async Task An_Interrupted_Execution_Is_Recorded_For_Reconciliation_Not_Retried()
+    {
+        var executor = new CancelingExecutor();
+        var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        var service = new ContainmentApprovalService(storage, executor);
+        string id = (await service.RegisterAsync(Parse(ModelOutput), "analyst")).ContainmentProposals[0].Id;
+
+        var decided = await service.ApproveAsync(id, "analyst", "Confirmed in the WAF logs");
+
+        Assert.Equal(ContainmentStatuses.ExecutionInterrupted, decided.Status);
+        Assert.Contains("reconcile", decided.Outcome, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.ApproveAsync(id, "analyst", "Confirmed in the WAF logs"));
+        Assert.Equal(1, executor.Calls);
+        var ledger = await storage.GetRecentEntriesAsync(50);
+        Assert.Contains(ledger, e => e.EventName == "CONTAINMENT.OUTCOME" && e.PayloadSanitized.Contains(ContainmentStatuses.ExecutionInterrupted, StringComparison.Ordinal));
+    }
 }

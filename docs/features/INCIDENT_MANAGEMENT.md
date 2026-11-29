@@ -43,7 +43,7 @@ Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine web
 
 ---
 
-## AI Containment Copilot & Approval Gate
+## AI Containment Copilot & Approval Gate — approval gate & WORM audit `IMPLEMENTED`; SOAR execution backends `PLANNED` (TS-8)
 
 `POST /api/ai/analyze` may return `containmentProposals`: structured actions the model recommends (`block-indicator`, `revoke-session`, `isolate-host`). Anything else the model says is dropped, at most 10 survive, and **none is executed from model output**.
 
@@ -53,6 +53,6 @@ Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine web
 | Approve | `incidents:write` operator + justification (10-1000 chars) | runs the configured `IContainmentExecutor` (SOAR playbook) → `executed` / `execution-failed`; without an executor → `approved-awaiting-executor` (recorded, not executed) |
 | Reject | `incidents:write` operator + justification | `rejected`, no action |
 
-Every decision appends a `CONTAINMENT.APPROVED` / `CONTAINMENT.REJECTED` entry to the WORM ledger with the operator, proposal, digest, analysis prompt hash, justification and outcome. A proposal can be decided once (a second decision gets 409). Endpoints: `GET /api/containment/proposals?status=`, `POST /api/containment/proposals/{id}/approve|reject` with `{ "justification": "..." }`. The AI Analyzer view renders the proposals as Approve & Execute / Reject cards for operators with `incidents:write`.
+Every decision appends a `CONTAINMENT.APPROVED` / `CONTAINMENT.REJECTED` entry to the WORM ledger (operator, proposal, digest, analysis prompt hash, justification) **before** anything is dispatched; if the ledger refuses it, the proposal is released back to pending and nothing runs. The outcome follows as `CONTAINMENT.OUTCOME`; an outcome the ledger refuses is kept and written on the next decision, without re-executing. An interrupted execution is recorded as `execution-interrupted` for reconciliation with the backend, never retried automatically. A proposal can be decided once (a second decision gets 409). Endpoints: `GET /api/containment/proposals?status=`, `POST /api/containment/proposals/{id}/approve|reject` with `{ "justification": "..." }`. The AI Analyzer view renders the proposals as Approve & Execute / Reject cards for operators with `incidents:write`.
 
 Proposals are kept in memory (2,000, decided ones evicted first); the WORM entries are the durable record. Execution backends arrive with the SOAR playbooks (TS-8).
