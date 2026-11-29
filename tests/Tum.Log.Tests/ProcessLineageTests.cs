@@ -281,4 +281,16 @@ public sealed class ProcessLineageTests
         };
         Assert.Empty(Run(events));
     }
+
+    [Fact]
+    public void A_Non_Start_Event_Does_Not_Rebind_A_Child_To_A_New_Parent_Instance()
+    {
+        var events = Base().Concat(new[]
+        {
+            E("PROCESS.START", "pid=100 ppid=1 exe=nginx", 5),                  // new nginx reuses pid 100
+            E("PROCESS.UPDATE", "pid=200 ppid=100 exe=/bin/sh", 6),             // a non-start event naming ppid=100
+            E("NET.CONNECT", "pid=200 dst=203.0.113.1", 7),
+        });
+        Assert.Empty(Run(events));
+    }
 }

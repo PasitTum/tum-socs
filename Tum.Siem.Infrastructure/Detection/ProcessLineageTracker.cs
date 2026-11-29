@@ -130,8 +130,16 @@ public sealed class ProcessLineageTracker
             {
                 if (TryInt(kv, out int ppid, "ppid", "parent_pid", "parent_process_id"))
                 {
-                    proc.Ppid = ppid;
-                    proc.ParentStartedAt = h.Procs.TryGetValue(ppid, out var parent) && parent != proc ? parent.StartedAt : null;
+                    if (isStart)
+                    {
+                        // Bound to the parent instance that exists when the child starts (and started no later than it).
+                        proc.Ppid = ppid;
+                        proc.ParentStartedAt = h.Procs.TryGetValue(ppid, out var parent) && parent != proc && parent.StartedAt <= at ? parent.StartedAt : null;
+                    }
+                    else if (proc.Ppid == 0)
+                    {
+                        proc.Ppid = ppid;   // a later event may name the parent; the instance stays unbound (start-time order decides)
+                    }
                 }
 
                 if (Get(kv, "exe", "image", "process", "comm") is { } exe)
@@ -210,18 +218,17 @@ public sealed class ProcessLineageTracker
         // The LotL step and the credential read may come from any process in the service's subtree started in the episode.
         var subtree = Descendants(h, root).Where(p => InEpisode(p.StartedAt)).ToList();
         // The chain's order: a LotL step started at or before the credential read. Lineage candidates are preferred.
+        // Linear: the earliest LotL start bounds which reads can pair at all; then the first such read, then its LotL.
         var candidates = lineage.Where(p => p != root).Concat(subtree).Distinct().ToList();
-        var pair = (from c in candidates
-                    where c.CredentialReadAt is { } t && InEpisode(t)
-                    from l in candidates
-                    where LotlBinaries.Contains(l.Exe) && l.StartedAt <= c.CredentialReadAt
-                    select (Lotl: l, Credential: c)).FirstOrDefault();
-        if (pair.Lotl == null)
+        DateTimeOffset? earliestLotl = candidates.Where(p => LotlBinaries.Contains(p.Exe)).Select(p => (DateTimeOffset?)p.StartedAt).Min();
+        var credential = earliestLotl is { } first
+            ? candidates.FirstOrDefault(c => c.CredentialReadAt is { } t && InEpisode(t) && t >= first)
+            : null;
+        var lotl = credential == null ? null : candidates.FirstOrDefault(l => LotlBinaries.Contains(l.Exe) && l.StartedAt <= credential.CredentialReadAt);
+        if (lotl == null || credential == null)
         {
             return null;
         }
-
-        var (lotl, credential) = pair;
 
         h.Reported[(root.Pid, root.StartedAt)] = at;
         string chain = string.Join(" -> ", Enumerable.Reverse(lineage).Select(p => $"{(p.Exe.Length > 0 ? p.Exe : "?")}({p.Pid})"));
