@@ -37,6 +37,6 @@ Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormaliz
 
 ---
 
-## 3. SOAR Playbooks & Future Extensions (`PLANNED`)
+## 3. Automated Containment Boundaries (`PLANNED`)
 
-Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine webhooks, SLA escalation timers, and multi-tenant case isolation) are **`PLANNED`** (`Phase 4` & `Phase 5` in [ROADMAP.md](../ROADMAP.md)) and not yet implemented in executable backend code.
+Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine webhooks, SLA escalation timers, and multi-tenant case isolation) are **`PLANNED`** and not yet implemented in executable backend code (see [`FEATURES.md`](../FEATURES.md)).

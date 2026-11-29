@@ -1,87 +1,129 @@
-> [!WARNING]
-> ### CTA-RI Audit Notice: Performance & Compliance Claim Calibration
-> **Issued By:** Office of the Chief Technical Auditor & Resident Technical Auditor for Log Mesh (RTA-03)  
-> **Classification:** **Tier 1 Engineering Prototype / Active Core Development**  
-> **Governance Standard:** [EI-VS v2.0.0 (`TUM-STD-ENG-001`)](GEMINI.md) · [Documentation Standard (`RFC-DOCS-001`)](docs/RFC-DOCS-001.md)
->
-> 1. **Benchmark Calibration:** Any cited "8.8M EPS" / "737k EPS/core" figure originates from an in-memory `Channel`-based RingBuffer micro-benchmark (~11ms RAM burst, **no disk flush**). Verified sustained disk-flushed multi-hour soak telemetry is tracked separately under [Testing & Benchmarks](docs/development/TESTING.md).
-> 2. **Statutory Compliance Boundary:** The SHA-256 + Merkle chained WORM `.jsonl` ledger implements cryptographic tamper-evidence aligned with Thai Computer Crime Act B.E. 2560 Section 26 design semantics, **without** third-party statutory or ISO/IEC 27001 certification.
-> 3. **Feature Honesty:** Simulated or incomplete modules (kernel eBPF probes, multi-tenant isolation, live NTP sync) are explicitly tagged `IN_PROGRESS` or `PLANNED` across all documentation.
+<h1 align="center">
+  <img src="docs/assets/logo.svg" alt="TUM-OpenSIEM" width="48" valign="middle" /> TUM-OpenSIEM
+</h1>
 
-# TUM-OpenSIEM (`TUM-SOCS`)
+<p align="center">
+  <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-8.0%20LTS-512BD4?style=flat-square" alt=".NET 8.0 LTS" /></a>
+  <a href="Tum.Siem.Web/package.json"><img src="https://img.shields.io/badge/Frontend-React%2019%20%2B%20TS-087EA4?style=flat-square" alt="React 19 + TypeScript" /></a>
+  <a href="docs/architecture/SYSTEM_ARCHITECTURE.md"><img src="https://img.shields.io/badge/Architecture-Clean%204--Layer-0F766E?style=flat-square" alt="Clean Architecture" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-2563EB?style=flat-square" alt="Apache 2.0 License" /></a>
+  <a href="docs/development/TESTING.md"><img src="https://img.shields.io/badge/Tests-412%20Passing-16A34A?style=flat-square" alt="412 Passing Tests" /></a>
+</p>
 
-[![.NET 8.0](https://img.shields.io/badge/.NET-8.0_LTS-512BD4.svg)](https://dotnet.microsoft.com/)
-[![React 19](https://img.shields.io/badge/React-19_%2B_Vite_8-087EA4.svg)](Tum.Siem.Web/package.json)
-[![License](https://img.shields.io/badge/Current_License-Apache_2.0-blue.svg)](LICENSE)
-[![Docs Governance](https://img.shields.io/badge/Docs-RFC--DOCS--001-0F766E.svg)](docs/RFC-DOCS-001.md)
+<h2 align="center">Sovereign SIEM telemetry, cryptographic integrity, and detection in one architecture.</h2>
 
-**TUM-OpenSIEM** is a sovereign Security Information & Event Management (SIEM) platform engineered on **.NET 8 LTS** (4-layer Clean Architecture), **React 19 + TypeScript**, **ClickHouse**, **PostgreSQL**, and an immutable **SHA-256 WORM Merkle Ledger**, designed to eliminate per-GB "Ingestion Tax" while maintaining strict engineering integrity.
+<p align="center">
+  Open source under Apache 2.0. Built on <strong>.NET 8 Clean Architecture</strong>, <strong>ClickHouse</strong>, <strong>PostgreSQL</strong>, and an append-only <strong>SHA-256 Merkle WORM ledger</strong>—engineered to give teams full ownership of security telemetry without per-GB ingest limits, while providing the modular headroom to grow from single-node Docker appliances into distributed SOC pipelines.
+</p>
 
----
+<h3 align="center">
+  <a href="#quick-start"><ins>Quick Start</ins></a>
+  &nbsp;&middot;&nbsp;
+  <a href="docs/architecture/SYSTEM_ARCHITECTURE.md"><ins>Architecture</ins></a>
+  &nbsp;&middot;&nbsp;
+  <a href="docs/FEATURES.md"><ins>Capability Matrix</ins></a>
+</h3>
 
-## Architecture Overview
-
-```mermaid
-flowchart LR
-    subgraph Ingest["1. Ingestion & Parsing"]
-        HTTP["HTTP / Agent Ingest"]
-        SYSLOG["Syslog UDP/TCP (5514)"]
-        DEC["LogDecoderPipeline (5 Decoders)"]
-    end
-
-    subgraph Core["2. Tum.Log & Core Pipeline"]
-        RB["RingBuffer Ingestor"]
-        PII["TumPiiSanitizer & Leak Shield"]
-        GOV["SmartSamplingGovernor"]
-        SIG["SigmaRuleEngine (20 Rules) + Risk"]
-    end
-
-    subgraph Storage["3. Durability & Query"]
-        WORM["TamperProofLogChain (WORM JSONL v2)"]
-        REP["ColumnarLedgerReplicator"]
-        CH["ClickHouse (ReplacingMergeTree + FINAL)"]
-        PG["PostgreSQL / Atomic JSON Control Plane"]
-    end
-
-    subgraph App["4. Server & HUD"]
-        API["Tum.Siem.Server (Clean Architecture)"]
-        WEB["Tum.Siem.Web (React 19 Console)"]
-    end
-
-    HTTP --> DEC --> RB
-    SYSLOG --> DEC
-    RB --> PII --> WORM
-    WORM --> GOV --> SIG --> API
-    WORM --> REP --> CH --> API
-    PG --> API
-    API <--> WEB
-```
+<p align="center">
+  <img src="docs/assets/readme-hero.jpg" alt="TUM-OpenSIEM dark-mode security radar, attack graph, telemetry waveforms, and cryptographic ledger showcase" width="960" />
+</p>
 
 ---
 
-## Implementation Snapshot (`develop` Baseline)
+## Core Capabilities
 
-Status taxonomy per [`RFC-DOCS-001`](docs/RFC-DOCS-001.md): `IMPLEMENTED` · `PARTIAL` · `IN_PROGRESS` · `PLANNED` · `DEPRECATED`.
+<table>
+<tr>
+<td width="50%" valign="middle">
 
-| Capability Area | Status | Verified Summary |
+### Immutable WORM Ledger & Boundary PII Shield
+
+Every accepted log stream passes through deterministic boundary redaction before persistence into an append-only JSONL ledger (`TamperProofLogChain`). Versioned SHA-256 chaining (`HashVersion` v1/v2) and binary Merkle root proofs allow independent offline tamper verification (`ledger scrub-raw-pii`), while `TumPiiSanitizer` redacts Thai National IDs (Modulo-11), Credit Cards (Luhn), phones, emails, Bearer JWTs, and JSON secrets before disk writes.
+
+[Audit & Merkle Spec](docs/security/AUDIT_LOGGING.md) &middot; [Data Retention](docs/features/DATA_RETENTION.md) &middot; [Log Parsing](docs/features/LOG_PARSING.md)
+
+</td>
+<td width="50%">
+  <a href="docs/security/AUDIT_LOGGING.md">
+    <img src="docs/assets/feature-worm-ledger.jpg" alt="Cryptographic WORM ledger chain and boundary PII redaction shield" width="100%" />
+  </a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Multi-Source Ingestion & Columnar Pushdown
+
+Bounded `Channel<T>` ring-buffer ingestion pairs with a non-blocking UDP/TCP Syslog receiver (`RFC 5426` / `RFC 6587`) and five built-in parsers (`Syslog`, `Nginx`, `OpenSSH`, `Firewall`, `WindowsEventXml`). Repetitive benign surges are throttled safely by `SmartSamplingGovernor` *after* WORM ledger persistence, while `ColumnarLedgerReplicator` and parameterized `ClickHouseQueryTranslator` project queryable records into ClickHouse (`ReplacingMergeTree FINAL`).
+
+[Log Ingestion](docs/features/LOG_INGESTION.md) &middot; [Data Flow](docs/architecture/DATA_FLOW.md) &middot; [Platform Guide](README-PLATFORMS.md)
+
+</td>
+<td width="50%">
+  <a href="docs/features/LOG_INGESTION.md">
+    <img src="docs/assets/feature-ingestion-storage.jpg" alt="Multi-source telemetry streams flowing through parallel decoders into columnar storage" width="100%" />
+  </a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Sigma Rules, Risk Scoring & MITRE Hunting
+
+Run real-time rule matching across 20 baseline Sigma YAML signatures—with custom rule persistence and an ephemeral dry-run sandbox (`POST /api/sigma/rules/test`)—combined with a 0–100 `DynamicRiskEngine`. Analysts gain a 14-tactic MITRE ATT&CK threat-hunting workspace, passive host FIM and OSV CVE posture inspection (`Tum.Siem.Agent`), multi-framework compliance posture evaluators, and integrated incident case workflows.
+
+[Detection Engine](docs/features/DETECTION_ENGINE.md) &middot; [Sigma Integration](docs/features/SIGMA_INTEGRATION.md) &middot; [Incidents](docs/features/INCIDENT_MANAGEMENT.md)
+
+</td>
+<td width="50%">
+  <a href="docs/features/DETECTION_ENGINE.md">
+    <img src="docs/assets/feature-detection-hunting.jpg" alt="Threat radar, risk scoring bars, and MITRE ATT&CK correlation node graph" width="100%" />
+  </a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Zero-Trust Identity, 35-Permission RBAC & Sovereign AI
+
+Protect console and API boundaries with PBKDF2-SHA256 credentials, OAuth 2.0 PKCE (`S256`) + RS256 OIDC issuance, external SSO federation, 35 granular CRUD+Action permissions with permission groups, and an OWASP ASVS V7 web audit trail. Built-in BYOM threat analysis (`AiThreatAnalyzerService`) connects to local air-gapped **Ollama** or external **OpenAI-compatible / Gemini / Anthropic** endpoints behind PII re-redaction, delimiter isolation, and SSRF metadata guards.
+
+[Auth & OIDC](docs/security/AUTHENTICATION_AUTHORIZATION.md) &middot; [RBAC Matrix](docs/security/RBAC.md) &middot; [AI Architecture](docs/ai/AI_ARCHITECTURE.md)
+
+</td>
+<td width="50%">
+  <a href="docs/ai/AI_ARCHITECTURE.md">
+    <img src="docs/assets/feature-identity-ai.jpg" alt="Zero-trust OIDC identity vault routing sanitized vectors to local and cloud AI models" width="100%" />
+  </a>
+</td>
+</tr>
+</table>
+
+---
+
+## Verified Baseline (`develop`)
+
+TUM-OpenSIEM strictly distinguishes verified runtime behavior from opt-in or in-progress components under [`EI-VS v2.0.0`](GEMINI.md) and [`RFC-DOCS-001`](docs/RFC-DOCS-001.md):
+
+| Component / Area | Status | Verified Reality & Engineering Scope |
 | :--- | :--- | :--- |
-| **Clean Architecture Backend** | `IMPLEMENTED` | `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server` (29 API controllers + `CleanArchitectureTests`), plus `Tum.Log` & `Tum.Siem.Agent`. |
-| **WORM Ledger & PII Scrubber** | `IMPLEMENTED` | Append-only SHA-256 hash chain (v1/v2), binary Merkle root, Thai ID Modulo-11 / Luhn PAN redaction, offline CLI (`ledger scrub-raw-pii`). External legal audit is `PLANNED`. |
-| **Syslog & Log Decoders** | `IMPLEMENTED` | Bounded UDP/TCP RFC 5426 / 6587 listener (`SyslogListenerService`) + 5 built-in decoders (`SyslogRfc`, `Nginx`, `OpenSsh`, `Firewall`, `WindowsEventXml`). |
-| **ClickHouse Write & Query Pushdown** | `PARTIAL` | `ColumnarLedgerReplicator` + parameterized `ILogQueryStore` (`ReplacingMergeTree` + `FINAL`) implemented & CI-tested; multi-hour live disk soak uncertified. |
-| **Detection, Hunting & Incident Ops** | `IMPLEMENTED` | 20 baseline Sigma YAML rules, Dynamic Risk (0–100), Threat Hunting (14 MITRE tactics), Incident Case Management, OWASP ASVS `WebAuditService`. |
-| **Auth, OIDC & RBAC** | `IMPLEMENTED` | PBKDF2-SHA256 auth, OAuth 2.0 PKCE + RS256 OIDC + IdP Federation, 35 granular RBAC permissions & groups. **Multi-Tenant Isolation is `PLANNED`.** |
-| **DuckDB & Native AOT Publishing** | `PARTIAL` | `DuckDbSinkAdapter` (`DuckDB.NET.Data.Full` `1.5.6.1`) and `<IsAotCompatible>` on SDK/Agent exist; not default server storage / `PublishAot` inactive on Server. |
-| **AI Threat Analyzer (BYOM)** | `PARTIAL` | `AiThreatAnalyzerService` supports Ollama (local), OpenAI-compatible, Gemini, and Anthropic with SSRF & delimiter guards; automated training loop is `PLANNED`. |
-| **Kernel eBPF Probes** | `IN_PROGRESS` | `EbpfPacketSniffer` / `EbpfFileHookMonitor` are user-space simulated prototypes; live kernel eBPF hooks are not active. |
+| **4-Layer Clean Architecture & SDK** | `IMPLEMENTED` | Strict `Server -> Infrastructure -> Application -> Domain` layering verified by `CleanArchitectureTests`, standalone `Tum.Log` SDK, `Tum.Siem.Agent`, and `Tum.Siem.Web` (React 19). |
+| **WORM Ledger, Syslog & Decoders** | `IMPLEMENTED` | Append-only SHA-256 Merkle chain, PII boundary redaction, UDP/TCP Syslog listener, 5 structured parsers, and offline `ledger scrub-raw-pii` CLI. *(Third-party legal certification not yet performed.)* |
+| **Sigma, Hunting, RBAC & OIDC** | `IMPLEMENTED` | 20 baseline Sigma rules + sandbox, 14-tactic MITRE hunting, OAuth 2.0 PKCE/RS256 OIDC + IdP SSO, and 35 granular RBAC permissions in single-instance scope. |
+| **ClickHouse Storage & Pushdown** | `PARTIAL` | Parameterized `ReplacingMergeTree FINAL` query pushdown & background replicator unit/integration-tested; sustained multi-hour live ClickHouse disk soak remains uncertified. |
+| **DuckDB, Native AOT & BYOM AI** | `PARTIAL` | `DuckDbSinkAdapter` is opt-in only; `PublishAot` is not enabled on `Tum.Siem.Server`; BYOM AI triage works locally or via cloud APIs without automated fine-tuning loops. |
+| **Kernel eBPF Monitors** | `IN_PROGRESS` | `EbpfPacketSniffer` and `EbpfFileHookMonitor` operate as user-space prototype monitors rather than attached OS kernel probes. |
+| **Multi-Tenant `TenantId` Isolation** | `PLANNED` | Current server & persistence layers operate at single-instance RBAC scope; row/partition-level `tenant_id` isolation is specified in [`RBAC.md`](docs/security/RBAC.md). |
 
-Full details: [Feature Matrix](docs/FEATURES.md)
+> **Benchmark Calibration (`EI-VS Rule 5`):** Any micro-benchmark reference to `"8.8M EPS"` / `"737k EPS/core"` originates solely from isolated in-memory `Channel<T>` ring-buffer burst tests (~11ms RAM burst, **no disk write-flush**). Multi-hour disk-flushed soak performance is documented transparently under [`TESTING.md`](docs/development/TESTING.md).
+
+Full capability matrix: **[`docs/FEATURES.md`](docs/FEATURES.md)**
 
 ---
 
 ## Quick Start
 
-### Option 1: Docker Compose Appliance
+### Option 1 — Docker Compose Appliance
 
 ```bash
 git clone https://github.com/TUMOhm/tum-socs.git
@@ -91,10 +133,9 @@ docker compose up -d
 ```
 
 - **Web Console & API:** `http://localhost:5200`
-- **Syslog Receiver:** Host port `514` (UDP/TCP) mapped to container non-root port `5514`
-- **Offline Maintenance CLI (Stop Server First & Keep Persistent Backup):**
+- **Syslog Receiver:** Host port `514` (UDP/TCP) forwarded to container port `5514`
+- **Offline Ledger Maintenance** *(stop the server first and mount a persistent backup volume)*:
   ```bash
-  # Stop the server/container first (`&&` skips scrubbing if stopping fails) and mount a persistent host backup directory
   mkdir -p ./tum_logs_backup && chmod 700 ./tum_logs_backup && \
     docker compose stop tum-siem-appliance && \
     docker compose run --rm -v "$(pwd)/tum_logs_backup:/backup" --entrypoint dotnet tum-siem-appliance \
@@ -102,24 +143,31 @@ docker compose up -d
     docker compose start tum-siem-appliance
   ```
 
-### Option 2: Local Build & Verification
+### Option 2 — Local Build & Verification (.NET 8 SDK)
 
 ```bash
 dotnet build Tum.Socs.sln
 dotnet test Tum.Socs.sln --configuration Release
 ```
 
-For full Windows/Linux setup and Frontend (`Tum.Siem.Web`) commands, see [`DEVELOPMENT_SETUP.md`](docs/development/DEVELOPMENT_SETUP.md), [`TESTING.md`](docs/development/TESTING.md), and [`README-PLATFORMS.md`](README-PLATFORMS.md).
+For full Windows/Linux/macOS build options, frontend dev server setup (`Tum.Siem.Web/`), and PostgreSQL/ClickHouse configuration, see [`DEVELOPMENT_SETUP.md`](docs/development/DEVELOPMENT_SETUP.md), [`TESTING.md`](docs/development/TESTING.md), and [`README-PLATFORMS.md`](README-PLATFORMS.md).
 
 ---
 
-## Documentation Navigation (`RFC-DOCS-001`)
+## Documentation Index
 
-| Category | Scope | Key Documents |
-| :--- | :--- | :--- |
-| **01 — Overview** | Vision, roadmap, calibrated feature status | [`PROJECT_VISION.md`](docs/PROJECT_VISION.md) · [`ROADMAP.md`](docs/ROADMAP.md) · [`FEATURES.md`](docs/FEATURES.md) · [`RFC-DOCS-001.md`](docs/RFC-DOCS-001.md) |
-| **02 — Architecture** | Clean Architecture layers, data flow, stack, ADRs | [`docs/architecture/`](docs/architecture/README.md) · [`SYSTEM_ARCHITECTURE.md`](docs/architecture/SYSTEM_ARCHITECTURE.md) · [`DATA_FLOW.md`](docs/architecture/DATA_FLOW.md) · [`TECH_STACK.md`](docs/architecture/TECH_STACK.md) |
-| **03 — Engineering** | Git Flow, setup, coding standards, testing | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`GIT_FLOW.md`](GIT_FLOW.md) · [`DEVELOPMENT_SETUP.md`](docs/development/DEVELOPMENT_SETUP.md) · [`CODING_STANDARDS.md`](docs/development/CODING_STANDARDS.md) · [`TESTING.md`](docs/development/TESTING.md) |
-| **04 — Security** | AuthN/OIDC, RBAC, tenant roadmap, WORM audit | [`SECURITY.md`](SECURITY.md) · [`SECURITY_ARCHITECTURE.md`](docs/security/SECURITY_ARCHITECTURE.md) · [`RBAC.md`](docs/security/RBAC.md) · [`THREAT_MODEL.md`](docs/security/THREAT_MODEL.md) · [`AUDIT_LOGGING.md`](docs/security/AUDIT_LOGGING.md) |
-| **05 — SIEM Features** | Ingestion, parsing, Sigma, detection, incidents, retention | [`LOG_INGESTION.md`](docs/features/LOG_INGESTION.md) · [`DETECTION_ENGINE.md`](docs/features/DETECTION_ENGINE.md) · [`INCIDENT_MANAGEMENT.md`](docs/features/INCIDENT_MANAGEMENT.md) · [`DATA_RETENTION.md`](docs/features/DATA_RETENTION.md) |
-| **06 — AI Platform** | Agent rules, BYOM AI hosting, security, approval matrix | [`AGENTS.md`](AGENTS.md) · [`GEMINI.md`](GEMINI.md) · [`.github/copilot-instructions.md`](.github/copilot-instructions.md) · [`AI_ARCHITECTURE.md`](docs/ai/AI_ARCHITECTURE.md) · [`AI_DEVELOPMENT_WORKFLOW.md`](docs/ai/AI_DEVELOPMENT_WORKFLOW.md) · [`AI_APPROVAL_POLICY.md`](docs/ai/AI_APPROVAL_POLICY.md) |
+| Domain | Key Documents |
+| :--- | :--- |
+| **Overview** | [`PROJECT_VISION.md`](docs/PROJECT_VISION.md) &middot; [`FEATURES.md`](docs/FEATURES.md) &middot; [`README-PLATFORMS.md`](README-PLATFORMS.md) &middot; [`RFC-DOCS-001.md`](docs/RFC-DOCS-001.md) |
+| **Architecture** | [`docs/architecture/`](docs/architecture/README.md) &middot; [`SYSTEM_ARCHITECTURE.md`](docs/architecture/SYSTEM_ARCHITECTURE.md) &middot; [`DATA_FLOW.md`](docs/architecture/DATA_FLOW.md) &middot; [`TECH_STACK.md`](docs/architecture/TECH_STACK.md) |
+| **Engineering** | [`CONTRIBUTING.md`](CONTRIBUTING.md) &middot; [`GIT_FLOW.md`](GIT_FLOW.md) &middot; [`DEVELOPMENT_SETUP.md`](docs/development/DEVELOPMENT_SETUP.md) &middot; [`CODING_STANDARDS.md`](docs/development/CODING_STANDARDS.md) &middot; [`TESTING.md`](docs/development/TESTING.md) |
+| **Security** | [`SECURITY.md`](SECURITY.md) &middot; [`SECURITY_ARCHITECTURE.md`](docs/security/SECURITY_ARCHITECTURE.md) &middot; [`AUTHENTICATION_AUTHORIZATION.md`](docs/security/AUTHENTICATION_AUTHORIZATION.md) &middot; [`RBAC.md`](docs/security/RBAC.md) &middot; [`THREAT_MODEL.md`](docs/security/THREAT_MODEL.md) &middot; [`AUDIT_LOGGING.md`](docs/security/AUDIT_LOGGING.md) |
+| **SIEM Capabilities** | [`LOG_INGESTION.md`](docs/features/LOG_INGESTION.md) &middot; [`LOG_PARSING.md`](docs/features/LOG_PARSING.md) &middot; [`DETECTION_ENGINE.md`](docs/features/DETECTION_ENGINE.md) &middot; [`SIGMA_INTEGRATION.md`](docs/features/SIGMA_INTEGRATION.md) &middot; [`INCIDENT_MANAGEMENT.md`](docs/features/INCIDENT_MANAGEMENT.md) &middot; [`DATA_RETENTION.md`](docs/features/DATA_RETENTION.md) |
+| **AI & Governance** | [`AGENTS.md`](AGENTS.md) &middot; [`GEMINI.md`](GEMINI.md) &middot; [`.github/copilot-instructions.md`](.github/copilot-instructions.md) &middot; [`AI_ARCHITECTURE.md`](docs/ai/AI_ARCHITECTURE.md) &middot; [`AI_SECURITY.md`](docs/ai/AI_SECURITY.md) &middot; [`AI_DEVELOPMENT_WORKFLOW.md`](docs/ai/AI_DEVELOPMENT_WORKFLOW.md) &middot; [`AI_APPROVAL_POLICY.md`](docs/ai/AI_APPROVAL_POLICY.md) |
+
+---
+
+## License
+
+TUM-OpenSIEM is open-source software licensed under the **[Apache License 2.0](LICENSE)**.  
+Copyright &copy; 2026 **Pasit Boonpanase** and **Patchanon Wongtangton**.

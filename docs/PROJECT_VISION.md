@@ -30,4 +30,4 @@ Enterprise security telemetry continues to grow exponentially across cloud workl
 1. **Sovereign Data Integrity First:** Logs enter through PII redaction (`TumPiiSanitizer`) and seal into an append-only SHA-256 + Merkle chained WORM ledger (`TamperProofLogChain`) **before** downstream columnar projection or sampling.
 2. **Columnar Scale Without Lock-In:** High-speed projection into ClickHouse (`ReplacingMergeTree`) for history queries, paired with opt-in DuckDB embedded analytics and Postgres/JSON control-plane durability.
 3. **Hybrid Local + Cloud AI (BYOM):** Support both air-gapped local inference (Ollama) and commercial Cloud LLM APIs (OpenAI-compatible, Gemini, Anthropic) with strict PII sanitization, SSRF protections, and human-in-the-loop governance.
-4. **Honest Engineering Governance:** Clear separation between verified `IMPLEMENTED` capabilities, `PARTIAL` prototypes, and `PLANNED` enterprise multi-tenancy or statutory certifications.
+4. **Honest Engineering Governance:** Strict separation between verified `IMPLEMENTED` capabilities, `PARTIAL` opt-in modules, and `PLANNED` extensions — calibrated under [`EI-VS v2.0.0`](../GEMINI.md).

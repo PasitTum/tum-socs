@@ -13,7 +13,7 @@
 
 ## 2. Mandatory Guardrails Before Future Training Work
 
-Before implementing any Phase 4+ model training or RAG indexing pipeline:
+Before introducing any model fine-tuning or retrieval (RAG) indexing workflow:
 1. **Strict PII & Secret Gate:** Zero unmasked Thai National IDs, PANs, Bearer JWTs, or API secrets may enter training/evaluation datasets (`TumPiiSanitizer` verification + human dataset audit).
 2. **Tenant Isolation Boundary (`PLANNED`):** Training or embedding corpora from one tenant must never leak into another tenant's retrieval index or model weights (requires multi-tenant `TenantId` isolation).
 3. **Reproducible Benchmarks (`EI-VS Rule 5`):** Any claimed detection precision/recall or false-positive improvement must ship a reproducible eval script, fixed test dataset digest, and variance metrics.
