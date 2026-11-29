@@ -9,7 +9,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -404,6 +408,152 @@ namespace Tum.Trust.Security.Tests
             Assert.False(HasListener(new Dictionary<string, string?>()));
             Assert.True(HasListener(new Dictionary<string, string?> { ["Siem:Syslog:UdpPort"] = "5514" }));
             Assert.True(HasListener(new Dictionary<string, string?> { ["Siem:Syslog:TcpPort"] = "5514" }));
+        }
+
+        // ---- RFC 5425 (syslog over TLS) ----
+
+        private static X509Certificate2 SelfSignedCertificate(out RSA key)
+        {
+            key = RSA.Create(2048);
+            var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
+            return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        }
+
+        private static string WritePfx(X509Certificate2 certificate, string password)
+        {
+            string path = Path.Combine(Path.GetTempPath(), "syslog_tls_" + Guid.NewGuid().ToString("N") + ".pfx");
+            File.WriteAllBytes(path, certificate.Export(X509ContentType.Pkcs12, password));
+            return path;
+        }
+
+        private static async Task<SslStream> ConnectTlsAsync(IPEndPoint endpoint, X509Certificate2 expected)
+        {
+            var tcp = new TcpClient();
+            await tcp.ConnectAsync(endpoint);
+            var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                (_, presented, _, _) => presented != null && presented.GetCertHashString() == expected.GetCertHashString());
+            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+            });
+            return tls;
+        }
+
+        [Fact]
+        public async Task Tls_Listener_Ingests_Octet_Counted_Messages()
+        {
+            using var certificate = SelfSignedCertificate(out var key);
+            using var _ = key;
+            string pfx = WritePfx(certificate, "pfx-pass");
+            var (service, pipeline) = Create(o =>
+            {
+                o.UdpPort = null;
+                o.TcpPort = null;
+                o.TlsPort = 0;
+                o.TlsCertificatePath = pfx;
+                o.TlsCertificatePassword = "pfx-pass";
+            });
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                await using (var tls = await ConnectTlsAsync(service.TlsEndpoint!, certificate))
+                {
+                    string frame = $"{Encoding.UTF8.GetByteCount(SshdWithIp)} {SshdWithIp}";
+                    await tls.WriteAsync(Encoding.UTF8.GetBytes(frame + frame));
+                }
+
+                var entries = await pipeline.WaitForAsync(2);
+                Assert.All(entries, e => Assert.Equal("203.0.113.9", e.ClientIp));
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+                File.Delete(pfx);
+            }
+        }
+
+        [Fact]
+        public async Task Plaintext_Client_On_The_Tls_Port_Is_Rejected_And_Nothing_Is_Ingested()
+        {
+            using var certificate = SelfSignedCertificate(out var key);
+            using var _ = key;
+            string pfx = WritePfx(certificate, "pfx-pass");
+            var (service, pipeline) = Create(o =>
+            {
+                o.UdpPort = null;
+                o.TcpPort = null;
+                o.TlsPort = 0;
+                o.TlsCertificatePath = pfx;
+                o.TlsCertificatePassword = "pfx-pass";
+            });
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(service.TlsEndpoint!);
+                var stream = tcp.GetStream();
+                await stream.WriteAsync(Encoding.UTF8.GetBytes(SshdWithIp + "\n"));
+
+                Assert.True(await ServerClosedAsync(stream));
+                await Task.Delay(200);
+                Assert.Empty(pipeline.Entries);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+                File.Delete(pfx);
+            }
+        }
+
+        [Fact]
+        public async Task Pem_Certificate_And_Key_Are_Accepted()
+        {
+            using var certificate = SelfSignedCertificate(out var key);
+            using var _ = key;
+            string certPath = Path.Combine(Path.GetTempPath(), "syslog_tls_" + Guid.NewGuid().ToString("N") + ".crt");
+            string keyPath = Path.ChangeExtension(certPath, ".key");
+            File.WriteAllText(certPath, certificate.ExportCertificatePem());
+            File.WriteAllText(keyPath, key.ExportPkcs8PrivateKeyPem());
+            var (service, pipeline) = Create(o =>
+            {
+                o.UdpPort = null;
+                o.TcpPort = null;
+                o.TlsPort = 0;
+                o.TlsCertificatePath = certPath;
+                o.TlsCertificateKeyPath = keyPath;
+            });
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                await using (var tls = await ConnectTlsAsync(service.TlsEndpoint!, certificate))
+                {
+                    await tls.WriteAsync(Encoding.UTF8.GetBytes($"{Encoding.UTF8.GetByteCount(NoIp)} {NoIp}"));
+                }
+
+                Assert.Single(await pipeline.WaitForAsync(1));
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+                File.Delete(certPath);
+                File.Delete(keyPath);
+            }
+        }
+
+        [Fact]
+        public async Task Tls_Port_Without_A_Certificate_Fails_Start_Up()
+        {
+            var (service, _) = Create(o =>
+            {
+                o.UdpPort = null;
+                o.TcpPort = null;
+                o.TlsPort = 0;
+                o.TlsCertificatePath = Path.Combine(Path.GetTempPath(), "missing_" + Guid.NewGuid().ToString("N") + ".pfx");
+            });
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.StartAsync(CancellationToken.None));
         }
 
         private static async Task<bool> ServerClosedAsync(NetworkStream stream)

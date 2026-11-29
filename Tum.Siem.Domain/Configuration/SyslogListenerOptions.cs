@@ -7,7 +7,8 @@ namespace Tum.Siem.Domain.Configuration;
 /// <summary>
 /// Syslog receiver settings, bound from <c>Siem:Syslog</c> (environment: <c>Siem__Syslog__UdpPort</c>, ...).
 /// Each transport is enabled only when its port is set; with neither set the listener is not registered.
-/// Syslog is unauthenticated plaintext (RFC 5426 / RFC 6587): expose these ports only on trusted networks.
+/// UDP/TCP syslog is unauthenticated plaintext (RFC 5426 / RFC 6587): expose those ports only on trusted networks,
+/// and use <see cref="TlsPort"/> (RFC 5425) across untrusted ones.
 /// </summary>
 public sealed class SyslogListenerOptions
 {
@@ -33,5 +34,20 @@ public sealed class SyslogListenerOptions
     /// </summary>
     public int QueueCapacity { get; set; } = 10_000;
 
-    public bool IsEnabled => UdpPort.HasValue || TcpPort.HasValue;
+    /// <summary>
+    /// TLS port (RFC 5425, conventionally 6514): syslog over TCP inside TLS 1.2/1.3, same framing as <see cref="TcpPort"/>.
+    /// Requires <see cref="TlsCertificatePath"/>.
+    /// </summary>
+    public int? TlsPort { get; set; }
+
+    /// <summary>Server certificate: a PKCS#12 file (.pfx/.p12), or a PEM certificate with <see cref="TlsCertificateKeyPath"/>.</summary>
+    public string? TlsCertificatePath { get; set; }
+
+    /// <summary>PEM private key for a PEM <see cref="TlsCertificatePath"/>.</summary>
+    public string? TlsCertificateKeyPath { get; set; }
+
+    /// <summary>Password of the PKCS#12 file, if any. Supply via a secret, not appsettings.</summary>
+    public string? TlsCertificatePassword { get; set; }
+
+    public bool IsEnabled => UdpPort.HasValue || TcpPort.HasValue || TlsPort.HasValue;
 }

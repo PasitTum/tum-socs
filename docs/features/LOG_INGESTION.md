@@ -12,6 +12,7 @@
 | **Decoded Batch Ingest** | `DecodersController` / `DatasetController` | Requires `logs:ingest` / `decoders:read` permissions. | `IMPLEMENTED` |
 | **Endpoint Agent Ingest** | `AgentIngestController` | Constant-time SHA-256 `X-Agent-Token` authentication (`agents_registry`). | `IMPLEMENTED` |
 | **Syslog UDP / TCP** | `SyslogListenerService` (`Siem:Syslog:UdpPort` / `TcpPort`, container port `5514`) | Unauthenticated plaintext (`RFC 5426` / `RFC 6587`); deploy only on trusted internal networks. | `IMPLEMENTED` |
+| **Syslog over TLS** | `SyslogListenerService` (`Siem:Syslog:TlsPort`, conventionally `6514`; `TlsCertificatePath` = PKCS#12, or PEM + `TlsCertificateKeyPath`; `TlsCertificatePassword` from a secret) | `RFC 5425`: TLS 1.2/1.3, same octet-counting framing; handshake bounded by the idle timeout; start-up fails without a usable certificate. Server-authenticated only (no client certificates yet). | `IMPLEMENTED` |
 | **Cloud & Docker Pullers** | `CloudConnectorsService` (`IntegrationsController`) | SSRF-guarded external Docker/GitHub/Graph/CloudTrail/GCP pullers (`integrations:operate`); fails closed when disabled. | `IMPLEMENTED` |
 
 ---
