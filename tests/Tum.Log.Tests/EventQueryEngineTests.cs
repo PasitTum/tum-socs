@@ -162,5 +162,20 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal(1, parenRes.TotalMatched);
             Assert.Equal("log-003", parenRes.Items[0].LogId);
         }
+
+        [Fact]
+        public void LogId_Field_Matches_Exactly_One_Event_In_Memory_And_Translates_To_The_Column()
+        {
+            var engine = new Tum.Trust.Security.Infrastructure.Query.EventQueryEngine();
+            var entries = new[]
+            {
+                new Tum.Trust.Security.Core.Models.Logging.TumLogEntry { LogId = "evt-1", EventName = "AUTH.FAILED" },
+                new Tum.Trust.Security.Core.Models.Logging.TumLogEntry { LogId = "evt-2", EventName = "AUTH.FAILED", PayloadSanitized = "mentions evt-1" },
+            };
+
+            var predicate = engine.CompilePredicate("logid:evt-1");
+            Assert.Equal(new[] { "evt-1" }, entries.Where(predicate).Select(e => e.LogId));
+            Assert.Contains("log_id", engine.TranslateToSqlWhere("logid:evt-1"), StringComparison.Ordinal);
+        }
     }
 }

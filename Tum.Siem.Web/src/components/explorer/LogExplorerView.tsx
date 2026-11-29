@@ -8,12 +8,31 @@ import { siemApi } from '../../api/siemApi';
 import type { EventQueryResult, TumLogEntry } from '../../types/siem';
 import type { Language } from '../../i18n/translations';
 import { TIME_RANGES, TIME_RANGE_STORAGE_KEY, fromUtcFor, loadTimeRange, type TimeRangeKey } from './timeRange';
-import { getQueryParam } from '../../utils/router';
 
 interface LogExplorerViewProps {
   lang?: Language;
   onAnalyzeEvent?: (event: TumLogEntry) => void;
   onCreateIncident?: (event: TumLogEntry) => void;
+}
+
+/** Deep link (e.g. from a Sigma backtest sample): ?q=<query>&at=<ISO time>&logid=<id> opens that event, expanded, in a +-1 min window. */
+function readDeepLink(): { q: string; fromUtc?: string; toUtc?: string; logId: string | null } {
+  const params = new URLSearchParams(window.location.search);
+  const at = Date.parse(params.get('at') ?? '');
+  return {
+    q: params.get('q') || '*',
+    fromUtc: Number.isNaN(at) ? undefined : new Date(at - 60_000).toISOString(),
+    toUtc: Number.isNaN(at) ? undefined : new Date(at + 60_000).toISOString(),
+    logId: params.get('logid'),
+  };
+}
+
+/** One page of results; a pinned (deep-linked) event that the page missed is fetched by id and put first. */
+async function fetchLogs(q: string, fromUtc: string, toUtc: string | undefined, pinnedLogId: string | null): Promise<EventQueryResult> {
+  const data = await siemApi.queryLogs(q, 100, 0, fromUtc, toUtc);
+  if (!pinnedLogId || data.items.some((e) => e.logId === pinnedLogId)) return data;
+  const pinned = await siemApi.queryLogs(`logid:${pinnedLogId}`, 1, 0, fromUtc, toUtc);
+  return pinned.items.length > 0 ? { ...data, items: [...pinned.items, ...data.items] } : data;
 }
 
 export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
@@ -22,37 +41,36 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   onCreateIncident,
 }) => {
   const isTh = lang === 'th';
-  // A link such as /explorer?q=logid:evt-1 (AI evidence citations) opens with that search.
-  const [query, setQuery] = useState<string>(() => getQueryParam('q') || '*');
+  const [deepLink] = useState(readDeepLink);
+  const [query, setQuery] = useState<string>(deepLink.q);
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(loadTimeRange);
-  // A citation link (?at=<event time>) searches from just before that event; the window stays until a range is picked.
-  const [citationFrom, setCitationFrom] = useState<string | null>(() => {
-    const at = Date.parse(getQueryParam('at') ?? '');
-    return Number.isNaN(at) ? null : new Date(at - 5 * 60_000).toISOString();
-  });
+  // Explicit bounds from a deep link win over the relative range until the user picks a range.
+  const [bounds, setBounds] = useState<{ fromUtc: string; toUtc?: string } | null>(
+    deepLink.fromUtc ? { fromUtc: deepLink.fromUtc, toUtc: deepLink.toUtc } : null,
+  );
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventQueryResult | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(deepLink.logId);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
   // Responses can arrive out of order: only the latest search (by generation) may update result, error or loading.
   const searchGeneration = useRef(0);
 
-  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange, from: string | null = citationFrom) => {
+  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange, window = bounds) => {
     const generation = ++searchGeneration.current;
     const isLatest = () => generation === searchGeneration.current;
     setLoading(true);
     setError(null);
     try {
-      const data = await siemApi.queryLogs(searchTerm, 100, 0, from ?? fromUtcFor(range));
+      const data = await fetchLogs(searchTerm, window?.fromUtc ?? fromUtcFor(range), window?.toUtc, window ? deepLink.logId : null);
       if (isLatest()) setResult(data);
     } catch (err) {
       if (isLatest()) setError(err instanceof Error ? err.message : 'Unable to execute log query');
     } finally {
       if (isLatest()) setLoading(false);
     }
-  }, [timeRange, citationFrom]);
+  }, [timeRange, bounds, deepLink]);
 
   const changeTimeRange = (range: TimeRangeKey) => {
     setTimeRange(range);
@@ -61,17 +79,14 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     } catch {
       // storage unavailable (private mode): the choice just isn't remembered
     }
-    setCitationFrom(null);
+    setBounds(null);
     void executeSearch(query, range, null);
   };
 
   useEffect(() => {
     const generations = searchGeneration;
     const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
-    const at = Date.parse(getQueryParam('at') ?? '');
-    const initialFrom = Number.isNaN(at) ? fromUtcFor(loadTimeRange()) : new Date(at - 5 * 60_000).toISOString();
-    siemApi
-      .queryLogs(getQueryParam('q') || '*', 100, 0, initialFrom)
+    fetchLogs(deepLink.q, deepLink.fromUtc ?? fromUtcFor(loadTimeRange()), deepLink.toUtc, deepLink.logId)
       .then((data) => {
         if (generation === generations.current) setResult(data);
       })
@@ -81,7 +96,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     return () => {
       generations.current++; // unmounted: drop whatever is still in flight
     };
-  }, []);
+  }, [deepLink]); // deepLink is fixed state: this still runs once
 
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
@@ -187,13 +202,13 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           </div>
           <select
             aria-label={lang === 'th' ? 'ช่วงเวลา' : 'Time range'}
-            value={citationFrom ? '__citation' : timeRange}
+            value={bounds?.fromUtc ? '__citation' : timeRange}
             onChange={(e) => changeTimeRange(e.target.value as TimeRangeKey)}
             className="px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none cursor-pointer"
           >
-            {citationFrom && (
+            {bounds?.fromUtc && (
               <option value="__citation" disabled>
-                {lang === 'th' ? `ตั้งแต่ ${new Date(citationFrom).toLocaleString()}` : `Since ${new Date(citationFrom).toLocaleString()}`}
+                {lang === 'th' ? `ตั้งแต่ ${new Date(bounds.fromUtc).toLocaleString()}` : `Since ${new Date(bounds.fromUtc).toLocaleString()}`}
               </option>
             )}
             {TIME_RANGES.map((r) => (
