@@ -39,6 +39,9 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
     internal const int MaxSources = 50_000;
     internal static readonly TimeSpan History = TimeSpan.FromDays(7);
 
+    /// <summary>How far ahead of the clock an event time is trusted; later claims are clamped to now + this.</summary>
+    internal static readonly TimeSpan MaxFutureSkew = TimeSpan.FromMinutes(5);
+
     /// <summary>Failure timestamps kept per source: counts saturate past the thresholds, so this bounds memory and work.</summary>
     internal const int MaxFailuresPerSource = 2 * LowSlow7d;
 
@@ -71,7 +74,14 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
         ArgumentNullException.ThrowIfNull(entry);
         var findings = new List<BehavioralFinding>();
         string source = string.IsNullOrWhiteSpace(entry.ClientIp) ? "unknown" : entry.ClientIp.Trim();
-        DateTimeOffset at = entry.TimestampUtc == default ? _time.GetUtcNow() : entry.TimestampUtc;
+        // A client-supplied future time would become every window's reference point and expire real history
+        // (suppressing the source until the clock catches up), so it is clamped. The sealed record keeps its claim.
+        DateTimeOffset now = _time.GetUtcNow();
+        DateTimeOffset at = entry.TimestampUtc == default ? now : entry.TimestampUtc;
+        if (at > now + MaxFutureSkew)
+        {
+            at = now + MaxFutureSkew;
+        }
 
         if (HighEntropyToken(string.Join(" ", entry.PayloadSanitized, entry.RequestPath)) is { } blob)
         {
@@ -167,7 +177,7 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
             }
         }
 
-        if (state.LowSlowReportedAt is { } reported && failures[0] > reported)
+        if (state.LowSlowReportedAt is { } reported && newest - reported > History)
         {
             state.LowSlowReportedAt = null;   // the reported episode has left the history: a new one may be reported
         }
