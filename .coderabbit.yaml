@@ -32,6 +32,7 @@ reviews:
         reliability, performance and maintainability.
 
         Pay particular attention to:
+        - Clean Architecture layer boundaries: Domain (Tum.Siem.Domain) and Application (Tum.Siem.Application) must NEVER reference Server DTOs, Microsoft.AspNetCore, Npgsql, or Infrastructure; Server Controllers/Middleware must inject Application ports, never concrete Infrastructure types; NO .cs files may be placed under Tum.Siem.Server/Services/, Persistence/, Models/, Authorization/, or Configuration/
         - Async/await and concurrency safety
         - Resource and memory management
         - Null handling and exception handling
@@ -59,8 +60,10 @@ reviews:
     - path: "**/*.csproj"
       instructions: |
         Review project configuration, dependency versions,
-        build settings, security settings and Native AOT
-        compatibility where applicable.
+        build settings, security settings, Clean Architecture
+        project-reference direction (Server -> Infrastructure -> Application -> Domain;
+        Application may depend only on Tum.Siem.Domain and Tum.Log),
+        and Native AOT compatibility where applicable.
 
     - path: ".github/workflows/**"
       instructions: |

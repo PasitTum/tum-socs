@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -15,14 +16,15 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Sigma;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Domain.Entities.Detection;
+using Tum.Siem.Domain.Entities.Endpoint;
+using Tum.Siem.Domain.Entities.Operations;
 
 namespace Tum.Trust.Security.Tests;
 

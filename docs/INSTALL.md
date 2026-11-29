@@ -1,4 +1,9 @@
-# TUM-OpenSIEM: Installation & Operations Guide
+> [!WARNING]
+> **Status: `DEPRECATED` (Legacy Package References — [`RFC-DOCS-001`](RFC-DOCS-001.md))**  
+> This historical document references legacy offline bundle paths (`tum-opensiem-appliance-offline.tar.gz`) and early v2.0.0 specifications that no longer reflect the active repository structure.  
+> Please use the current verified guides instead: [`README.md`](../README.md) · [`DEVELOPMENT_SETUP.md`](development/DEVELOPMENT_SETUP.md) · [`docker-compose.yml`](../docker-compose.yml) · [`deploy/helm/tum-opensiem/`](../deploy/helm/tum-opensiem/)
+
+# TUM-OpenSIEM: Installation & Operations Guide (Historical)
 
 **Product**: TUM-OpenSIEM Enterprise Appliance v2.0.0  
 **Target Environments**: Windows 10/11 x64, Linux (Ubuntu 22.04 LTS / RHEL 9), Kubernetes 1.28+  

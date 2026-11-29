@@ -1,0 +1,246 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Tum.Log;
+using Tum.Log.Core.Interfaces;
+using Tum.Log.Infrastructure.Decoders;
+using Tum.Siem.Application.Ports.Audit;
+using Tum.Siem.Application.Ports.Detection;
+using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Application.Ports.Operations;
+using Tum.Siem.Application.Ports.Persistence;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Audit;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Siem.Infrastructure.Endpoint;
+using Tum.Siem.Infrastructure.Identity;
+using Tum.Siem.Infrastructure.Ingestion;
+using Tum.Siem.Infrastructure.Operations;
+using Tum.Siem.Infrastructure.Operations.Syslog;
+using Tum.Siem.Infrastructure.Persistence;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
+using Tum.Trust.Security.Infrastructure.Analytics;
+using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Trust.Security.Infrastructure.Query;
+
+namespace Tum.Siem.Infrastructure;
+
+/// <summary>
+/// Registers Clean Architecture Infrastructure adapters, durable PostgreSQL/JSON persistence stores,
+/// and core Tum.Log ingestion/analytics engines.
+/// </summary>
+public static class DependencyInjection
+{
+    public static IServiceCollection AddSiemInfrastructureLayer(
+        this IServiceCollection services,
+        IConfiguration configuration,
+        SiemServerOptions siemOptions)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(siemOptions);
+
+        string storageDirectory = Path.IsPathRooted(siemOptions.StorageDirectory)
+            ? siemOptions.StorageDirectory
+            : Path.Combine(AppContext.BaseDirectory, siemOptions.StorageDirectory);
+
+        // 0.5 ClickHouse columnar log store (registered ONLY when Siem:Storage:ClickHouse:Endpoint is configured).
+        // Registered before AddTumLog so its TryAdd registration of ClickHouseSinkAdapter picks up these options.
+        var clickHouseOptions = configuration.GetSection(ClickHouseStorageOptions.SectionName).Get<ClickHouseStorageOptions>()
+            ?? new ClickHouseStorageOptions();
+        clickHouseOptions.Validate();
+        if (clickHouseOptions.IsConfigured)
+        {
+            string trimmedEndpoint = clickHouseOptions.Endpoint!.Trim();
+            bool hasCredentials = !string.IsNullOrEmpty(clickHouseOptions.Username) || !string.IsNullOrEmpty(clickHouseOptions.Password);
+            bool usesHttpWithCreds = hasCredentials && Uri.TryCreate(trimmedEndpoint, UriKind.Absolute, out var chUri) && chUri.Scheme == Uri.UriSchemeHttp;
+
+            services.AddSingleton(new ClickHouseSinkOptions
+            {
+                EndpointUri = trimmedEndpoint,
+                Database = clickHouseOptions.Database,
+                TableName = clickHouseOptions.Table,
+                Username = clickHouseOptions.Username,
+                Password = clickHouseOptions.Password,
+                AllowInsecureTransport = clickHouseOptions.AllowInsecureTransport,
+                BatchSize = clickHouseOptions.BatchSize,
+                IsEnabled = true
+            });
+            services.AddSingleton(sp =>
+            {
+                var logger = sp.GetRequiredService<ILogger<ColumnarLedgerReplicator>>();
+                if (usesHttpWithCreds)
+                {
+                    logger.LogWarning(
+                        "ClickHouse endpoint '{Endpoint}' uses unencrypted http:// with credentials; use https:// outside trusted private networks.",
+                        trimmedEndpoint);
+                }
+
+                return new ColumnarLedgerReplicator(
+                    sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                    new LedgerFileReader(storageDirectory),
+                    Path.Combine(storageDirectory, ".replication", clickHouseOptions.CheckpointFileName),
+                    clickHouseOptions.BatchSize,
+                    logger);
+            });
+            services.AddHostedService<ColumnarReplicationService>();
+        }
+
+        // 1. OpenSIEM / TumLog Core Compliance & WORM Engine
+        services.AddTumLog(opts =>
+        {
+            opts.ApplicationName = siemOptions.ApplicationName;
+            opts.Environment = siemOptions.Environment;
+            opts.EnableAutoPiiMasking = siemOptions.EnableAutoPiiMasking;
+            opts.EnableThreatDetection = siemOptions.EnableThreatDetection;
+            opts.EnableMerkleChaining = siemOptions.EnableMerkleChaining;
+            opts.WormRetentionDays = siemOptions.WormRetentionDays;
+            opts.StorageDirectory = storageDirectory;
+            opts.NtpServerHost = siemOptions.NtpServerHost;
+            opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
+        });
+
+        // 2. Analytics & Query Engines
+        services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
+        if (clickHouseOptions.IsConfigured)
+        {
+            services.AddSingleton<ILogQueryStore>(sp => sp.GetRequiredService<ClickHouseSinkAdapter>());
+        }
+        else
+        {
+            services.AddSingleton<ILogQueryStore, InMemoryRecentLogQueryStore>();
+        }
+        services.AddSingleton<IThreatAnalyticsEngine, ThreatAnalyticsEngine>();
+
+        // 3. Durable PostgreSQL Control-Plane Store (registered ONLY when ConnectionStrings:AppDatabase is configured)
+        string? appDatabaseConnectionString = configuration.GetConnectionString(ControlPlanePersistenceOptions.ConnectionStringName);
+        if (!string.IsNullOrWhiteSpace(appDatabaseConnectionString))
+        {
+            string trimmedConnString = appDatabaseConnectionString.Trim();
+            services.Configure<ControlPlanePersistenceOptions>(opts =>
+            {
+                opts.ConnectionString = trimmedConnString;
+            });
+            services.AddSingleton<IControlPlaneStore>(sp => new PostgresControlPlaneStore(
+                trimmedConnString,
+                sp.GetRequiredService<ILogger<PostgresControlPlaneStore>>()));
+        }
+
+        // 4. Infrastructure Implementations of Application Ports
+        services.AddSingleton<IAuthService>(sp => new AuthService(
+            sp.GetRequiredService<ILogger<AuthService>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<ISigmaRuleLoaderService, SigmaRuleLoaderService>();
+        services.AddSingleton<IDigitalReceiptService, DigitalReceiptService>();
+        services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
+        services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
+        services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
+        services.AddHttpClient();
+        services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
+        services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<ITumPiiSanitizer>(),
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
+            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
+            sp.GetRequiredService<TumLogOptions>(),
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
+            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<IAgentFleetService>(sp => new AgentFleetService(
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<AgentFleetService>>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<IIncidentManagementService>(sp => new IncidentManagementService(
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<IncidentManagementService>>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<ILogDecoderPipeline>(_ => LogDecoderPipeline.CreateDefault());
+        services.AddSingleton<IPostureAndCveService>(sp => new PostureAndCveService(
+            sp.GetRequiredService<TumLogOptions>(),
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetService<ISmartSamplingGovernor>(),
+            sp.GetRequiredService<ILogger<PostureAndCveService>>()));
+        services.AddSingleton<IOidcProviderService>(sp => new OidcProviderService(
+            sp.GetRequiredService<IAuthService>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<OidcProviderService>>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<IOidcFederationService>(sp => new OidcFederationService(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<IOidcProviderService>(),
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<ILogger<OidcFederationService>>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<IWebAuditService>(sp => new WebAuditService(
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<WebAuditService>>(),
+            sp.GetService<ITamperProofLogStorage>(),
+            sp.GetService<ITumPiiSanitizer>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<IEndpointDepthService>(sp => new EndpointDepthService(
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<IAgentFleetService>(),
+            sp.GetRequiredService<IPostureAndCveService>(),
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<ILogger<EndpointDepthService>>(),
+            sp.GetService<IEbpfFileTracingService>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<IThreatHuntingService>(sp => new ThreatHuntingService(
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<ISigmaRuleEngine>(),
+            sp.GetRequiredService<IAgentFleetService>(),
+            sp.GetRequiredService<IEndpointDepthService>(),
+            sp.GetService<IEbpfFileTracingService>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<IComplianceFrameworksService>(sp => new ComplianceFrameworksService(
+            sp.GetRequiredService<TumLogOptions>(),
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<ISigmaRuleEngine>(),
+            sp.GetRequiredService<IPostureAndCveService>(),
+            sp.GetRequiredService<IWebAuditService>(),
+            sp.GetRequiredService<IEndpointDepthService>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<ICloudConnectorsService>(sp => new CloudConnectorsService(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+            sp.GetRequiredService<ILogger<CloudConnectorsService>>(),
+            sp.GetService<ITumPiiSanitizer>(),
+            sp.GetService<TimeProvider>()));
+        services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
+        services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
+
+        // 5. Syslog receiver (registered ONLY when Siem:Syslog:UdpPort and/or TcpPort is configured)
+        var syslogSection = configuration.GetSection(SyslogListenerOptions.SectionName);
+        if ((syslogSection.Get<SyslogListenerOptions>() ?? new SyslogListenerOptions()).IsEnabled)
+        {
+            services.Configure<SyslogListenerOptions>(syslogSection);
+            services.AddSingleton<SyslogListenerService>();
+            services.AddHostedService(sp => sp.GetRequiredService<SyslogListenerService>());
+        }
+
+        return services;
+    }
+}

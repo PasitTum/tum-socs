@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
@@ -25,6 +26,7 @@ namespace Tum.Trust.Security.Infrastructure.Serialization
     [JsonSerializable(typeof(List<TumLogEntry>))]
     [JsonSerializable(typeof(Dictionary<StorageSinkType, string>))]
     [JsonSerializable(typeof(ClickHouseLogRow))]
+    [JsonSerializable(typeof(Tum.Trust.Security.Infrastructure.Logging.LedgerPosition))]
     [JsonSerializable(typeof(TumAuditExportBundle))]
     [JsonSerializable(typeof(TamperProofReceipt))]
     [JsonSerializable(typeof(PiiDetectionResult))]

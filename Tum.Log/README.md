@@ -1,5 +1,5 @@
-# TUMLog — Sovereign Application Compliance & Threat Defense Mesh
-### Powered by TUM &bull; TUM Trust Security
+# TUMLog — Application Compliance & Threat Defense SDK
+### Joint Authors: Pasit Boonpanase & Patchanon Wongtangton
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![.NET 5.0 | 8.0 | 10.0](https://img.shields.io/badge/.NET-5.0%20%7C%208.0%20%7C%2010.0-blueviolet.svg)](https://dotnet.microsoft.com/)

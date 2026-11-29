@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
 using System.Collections.Generic;
@@ -26,9 +27,22 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     {
         private const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
 
+        /// <summary>
+        /// Hash format applied to new entries. Older entries keep verifying under the format recorded in
+        /// <see cref="TumLogEntry.HashVersion"/>; see <see cref="ComputeEntryHash"/>.
+        /// </summary>
+        public const int CurrentHashVersion = 2;
+
         private readonly TumLogOptions _options;
         private readonly SemaphoreSlim _lock = new(1, 1);
-        private readonly List<TumLogEntry> _memoryIndex = new();
+        private readonly int _recentCapacity;
+
+        // Bounded window of the newest entries (oldest first). The ledger files hold the full history;
+        // this only serves GetRecentEntriesAsync so memory stays flat no matter how long the server runs.
+        private readonly List<TumLogEntry> _recentEntries = new();
+
+        // Entries appended to (or loaded from) the ledger files, used to detect missing lines on disk.
+        private long _totalEntryCount;
         private string _lastBlockHash = GenesisHash;
         private string _currentMerkleRoot = GenesisHash;
 
@@ -39,6 +53,13 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         public TamperProofLogChain(TumLogOptions? options = null)
         {
             _options = options ?? new TumLogOptions();
+            if (_options.RecentEntryCacheSize < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), _options.RecentEntryCacheSize,
+                    "RecentEntryCacheSize must be at least 1.");
+            }
+
+            _recentCapacity = _options.RecentEntryCacheSize;
             EnsureStorageDirectoryExists();
             LoadPersistedLedgerFromDisk();
         }
@@ -56,6 +77,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             {
                 // Link previous block hash and compute chain hashes before persisting
                 entry.PreviousEntryHash = _lastBlockHash;
+                entry.HashVersion = CurrentHashVersion;
                 entry.TamperProofHash = ComputeEntryHash(entry);
 
                 string nextMerkleRoot = ComputeMerkleNode(_currentMerkleRoot, entry.TamperProofHash);
@@ -66,7 +88,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
                 _currentMerkleRoot = nextMerkleRoot;
                 _lastBlockHash = entry.TamperProofHash;
-                _memoryIndex.Add(entry);
+                _totalEntryCount++;
+                AddToRecentWindow(entry);
 
                 return new TamperProofReceipt
                 {
@@ -117,7 +140,8 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     }
                 }
 
-                _memoryIndex.Clear();
+                _recentEntries.Clear();
+                _totalEntryCount = 0;
                 _lastBlockHash = GenesisHash;
                 _currentMerkleRoot = GenesisHash;
             }
@@ -133,13 +157,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (_memoryIndex.Count == 0)
+                int available = Math.Min(_recentEntries.Count, _recentCapacity);
+                int take = Math.Min(Math.Max(count, 0), available);
+                if (take == 0)
                 {
                     return Array.Empty<TumLogEntry>();
                 }
 
-                int take = Math.Min(count, _memoryIndex.Count);
-                var slice = _memoryIndex.GetRange(_memoryIndex.Count - take, take);
+                var slice = _recentEntries.GetRange(_recentEntries.Count - take, take);
                 slice.Reverse();
                 return slice.AsReadOnly();
             }
@@ -155,18 +180,21 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                bool chainIntact = await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
-
+                // One pass over the ledger files: verifies the whole chain and collects the requested range.
+                // Reading from disk (not the recent window) keeps the export complete for any period.
                 var filtered = new List<TumLogEntry>();
                 var entryHashes = new List<string>();
-                foreach (var e in _memoryIndex)
-                {
-                    if (e.TimestampUtc >= fromUtc && e.TimestampUtc <= toUtc)
+                bool chainIntact = await ScanLedgerAsync(
+                    e =>
                     {
-                        filtered.Add(e);
-                        entryHashes.Add(e.TamperProofHash);
-                    }
-                }
+                        if (e.TimestampUtc >= fromUtc && e.TimestampUtc <= toUtc)
+                        {
+                            filtered.Add(e);
+                            entryHashes.Add(e.TamperProofHash);
+                        }
+                    },
+                    stopOnFirstBreak: false,
+                    cancellationToken).ConfigureAwait(false);
 
                 string globalMerkleRoot = ComputeBinaryMerkleRoot(entryHashes);
 
@@ -191,27 +219,28 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
-        private async Task<bool> VerifyChainIntegrityCoreAsync(CancellationToken cancellationToken)
+        private Task<bool> VerifyChainIntegrityCoreAsync(CancellationToken cancellationToken)
+            => ScanLedgerAsync(onEntry: null, stopOnFirstBreak: true, cancellationToken);
+
+        /// <summary>
+        /// Streams every ledger file in order, re-deriving each entry hash, the previous-hash link and the
+        /// rolling Merkle root. Memory use is one line at a time regardless of ledger size.
+        /// </summary>
+        /// <param name="onEntry">Called for every entry that parses, whether or not the chain is intact at that point.</param>
+        /// <param name="stopOnFirstBreak">Return as soon as the chain is known to be broken (pure verification).</param>
+        /// <param name="cancellationToken">A cancellation token.</param>
+        /// <returns><c>true</c> if the chain on disk is unbroken and matches what this instance appended.</returns>
+        private async Task<bool> ScanLedgerAsync(
+            Action<TumLogEntry>? onEntry,
+            bool stopOnFirstBreak,
+            CancellationToken cancellationToken)
         {
-            if (!Directory.Exists(_options.StorageDirectory))
-            {
-                return _memoryIndex.Count == 0;
-            }
-
-            string[] ledgerFiles = Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
-                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            if (ledgerFiles.Length == 0)
-            {
-                return _memoryIndex.Count == 0;
-            }
-
             string expectedPrev = GenesisHash;
             string rollingMerkle = GenesisHash;
-            int diskEntryCount = 0;
+            long diskEntryCount = 0;
+            bool intact = true;
 
-            foreach (string file in ledgerFiles)
+            foreach (string file in GetLedgerFilesInOrder())
             {
                 using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 using var reader = new StreamReader(fs, Encoding.UTF8);
@@ -224,44 +253,37 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         continue;
                     }
 
-                    TumLogEntry? entry;
-                    try
-                    {
-                        entry = JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
-                    }
-                    catch (JsonException)
-                    {
-                        return false;
-                    }
-
+                    var entry = TryParse(line);
                     if (entry == null)
                     {
-                        return false;
+                        intact = false;
+                    }
+                    else
+                    {
+                        onEntry?.Invoke(entry);
+                        diskEntryCount++;
+
+                        rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
+                        if (!TryComputeEntryHash(entry, out string expectedEntryHash) ||
+                            !string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal) ||
+                            !string.Equals(entry.TamperProofHash, expectedEntryHash, StringComparison.Ordinal) ||
+                            !string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
+                        {
+                            intact = false;
+                        }
+
+                        expectedPrev = entry.TamperProofHash;
                     }
 
-                    if (!string.Equals(entry.PreviousEntryHash, expectedPrev, StringComparison.Ordinal))
+                    if (!intact && stopOnFirstBreak)
                     {
                         return false;
                     }
-
-                    string recalculated = ComputeEntryHash(entry);
-                    if (!string.Equals(entry.TamperProofHash, recalculated, StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-
-                    rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
-                    if (!string.Equals(entry.MerkleRoot, rollingMerkle, StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-
-                    expectedPrev = entry.TamperProofHash;
-                    diskEntryCount++;
                 }
             }
 
-            if (diskEntryCount != _memoryIndex.Count)
+            // Lines missing from disk (truncation or deleted files) show up as a count or head mismatch.
+            if (diskEntryCount != _totalEntryCount)
             {
                 return false;
             }
@@ -271,21 +293,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return false;
             }
 
-            return true;
+            return intact;
         }
 
+        /// <summary>
+        /// Restores the chain head and the recent window from disk. Streams the files so start-up memory
+        /// is bounded by <see cref="TumLogOptions.RecentEntryCacheSize"/>, not by ledger size. Does not verify;
+        /// corruption stays detectable through <see cref="VerifyChainIntegrityAsync"/>.
+        /// </summary>
         private void LoadPersistedLedgerFromDisk()
         {
-            if (!Directory.Exists(_options.StorageDirectory))
-            {
-                return;
-            }
-
-            string[] ledgerFiles = Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
-                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            foreach (string file in ledgerFiles)
+            foreach (string file in GetLedgerFilesInOrder())
             {
                 using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
                 using var reader = new StreamReader(fs, Encoding.UTF8);
@@ -298,31 +316,102 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         continue;
                     }
 
-                    try
+                    var entry = TryParse(line);
+                    if (entry != null)
                     {
-                        var entry = JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
-                        if (entry != null)
-                        {
-                            _memoryIndex.Add(entry);
-                            _lastBlockHash = entry.TamperProofHash;
-                            _currentMerkleRoot = entry.MerkleRoot;
-                        }
-                    }
-                    catch (JsonException)
-                    {
-                        // Leave partial/corrupted state detectable by VerifyChainIntegrityAsync
+                        _lastBlockHash = entry.TamperProofHash;
+                        _currentMerkleRoot = entry.MerkleRoot;
+                        _totalEntryCount++;
+                        AddToRecentWindow(entry);
                     }
                 }
             }
         }
 
+        private IEnumerable<string> GetLedgerFilesInOrder()
+        {
+            if (!Directory.Exists(_options.StorageDirectory))
+            {
+                return Array.Empty<string>();
+            }
+
+            return Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
+                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static TumLogEntry? TryParse(string line)
+        {
+            try
+            {
+                return JsonSerializer.Deserialize(line, TumLogJsonSerializerContext.Default.TumLogEntry);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Appends to the recent window, trimming in batches (25% slack) so the cost of shifting the
+        /// list is amortized O(1) per append instead of O(capacity).
+        /// </summary>
+        private void AddToRecentWindow(TumLogEntry entry)
+        {
+            _recentEntries.Add(entry);
+            int slack = Math.Max(1, _recentCapacity / 4);
+
+            // Compare the excess instead of computing capacity + slack, which overflows for very large capacities.
+            if (_recentEntries.Count - _recentCapacity > slack)
+            {
+                _recentEntries.RemoveRange(0, _recentEntries.Count - _recentCapacity);
+            }
+        }
+
+
+        /// <summary>
+        /// Computes the entry hash under the format recorded in <see cref="TumLogEntry.HashVersion"/>.
+        /// Fails closed for unsupported versions or malformed null elements.
+        /// Downgrading an entry's version does not help an attacker: the v1 and v2 digests of an entry differ,
+        /// so the stored hash, or the next entry's <c>PreviousEntryHash</c>, stops matching.
+        /// </summary>
         private static string ComputeEntryHash(TumLogEntry entry)
+        {
+            if (!TryComputeEntryHash(entry, out string hash))
+            {
+                throw new InvalidOperationException($"Cannot hash ledger entry with unsupported version {entry.HashVersion} or null detection elements.");
+            }
+
+            return hash;
+        }
+
+        private static bool TryComputeEntryHash(TumLogEntry entry, out string computedHash)
+        {
+            string? payload = entry.HashVersion switch
+            {
+                0 or 1 => HashPayloadV1(entry),
+                2 => TryHashPayloadV2(entry),
+                _ => null
+            };
+
+            if (string.IsNullOrEmpty(payload))
+            {
+                computedHash = string.Empty;
+                return false;
+            }
+
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+            computedHash = Convert.ToHexString(hash).ToLowerInvariant();
+            return true;
+        }
+
+        /// <summary>Original format. Kept byte-for-byte so existing ledgers still verify.</summary>
+        private static string HashPayloadV1(TumLogEntry entry)
         {
             string statusCode = entry.StatusCode.HasValue
                 ? entry.StatusCode.Value.ToString(CultureInfo.InvariantCulture)
                 : string.Empty;
 
-            string payload = string.Join("|",
+            return string.Join("|",
                 EscapeHashField(entry.LogId),
                 entry.TimestampUtc.UtcTicks.ToString(CultureInfo.InvariantCulture),
                 EscapeHashField(entry.EventName),
@@ -336,9 +425,84 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 EscapeHashField(entry.PayloadSanitized),
                 ((uint)entry.ComplianceFlags).ToString(CultureInfo.InvariantCulture),
                 EscapeHashField(entry.PreviousEntryHash));
+        }
 
-            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
-            return Convert.ToHexString(hash).ToLowerInvariant();
+        /// <summary>
+        /// v2 seals every evidentiary field. Deliberately excluded:
+        /// <list type="bullet">
+        /// <item><c>TamperProofHash</c>/<c>MerkleRoot</c>: outputs of this computation.</item>
+        /// <item><c>DispatchedSinks</c>/<c>FailedSinks</c>: delivery status, updated after the entry is sealed.</item>
+        /// <item><c>RawSnippet</c> of PII/leak detections: unmasked values that must not be committed to the
+        /// seal (and should not be persisted); the masked/redacted snippets are sealed instead.</item>
+        /// </list>
+        /// Fields are length-prefixed and numbers use invariant, round-trippable formatting.
+        /// </summary>
+        private static string? TryHashPayloadV2(TumLogEntry entry)
+        {
+            var sb = new StringBuilder(512);
+            void Field(string? value) => sb.Append(EscapeHashField(value)).Append('|');
+            void Number(long value) => Field(value.ToString(CultureInfo.InvariantCulture));
+
+            Field("v2");
+            Field(entry.LogId);
+            Number(entry.TimestampUtc.UtcTicks);
+            Field(entry.EventName);
+            Number((int)entry.Category);
+            Field(entry.Severity);
+            Field(entry.ApplicationName);
+            Field(entry.Environment);
+            Field(entry.UserId);
+            Field(entry.ClientIp);
+            Field(entry.RequestPath);
+            Field(entry.HttpMethod);
+            Field(entry.StatusCode?.ToString(CultureInfo.InvariantCulture));
+            Field(entry.ExecutionDurationMs.ToString("R", CultureInfo.InvariantCulture));
+            Field(entry.PayloadSanitized);
+            Number(entry.PiiRedactedCount);
+            Field(entry.CorrelationId);
+            Field(entry.StandardAction);
+            Number((int)entry.DefenseModeApplied);
+            Number((uint)entry.ComplianceFlags);
+
+            var pii = entry.RedactedDetails ?? new List<PiiDetectionResult>();
+            Number(pii.Count);
+            foreach (var d in pii)
+            {
+                if (d is null) return null;
+                Number((int)d.Type);
+                Field(d.MaskedSnippet);
+                Field(d.ConfidenceScore.ToString("R", CultureInfo.InvariantCulture));
+                Number(d.CharacterOffset);
+            }
+
+            var threats = entry.SecurityThreats ?? new List<SecurityThreatAlert>();
+            Number(threats.Count);
+            foreach (var t in threats)
+            {
+                if (t is null) return null;
+                Number((int)t.ThreatType);
+                Field(t.Severity);
+                Field(t.MatchedPattern);
+                Field(t.SuspiciousSnippet);
+                Field(t.MitigationAction);
+                Field(t.SourceIp);
+                Number(t.TimestampUtc.UtcTicks);
+            }
+
+            var leaks = entry.OutboundLeaks ?? new List<OutboundLeakDetection>();
+            Number(leaks.Count);
+            foreach (var l in leaks)
+            {
+                if (l is null) return null;
+                Number((int)l.LeakType);
+                Field(l.MatchedPattern);
+                Field(l.RedactedSnippet);
+                Field(l.Severity);
+                Number(l.TimestampUtc.UtcTicks);
+            }
+
+            Field(entry.PreviousEntryHash);
+            return sb.ToString();
         }
 
         private static string EscapeHashField(string? value)

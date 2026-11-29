@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -10,10 +11,12 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
-using Tum.Siem.Server.Authorization;
+using Microsoft.AspNetCore.RateLimiting;
+using Tum.Siem.Server.Extensions;
 using Tum.Siem.Server.Middleware;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -124,6 +127,7 @@ public sealed class OidcFederationController : ControllerBase
     /// Initiates external OIDC Authorization Code + PKCE S256 login flow.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpGet("login")]
     [ProducesResponseType(StatusCodes.Status302Found)]
     [ProducesResponseType(typeof(OidcFederationAuthorizationRedirect), StatusCodes.Status200OK)]
@@ -173,6 +177,7 @@ public sealed class OidcFederationController : ControllerBase
     /// or returns JSON tokens for programmatic callers.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpGet("callback")]
     [ProducesResponseType(typeof(OAuth2TokenResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status302Found)]

@@ -1,7 +1,8 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield,
   AlertCircle,
@@ -32,6 +33,8 @@ interface LoginPageProps {
   lang: Language;
   onLanguageChange: (lang: Language) => void;
 }
+
+const EXTERNAL_SSO_PENDING_KEY = 'tum_siem_external_sso_pending';
 
 function formatUtcNow(): string {
   return new Date().toISOString().replace('T', ' ').substring(0, 19) + ' UTC';
@@ -68,6 +71,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const t = translations[lang];
   const isTh = lang === 'th';
   const pkceSupported = isWebCryptoPkceAvailable();
+  const isThRef = useRef(isTh);
+  const onLoginSuccessRef = useRef(onLoginSuccess);
+  useEffect(() => {
+    isThRef.current = isTh;
+    onLoginSuccessRef.current = onLoginSuccess;
+  }, [isTh, onLoginSuccess]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -81,35 +90,72 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     let active = true;
     const initTimer = setTimeout(() => {
       void (async () => {
-        // 1. Inspect query/hash for OIDC callback tokens or authorization code
+        // 1. Inspect client-owned OIDC/PKCE session state before consuming callback params
         const params = parseCallbackParams();
         const callbackError = params.get('error') ?? params.get('oidc_error');
         const callbackErrorDesc = params.get('error_description') ?? params.get('message');
-        const accessToken = params.get('access_token') ?? params.get('token');
-        const idToken = params.get('id_token');
-        const refreshToken = params.get('refresh_token');
-        const authCode = params.get('code');
-        const stateParam = params.get('state');
+        const savedVerifier = sessionStorage.getItem(PKCE_VERIFIER_SESSION_KEY);
+        const savedState = sessionStorage.getItem(PKCE_STATE_SESSION_KEY);
+        const ssoPending = sessionStorage.getItem(EXTERNAL_SSO_PENDING_KEY) === '1';
+        const isCallbackPath = window.location.pathname === '/auth/callback';
 
-        if (callbackError) {
-          if (active) {
-            setError(
-              callbackErrorDesc
-                ? `SSO Error (${callbackError}): ${callbackErrorDesc}`
-                : `SSO Authentication failed: ${callbackError}`
-            );
-          }
-          window.history.replaceState({}, '', window.location.pathname === '/auth/callback' ? '/' : window.location.pathname);
-        } else if (accessToken) {
+        if (isCallbackPath && savedVerifier && savedState) {
           if (active) setSsoProcessing(true);
           try {
+            const stateParam = params.get('state');
+            if (stateParam !== savedState) {
+              throw new Error(
+                callbackError
+                  ? `SSO Error (${callbackError}): ${callbackErrorDesc ?? callbackError}`
+                  : isThRef.current
+                  ? 'การตรวจสอบ OAuth PKCE state ไม่ตรงกัน'
+                  : 'OAuth 2.0 PKCE state verification failed.'
+              );
+            }
+            const redirectUri = `${window.location.origin}/auth/callback`;
+            const authCode = params.get('code') ?? '';
+            const tokenRes = await exchangeAuthorizationCode(authCode, savedVerifier, redirectUri);
+            sessionStorage.removeItem(PKCE_VERIFIER_SESSION_KEY);
+            sessionStorage.removeItem(PKCE_STATE_SESSION_KEY);
+            window.history.replaceState({}, '', '/radar');
+            if (active) {
+              onLoginSuccessRef.current(tokenRes.user);
+              return;
+            }
+          } catch (err: unknown) {
+            sessionStorage.removeItem(PKCE_VERIFIER_SESSION_KEY);
+            sessionStorage.removeItem(PKCE_STATE_SESSION_KEY);
+            if (active) {
+              setError(
+                callbackError
+                  ? callbackErrorDesc
+                    ? `SSO Error (${callbackError}): ${callbackErrorDesc}`
+                    : `SSO Authentication failed: ${callbackError}`
+                  : err instanceof Error
+                  ? err.message
+                  : isThRef.current
+                  ? 'แลกเปลี่ยนรหัส OAuth 2.0 PKCE ไม่สำเร็จ'
+                  : 'OAuth 2.0 PKCE authorization code exchange failed.'
+              );
+            }
+            window.history.replaceState({}, '', '/');
+          } finally {
+            if (active) setSsoProcessing(false);
+          }
+        } else if (ssoPending) {
+          sessionStorage.removeItem(EXTERNAL_SSO_PENDING_KEY);
+          if (active) setSsoProcessing(true);
+          try {
+            const accessToken = params.get('access_token') ?? params.get('token') ?? '';
+            const idToken = params.get('id_token');
+            const refreshToken = params.get('refresh_token');
             localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
             if (idToken) localStorage.setItem(ID_TOKEN_STORAGE_KEY, idToken);
             if (refreshToken) localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken);
             const profile = await siemApi.getCurrentUser();
             window.history.replaceState({}, '', '/radar');
             if (active) {
-              onLoginSuccess(profile);
+              onLoginSuccessRef.current(profile);
               return;
             }
           } catch (err: unknown) {
@@ -118,9 +164,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
             if (active) {
               setError(
-                err instanceof Error
+                callbackError
+                  ? callbackErrorDesc
+                    ? `SSO Error (${callbackError}): ${callbackErrorDesc}`
+                    : `SSO Authentication failed: ${callbackError}`
+                  : err instanceof Error
                   ? err.message
-                  : isTh
+                  : isThRef.current
                   ? 'ไม่สามารถยืนยันตัวตนจากเซสชัน OIDC SSO ได้'
                   : 'Unable to validate OIDC SSO session token.'
               );
@@ -129,36 +179,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           } finally {
             if (active) setSsoProcessing(false);
           }
-        } else if (authCode) {
-          const savedVerifier = sessionStorage.getItem(PKCE_VERIFIER_SESSION_KEY);
-          const savedState = sessionStorage.getItem(PKCE_STATE_SESSION_KEY);
-          if (savedVerifier && (!savedState || savedState === stateParam)) {
-            if (active) setSsoProcessing(true);
-            try {
-              const redirectUri = `${window.location.origin}/auth/callback`;
-              const tokenRes = await exchangeAuthorizationCode(authCode, savedVerifier, redirectUri);
-              sessionStorage.removeItem(PKCE_VERIFIER_SESSION_KEY);
-              sessionStorage.removeItem(PKCE_STATE_SESSION_KEY);
-              window.history.replaceState({}, '', '/radar');
-              if (active) {
-                onLoginSuccess(tokenRes.user);
-                return;
-              }
-            } catch (err: unknown) {
-              if (active) {
-                setError(
-                  err instanceof Error
-                    ? err.message
-                    : isTh
-                    ? 'แลกเปลี่ยนรหัส OAuth 2.0 PKCE ไม่สำเร็จ'
-                    : 'OAuth 2.0 PKCE authorization code exchange failed.'
-                );
-              }
-              window.history.replaceState({}, '', '/');
-            } finally {
-              if (active) setSsoProcessing(false);
-            }
+        } else if (callbackError) {
+          if (active) {
+            setError(
+              callbackErrorDesc
+                ? `SSO Error (${callbackError}): ${callbackErrorDesc}`
+                : `SSO Authentication failed: ${callbackError}`
+            );
           }
+          window.history.replaceState({}, '', window.location.pathname === '/auth/callback' ? '/' : window.location.pathname);
         }
 
         // 2. Fetch available OAuth 2.0 / External OIDC SSO providers
@@ -177,7 +206,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       active = false;
       clearTimeout(initTimer);
     };
-  }, [isTh, onLoginSuccess]);
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -206,6 +235,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const handleExternalSsoLogin = () => {
     const loginUrl = providers?.externalProvider?.loginUrl;
     if (!loginUrl) return;
+    sessionStorage.setItem(EXTERNAL_SSO_PENDING_KEY, '1');
     setSsoProcessing(true);
     window.location.assign(loginUrl);
   };

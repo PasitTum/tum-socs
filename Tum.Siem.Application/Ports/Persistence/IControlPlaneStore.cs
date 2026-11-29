@@ -1,0 +1,68 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using Tum.Siem.Application.Contracts.Persistence;
+
+namespace Tum.Siem.Application.Ports.Persistence;
+
+/// <summary>
+/// Typed persistence abstraction for TUM-OpenSIEM application control-plane state
+/// (Users, Revoked Tokens, System Settings, AI Provider Config &amp; History, Alert Channels,
+/// Endpoint Agents, and Security Incidents).
+/// </summary>
+public interface IControlPlaneStore
+{
+    /// <summary>
+    /// Human-readable backend identifier exposed in status diagnostics (e.g., <c>PostgreSQL</c>).
+    /// </summary>
+    string BackendName { get; }
+
+    /// <summary>
+    /// Idempotently creates or upgrades required control-plane tables and additive columns.
+    /// </summary>
+    Task EnsureSchemaAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Executes a live database connectivity probe. Returns <c>false</c> when unreachable without throwing.
+    /// </summary>
+    Task<bool> CheckHealthAsync(CancellationToken cancellationToken = default);
+
+    // Users & Revoked Tokens
+    IReadOnlyList<ControlPlaneUserRecord> LoadUsers();
+    void UpsertUser(ControlPlaneUserRecord user);
+    bool DeleteUser(string username);
+
+    IReadOnlyList<ControlPlaneRevokedTokenRecord> LoadRevokedTokens(DateTimeOffset nowUtc);
+    void UpsertRevokedToken(ControlPlaneRevokedTokenRecord token);
+    int PurgeExpiredRevokedTokens(DateTimeOffset nowUtc);
+
+    // System Settings
+    ControlPlaneSettingRecord? LoadSettingJson(string settingKey);
+    void UpsertSettingJson(string settingKey, string jsonValue, string? updatedBy, DateTimeOffset updatedAtUtc);
+
+    // AI Provider Config & Analysis History
+    ControlPlaneAiConfigRecord? LoadAiConfig(string configId = "default");
+    void UpsertAiConfig(ControlPlaneAiConfigRecord config);
+    void AppendAiHistory(ControlPlaneAiHistoryRecord entry);
+    IReadOnlyList<ControlPlaneAiHistoryRecord> LoadRecentAiHistory(int limit = 50);
+
+    // Alert Channels
+    IReadOnlyList<ControlPlaneAlertChannelRecord> LoadAlertChannels();
+    void UpsertAlertChannel(ControlPlaneAlertChannelRecord channel);
+    bool DeleteAlertChannel(string channelId);
+
+    // Endpoint Agents
+    IReadOnlyList<ControlPlaneAgentRecord> LoadAgents();
+    void UpsertAgent(ControlPlaneAgentRecord agent);
+    bool DeleteAgent(string agentId);
+
+    // Security Incidents
+    IReadOnlyList<ControlPlaneIncidentRecord> LoadIncidents();
+    void UpsertIncident(ControlPlaneIncidentRecord incident);
+    bool DeleteIncident(string incidentId);
+}

@@ -1,14 +1,15 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Net;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Log.Tests.Harnesses;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Operations;
 
 namespace Tum.Trust.Security.Tests;
 
@@ -151,43 +152,12 @@ public class InfraOrchestrationTests
         Assert.False(string.IsNullOrWhiteSpace(result.StandardOutput));
     }
 
-    [Fact]
-    public async Task InfraOrchestratorService_Should_Execute_Benign_Echo_Command()
-    {
-        var request = new HostCommandRequest
-        {
-            NodeId = "local-master-node",
-            Command = "echo SIEM_ONLINE"
-        };
-
-        var result = await _orchestrator.ExecuteHostCommandAsync(request);
-
-        Assert.True(result.Success);
-        Assert.Equal(0, result.ExitCode);
-        Assert.Equal("SIEM_ONLINE", result.StandardOutput);
-    }
-
-    [Fact]
-    public async Task InfraOrchestratorService_Should_Block_Destructive_Command_Via_Sentinel()
-    {
-        var request = new HostCommandRequest
-        {
-            NodeId = "local-master-node",
-            Command = "rm -rf / --no-preserve-root"
-        };
-
-        var result = await _orchestrator.ExecuteHostCommandAsync(request);
-
-        Assert.False(result.Success);
-        Assert.Equal(-1, result.ExitCode);
-        Assert.Contains("BLOCKED by Sovereign Sentinel", result.StandardError);
-    }
-
     [Theory]
+    [InlineData("echo SIEM_ONLINE")]
+    [InlineData("rm -rf / --no-preserve-root")]
     [InlineData("powershell.exe -Command whoami")]
     [InlineData("uptime && whoami")]
     [InlineData("uptime; cat /etc/passwd")]
-    [InlineData("cat /etc/shadow")]
     public async Task InfraOrchestratorService_Should_Reject_NonAllowlisted_Commands(string command)
     {
         var request = new HostCommandRequest

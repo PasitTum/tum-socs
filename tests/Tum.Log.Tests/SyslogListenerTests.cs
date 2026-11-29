@@ -1,0 +1,462 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Tum.Log.Core.Interfaces;
+using Tum.Log.Infrastructure.Decoders;
+using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Operations.Syslog;
+using Tum.Siem.Server.Extensions;
+using Tum.Trust.Security.Core.Models.Logging;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests
+{
+    public class SyslogFrameReaderTests
+    {
+        private const int Max = 1024;
+
+        private static List<string> ReadAll(ref ReadOnlySequence<byte> buffer, out SyslogFrameStatus last)
+        {
+            var messages = new List<string>();
+            while ((last = SyslogFrameReader.TryReadFrame(ref buffer, Max, out string? m)) == SyslogFrameStatus.Complete)
+            {
+                messages.Add(m!);
+            }
+
+            return messages;
+        }
+
+        private static ReadOnlySequence<byte> Bytes(string s) => new(Encoding.UTF8.GetBytes(s));
+
+        [Fact]
+        public void Octet_Counted_Frames_Are_Split_By_Length_Even_With_Embedded_Newlines()
+        {
+            var buffer = Bytes("9 <13>1 a\nb5 <13>x");
+            var messages = ReadAll(ref buffer, out var last);
+
+            Assert.Equal(new[] { "<13>1 a\nb", "<13>x" }, messages);
+            Assert.Equal(SyslogFrameStatus.Incomplete, last);
+            Assert.True(buffer.IsEmpty);
+        }
+
+        [Fact]
+        public void Newline_Framing_Strips_CR_And_Keeps_Partial_Tail()
+        {
+            var buffer = Bytes("<13>first\r\n<13>second\n<13>partial");
+            var messages = ReadAll(ref buffer, out var last);
+
+            Assert.Equal(new[] { "<13>first", "<13>second" }, messages);
+            Assert.Equal(SyslogFrameStatus.Incomplete, last);
+            Assert.Equal("<13>partial", Encoding.UTF8.GetString(buffer));
+        }
+
+        [Fact]
+        public void Incomplete_Octet_Frame_Waits_For_More_Bytes()
+        {
+            var buffer = Bytes("20 <13>short");
+            Assert.Equal(SyslogFrameStatus.Incomplete, SyslogFrameReader.TryReadFrame(ref buffer, Max, out _));
+            Assert.Equal(12, buffer.Length); // nothing consumed
+
+            var digitsOnly = Bytes("12");
+            Assert.Equal(SyslogFrameStatus.Incomplete, SyslogFrameReader.TryReadFrame(ref digitsOnly, Max, out _));
+        }
+
+        [Fact]
+        public void Frame_Split_Across_Segments_Is_Reassembled()
+        {
+            var first = new Segment(Encoding.UTF8.GetBytes("9 <13>he"));
+            var last = first.Append(Encoding.UTF8.GetBytes("llo<13>next\n"));
+            var buffer = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+
+            var messages = ReadAll(ref buffer, out _);
+            Assert.Equal(new[] { "<13>hello", "<13>next" }, messages);
+        }
+
+        [Fact]
+        public void Digits_Not_Followed_By_Space_Fall_Back_To_Newline_Framing()
+        {
+            var buffer = Bytes("1234567 too many digits\n2026-11-28 plain line\n");
+            var messages = ReadAll(ref buffer, out _);
+            Assert.Equal(new[] { "1234567 too many digits", "2026-11-28 plain line" }, messages);
+        }
+
+        [Fact]
+        public void Oversized_Frames_Are_Invalid()
+        {
+            var declared = Bytes("2048 <13>x");
+            Assert.Equal(SyslogFrameStatus.Invalid, SyslogFrameReader.TryReadFrame(ref declared, Max, out _));
+
+            var noNewline = Bytes(new string('a', Max + 1));
+            Assert.Equal(SyslogFrameStatus.Invalid, SyslogFrameReader.TryReadFrame(ref noNewline, Max, out _));
+        }
+
+        [Theory]
+        [InlineData("20 <13>short", true)]
+        [InlineData("12", true)]
+        [InlineData("<13>tail", false)]
+        [InlineData("2026-11-28 plain", false)]
+        [InlineData("1234567 x", false)]
+        [InlineData("0 x", false)]
+        public void StartsWithOctetCount_Recognizes_Length_Prefixes(string input, bool expected)
+            => Assert.Equal(expected, SyslogFrameReader.StartsWithOctetCount(Bytes(input)));
+
+        private sealed class Segment : ReadOnlySequenceSegment<byte>
+        {
+            public Segment(ReadOnlyMemory<byte> memory) => Memory = memory;
+
+            public Segment Append(ReadOnlyMemory<byte> memory)
+            {
+                var next = new Segment(memory) { RunningIndex = RunningIndex + Memory.Length };
+                Next = next;
+                return next;
+            }
+        }
+    }
+
+    public class SyslogListenerServiceTests
+    {
+        private const string SshdWithIp =
+            "<38>Nov 28 10:15:30 web01 sshd[1234]: Failed password for root from 203.0.113.9 port 22 ssh2";
+
+        private const string NoIp =
+            "<14>1 2026-11-28T10:15:30Z host01 billing - - - nightly job finished";
+
+        private static (SyslogListenerService Service, RecordingPipeline Pipeline) Create(Action<SyslogListenerOptions>? configure = null)
+        {
+            var options = new SyslogListenerOptions { BindAddress = "127.0.0.1", UdpPort = 0, TcpPort = 0 };
+            configure?.Invoke(options);
+
+            var pipeline = new RecordingPipeline();
+            var services = new ServiceCollection();
+            services.AddScoped<IEventIngestionPipeline>(_ => pipeline);
+            var provider = services.BuildServiceProvider();
+
+            var service = new SyslogListenerService(
+                Options.Create(options),
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                LogDecoderPipeline.CreateDefault(),
+                NullLogger<SyslogListenerService>.Instance);
+            return (service, pipeline);
+        }
+
+        [Fact]
+        public async Task Udp_Message_Is_Decoded_And_Ingested_With_Its_Own_Client_Ip()
+        {
+            var (service, pipeline) = Create(o => o.TcpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var udp = new UdpClient();
+                byte[] payload = Encoding.UTF8.GetBytes(SshdWithIp);
+                await udp.SendAsync(payload, payload.Length, service.UdpEndpoint!);
+
+                var entry = Assert.Single(await pipeline.WaitForAsync(1));
+                Assert.Equal("203.0.113.9", entry.ClientIp);
+                Assert.Contains("Failed password", entry.PayloadSanitized);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Tcp_Accepts_Octet_Counted_Newline_And_Unterminated_Tail_Messages()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using (var tcp = new TcpClient())
+                {
+                    await tcp.ConnectAsync(service.TcpEndpoint!);
+                    var stream = tcp.GetStream();
+                    string octet = $"{Encoding.UTF8.GetByteCount(SshdWithIp)} {SshdWithIp}";
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes(octet + NoIp + "\n" + NoIp));
+                }
+
+                // The first frame is octet-counted, so the next one starts immediately after it.
+                var entries = await pipeline.WaitForAsync(2);
+                Assert.Equal("203.0.113.9", entries[0].ClientIp);
+                Assert.Equal("127.0.0.1", entries[1].ClientIp); // no address in the message: sender's address
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Newline_Framed_Tcp_Stream_Ingests_Each_Line_Including_Unterminated_Tail()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using (var tcp = new TcpClient())
+                {
+                    await tcp.ConnectAsync(service.TcpEndpoint!);
+                    await tcp.GetStream().WriteAsync(Encoding.UTF8.GetBytes($"{NoIp}\r\n{SshdWithIp}\n{NoIp}"));
+                }
+
+                var entries = await pipeline.WaitForAsync(3);
+                Assert.Equal(new[] { "127.0.0.1", "203.0.113.9", "127.0.0.1" }, entries.Select(e => e.ClientIp));
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Truncated_Octet_Frame_At_End_Of_Stream_Is_Not_Ingested()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using (var truncated = new TcpClient())
+                {
+                    await truncated.ConnectAsync(service.TcpEndpoint!);
+                    await truncated.GetStream().WriteAsync(Encoding.UTF8.GetBytes("200 <13>1 cut short"));
+                }
+
+                using (var valid = new TcpClient())
+                {
+                    await valid.ConnectAsync(service.TcpEndpoint!);
+                    await valid.GetStream().WriteAsync(Encoding.UTF8.GetBytes(NoIp));
+                }
+
+                var entry = Assert.Single(await pipeline.WaitForAsync(1));
+                Assert.Contains("nightly job finished", entry.PayloadSanitized);
+                await Task.Delay(200);
+                Assert.Single(pipeline.Entries);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Short_Lived_Connections_Do_Not_Accumulate()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                byte[] payload = Encoding.UTF8.GetBytes(NoIp);
+                for (int i = 0; i < 50; i++)
+                {
+                    using var tcp = new TcpClient();
+                    await tcp.ConnectAsync(service.TcpEndpoint!);
+                    await tcp.GetStream().WriteAsync(payload);
+                }
+
+                // Wait for all 50 connections to be accepted and processed before asserting cleanup.
+                await pipeline.WaitForAsync(50);
+
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (service.OpenTcpConnections > 0 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(20);
+                }
+
+                Assert.Equal(0, service.OpenTcpConnections);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Oversized_Tcp_Frame_Closes_The_Connection()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(service.TcpEndpoint!);
+                var stream = tcp.GetStream();
+                await stream.WriteAsync(Encoding.UTF8.GetBytes($"{LogDecoderPipeline.MaxRawLogLength + 1} x"));
+
+                Assert.True(await ServerClosedAsync(stream));
+                Assert.Empty(pipeline.Entries);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Connections_Beyond_The_Limit_Are_Closed()
+        {
+            var (service, _) = Create(o => { o.UdpPort = null; o.MaxTcpConnections = 1; });
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var first = new TcpClient();
+                await first.ConnectAsync(service.TcpEndpoint!);
+                await Task.Delay(100); // let the listener accept and hold the only slot
+
+                using var second = new TcpClient();
+                await second.ConnectAsync(service.TcpEndpoint!);
+                Assert.True(await ServerClosedAsync(second.GetStream()));
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Udp_Overflow_Is_Dropped_And_Counted_While_Ingestion_Is_Blocked()
+        {
+            var (service, pipeline) = Create(o => { o.TcpPort = null; o.QueueCapacity = 1; });
+            pipeline.Block();
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var udp = new UdpClient();
+                byte[] payload = Encoding.UTF8.GetBytes(NoIp);
+                for (int i = 0; i < 50; i++)
+                {
+                    await udp.SendAsync(payload, payload.Length, service.UdpEndpoint!);
+                }
+
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (service.DroppedMessages == 0 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(20);
+                }
+
+                Assert.True(service.DroppedMessages > 0);
+            }
+            finally
+            {
+                pipeline.Unblock();
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Accepted_Messages_Are_Drained_On_Shutdown()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            pipeline.Block();
+            await service.StartAsync(CancellationToken.None);
+
+            using (var tcp = new TcpClient())
+            {
+                await tcp.ConnectAsync(service.TcpEndpoint!);
+                await tcp.GetStream().WriteAsync(Encoding.UTF8.GetBytes($"{NoIp}\n{NoIp}\n{NoIp}\n"));
+            }
+
+            await Task.Delay(200); // messages are queued behind the blocked pipeline
+            var stopping = service.StopAsync(CancellationToken.None);
+            pipeline.Unblock();
+            await stopping;
+
+            Assert.Equal(3, pipeline.Entries.Count);
+            Assert.True(service.ExecuteTask!.IsCompletedSuccessfully);
+        }
+
+        [Fact]
+        public void Listener_Is_Registered_Only_When_A_Port_Is_Configured()
+        {
+            static bool HasListener(Dictionary<string, string?> extra)
+            {
+                var values = new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = Path.Combine(Path.GetTempPath(), "syslog_di_" + Guid.NewGuid().ToString("N")),
+                    ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_test"
+                };
+                foreach (var kv in extra) values[kv.Key] = kv.Value;
+
+                var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+                var services = new ServiceCollection();
+                services.AddSiemInfrastructure(configuration);
+                return services.Any(d => d.ServiceType == typeof(SyslogListenerService));
+            }
+
+            Assert.False(HasListener(new Dictionary<string, string?>()));
+            Assert.True(HasListener(new Dictionary<string, string?> { ["Siem:Syslog:UdpPort"] = "5514" }));
+            Assert.True(HasListener(new Dictionary<string, string?> { ["Siem:Syslog:TcpPort"] = "5514" }));
+        }
+
+        private static async Task<bool> ServerClosedAsync(NetworkStream stream)
+        {
+            var buffer = new byte[16];
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                return await stream.ReadAsync(buffer, timeout.Token) == 0;
+            }
+            catch (IOException)
+            {
+                return true; // connection reset
+            }
+        }
+
+        private sealed class RecordingPipeline : IEventIngestionPipeline
+        {
+            private readonly ConcurrentQueue<TumLogEntry> _entries = new();
+            private readonly SemaphoreSlim _signal = new(0);
+            private volatile TaskCompletionSource _gate = CompletedGate();
+
+            public IReadOnlyList<TumLogEntry> Entries => _entries.ToList();
+
+            public void Block() => _gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public void Unblock() => _gate.TrySetResult();
+
+            public async Task<IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
+            {
+                await _gate.Task;
+                _entries.Enqueue(entry);
+                _signal.Release();
+                return new IngestLogResponse();
+            }
+
+            public async Task<IReadOnlyList<TumLogEntry>> WaitForAsync(int count)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                for (int i = 0; i < count; i++)
+                {
+                    await _signal.WaitAsync(timeout.Token);
+                }
+
+                return Entries;
+            }
+
+            private static TaskCompletionSource CompletedGate()
+            {
+                var tcs = new TaskCompletionSource();
+                tcs.SetResult();
+                return tcs;
+            }
+        }
+    }
+}

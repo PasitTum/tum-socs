@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -48,9 +49,9 @@ namespace Tum.Trust.Security.Tests
             string ddl = adapter.GetSchemaDefinitionSql();
 
             Assert.Contains("CREATE TABLE IF NOT EXISTS siem_test_db.siem_logs", ddl);
-            Assert.Contains("ENGINE = MergeTree()", ddl);
+            Assert.Contains("ENGINE = ReplacingMergeTree()", ddl);
             Assert.Contains("PARTITION BY toYYYYMM(timestamp)", ddl);
-            Assert.Contains("ORDER BY (timestamp, category, severity, application_name)", ddl);
+            Assert.Contains("ORDER BY (timestamp, log_id)", ddl);
             Assert.Contains("tamper_proof_hash FixedString(64)", ddl);
         }
 
@@ -120,7 +121,7 @@ namespace Tum.Trust.Security.Tests
             var mockHandler = new MockHttpMessageHandler();
             var options = new ClickHouseSinkOptions
             {
-                EndpointUri = "http://clickhouse.internal:8123",
+                EndpointUri = "https://clickhouse.internal:8443",
                 Database = "siem_vault",
                 TableName = "security_events",
                 Username = "siem_admin",

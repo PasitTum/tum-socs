@@ -13,6 +13,12 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tum.Siem.Server", "Tum.Siem
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tum.Siem.Agent", "Tum.Siem.Agent\Tum.Siem.Agent.csproj", "{64F3E2D6-6FBC-4FC3-9F2F-B0B3DBF3E669}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tum.Siem.Domain", "Tum.Siem.Domain\Tum.Siem.Domain.csproj", "{03E156E1-743C-4280-BBEC-6693602850DB}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tum.Siem.Application", "Tum.Siem.Application\Tum.Siem.Application.csproj", "{67B804A0-92E1-4BA0-A109-992748769EC6}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tum.Siem.Infrastructure", "Tum.Siem.Infrastructure\Tum.Siem.Infrastructure.csproj", "{2C5C7091-0B33-4280-94BC-C0D7A1E8E208}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -38,6 +44,18 @@ Global
 		{64F3E2D6-6FBC-4FC3-9F2F-B0B3DBF3E669}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{64F3E2D6-6FBC-4FC3-9F2F-B0B3DBF3E669}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{64F3E2D6-6FBC-4FC3-9F2F-B0B3DBF3E669}.Release|Any CPU.Build.0 = Release|Any CPU
+		{03E156E1-743C-4280-BBEC-6693602850DB}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{03E156E1-743C-4280-BBEC-6693602850DB}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{03E156E1-743C-4280-BBEC-6693602850DB}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{03E156E1-743C-4280-BBEC-6693602850DB}.Release|Any CPU.Build.0 = Release|Any CPU
+		{67B804A0-92E1-4BA0-A109-992748769EC6}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{67B804A0-92E1-4BA0-A109-992748769EC6}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{67B804A0-92E1-4BA0-A109-992748769EC6}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{67B804A0-92E1-4BA0-A109-992748769EC6}.Release|Any CPU.Build.0 = Release|Any CPU
+		{2C5C7091-0B33-4280-94BC-C0D7A1E8E208}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{2C5C7091-0B33-4280-94BC-C0D7A1E8E208}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{2C5C7091-0B33-4280-94BC-C0D7A1E8E208}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{2C5C7091-0B33-4280-94BC-C0D7A1E8E208}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{4E65C26A-9482-47A2-A841-3EA708547C8C} = {44B4B63F-4ABE-4645-B2CA-98E68175A867}

@@ -1,15 +1,16 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Query;
+using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Server.DTOs.Requests;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -21,16 +22,16 @@ public sealed class LogsController : ControllerBase
 {
     private readonly IEventIngestionPipeline _pipeline;
     private readonly ITamperProofLogStorage _storage;
-    private readonly IEventQueryEngine _queryEngine;
+    private readonly ILogQueryStore _queryStore;
 
     public LogsController(
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
-        IEventQueryEngine queryEngine)
+        ILogQueryStore queryStore)
     {
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
-        _queryEngine = queryEngine ?? throw new ArgumentNullException(nameof(queryEngine));
+        _queryStore = queryStore ?? throw new ArgumentNullException(nameof(queryStore));
     }
 
     /// <summary>
@@ -57,15 +58,16 @@ public sealed class LogsController : ControllerBase
     }
 
     /// <summary>
-    /// Executes Lucene / SQL-style structured queries over tamper-proof log storage.
+    /// Executes a Lucene-style query. Runs in ClickHouse over the full history when the columnar store
+    /// is configured; otherwise over the recent in-memory ledger window. <c>backend</c> in the result says which.
     /// </summary>
     [Authorize(Policy = SiemPermissions.LogsRead)]
     [HttpGet("query")]
     [ProducesResponseType(typeof(EventQueryResult), StatusCodes.Status200OK)]
-    public async Task<IActionResult> Query([FromQuery] QueryLogsRequest request)
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<IActionResult> Query([FromQuery] QueryLogsRequest request, CancellationToken cancellationToken = default)
     {
         request ??= new QueryLogsRequest();
-        var entries = await _storage.GetRecentEntriesAsync(500);
 
         var queryRequest = new EventQueryRequest
         {
@@ -74,7 +76,7 @@ public sealed class LogsController : ControllerBase
             Offset = Math.Max(0, request.Offset)
         };
 
-        var result = _queryEngine.ExecuteQuery(entries, queryRequest);
+        var result = await _queryStore.QueryAsync(queryRequest, cancellationToken);
         return Ok(result);
     }
 
