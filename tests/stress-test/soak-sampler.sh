@@ -13,10 +13,11 @@ DURATION="$1"; OUT="$2"
 CH_USER="${CLICKHOUSE_USER:-tum_admin}"
 ch() { docker exec tum-clickhouse-sink clickhouse-client --user "$CH_USER" --password "$CLICKHOUSE_PASSWORD" -q "$1" 2>/dev/null; }
 
-echo "utc,elapsed_s,ch_rows,ch_bytes_on_disk,ch_active_parts,worm_bytes,appliance_health,appliance_mem,appliance_cpu,ch_mem,ch_cpu,query_ms,probe_ok" > "$OUT"
+echo "utc,elapsed_s,ch_rows,ch_bytes_on_disk,ch_active_parts,worm_bytes,appliance_health,appliance_mem,appliance_cpu,ch_mem,ch_cpu,query_ms,probe_ok" > "$OUT" || { echo "cannot write $OUT" >&2; exit 1; }
 start=$(date +%s)
 while :; do
-  now=$(date +%s); el=$((now - start))
+  # One clock reading for both coordinates: slow probes below must not skew utc against elapsed_s.
+  now=$(date +%s); el=$((now - start)); utc=$(date -u -d "@$now" +%FT%TZ)
   rows=$(ch "SELECT count() FROM tum_siem.tum_security_logs")
   disk=$(ch "SELECT sum(bytes_on_disk) FROM system.parts WHERE database='tum_siem' AND active")
   parts=$(ch "SELECT count() FROM system.parts WHERE database='tum_siem' AND active")
@@ -31,7 +32,8 @@ while :; do
   else
     qms=""; ok=0
   fi
-  echo "$(date -u +%FT%TZ),$el,$rows,$disk,$parts,$worm,$health,$amem,$acpu,$cmem,$ccpu,$qms,$ok" >> "$OUT"
+  echo "$utc,$el,$rows,$disk,$parts,$worm,$health,$amem,$acpu,$cmem,$ccpu,$qms,$ok" >> "$OUT" \
+    || { echo "cannot append to $OUT" >&2; exit 1; }
   [ "$el" -ge "$DURATION" ] && break
   sleep 60
 done

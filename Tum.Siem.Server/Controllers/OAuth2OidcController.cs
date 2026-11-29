@@ -181,6 +181,7 @@ public sealed class OAuth2OidcController : ControllerBase
     [Consumes("application/x-www-form-urlencoded", "application/json")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> Revoke(CancellationToken cancellationToken)
     {
         SetNoStoreHeaders();

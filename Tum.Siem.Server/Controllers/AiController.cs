@@ -101,6 +101,15 @@ public sealed class AiController : ControllerBase
             var result = await _aiService.TestConnectionAsync(request, cancellationToken);
             return Ok(result);
         }
+        catch (AiProviderUnconfiguredException ex)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+            {
+                Title = "AI Provider Unconfigured",
+                Detail = ex.Message,
+                Status = StatusCodes.Status503ServiceUnavailable
+            });
+        }
         catch (AiProviderValidationException ex)
         {
             return BadRequest(new ProblemDetails
