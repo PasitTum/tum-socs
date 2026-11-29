@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -31,8 +32,9 @@ public sealed class AiGuardController : ControllerBase
     private static readonly string[] Directions = ["prompt", "response", "tool_call"];
     private static readonly string[] Modes = ["monitor", "redact", "block"];
     private static readonly string[] Decisions = ["allowed", "redacted", "blocked"];
-    private static readonly Regex Label = new("^[A-Za-z0-9._:-]{1,64}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
-    private static readonly Regex Hex64 = new("^[0-9a-fA-F]{64}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
+    private static readonly Regex Label = new(@"^[A-Za-z0-9._:-]{1,64}\z", RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
+    private static readonly HashSet<string> PiiNames = new(Enum.GetNames<PiiType>(), StringComparer.Ordinal);
+    private static readonly Regex Hex64 = new(@"^[0-9a-fA-F]{64}\z", RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
 
     private readonly IEventIngestionPipeline _pipeline;
 
@@ -75,12 +77,13 @@ public sealed class AiGuardController : ControllerBase
             return "Only block mode can block.";
         }
 
-        if (e.PiiCategories.Any(c => !Enum.TryParse<PiiType>(c, ignoreCase: false, out _)))
+        // Exact member names only: Enum.TryParse would also accept "5", "A, B" or padded names.
+        if (e.PiiCategories.Any(c => c == null || !PiiNames.Contains(c)))
         {
             return $"piiCategories must be TumPiiSanitizer category names ({string.Join(", ", Enum.GetNames<PiiType>())}).";
         }
 
-        if (e.PiiCategories.Count > 20 || e.InjectionSignals.Count > 20 || e.InjectionSignals.Any(s => !Label.IsMatch(s)))
+        if (e.PiiCategories.Count > 20 || e.InjectionSignals.Count > 20 || e.InjectionSignals.Any(s => s == null || !Label.IsMatch(s)))
         {
             return "At most 20 PII categories and 20 injection signals (short labels).";
         }
