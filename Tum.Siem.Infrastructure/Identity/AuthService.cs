@@ -1287,7 +1287,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 }
 
                 // A delegated password reset is an account takeover, so it is only allowed for accounts entirely within
-                // the caller's own authority (TS-18): resetting someone holding permissions the caller lacks escalates.
+                // the caller's own authority (CWE-863): resetting someone holding permissions the caller lacks escalates.
                 if (passwordToReset != null)
                 {
                     string? resetEscalationError = GetUnheldDelegatedPermissionsErrorLocked(
