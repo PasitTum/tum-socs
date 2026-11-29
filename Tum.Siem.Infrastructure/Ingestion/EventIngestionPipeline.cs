@@ -137,13 +137,20 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
             };
             _ = Task.Run(async () =>
             {
+                int delivered = 0;
                 try
                 {
-                    await _alertDispatcher.DispatchAlertAsync(rba);
+                    delivered = await _alertDispatcher.DispatchAlertAsync(rba);
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Failed to dispatch identity RBA alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
+                }
+
+                if (delivered == 0)
+                {
+                    // No channel took it: don't let the window's suppression swallow the identity's next alert.
+                    _identityRisk.ReleaseAlert(identityRisk.Identity);
                 }
             }, CancellationToken.None);
         }
