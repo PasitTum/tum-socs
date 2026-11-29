@@ -442,7 +442,8 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
     setRegisteringRule(true);
     setRuleStatus(null);
     try {
-      const reg = await siemApi.registerSigmaRule(yaml);
+      // Server-side AI gate: sandbox dry-run, wildcard rejection and an ai-suggested provenance tag.
+      const reg = await siemApi.registerSigmaRule(yaml, 'ai-suggested');
       setRuleStatus({
         type: 'success',
         text: isTh
