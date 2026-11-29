@@ -39,10 +39,13 @@ public sealed class ResidencyGuardService : IResidencyGuardService
     private readonly IAlertChannelManagerService _channels;
     private readonly ITamperProofLogStorage _ledger;
     private readonly TimeProvider _time;
+    private readonly int _readLimit;
 
     public ResidencyGuardService(IConfiguration configuration, IAiThreatAnalyzerService ai, IAlertChannelManagerService channels,
-        ITamperProofLogStorage ledger, TimeProvider? timeProvider = null)
+        ITamperProofLogStorage ledger, TimeProvider? timeProvider = null, TumLogOptions? logOptions = null)
     {
+        // Ask for exactly what the storage can serve, so "fewer than asked" really means "the whole ledger".
+        _readLimit = Math.Min(SampleSize, Math.Max(1, logOptions?.RecentEntryCacheSize ?? new TumLogOptions().RecentEntryCacheSize));
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         _ai = ai ?? throw new ArgumentNullException(nameof(ai));
         _channels = channels ?? throw new ArgumentNullException(nameof(channels));
@@ -133,7 +136,7 @@ public sealed class ResidencyGuardService : IResidencyGuardService
 
         int window = Math.Clamp(days, 1, 90);
         DateTimeOffset now = _time.GetUtcNow();
-        var snapshot = await _ledger.VerifyChainWithRecentEntriesAsync(SampleSize, cancellationToken).ConfigureAwait(false);
+        var snapshot = await _ledger.VerifyChainWithRecentEntriesAsync(_readLimit, cancellationToken).ConfigureAwait(false);
         byte[] key = Encoding.UTF8.GetBytes(salt);
 
         var dayRows = snapshot.RecentEntries
@@ -155,10 +158,15 @@ public sealed class ResidencyGuardService : IResidencyGuardService
             })
             .ToList();
 
+        // The ledger serves its newest entries (bounded). Counts are totals only when the read holds the whole ledger.
+        int sampled = snapshot.RecentEntries.Count;
         return new ResidencyRollupResponse
         {
             Region = HomeRegion,
             GeneratedAtUtc = now,
+            EntriesSampled = sampled,
+            OldestSampledUtc = sampled == 0 ? null : snapshot.RecentEntries.Min(e => e.TimestampUtc),
+            Complete = sampled < _readLimit || snapshot.TotalEntryCount is { } total && total <= sampled,
             LedgerChainIntact = snapshot.ChainIntact,
             Days = dayRows,
             SchemaAllowlist = SchemaAllowlist
@@ -175,6 +183,8 @@ public sealed class ResidencyGuardService : IResidencyGuardService
     private static bool IsPrivate(IPAddress ip)
     {
         byte[] b = ip.GetAddressBytes();
-        return b.Length == 4 && (b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168));
+        return b.Length == 4
+            ? b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168)
+            : ip.IsIPv6UniqueLocal || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal;   // RFC 4193 fc00::/7, fe80::/10
     }
 }
