@@ -876,6 +876,46 @@ public sealed class AiThreatAnalyzerTests
         }
     }
 
+    private static async Task AssertStoredKeyIsBoundToItsDestination(string parentDir)
+    {
+        string dir = Path.Combine(parentDir, "key_binding");
+        Directory.CreateDirectory(dir);
+        var handler = new StubHttpMessageHandler((_, _, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") }));
+        var service = CreateService(dir, handler);
+
+        UpdateAiProviderConfigRequest Request(string provider, string baseUrl, string? apiKey = null, bool clear = false) => new()
+        {
+            Enabled = true, Provider = provider, BaseUrl = baseUrl, Model = "gpt-4o", ApiKey = apiKey, ClearApiKey = clear
+        };
+
+        await service.UpdateConfigAsync(Request("openai-compatible", "https://api.provider.example/v1", "sk-original-key"));
+
+        // Same origin, different path: the key stays.
+        var samePath = await service.UpdateConfigAsync(Request("openai-compatible", "https://api.provider.example/v2"));
+        Assert.True(samePath.HasApiKey);
+
+        // New host without a new key: refused, for both saving and an ad-hoc connection test.
+        var saveEx = await Assert.ThrowsAsync<AiProviderValidationException>(() =>
+            service.UpdateConfigAsync(Request("openai-compatible", "https://attacker.example/v1")));
+        Assert.Contains("Re-enter the API key", saveEx.Message);
+        await Assert.ThrowsAsync<AiProviderValidationException>(() =>
+            service.TestConnectionAsync(Request("openai-compatible", "https://attacker.example/v1")));
+        Assert.DoesNotContain(handler.Requests, r => string.Equals(r.Uri.Host, "attacker.example", StringComparison.OrdinalIgnoreCase));
+
+        // Different port or provider is a different destination too.
+        await Assert.ThrowsAsync<AiProviderValidationException>(() =>
+            service.UpdateConfigAsync(Request("openai-compatible", "https://api.provider.example:8443/v1")));
+        await Assert.ThrowsAsync<AiProviderValidationException>(() =>
+            service.UpdateConfigAsync(Request("anthropic", "https://api.provider.example/v1")));
+
+        // Explicitly supplying a key for the new destination, or clearing it, is fine.
+        var newKey = await service.UpdateConfigAsync(Request("openai-compatible", "https://other-provider.example/v1", "sk-new-key"));
+        Assert.True(newKey.HasApiKey);
+        var cleared = await service.UpdateConfigAsync(Request("ollama", "http://localhost:11434", clear: true));
+        Assert.False(cleared.HasApiKey);
+    }
+
     [Fact]
     public async Task UpdateConfig_Should_Block_Cleartext_Remote_ApiKey_And_LinkLocal_Metadata()
     {
@@ -894,6 +934,9 @@ public sealed class AiThreatAnalyzerTests
                     ApiKey = "sk-sensitive-cleartext-key"
                 }));
             Assert.Contains("HTTPS", cleartextEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // TS-21 / CWE-201: a stored key never follows a changed destination.
+            await AssertStoredKeyIsBoundToItsDestination(dir);
 
             foreach (string ssrfUrl in new[]
             {
