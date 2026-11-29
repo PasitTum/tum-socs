@@ -198,6 +198,10 @@ public static class DependencyInjection
                 AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed));
         services.AddHttpClient(OidcFederationService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddHttpClient(KevPrioritizerService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
+        services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
