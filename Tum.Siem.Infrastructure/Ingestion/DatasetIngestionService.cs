@@ -11,6 +11,7 @@ using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Configuration;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Ingestion;
 
 /// <summary>
@@ -97,7 +98,7 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
         request ??= new LoadDatasetRequest();
         var sampleEntries = GenerateAuthenticEntries(request.DatasetId, request.Limit);
 
-        _logger.LogInformation("Starting ingestion of {Count} authentic security records from dataset '{DatasetId}'", sampleEntries.Count, request.DatasetId);
+        _logger.LogInformation("Starting ingestion of {Count} authentic security records from dataset '{DatasetId}'", sampleEntries.Count, LogText.Sanitize(request.DatasetId));
 
         int ingested = 0;
         int threatMatches = 0;
