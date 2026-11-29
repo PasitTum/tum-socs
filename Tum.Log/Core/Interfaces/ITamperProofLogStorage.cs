@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
 using System.Collections.Generic;
@@ -32,7 +33,10 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         Task<bool> VerifyChainIntegrityAsync(CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Retrieves the most recent log entries up to the specified limit.
+        /// Retrieves the most recent log entries up to the specified limit, newest first.
+        /// Served from a bounded in-memory window (<see cref="TumLogOptions.RecentEntryCacheSize"/>),
+        /// so at most that many entries are returned regardless of <paramref name="count"/>.
+        /// Full-history access goes through the ledger files (verification, compliance export) or a query store.
         /// </summary>
         /// <param name="count">Maximum entries to fetch.</param>
         /// <param name="cancellationToken">A cancellation token.</param>
@@ -41,6 +45,12 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
 
         /// <summary>
         /// Generates a standardized audit report export for regulatory submission to the Thai Ministry of Digital Economy and Society (MDES).
+        /// <para>
+        /// Contract: the export contains each entry exactly as it was sealed into the ledger at append time.
+        /// Delivery status to other sinks (<c>DispatchedSinks</c>, <c>FailedSinks</c>) is set after sealing, is
+        /// not part of the entry hash, and is therefore operational telemetry rather than evidence: exported
+        /// entries show it in its append-time state. Delivery outcomes belong in operational monitoring.
+        /// </para>
         /// </summary>
         /// <param name="fromUtc">Start timestamp in UTC.</param>
         /// <param name="toUtc">End timestamp in UTC.</param>

@@ -1,13 +1,15 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Infrastructure.Identity;
 
 namespace Tum.Siem.Server.Authentication;
 

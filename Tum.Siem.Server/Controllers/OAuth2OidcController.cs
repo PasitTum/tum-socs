@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -12,8 +13,11 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
+using Microsoft.AspNetCore.RateLimiting;
+using Tum.Siem.Server.Extensions;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Infrastructure.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -64,23 +68,16 @@ public sealed class OAuth2OidcController : ControllerBase
     /// OAuth 2.0 Authorization Code + mandatory PKCE S256 issuance endpoint.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("/oauth2/authorize")]
     [ProducesResponseType(typeof(OAuth2AuthorizeResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status401Unauthorized)]
     public IActionResult Authorize([FromBody] OAuth2AuthorizeRequest? request)
     {
-        if (request == null)
-        {
-            return BadRequest(new OAuth2ErrorResponse
-            {
-                Error = "invalid_request",
-                ErrorDescription = "Authorization request payload is required."
-            });
-        }
-
         SetNoStoreHeaders();
-        var result = _oidcProvider.AuthorizeWithCredentials(request, ResolveIssuerBaseUrl());
+        var effectiveRequest = request ?? new OAuth2AuthorizeRequest();
+        var result = _oidcProvider.AuthorizeWithCredentials(effectiveRequest, ResolveIssuerBaseUrl());
         if (!result.Succeeded)
         {
             return StatusCode(result.StatusCode, new OAuth2ErrorResponse
@@ -98,6 +95,7 @@ public sealed class OAuth2OidcController : ControllerBase
     /// and application/json payloads for authorization_code (PKCE S256) and refresh_token grants.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("/oauth2/token")]
     [Consumes("application/x-www-form-urlencoded", "application/json")]
     [ProducesResponseType(typeof(OAuth2TokenResponse), StatusCodes.Status200OK)]
@@ -177,6 +175,7 @@ public sealed class OAuth2OidcController : ControllerBase
     /// RFC 7009 OAuth 2.0 Token Revocation endpoint supporting both form-urlencoded and JSON payloads.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("/oauth2/revoke")]
     [Consumes("application/x-www-form-urlencoded", "application/json")]
     [ProducesResponseType(StatusCodes.Status200OK)]
@@ -201,10 +200,11 @@ public sealed class OAuth2OidcController : ControllerBase
 
     private async Task<OAuth2TokenRequest?> ReadTokenRequestAsync(CancellationToken cancellationToken)
     {
+        (string? basicClientId, string? basicClientSecret) = TryParseBasicAuthHeader();
+
         if (Request.HasFormContentType)
         {
             IFormCollection form = await Request.ReadFormAsync(cancellationToken).ConfigureAwait(false);
-            (string? basicClientId, string? basicClientSecret) = TryParseBasicAuthHeader();
 
             return new OAuth2TokenRequest
             {
@@ -221,10 +221,25 @@ public sealed class OAuth2OidcController : ControllerBase
 
         try
         {
-            return await JsonSerializer.DeserializeAsync<OAuth2TokenRequest>(
+            var jsonRequest = await JsonSerializer.DeserializeAsync<OAuth2TokenRequest>(
                 Request.Body,
                 RequestJsonOptions,
                 cancellationToken).ConfigureAwait(false);
+            if (jsonRequest != null && string.IsNullOrWhiteSpace(jsonRequest.ClientId) && basicClientId != null)
+            {
+                return new OAuth2TokenRequest
+                {
+                    GrantType = jsonRequest.GrantType,
+                    Code = jsonRequest.Code,
+                    RedirectUri = jsonRequest.RedirectUri,
+                    ClientId = basicClientId,
+                    ClientSecret = jsonRequest.ClientSecret ?? basicClientSecret,
+                    CodeVerifier = jsonRequest.CodeVerifier,
+                    RefreshToken = jsonRequest.RefreshToken,
+                    Scope = jsonRequest.Scope
+                };
+            }
+            return jsonRequest;
         }
         catch (JsonException)
         {

@@ -1,10 +1,12 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Trust.Security.Core.Interfaces.Logging;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -57,6 +59,7 @@ public sealed class GlobalExceptionMiddleware
             ArgumentException => (HttpStatusCode.BadRequest, "Bad Request", "The request contains invalid parameters."),
             KeyNotFoundException => (HttpStatusCode.NotFound, "Not Found", "The requested resource was not found."),
             UnauthorizedAccessException => (HttpStatusCode.Unauthorized, "Unauthorized", "Authentication or authorization failed."),
+            LogStoreUnavailableException => (HttpStatusCode.ServiceUnavailable, "Service Unavailable", "The log store is temporarily unavailable."),
             _ => (HttpStatusCode.InternalServerError, "Internal Server Error", "An unexpected internal error occurred. Reference traceId for support.")
         };
 

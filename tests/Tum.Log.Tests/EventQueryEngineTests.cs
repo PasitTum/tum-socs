@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Collections.Generic;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -63,8 +64,8 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal(1, res.TotalMatched);
             Assert.Single(res.Items);
             Assert.Equal("log-002", res.Items[0].LogId);
-            Assert.Contains("category = 'SecurityThreat'", res.TranslatedSqlWhere);
-            Assert.Contains("severity = 'Critical'", res.TranslatedSqlWhere);
+            Assert.Contains("ilike(category, 'SecurityThreat')", res.TranslatedSqlWhere);
+            Assert.Contains("ilike(severity, 'Critical')", res.TranslatedSqlWhere);
         }
 
         [Fact]
@@ -79,7 +80,7 @@ namespace Tum.Trust.Security.Tests
 
             Assert.Equal(1, res.TotalMatched);
             Assert.Equal("log-002", res.Items[0].LogId);
-            Assert.Contains("payload_sanitized LIKE '%UNION SELECT%'", res.TranslatedSqlWhere);
+            Assert.Contains("ilike(payload_sanitized, '%UNION SELECT%')", res.TranslatedSqlWhere);
         }
 
         [Fact]

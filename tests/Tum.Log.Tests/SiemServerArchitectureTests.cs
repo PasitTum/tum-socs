@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -27,23 +28,31 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Log.Core.Interfaces;
 using Tum.Siem.Server.Authentication;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Alerts;
 using Tum.Trust.Security.Infrastructure.Analytics;
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Query;
 using Tum.Trust.Security.Infrastructure.Query;
 using Tum.Trust.Security.Infrastructure.Risk;
 using Tum.Trust.Security.Infrastructure.Sigma;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Siem.Infrastructure.Identity;
+using Tum.Siem.Infrastructure.Ingestion;
+using Tum.Siem.Server.Middleware;
+using Tum.Siem.Server.DTOs.Requests;
+using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Trust.Security.Tests
 {
@@ -210,6 +219,27 @@ detection:
             Assert.DoesNotContain("InvalidOperationException", body, StringComparison.Ordinal);
         }
 
+        [Fact]
+        public async Task GlobalExceptionMiddleware_Should_Map_LogStoreUnavailable_To_503_Without_Leaking_Details()
+        {
+            var env = new TestHostEnvironment { EnvironmentName = "Production" };
+            var middleware = new Tum.Siem.Server.Middleware.GlobalExceptionMiddleware(
+                _ => throw new LogStoreUnavailableException("ClickHouse query failed (500) at 10.0.0.5"),
+                NullLogger<Tum.Siem.Server.Middleware.GlobalExceptionMiddleware>.Instance,
+                env);
+
+            var context = new DefaultHttpContext();
+            await using var bodyStream = new MemoryStream();
+            context.Response.Body = bodyStream;
+
+            await middleware.InvokeAsync(context);
+
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
+            bodyStream.Position = 0;
+            string body = await new StreamReader(bodyStream).ReadToEndAsync();
+            Assert.DoesNotContain("10.0.0.5", body, StringComparison.Ordinal);
+        }
+
         private sealed class TestHostEnvironment : Microsoft.Extensions.Hosting.IHostEnvironment
         {
             public string EnvironmentName { get; set; } = "Production";
@@ -310,7 +340,7 @@ detection:
                 var siemOptions = Options.Create(new SiemServerOptions());
 
                 var pipeline = new EventIngestionPipeline(engine, sigmaEngine, riskEngine, analytics, alertDispatcher, siemOptions, NullLogger<EventIngestionPipeline>.Instance);
-                var controller = new LogsController(pipeline, storage, queryEngine);
+                var controller = new LogsController(pipeline, storage, new InMemoryRecentLogQueryStore(storage, queryEngine));
 
                 var entry = new TumLogEntry
                 {
@@ -324,7 +354,9 @@ detection:
                 Assert.NotNull(ingestResult.Value);
 
                 var queryResult = Assert.IsType<OkObjectResult>(await controller.Query(new QueryLogsRequest { Query = "*" }));
-                Assert.NotNull(queryResult.Value);
+                var queryPayload = Assert.IsType<EventQueryResult>(queryResult.Value);
+                Assert.Equal(LogQueryBackends.InMemoryRecent, queryPayload.Backend);
+                Assert.Contains(queryPayload.Items, e => e.EventName == "TEST.EVENT");
 
                 var liveResult = Assert.IsType<OkObjectResult>(await controller.GetLiveFeed(10));
                 Assert.NotNull(liveResult.Value);
@@ -371,10 +403,81 @@ detection:
             var emptyConfig = new ConfigurationBuilder().Build();
             var auth = new AuthService(NullLogger<AuthService>.Instance, emptyConfig);
 
+            Assert.Empty(auth.GetUsers());
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "admin" }));
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "admin123" }));
+            Assert.Null(auth.Authenticate(new LoginRequest { Username = "admin", Password = "TumAdmin2026!#" }));
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "analyst", Password = "analyst123" }));
+            Assert.Null(auth.Authenticate(new LoginRequest { Username = "analyst", Password = "TumAnalyst2026!#" }));
             Assert.Null(auth.Authenticate(new LoginRequest { Username = "auditor", Password = "auditor123" }));
+            Assert.Null(auth.Authenticate(new LoginRequest { Username = "auditor", Password = "TumAuditor2026!#" }));
+        }
+
+        [Fact]
+        public async Task HttpPipeline_Should_RateLimit_Anonymous_Login_Attempts()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "rate_limit_test_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(testDir);
+
+            WebApplication? app = null;
+            try
+            {
+                var builder = WebApplication.CreateBuilder();
+                builder.WebHost.UseUrls("http://127.0.0.1:0");
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = testDir,
+                    ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_test",
+                    ["Auth:SigningKey"] = "integration-test-signing-key-32-bytes-minimum",
+                    ["Auth:AdminPassword"] = "IntegrationAdmin!2026",
+                    ["Auth:RateLimitPerMinute"] = "2"
+                });
+
+                builder.Services.AddSiemInfrastructure(builder.Configuration);
+                builder.Services.AddMvcCore().AddApplicationPart(typeof(AuthController).Assembly);
+
+                app = builder.Build();
+                app.UseSiemPipeline();
+
+                await app.StartAsync();
+
+                using var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+                var loginPayload = new StringContent(
+                    "{\"username\":\"admin\",\"password\":\"WrongPass\"}",
+                    Encoding.UTF8,
+                    "application/json");
+
+                var first = await client.PostAsync("/api/auth/login", loginPayload);
+                Assert.Equal(HttpStatusCode.Unauthorized, first.StatusCode);
+
+                var secondPayload = new StringContent(
+                    "{\"username\":\"admin\",\"password\":\"WrongPass\"}",
+                    Encoding.UTF8,
+                    "application/json");
+                var second = await client.PostAsync("/api/auth/login", secondPayload);
+                Assert.Equal(HttpStatusCode.Unauthorized, second.StatusCode);
+
+                var thirdPayload = new StringContent(
+                    "{\"username\":\"admin\",\"password\":\"WrongPass\"}",
+                    Encoding.UTF8,
+                    "application/json");
+                var third = await client.PostAsync("/api/auth/login", thirdPayload);
+                Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
+                Assert.Equal("application/problem+json", third.Content.Headers.ContentType?.MediaType);
+            }
+            finally
+            {
+                if (app != null)
+                {
+                    await app.StopAsync();
+                    await app.DisposeAsync();
+                }
+
+                if (Directory.Exists(testDir))
+                {
+                    Directory.Delete(testDir, recursive: true);
+                }
+            }
         }
 
         [Fact]

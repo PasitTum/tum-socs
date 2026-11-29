@@ -24,8 +24,11 @@ FROM mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim AS dotnet-builder
 WORKDIR /src
 
 # Copy solution and project files for layer caching
-COPY Tum.Socs.sln ./
+COPY global.json Tum.Socs.sln ./
 COPY Tum.Log/Tum.Log.csproj ./Tum.Log/
+COPY Tum.Siem.Domain/Tum.Siem.Domain.csproj ./Tum.Siem.Domain/
+COPY Tum.Siem.Application/Tum.Siem.Application.csproj ./Tum.Siem.Application/
+COPY Tum.Siem.Infrastructure/Tum.Siem.Infrastructure.csproj ./Tum.Siem.Infrastructure/
 COPY Tum.Siem.Agent/Tum.Siem.Agent.csproj ./Tum.Siem.Agent/
 COPY Tum.Siem.Server/Tum.Siem.Server.csproj ./Tum.Siem.Server/
 COPY tests/Tum.Log.Tests/Tum.Log.Tests.csproj ./tests/Tum.Log.Tests/
@@ -34,6 +37,9 @@ RUN dotnet restore Tum.Siem.Server/Tum.Siem.Server.csproj
 
 # Copy C# sources and rules
 COPY Tum.Log/ ./Tum.Log/
+COPY Tum.Siem.Domain/ ./Tum.Siem.Domain/
+COPY Tum.Siem.Application/ ./Tum.Siem.Application/
+COPY Tum.Siem.Infrastructure/ ./Tum.Siem.Infrastructure/
 COPY Tum.Siem.Server/ ./Tum.Siem.Server/
 COPY rules/ ./rules/
 
@@ -68,8 +74,8 @@ USER tumsiem
 EXPOSE 5200 5514/udp 5514/tcp
 ENV ASPNETCORE_URLS=http://+:5200
 ENV ASPNETCORE_ENVIRONMENT=Production
-ENV SIEM_SYSLOG_UDP_PORT=5514
-ENV SIEM_SYSLOG_TCP_PORT=5514
+ENV Siem__Syslog__UdpPort=5514
+ENV Siem__Syslog__TcpPort=5514
 ENV DOTNET_EnableDiagnostics=0
 ENV TZ=Asia/Bangkok
 

@@ -1,8 +1,9 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using Tum.Siem.Server.Middleware;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Ports.Detection;
 
 namespace Tum.Siem.Server.Extensions;
 
@@ -27,9 +28,10 @@ public static class WebApplicationExtensions
         app.UseDefaultFiles();
         app.UseStaticFiles();
 
-        // 4. Routing, CORS, Authentication & Authorization
+        // 4. Routing, CORS, Rate Limiting, Authentication & Authorization
         app.UseRouting();
         app.UseCors();
+        app.UseRateLimiter();
         app.UseAuthentication();
         app.UseMiddleware<WebAuditMiddleware>();
         app.UseAuthorization();

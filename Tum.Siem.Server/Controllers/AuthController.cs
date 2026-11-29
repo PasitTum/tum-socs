@@ -1,15 +1,18 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Linq;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Tum.Siem.Server.Authorization;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
+using Microsoft.AspNetCore.RateLimiting;
+using Tum.Siem.Server.Extensions;
 using Tum.Siem.Server.Middleware;
-using Tum.Siem.Server.Services;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -31,27 +34,20 @@ public sealed class AuthController : ControllerBase
     /// Authenticates user credentials and issues a cryptographic session bearer token.
     /// </summary>
     [AllowAnonymous]
+    [EnableRateLimiting(ServiceCollectionExtensions.AuthRateLimitPolicyName)]
     [HttpPost("login")]
     [ProducesResponseType(typeof(LoginResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public IActionResult Login([FromBody] LoginRequest? request)
     {
-        if (request == null)
+        var effectiveRequest = request ?? new LoginRequest();
+
+        if (HttpContext != null && !string.IsNullOrWhiteSpace(effectiveRequest.Username))
         {
-            return Unauthorized(new ProblemDetails
-            {
-                Title = "Authentication Required",
-                Detail = "Username and password must be provided.",
-                Status = StatusCodes.Status401Unauthorized
-            });
+            HttpContext.Items[WebAuditMiddleware.AuditActorUsernameKey] = effectiveRequest.Username.Trim();
         }
 
-        if (HttpContext != null && !string.IsNullOrWhiteSpace(request.Username))
-        {
-            HttpContext.Items[WebAuditMiddleware.AuditActorUsernameKey] = request.Username.Trim();
-        }
-
-        var response = _authService.Authenticate(request);
+        var response = _authService.Authenticate(effectiveRequest);
         if (response == null)
         {
             return Unauthorized(new ProblemDetails

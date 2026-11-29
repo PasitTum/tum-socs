@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
 using System.Collections.Generic;
@@ -42,6 +43,18 @@ namespace Tum.Trust.Security.Core.Models.Sigma
         /// Gets or sets the human-readable rule title.
         /// </summary>
         public string Title { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets the optional unique rule name (Sigma <c>name:</c>), which correlation rules may use
+        /// instead of the id to reference this rule.
+        /// </summary>
+        public string? Name { get; set; }
+
+        /// <summary>
+        /// Gets or sets the correlation definition. When set, this is a correlation rule: it has no detection
+        /// block and fires on aggregated matches of the rules it references.
+        /// </summary>
+        public SigmaCorrelation? Correlation { get; set; }
 
         /// <summary>
         /// Gets or sets the description of the threat or technique detected.

@@ -1,8 +1,16 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Security.Authentication;
+using Tum.Siem.Server.Cli;
 using Tum.Siem.Server.Extensions;
+
+// Offline maintenance commands run instead of the web host (e.g. `ledger scrub-raw-pii`).
+if (args.Length > 0 && args[0] == LedgerCommand.Name)
+{
+    return await LedgerCommand.RunAsync(args[1..], Console.Out, Console.Error);
+}
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -60,5 +68,6 @@ var app = builder.Build();
 app.UseSiemPipeline();
 
 app.Run();
+return 0;
 
 public partial class Program { }

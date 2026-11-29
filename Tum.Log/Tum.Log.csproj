@@ -13,12 +13,13 @@
     <NoWarn>$(NoWarn);1591</NoWarn>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <VersionPrefix>1.0.0</VersionPrefix>
-    <Authors>Pasit Tum</Authors>
-    <Company>TUM Trust Security</Company>
+    <Authors>Pasit Boonpanase, Patchanon Wongtangton</Authors>
+    <Company>Pasit Boonpanase &amp; Patchanon Wongtangton</Company>
+    <Copyright>Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton</Copyright>
     <Product>TUMLog — Sovereign Application Compliance &amp; Threat Defense Mesh (Powered by TUM)</Product>
     <Description>TUMLog is an enterprise application-layer compliance and real-time threat defense logging mesh (Powered by TUM). Features automated compliance with Thai Computer Crime Act B.E. 2560 Section 26 (90-day WORM immutable storage, NTP Stratum 1 synchronization, SHA-256 Merkle chain of custody), Thai PDPA, GDPR, and ISO/IEC 27001 (A.12.4). Includes AI Modulo-11 Thai Citizen ID and Luhn PAN redaction, bidirectional OWASP Top 10 threat detection and outbound data leak shield.</Description>
-    <PackageProjectUrl>https://github.com/PasitTum/tum-trust-security</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/PasitTum/tum-trust-security</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/TUMOhm/tum-socs</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/TUMOhm/tum-socs</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>tumlog;logging;audit;compliance;computer-crime-act;section26;pdpa;gdpr;iso27001;owasp;pii-sanitizer;threat-detection;sovereign-mesh;merkle-chain;worm-storage;powered-by-tum</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -30,6 +31,7 @@
 
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="LICENSE" Pack="true" PackagePath="\" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net5.0' and '$(ENABLE_LEGACY_NET5)' == 'true'">

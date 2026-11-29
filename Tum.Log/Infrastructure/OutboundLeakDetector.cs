@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
 using System.Collections.Generic;
@@ -59,7 +60,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 {
                     LeakType = OutboundLeakType.SecretTokenExposed,
                     MatchedPattern = "Cryptographic Private Key block detected in response body",
-                    RawSnippet = "-----BEGIN PRIVATE KEY...[SNIPPED]",
                     RedactedSnippet = "[SEC_BLOCKED: Cryptographic Private Key exfiltration prevented]",
                     Severity = "Critical",
                     TimestampUtc = DateTimeOffset.UtcNow
@@ -76,7 +76,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     {
                         LeakType = OutboundLeakType.DatabaseErrorSuppressed,
                         MatchedPattern = "Database dialect syntax error disclosure intercepted",
-                        RawSnippet = match.Value,
                         RedactedSnippet = "[SEC_SUPPRESSED: Database internal error detail concealed]",
                         Severity = "High",
                         TimestampUtc = DateTimeOffset.UtcNow
@@ -91,7 +90,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     {
                         LeakType = OutboundLeakType.StackTraceRedacted,
                         MatchedPattern = "Application exception stack trace dump intercepted",
-                        RawSnippet = match.Value,
                         RedactedSnippet = "[SEC_SUPPRESSED: Internal application stack trace concealed]",
                         Severity = "Medium",
                         TimestampUtc = DateTimeOffset.UtcNow
@@ -113,7 +111,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                         {
                             LeakType = OutboundLeakType.PiiLeakagePrevented,
                             MatchedPattern = $"Outbound PII {d.Type} leakage intercepted",
-                            RawSnippet = d.RawSnippet,
                             RedactedSnippet = d.MaskedSnippet,
                             Severity = "High",
                             TimestampUtc = DateTimeOffset.UtcNow

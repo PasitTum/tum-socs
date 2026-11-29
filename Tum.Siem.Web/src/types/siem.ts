@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 export interface SystemStatus {
   engine: string;
@@ -94,11 +95,14 @@ export interface TumLogEntry {
 
 export interface EventQueryResult {
   queryExecuted: string;
-  totalScanned: number;
+  /** null when the store did not report how many rows it read. */
+  totalScanned: number | null;
   totalMatched: number;
   executionDurationMs: number;
   items: TumLogEntry[];
   translatedSqlWhere: string;
+  /** Which store answered: full history in ClickHouse, or only the recent in-memory window. */
+  backend: 'ClickHouse' | 'InMemoryRecent';
 }
 
 export interface IngestLogResponse {

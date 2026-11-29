@@ -22,12 +22,15 @@ podAnnotations: {}
 
 podSecurityContext:
   fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
+  allowPrivilegeEscalation: false
   capabilities:
     drop:
       - ALL
-  readOnlyRootFilesystem: false
+  readOnlyRootFilesystem: true
   runAsNonRoot: true
   runAsUser: 1000
 
@@ -84,6 +87,8 @@ siemConfig:
 clickhouse:
   enabled: true
   externalEndpoint: ""
+  # Only for an external http:// endpoint on a private network; prefer https://. Ignored when enabled=true.
+  allowInsecureTransport: false
   image:
     repository: clickhouse/clickhouse-server
     tag: "24.3-alpine"
@@ -91,10 +96,10 @@ clickhouse:
   database: tum_siem
   user: tum_admin
   # Provide an existing Kubernetes Secret name or override via --set clickhouse.password=...
-  # If neither is set at install time, secret.yaml generates a random 24-char password.
+  # If neither clickhouse.existingSecret nor clickhouse.password is set at install time,
+  # secret.yaml generates a random 24-character password.
   existingSecret: ""
   existingSecretKey: "clickhouse-password"
-  password: ""
   persistence:
     size: 200Gi
     storageClass: ""

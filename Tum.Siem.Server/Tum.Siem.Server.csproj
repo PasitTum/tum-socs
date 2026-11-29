@@ -6,16 +6,20 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Tum.Siem.Server</RootNamespace>
     <AssemblyName>Tum.Siem.Server</AssemblyName>
+    <Authors>Pasit Boonpanase, Patchanon Wongtangton</Authors>
+    <Copyright>Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton</Copyright>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Tum.Log\Tum.Log.csproj" />
+    <ProjectReference Include="..\Tum.Siem.Domain\Tum.Siem.Domain.csproj" />
+    <ProjectReference Include="..\Tum.Siem.Application\Tum.Siem.Application.csproj" />
+    <ProjectReference Include="..\Tum.Siem.Infrastructure\Tum.Siem.Infrastructure.csproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Npgsql" Version="8.0.6" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="6.6.2" />
-    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.1.2" />
   </ItemGroup>
 
 </Project>

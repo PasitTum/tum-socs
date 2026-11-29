@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System.Net.Http;
 
@@ -54,6 +55,12 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         /// Gets or sets a value indicating whether this sink is enabled.
         /// </summary>
         public bool IsEnabled { get; set; } = true;
+
+        /// <summary>
+        /// Allow sending credentials over plain <c>http://</c> to a private/in-cluster host (or loopback).
+        /// External non-private hosts with credentials always require <c>https://</c>.
+        /// </summary>
+        public bool AllowInsecureTransport { get; set; }
 
         /// <summary>
         /// Gets or sets an optional custom HttpMessageHandler for mock/in-memory testing or specialized connection pooling.

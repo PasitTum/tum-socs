@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -23,11 +24,12 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Infrastructure.Identity;
 
 namespace Tum.Trust.Security.Tests;
 
@@ -1584,6 +1586,99 @@ public sealed class OAuth2OidcTests
                     Assert.Equal("Cyber Defense", callback.User.Department);
                     Assert.Equal(AdminUserRoles.ComplianceAuditor, callback.User.Role);
                 }
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void RefreshToken_Should_Preserve_Department_Reject_Deleted_Local_User_And_Isolate_Federated_Identity()
+    {
+        string dir = CreateTempDir("oidc_refresh_binding");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero));
+            var (auth, provider) = CreateProvider(dir, clock);
+            using (provider)
+            {
+                auth.CreateUser(new CreateUserRequest
+                {
+                    Username = "local.secops",
+                    Password = "LocalSecOps!2026",
+                    FullName = "Local SecOps",
+                    Role = AdminUserRoles.SocAnalyst,
+                    Department = "Incident Response"
+                }, "admin");
+
+                // 1. Local user refresh preserves Department
+                var (verifier, challenge) = CreatePkceS256Pair();
+                var authRes = provider.AuthorizeWithCredentials(new OAuth2AuthorizeRequest
+                {
+                    ClientId = OidcProviderService.DefaultClientId,
+                    RedirectUri = AllowedRedirectUri,
+                    ResponseType = "code",
+                    CodeChallenge = challenge,
+                    CodeChallengeMethod = "S256",
+                    Username = "local.secops",
+                    Password = "LocalSecOps!2026"
+                }, TestIssuer);
+                Assert.True(authRes.Succeeded);
+
+                var tokenRes = provider.ExchangeToken(new OAuth2TokenRequest
+                {
+                    GrantType = "authorization_code",
+                    Code = authRes.Value!.Code,
+                    ClientId = OidcProviderService.DefaultClientId,
+                    RedirectUri = AllowedRedirectUri,
+                    CodeVerifier = verifier
+                }, TestIssuer);
+                Assert.True(tokenRes.Succeeded);
+
+                var refreshedLocal = provider.ExchangeToken(new OAuth2TokenRequest
+                {
+                    GrantType = "refresh_token",
+                    RefreshToken = tokenRes.Value!.RefreshToken,
+                    ClientId = OidcProviderService.DefaultClientId
+                }, TestIssuer);
+                Assert.True(refreshedLocal.Succeeded);
+                Assert.NotNull(refreshedLocal.Value?.User);
+                Assert.Equal("Incident Response", refreshedLocal.Value!.User!.Department);
+
+                // 2. Deleted local user refresh MUST fail closed
+                Assert.True(auth.DeleteUser("local.secops", "admin").Deleted);
+                var deletedLocalRefresh = provider.ExchangeToken(new OAuth2TokenRequest
+                {
+                    GrantType = "refresh_token",
+                    RefreshToken = refreshedLocal.Value!.RefreshToken,
+                    ClientId = OidcProviderService.DefaultClientId
+                }, TestIssuer);
+                Assert.False(deletedLocalRefresh.Succeeded);
+                Assert.Equal("invalid_grant", deletedLocalRefresh.Error);
+
+                // 3. Federated session sharing a local username must NOT inherit local permissions
+                var fedTokens = provider.IssueTokensForFederatedUser(new OidcUserIdentity
+                {
+                    Username = "admin",
+                    FullName = "Federated Auditor",
+                    Role = AdminUserRoles.ComplianceAuditor,
+                    Department = "External Audit",
+                    ExternalProvider = "Keycloak",
+                    ExternalSubject = "ext-sub-999"
+                }, TestIssuer);
+
+                var fedRefresh = provider.ExchangeToken(new OAuth2TokenRequest
+                {
+                    GrantType = "refresh_token",
+                    RefreshToken = fedTokens.RefreshToken,
+                    ClientId = OidcProviderService.DefaultClientId
+                }, TestIssuer);
+                Assert.True(fedRefresh.Succeeded);
+                Assert.NotNull(fedRefresh.Value?.User);
+                Assert.Equal(AdminUserRoles.ComplianceAuditor, fedRefresh.Value!.User!.Role);
+                Assert.Equal("External Audit", fedRefresh.Value.User.Department);
             }
         }
         finally

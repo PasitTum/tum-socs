@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
 using System.Collections.Generic;
@@ -150,5 +151,11 @@ namespace Tum.Trust.Security.Core.Models.Logging
             ComplianceStandard.ThaiPdpa |
             ComplianceStandard.Gdpr |
             ComplianceStandard.Iso27001;
+
+        /// <summary>
+        /// Gets or sets the ledger hash format this entry was sealed with. <c>0</c> (absent in older ledger
+        /// lines) and <c>1</c> mean the original format; the ledger sets the current version on append.
+        /// </summary>
+        public int HashVersion { get; set; }
     }
 }

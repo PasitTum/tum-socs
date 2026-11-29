@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Copy, Check, ChevronDown, ChevronRight, Cpu, Briefcase } from 'lucide-react';
@@ -180,8 +181,17 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           {result && (
             <div className="flex flex-wrap items-center gap-3 font-tabular text-[11px] text-[var(--ink-secondary)]">
               <span>Matched: <strong className="text-[var(--ink-primary)]">{result.totalMatched}</strong></span>
-              <span>Scanned: <strong className="text-[var(--ink-primary)]">{result.totalScanned}</strong></span>
+              <span>Scanned: <strong className="text-[var(--ink-primary)]">{result.totalScanned ?? '—'}</strong></span>
               <span>Duration: <strong className="text-[var(--state-verified)]">{result.executionDurationMs.toFixed(2)} ms</strong></span>
+              <span
+                title={result.backend === 'ClickHouse'
+                  ? 'Searched the full history in ClickHouse'
+                  : 'ClickHouse is not configured: only the most recent in-memory events were searched'}
+              >
+                Source: <strong className="text-[var(--ink-primary)]">
+                  {result.backend === 'ClickHouse' ? 'ClickHouse (full history)' : 'Recent events only'}
+                </strong>
+              </span>
             </div>
           )}
         </div>

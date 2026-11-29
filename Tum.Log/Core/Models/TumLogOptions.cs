@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System.Collections.Generic;
 
@@ -70,6 +71,16 @@ namespace Tum.Trust.Security.Core.Models.Logging
         /// Gets or sets the local or mounted directory path where immutable log files are securely appended.
         /// </summary>
         public string StorageDirectory { get; set; } = "./tum_logs";
+
+        /// <summary>
+        /// Gets or sets how many of the most recent ledger entries are returned to live feeds and dashboards.
+        /// The ledger files on disk always hold the full history; this only bounds RAM.
+        /// <para>
+        /// Memory sizing: the window is trimmed in batches, so up to 25% more entries (12,500 for the default
+        /// 10,000) are retained between trims. Reads never return more than this value.
+        /// </para>
+        /// </summary>
+        public int RecentEntryCacheSize { get; set; } = 10_000;
 
         /// <summary>
         /// Gets or sets the capacity of the high-speed lock-free ring buffer channel.

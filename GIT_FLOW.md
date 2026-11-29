@@ -1,81 +1,77 @@
-﻿# TUM Group โ€” Git Flow Branching & Release Strategy
+﻿# TUM-SOCS — Git Flow Branching & Release Strategy
 
-This repository strictly enforces the **Git Flow** workflow adapted for TUM Group's enterprise sovereign identity, quantum resilience, cyber telemetry, and governance ecosystems.
+- **Repository:** `TUMOhm/tum-socs`
+- **Governance Baseline:** [RFC-DOCS-001](docs/RFC-DOCS-001.md) · [AGENTS.md](AGENTS.md)
+
+This repository follows the **Git Flow** branching model enforced by GitHub branch governance and CI gates.
 
 ---
 
 ## 1. Core Branch Architecture
 
-| Branch | Lifecycle | Source | Merges Into | Purpose | Direct Commit Allowed? |
+| Branch | Lifecycle | Source | Merges Into | Purpose | Direct Push / Commit? |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| main | Permanent | - | - | Production-ready, signed tags (X.Y.Z). Only merges from elease/* and hotfix/*. | โ **Strictly Prohibited** |
-| develop | Permanent | main | main (via release) | Primary integration branch for active development. Nightly builds & test suites. | โ **PR / Merge Only** |
-| eature/* | Ephemeral | develop | develop | New capabilities, providers, components. Format: eature/<ticket-key>-<short-description> | โ… Allowed by Feature Owner |
-| elease/* | Ephemeral | develop | main & develop | Release stabilization, version bumps, release notes. Format: elease/v<version> | โ… Fixes only |
-| hotfix/* | Ephemeral | main | main & develop | Critical production bug fixes. Format: hotfix/<ticket-key>-<short-description> | โ… Hotfix Owner |
-| ugfix/* | Ephemeral | develop | develop | Non-critical bug fixes during development. Format: ugfix/<ticket-key>-<description> | โ… Bugfix Owner |
+| `main` | Permanent | — | — | Production-ready releases (`vX.Y.Z`). Receives merges from `develop`, `release/*`, or `hotfix/*` only. | **Strictly Prohibited** |
+| `develop` | Permanent | `main` | `main` | Primary integration branch. Protected by Ruleset `develop-pr-and-ci`. | **PR Only (No Direct Push)** |
+| `feature/*` | Ephemeral | `develop` | `develop` | New capabilities, connectors, parsers, or UI views (`feature/<short-desc>` or `feature/SCRUM-XX-<desc>`). | Allowed in branch |
+| `docs/*` | Ephemeral | `develop` | `develop` | Documentation updates (`docs/<category>`). | Allowed in branch |
+| `bugfix/*` / `fix/*` | Ephemeral | `develop` | `develop` | Defect and security fixes during active development. | Allowed in branch |
+| `release/*` | Ephemeral | `develop` | `main` & `develop` | Release stabilization, version bumps, release notes (`release/v<version>`). | Stabilization fixes only |
+| `hotfix/*` | Ephemeral | `main` | `main` & `develop` | Urgent production security or operational patches. | Hotfix owner only |
 
 ---
 
-## 2. Standard Branch Naming Conventions
+## 2. Active Branch Governance Rules (`TUMOhm/tum-socs`)
 
-All branch names must include the Jira Issue Key or GitHub Issue number where applicable:
+| Branch | Protection Mechanism | Required Checks | Human Approval Gate | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`main`** | Classic Branch Protection | `Build & Test (.NET 8.0 LTS)` | **1 Approval Required** (`dismiss_stale_reviews: true`) | Mandatory human sign-off before production promotion. |
+| **`develop`** | Ruleset `develop-pr-and-ci` | `Build & Test (.NET 8.0 LTS)` | Requires Pull Request (`deletion` & force-push blocked) | `0` approvals currently configured for the two-maintainer org bootstrap; restore `1` approval + `Admin`/`Maintain` bypass when onboarding external `write` collaborators. |
 
-- **Features**: eature/SCRUM-123-oauth-pkce-hardening
-- **Releases**: elease/v1.2.0
-- **Hotfixes**: hotfix/SCRUM-124-null-pointer-token-validator
-- **Bugfixes**: ugfix/SCRUM-125-fix-pcsc-reader-timeout
-
----
-
-## 3. Git Flow CLI Quick Reference
-
-This repository is pre-configured for git-flow (AVH Edition):
-
-### Starting & Finishing a Feature
-`ash
-# 1. Start feature from develop
-git flow feature start SCRUM-123-new-provider
-
-# 2. Make commits following Conventional Commits (feat, fix, refactor, test)
-git commit -m "feat(provider): add sovereign trust anchor connector"
-
-# 3. Finish feature (merges into develop, deletes feature branch)
-git flow feature finish SCRUM-123-new-provider
-`
-
-### Preparing a Release
-`ash
-# 1. Start release from develop
-git flow release start v1.2.0
-
-# 2. Bump version in .csproj / docs / package.json
-# Run verification loop: dotnet test, dotnet format
-
-# 3. Finish release (merges into main with tag, merges back to develop)
-git flow release finish v1.2.0
-`
-
-### Production Emergency Hotfix
-`ash
-# 1. Start hotfix from main
-git flow hotfix start SCRUM-124-critical-security-patch
-
-# 2. Implement fix and verify
-git commit -m "security(core): patch token audience bypass"
-
-# 3. Finish hotfix (merges into main with tag, and back into develop)
-git flow hotfix finish SCRUM-124-critical-security-patch
-`
+Additional automated scans (`CodeQL`, `Trivy`, `Lint, Typecheck & Build (Tum.Siem.Web)`, `Helm, Scripts & Stress Harness Validation`, and `CodeRabbit`) execute on Pull Requests targeting `main` and `develop`.
 
 ---
 
-## 4. Orca & Multi-Project Integration
+## 3. Standard Developer Workflow
 
-In the Orca multi-project orchestrator:
-- The default base ref for all worktrees is set to develop (efs/heads/develop).
-- When launching new agent sessions or creating worktrees:
-  `ash
-  orca worktree create --repo <repo> --name feature-scrum-123 --agent antigravity --prompt "Implement ..."
-  `
-- **Autonomous Jira & GitHub Sync**: Every feature branch and PR MUST reference the matching Jira Issue (SCRUM-XX) and GitHub Issue.
+### Starting a Feature, Fix, or Docs Branch
+
+```bash
+# Always branch from up-to-date develop
+git checkout develop
+git pull origin develop
+git checkout -b feature/<short-description>
+```
+
+### Commit Message Convention (Conventional Commits)
+
+Use clear Conventional Commits prefixes:
+- `feat(<scope>):` new capability or integration
+- `fix(<scope>):` bug or security fix
+- `refactor(<scope>):` behavior-preserving architectural refactor
+- `docs(<scope>):` documentation changes
+- `test(<scope>):` test coverage or regression tests
+- `ci(<scope>):` CI/CD or security scan workflow updates
+- `chore(<scope>):` build/tooling maintenance
+
+### Pull Request Checklist
+
+1. Run local backend and/or frontend verification gates (see [TESTING.md](docs/development/TESTING.md)).
+2. Keep Clean Architecture boundaries intact (`CleanArchitectureTests` must pass).
+3. Address or explicitly triage CodeRabbit / CodeQL / Trivy findings before merging.
+4. Use **Squash and Merge** on feature/fix/docs PRs into `develop` and delete merged branches.
+
+---
+
+## 4. Production Release & Hotfix Promotion
+
+### Promoting `develop` -> `main`
+1. Ensure all open PRs for the target release milestone have landed on `develop` and CI is green.
+2. Open a Release PR (`develop` -> `main`, or `release/vX.Y.Z` -> `main`).
+3. Verify CI (`Build & Test (.NET 8.0 LTS)`), `CodeQL`, `Trivy`, and independent human approval (`1 approval`).
+4. Merge into `main` and tag the release cleanly (`vX.Y.Z`).
+
+### Urgent Production Hotfix
+1. Branch `hotfix/<issue>` from `main`.
+2. Fix, add regression test, verify locally, and open PR into `main` (requires human review + Level 2 DoA if touching security boundaries per [AGENTS.md](AGENTS.md)).
+3. After merging into `main`, backport cleanly into `develop` via PR.

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -20,14 +21,13 @@ using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
-using Tum.Siem.Server.Configuration;
 using Tum.Siem.Server.Controllers;
-using Tum.Siem.Server.DTOs.Requests;
-using Tum.Siem.Server.DTOs.Responses;
 using Tum.Siem.Server.Extensions;
-using Tum.Siem.Server.Models;
-using Tum.Siem.Server.Services;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Audit;
+using Tum.Siem.Infrastructure.Audit;
 
 namespace Tum.Trust.Security.Tests;
 
@@ -240,6 +240,132 @@ public sealed class WebAuditTests
                 await app.DisposeAsync();
             }
 
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task WebAuditService_Should_Verify_Legacy_V1_Records_Alongside_V2_Records()
+    {
+        string dir = CreateTempDir("web_audit_legacy_v1");
+        try
+        {
+            var ts = new DateTimeOffset(2026, 11, 20, 8, 0, 0, TimeSpan.Zero);
+            string genesis = new('0', 64);
+            string v1Canonical = string.Join("|",
+                "evt-legacy-1",
+                ts.ToUniversalTime().ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                "AUTH_LOGIN",
+                "admin",
+                "Administrator",
+                "POST",
+                "/api/auth/login",
+                string.Empty,
+                "200",
+                "127.0.0.1",
+                WebAuditOutcomes.Success,
+                genesis);
+            string v1Hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(v1Canonical))).ToLowerInvariant();
+
+            string legacyLine = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                eventId = "evt-legacy-1",
+                timestampUtc = ts,
+                eventType = "AUTH_LOGIN",
+                username = "admin",
+                userRole = "Administrator",
+                httpMethod = "POST",
+                requestPath = "/api/auth/login",
+                queryStringMasked = string.Empty,
+                statusCode = 200,
+                clientIp = "127.0.0.1",
+                outcome = WebAuditOutcomes.Success,
+                previousHashSha256 = genesis,
+                integrityHashSha256 = v1Hash
+            });
+
+            await File.WriteAllTextAsync(Path.Combine(dir, "web_audit_logs.jsonl"), legacyLine + "\n", Encoding.UTF8);
+
+            var svc = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance);
+
+            var v2Record = await svc.RecordAsync(new WebAuditEventRecord
+            {
+                EventId = "evt-v2-1",
+                TimestampUtc = ts.AddSeconds(5),
+                EventType = "USER_UPDATED",
+                Username = "admin",
+                UserRole = "Administrator",
+                HttpMethod = "PUT",
+                RequestPath = "/api/users/analyst",
+                ActionCategory = "Identity",
+                ActionSummary = "Updated user",
+                EventSeverity = "High",
+                StatusCode = 200,
+                ClientIp = "127.0.0.1",
+                Outcome = WebAuditOutcomes.Success
+            });
+
+            Assert.Equal(2, v2Record.HashVersion);
+            Assert.Equal(v1Hash, v2Record.PreviousHashSha256);
+
+            var reloaded = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance);
+            var query = reloaded.Query(new WebAuditQueryFilter { Limit = 10 });
+            Assert.True(query.Summary.HashChainValid);
+            Assert.Equal(2, query.Events.Count);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task WebAuditService_Should_Detect_Delimiter_Shift_Between_Summary_And_Description()
+    {
+        string dir = CreateTempDir("web_audit_delimiter_shift");
+        try
+        {
+            var svc = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance);
+
+            await svc.RecordAsync(new WebAuditEventRecord
+            {
+                EventId = "evt-v2-delim",
+                TimestampUtc = new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero),
+                EventType = "USER_UPDATED",
+                Username = "admin",
+                UserRole = "Administrator",
+                HttpMethod = "PUT",
+                RequestPath = "/api/users/analyst",
+                ActionCategory = "Identity",
+                ActionSummary = "Updated|user",
+                ActionDescription = "approved",
+                EventSeverity = "High",
+                StatusCode = 200,
+                ClientIp = "127.0.0.1",
+                Outcome = WebAuditOutcomes.Success
+            });
+
+            string jsonlPath = Path.Combine(dir, "web_audit_logs.jsonl");
+            string original = await File.ReadAllTextAsync(jsonlPath, Encoding.UTF8);
+            string mutated = original
+                .Replace("\"Updated|user\"", "\"Updated\"", StringComparison.Ordinal)
+                .Replace("\"approved\"", "\"user|approved\"", StringComparison.Ordinal);
+            Assert.NotEqual(original, mutated);
+            await File.WriteAllTextAsync(jsonlPath, mutated, Encoding.UTF8);
+
+            var reloaded = new WebAuditService(
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                NullLogger<WebAuditService>.Instance);
+            Assert.False(reloaded.Query(new WebAuditQueryFilter()).Summary.HashChainValid);
+        }
+        finally
+        {
             CleanupDir(dir);
         }
     }
