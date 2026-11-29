@@ -157,13 +157,13 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         if (!IsRuleRegistered(rule.Id))
         {
             throw new InvalidOperationException(
-                $"Sigma rule '{rule.Title}' ({rule.Id}) was rejected by the compiler due to unmapped field names or an invalid condition expression.");
+                $"Sigma rule '{rule.Title}' ({rule.Id}) was rejected: unmapped field names, an invalid condition expression, or an id/name that collides with another rule.");
         }
 
         PersistCustomRule(rule);
         UpdateRuleStatePersistence(rule.Id, enabled: true, removeOnlyIfPresent: true);
 
-        _logger.LogInformation("Dynamically registered and persisted custom Sigma rule '{Title}' ({Id})", rule.Title, rule.Id);
+        _logger.LogInformation("Dynamically registered and persisted custom Sigma rule '{Title}' ({Id})", SigmaLogText.Sanitize(rule.Title), SigmaLogText.Sanitize(rule.Id));
         return rule;
     }
 
@@ -298,7 +298,7 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Removed Sigma rule '{RuleId}' from engine, but failed to clean up disk artifact.", trimmedId);
+                _logger.LogWarning(ex, "Removed Sigma rule '{RuleId}' from engine, but failed to clean up disk artifact.", SigmaLogText.Sanitize(trimmedId));
             }
         }
 
@@ -502,7 +502,7 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
                     Title = rule.Title,
                     Level = rule.Level.ToString().ToLowerInvariant()
                 });
-                _logger.LogInformation("Imported and persisted custom Sigma rule '{Title}' ({Id}) from {Source}", rule.Title, rule.Id, label);
+                _logger.LogInformation("Imported and persisted custom Sigma rule '{Title}' ({Id}) from {Source}", SigmaLogText.Sanitize(rule.Title), SigmaLogText.Sanitize(rule.Id), SigmaLogText.Sanitize(label));
             }
             catch (Exception ex)
             {
