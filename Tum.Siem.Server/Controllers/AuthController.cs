@@ -40,22 +40,14 @@ public sealed class AuthController : ControllerBase
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public IActionResult Login([FromBody] LoginRequest? request)
     {
-        if (request == null)
+        var effectiveRequest = request ?? new LoginRequest();
+
+        if (HttpContext != null && !string.IsNullOrWhiteSpace(effectiveRequest.Username))
         {
-            return Unauthorized(new ProblemDetails
-            {
-                Title = "Authentication Required",
-                Detail = "Username and password must be provided.",
-                Status = StatusCodes.Status401Unauthorized
-            });
+            HttpContext.Items[WebAuditMiddleware.AuditActorUsernameKey] = effectiveRequest.Username.Trim();
         }
 
-        if (HttpContext != null && !string.IsNullOrWhiteSpace(request.Username))
-        {
-            HttpContext.Items[WebAuditMiddleware.AuditActorUsernameKey] = request.Username.Trim();
-        }
-
-        var response = _authService.Authenticate(request);
+        var response = _authService.Authenticate(effectiveRequest);
         if (response == null)
         {
             return Unauthorized(new ProblemDetails

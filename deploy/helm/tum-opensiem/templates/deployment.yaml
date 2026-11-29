@@ -84,6 +84,8 @@ spec:
           volumeMounts:
             - name: worm-data
               mountPath: {{ .Values.persistence.mountPath }}
+            - name: tmp
+              mountPath: /tmp
             - name: config-volume
               mountPath: /app/appsettings.Production.json
               subPath: appsettings.Production.json
@@ -95,6 +97,8 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        - name: tmp
+          emptyDir: {}
         - name: config-volume
           configMap:
             name: {{ include "tum-opensiem.fullname" . }}-config
