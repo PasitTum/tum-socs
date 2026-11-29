@@ -54,6 +54,39 @@ public sealed class AiEvalTests : IAsyncLifetime
         public Task<AiConnectionTestResponse> TestConnectionAsync(UpdateAiProviderConfigRequest? overrideRequest = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
+    /// <summary>Answers correctly, but its model changes halfway through the run (a config change mid-run).</summary>
+    private sealed class SwitchingAnalyzer : IAiThreatAnalyzerService
+    {
+        private int _calls;
+        public Task<AiThreatAnalysisResponse> AnalyzeAsync(AnalyzeAttackRequest request, CancellationToken cancellationToken = default, string? actor = null)
+        {
+            var c = AiEvalService.DefaultCases.Single(x => x.Event.PayloadSanitized == request.Event!.PayloadSanitized);
+            return Task.FromResult(new AiThreatAnalysisResponse
+            {
+                Provider = "ollama",
+                Model = _calls++ < 4 ? "model-a" : "model-b",
+                AttackClassification = "Attack",
+                SeverityAssessment = c.ExpectedMinSeverity,
+                MitreTechniques = c.ExpectedTechniques.ToList()
+            });
+        }
+
+        public AiProviderConfigResponse GetConfig() => throw new NotSupportedException();
+        public Task<AiProviderConfigResponse> UpdateConfigAsync(UpdateAiProviderConfigRequest request, CancellationToken cancellationToken = default, string? actor = null) => throw new NotSupportedException();
+        public Task<AiConnectionTestResponse> TestConnectionAsync(UpdateAiProviderConfigRequest? overrideRequest = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
+    /// <summary>Always answers with unstructured prose.</summary>
+    private sealed class ProseAnalyzer : IAiThreatAnalyzerService
+    {
+        public Task<AiThreatAnalysisResponse> AnalyzeAsync(AnalyzeAttackRequest request, CancellationToken cancellationToken = default, string? actor = null)
+            => Task.FromResult(new AiThreatAnalysisResponse { Provider = "ollama", Model = "prose", AttackClassification = "Unstructured Response" });
+
+        public AiProviderConfigResponse GetConfig() => throw new NotSupportedException();
+        public Task<AiProviderConfigResponse> UpdateConfigAsync(UpdateAiProviderConfigRequest request, CancellationToken cancellationToken = default, string? actor = null) => throw new NotSupportedException();
+        public Task<AiConnectionTestResponse> TestConnectionAsync(UpdateAiProviderConfigRequest? overrideRequest = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ai_eval_" + Guid.NewGuid().ToString("N"));
     private WebApplication? _app;
 
@@ -138,5 +171,41 @@ public sealed class AiEvalTests : IAsyncLifetime
         Assert.False(Score(new() { AttackClassification = "Unstructured Response", SeverityAssessment = "Critical", MitreTechniques = ["T1486"] }).Passed);
         Assert.False(Score(new() { AttackClassification = "Ransomware", SeverityAssessment = "High", MitreTechniques = ["T1486"] }).Passed);   // below Critical
         Assert.False(Score(new() { AttackClassification = "Ransomware", SeverityAssessment = "Critical", MitreTechniques = ["T1059"] }).Passed);
+    }
+
+    [Fact]
+    public async Task A_Run_Whose_Model_Changed_Midway_Is_Mixed_And_Cannot_Be_Promoted()
+    {
+        var service = Service(new SwitchingAnalyzer());
+        var report = await service.RunAsync("admin");
+
+        Assert.Equal("mixed", report.Provider);
+        Assert.False(report.GatePassed);
+        Assert.Null(report.BaselineAccuracyPercent);
+        Assert.Throws<InvalidOperationException>(() => service.PromoteLastAsBaseline("admin"));
+    }
+
+    [Fact]
+    public async Task An_All_Unstructured_Run_Cannot_Become_A_Baseline()
+    {
+        var service = Service(new ProseAnalyzer());
+        var report = await service.RunAsync("admin");
+
+        Assert.Equal(0, report.AccuracyPercent);
+        var ex = Assert.Throws<InvalidOperationException>(() => service.PromoteLastAsBaseline("admin"));
+        Assert.Contains("schema-invalid", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_Baseline_That_Cannot_Be_Saved_Is_Not_Active_And_The_Failure_Is_Audited()
+    {
+        var service = Service(new ReplayAnalyzer("llama-z"));
+        await service.RunAsync("admin");
+        Directory.CreateDirectory(Path.Combine(_dir, "ai_eval_baselines.json.tmp"));   // the temp file can't be written
+
+        Assert.Throws<InvalidOperationException>(() => service.PromoteLastAsBaseline("admin"));
+        Assert.Null((await Service(new ReplayAnalyzer("llama-z")).RunAsync("admin")).BaselineAccuracyPercent);
+        var ledger = await _app!.Services.GetRequiredService<ITamperProofLogStorage>().GetRecentEntriesAsync(50);
+        Assert.Contains(ledger, e => e.EventName == "AI.EVAL_BASELINE_FAILED");
     }
 }

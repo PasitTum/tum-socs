@@ -63,15 +63,12 @@ public sealed class AiEvalService : IAiEvalService
     public async Task<AiEvalReportDto> RunAsync(string? actor, CancellationToken cancellationToken = default)
     {
         var results = new List<AiEvalCaseResultDto>();
-        string provider = string.Empty, model = string.Empty;
         foreach (var c in _cases)
         {
             try
             {
                 var analysis = await _ai.AnalyzeAsync(new AnalyzeAttackRequest { Mode = "event", Event = c.Event, Language = "en" }, cancellationToken, actor).ConfigureAwait(false);
-                provider = analysis.Provider;
-                model = analysis.Model;
-                results.Add(Score(c, analysis));
+                results.Add(Score(c, analysis) with { Provider = analysis.Provider, Model = analysis.Model });
             }
             catch (Exception ex) when (ex is not OperationCanceledException and not AiProviderUnconfiguredException)
             {
@@ -79,10 +76,15 @@ public sealed class AiEvalService : IAiEvalService
             }
         }
 
+        // One identity per report: if the configuration changed mid-run the results are mixed and can't be compared or promoted.
+        var identities = results.Where(r => r.Error == null).Select(r => (r.Provider, r.Model)).Distinct().ToList();
+        bool mixed = identities.Count > 1;
+        string provider = identities.Count == 1 ? identities[0].Provider : mixed ? "mixed" : string.Empty;
+        string model = identities.Count == 1 ? identities[0].Model : mixed ? string.Join(" + ", identities.Select(i => $"{i.Provider}/{i.Model}")) : string.Empty;
         double accuracy = results.Count == 0 ? 0 : Math.Round(100.0 * results.Count(r => r.Passed) / results.Count, 1);
-        double? baseline = Baselines().TryGetValue(Key(provider, model), out double stored) ? stored : null;   // not 0 when absent
+        double? baseline = !mixed && Baselines().TryGetValue(Key(provider, model), out double stored) ? stored : null;   // not 0 when absent
         double? drift = baseline is { } b ? Math.Round(accuracy - b, 1) : null;
-        bool passed = drift is { } d ? d >= -MaxDriftPoints : accuracy >= MinAccuracyPercent;
+        bool passed = !mixed && (drift is { } d ? d >= -MaxDriftPoints : accuracy >= MinAccuracyPercent);
         var report = new AiEvalReportDto
         {
             Provider = provider,
@@ -95,7 +97,7 @@ public sealed class AiEvalService : IAiEvalService
             BaselineAccuracyPercent = baseline,
             DriftPoints = drift,
             GatePassed = passed,
-            GateReason = drift is { } dd
+            GateReason = mixed ? "The provider/model changed during the run; results are mixed and can't be gated." : drift is { } dd
                 ? passed ? $"Within {MaxDriftPoints} points of the baseline ({dd:+0.0;-0.0;0} points)." : $"Accuracy dropped {-dd:0.0} points below the baseline (limit {MaxDriftPoints})."
                 : passed ? $"No baseline yet; accuracy meets the {MinAccuracyPercent}% floor." : $"No baseline yet; accuracy is below the {MinAccuracyPercent}% floor."
         };
@@ -127,24 +129,45 @@ public sealed class AiEvalService : IAiEvalService
             throw new InvalidOperationException("The last run had provider errors; it can't become a baseline.");
         }
 
-        lock (_lock)
+        if (last.Cases.Any(c => !c.SchemaValid))
         {
-            var baselines = Baselines();
-            baselines[Key(last.Provider, last.Model)] = last.AccuracyPercent;
-            string tmp = _baselinePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(baselines, Json));
-            File.Move(tmp, _baselinePath, overwrite: true);
+            throw new InvalidOperationException("The last run had unstructured (schema-invalid) answers; it can't become a baseline.");
         }
 
-        _ledger.AppendEntryAsync(new TumLogEntry
+        if (last.Cases.Select(c => (c.Provider, c.Model)).Distinct().Count() > 1)
         {
-            EventName = "AI.EVAL_BASELINE",
-            StandardAction = "AI.EVAL_BASELINE",
+            throw new InvalidOperationException("The provider/model changed during the last run; it can't become a baseline.");
+        }
+
+        TumLogEntry Entry(string eventName, string note) => new()
+        {
+            EventName = eventName,
+            StandardAction = eventName,
             Category = LogCategory.AuditTrail,
             ApplicationName = "TUM-SIEM-AI",
             UserId = actor,
-            PayloadSanitized = $"provider={last.Provider} model={last.Model} baseline={last.AccuracyPercent.ToString(CultureInfo.InvariantCulture)}"
-        }, CancellationToken.None).GetAwaiter().GetResult();
+            PayloadSanitized = $"provider={last.Provider} model={last.Model} baseline={last.AccuracyPercent.ToString(CultureInfo.InvariantCulture)} {note}"
+        };
+
+        lock (_lock)
+        {
+            // Audit first: if the ledger refuses, the baseline doesn't change. If the file write then fails, the
+            // promotion record is followed by a failure record, so no unaudited baseline is ever active.
+            _ledger.AppendEntryAsync(Entry("AI.EVAL_BASELINE", "status=promoting"), CancellationToken.None).GetAwaiter().GetResult();
+            try
+            {
+                var baselines = Baselines();
+                baselines[Key(last.Provider, last.Model)] = last.AccuracyPercent;
+                string tmp = _baselinePath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(baselines, Json));
+                File.Move(tmp, _baselinePath, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _ledger.AppendEntryAsync(Entry("AI.EVAL_BASELINE_FAILED", "status=not-applied"), CancellationToken.None).GetAwaiter().GetResult();
+                throw new InvalidOperationException("The baseline could not be saved; the previous baseline stays active.", ex);
+            }
+        }
         return last with { BaselineAccuracyPercent = last.AccuracyPercent, DriftPoints = 0, GatePassed = true, GateReason = "Promoted as the baseline." };
     }
 

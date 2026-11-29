@@ -23,6 +23,10 @@ public sealed record AiEvalCaseDto
 public sealed record AiEvalCaseResultDto
 {
     public string Id { get; init; } = string.Empty;
+
+    /// <summary>The provider and model that answered this case (a run must have one identity to be gated or promoted).</summary>
+    public string Provider { get; init; } = string.Empty;
+    public string Model { get; init; } = string.Empty;
     public bool Passed { get; init; }
     public bool SchemaValid { get; init; }
     public bool SeverityOk { get; init; }
