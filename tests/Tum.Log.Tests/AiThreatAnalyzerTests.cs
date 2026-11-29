@@ -1336,8 +1336,10 @@ public sealed class AiThreatAnalyzerTests
         }
     }
 
-    [Fact]
-    public async Task A_Forged_Marker_In_The_Raw_Custom_Question_Is_Redacted()
+    [Theory]
+    [InlineData("Authorization:[REDACTED_CREDENTIAL]\"Digest response=\"questionDigestSecret\"\"")]
+    [InlineData("Authorization:Digest response=\"questionDigestSecret")]   // no space, unmatched quote
+    public async Task A_Header_Credential_In_The_Raw_Custom_Question_Is_Redacted(string question)
     {
         string dir = CreateTempDir();
         try
@@ -1352,7 +1354,7 @@ public sealed class AiThreatAnalyzerTests
             var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
             {
                 Mode = "event",
-                CustomQuestion = "Authorization:[REDACTED_CREDENTIAL]\"Digest response=\"questionDigestSecret\"\"",
+                CustomQuestion = question,
                 Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
             });
 
