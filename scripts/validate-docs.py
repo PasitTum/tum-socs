@@ -142,41 +142,94 @@ class _ImgSrcParser(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
-def strip_inline_code_spans(text: str) -> str:
-    """Blank out CommonMark inline backtick code spans while preserving newlines and line counts."""
+def _find_html_tag_end(text: str, start: int) -> int:
+    """Return exclusive end index of an HTML comment or open/close tag starting at `start`, or -1."""
+    n = len(text)
+    if text.startswith("<!--", start):
+        close = text.find("-->", start + 4)
+        return close + 3 if close != -1 else -1
+
+    pos = start + 1
+    if pos < n and text[pos] == "/":
+        pos += 1
+    if pos >= n or not text[pos].isalpha():
+        return -1
+
+    quote: str | None = None
+    while pos < n:
+        ch = text[pos]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == ">":
+                return pos + 1
+            elif ch == "<":
+                return -1
+        pos += 1
+    return -1
+
+
+def _strip_inline_code_in_block(block: str) -> str:
+    """Blank out CommonMark inline code spans within a single non-blank paragraph block."""
     out: list[str] = []
     i = 0
-    n = len(text)
+    n = len(block)
     while i < n:
-        if text[i] != "`":
-            out.append(text[i])
+        ch = block[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(block[i : i + 2])
+            i += 2
+            continue
+
+        if ch == "<":
+            tag_end = _find_html_tag_end(block, i)
+            if tag_end != -1:
+                out.append(block[i:tag_end])
+                i = tag_end
+                continue
+
+        if ch != "`":
+            out.append(ch)
             i += 1
             continue
+
         tick_start = i
-        while i < n and text[i] == "`":
+        while i < n and block[i] == "`":
             i += 1
         tick_len = i - tick_start
-        # Find matching closing run of exact length tick_len
         search_pos = i
         matched_end = -1
         while search_pos < n:
-            idx = text.find("`", search_pos)
+            idx = block.find("`", search_pos)
             if idx == -1:
                 break
             run_end = idx
-            while run_end < n and text[run_end] == "`":
+            while run_end < n and block[run_end] == "`":
                 run_end += 1
             if run_end - idx == tick_len:
                 matched_end = run_end
                 break
             search_pos = run_end
+
         if matched_end != -1:
-            span = text[tick_start:matched_end]
-            out.append("".join("\n" if ch == "\n" else " " for ch in span))
+            span = block[tick_start:matched_end]
+            out.append("".join("\n" if c == "\n" else " " for c in span))
             i = matched_end
         else:
-            out.append(text[tick_start:i])
+            out.append(block[tick_start:i])
     return "".join(out)
+
+
+def strip_inline_code_spans(text: str) -> str:
+    """Blank out CommonMark inline backtick code spans per paragraph block, preserving line numbers."""
+    parts = re.split(r"(\n[ \t]*\n)", text)
+    return "".join(
+        part if idx % 2 == 1 else _strip_inline_code_in_block(part)
+        for idx, part in enumerate(parts)
+    )
 
 
 def extract_img_srcs(html_block: str, start_line: int) -> list[tuple[int, str]]:
@@ -418,6 +471,24 @@ def run_self_tests() -> int:
             'Use `<script>` here.\n<img src="missing-after-script.png" />\n',
             root,
             "missing-after-script.png",
+        )
+        expect_fail(
+            "escaped-backticks-around-broken-img",
+            'Escaped \\` <img src="missing-escaped.png" /> \\`\n',
+            root,
+            "missing-escaped.png",
+        )
+        expect_fail(
+            "unclosed-backtick-across-blank-line",
+            'Literal `\n\n<img src="missing-across-blocks.png" />\n\nAnother `\n',
+            root,
+            "missing-across-blocks.png",
+        )
+        expect_fail(
+            "backticks-inside-html-img-attrs",
+            '<img alt="`left`" src="missing-in-backtick-attrs.png" title="`right`" />\n',
+            root,
+            "missing-in-backtick-attrs.png",
         )
 
         # YAML duplicate-key & YAML 1.2 GitHub-compatible passing controls
