@@ -194,8 +194,20 @@ public sealed class OAuth2OidcController : ControllerBase
             });
         }
 
-        bool revoked = _oidcProvider.RevokeToken(revokeRequest.Token);
-        return Ok(new { revoked });
+        try
+        {
+            bool revoked = _oidcProvider.RevokeToken(revokeRequest.Token);
+            return Ok(new { revoked });
+        }
+        catch (OidcRevocationStorageException ex)
+        {
+            // RFC 7009 clients ignore the body of a 200: only a 503 tells them the token is still live and to retry.
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new OAuth2ErrorResponse
+            {
+                Error = "temporarily_unavailable",
+                ErrorDescription = ex.Message
+            });
+        }
     }
 
     private async Task<OAuth2TokenRequest?> ReadTokenRequestAsync(CancellationToken cancellationToken)

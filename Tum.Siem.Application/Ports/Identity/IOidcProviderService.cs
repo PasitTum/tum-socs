@@ -45,7 +45,10 @@ public interface IOidcProviderService
 
     /// <summary>
     /// Revokes an access token (by jti) or refresh token (revoking its entire token family) per RFC 7009.
+    /// Returns <c>false</c> for a token this provider does not recognize.
     /// </summary>
+    /// <exception cref="OidcRevocationStorageException">The revocation could not be persisted; answer with a
+    /// retryable error (HTTP 503) so the client retries.</exception>
     bool RevokeToken(string? token);
 
     /// <summary>
@@ -61,3 +64,7 @@ public interface IOidcProviderService
         OidcUserIdentity user,
         string issuerBaseUrl);
 }
+
+/// <summary>A revocation was accepted but could not be persisted; it is safe (and necessary) to retry.</summary>
+public sealed class OidcRevocationStorageException()
+    : Exception("The token revocation could not be persisted. Retry the request.");

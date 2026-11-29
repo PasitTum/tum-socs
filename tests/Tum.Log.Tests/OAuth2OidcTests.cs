@@ -1818,4 +1818,232 @@ public sealed class OAuth2OidcTests
             CleanupDir(dir);
         }
     }
+
+    // =========================================================================
+    // Revocation / issuer persistence: retryable failures, fail-closed reads, shared storage across replicas
+    // =========================================================================
+
+    private static OAuth2TokenResponse IssueTokens(OidcProviderService provider, string issuer)
+    {
+        var (verifier, challenge) = CreatePkceS256Pair();
+        var auth = provider.AuthorizeWithCredentials(new OAuth2AuthorizeRequest
+        {
+            ClientId = OidcProviderService.DefaultClientId,
+            RedirectUri = AllowedRedirectUri,
+            ResponseType = "code",
+            CodeChallenge = challenge,
+            CodeChallengeMethod = "S256",
+            Username = "admin",
+            Password = "AdminOidcPassword!2026"
+        }, issuer);
+        Assert.True(auth.Succeeded);
+
+        var tokens = provider.ExchangeToken(new OAuth2TokenRequest
+        {
+            GrantType = "authorization_code",
+            Code = auth.Value!.Code,
+            ClientId = OidcProviderService.DefaultClientId,
+            RedirectUri = AllowedRedirectUri,
+            CodeVerifier = verifier
+        }, issuer);
+        Assert.True(tokens.Succeeded);
+        return tokens.Value!;
+    }
+
+    [Fact]
+    public void Discovery_Advertises_The_Configured_Issuer_That_Tokens_Are_Signed_With()
+    {
+        string dir = CreateTempDir("oidc_discovery_issuer");
+        try
+        {
+            var (_, provider) = CreateProvider(dir, extraConfig: new() { ["Oidc:Issuer"] = TestIssuer });
+            using (provider)
+            {
+                // The request arrives through a proxy under an internal scheme/host.
+                var discovery = provider.GetDiscoveryDocument("http://siem-internal:5200");
+                var tokens = IssueTokens(provider, "http://siem-internal:5200");
+
+                Assert.Equal(TestIssuer, discovery.Issuer);
+                Assert.Equal(TestIssuer, new JwtSecurityTokenHandler().ReadJwtToken(tokens.IdToken).Issuer);
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Failed_Revocation_Write_Is_Retryable_Keeps_The_Token_Rejected_And_Persists_On_Retry()
+    {
+        string dir = CreateTempDir("oidc_revoke_retry");
+        string revokedPath = Path.Combine(dir, "oidc_revoked_jtis.json");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero));
+            OAuth2TokenResponse tokens;
+            var (_, provider) = CreateProvider(dir, clock);
+            using (provider)
+            {
+                tokens = IssueTokens(provider, TestIssuer);
+                Directory.CreateDirectory(revokedPath);   // storage now fails reads and writes at that path
+
+                Assert.Throws<OidcRevocationStorageException>(() => provider.RevokeToken(tokens.AccessToken));
+                Assert.Null(provider.ValidateAccessToken(tokens.AccessToken));   // still rejected in this process
+
+                // The RFC 7009 endpoint reports the storage failure as retryable instead of 200.
+                var ctrl = CreateOidcController(provider);
+                ctrl.HttpContext.Request.ContentType = "application/x-www-form-urlencoded";
+                ctrl.HttpContext.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes($"token={Uri.EscapeDataString(tokens.AccessToken)}"));
+                var res = Assert.IsType<ObjectResult>(await ctrl.Revoke(CancellationToken.None));
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, res.StatusCode);
+
+                // A refresh-token (family) revocation is retryable the same way.
+                Assert.Throws<OidcRevocationStorageException>(() => provider.RevokeToken(tokens.RefreshToken));
+
+                Directory.Delete(revokedPath);
+                Assert.True(provider.RevokeToken(tokens.AccessToken));
+                Assert.True(provider.RevokeToken(tokens.RefreshToken));
+            }
+
+            var (_, restarted) = CreateProvider(dir, clock);
+            using (restarted)
+            {
+                Assert.Null(restarted.ValidateAccessToken(tokens.AccessToken));
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void A_Directory_At_The_Revocation_Path_Fails_Closed_For_An_Otherwise_Valid_Token()
+    {
+        string dir = CreateTempDir("oidc_revoke_dirpath");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero));
+            string token;
+            var (_, provider) = CreateProvider(dir, clock);
+            using (provider)
+            {
+                token = IssueTokens(provider, TestIssuer).AccessToken;
+            }
+
+            var (_, normal) = CreateProvider(dir, clock);
+            using (normal)
+            {
+                Assert.NotNull(normal.ValidateAccessToken(token));   // accepted after a normal restart
+            }
+
+            Directory.CreateDirectory(Path.Combine(dir, "oidc_revoked_jtis.json"));
+            var (_, quarantined) = CreateProvider(dir, clock);
+            using (quarantined)
+            {
+                Assert.Null(quarantined.ValidateAccessToken(token));
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void A_Revocation_After_A_Corrupt_Load_Neither_Overwrites_The_File_Nor_Lifts_The_Quarantine()
+    {
+        string dir = CreateTempDir("oidc_revoke_corrupt");
+        string revokedPath = Path.Combine(dir, "oidc_revoked_jtis.json");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero));
+            OAuth2TokenResponse first, second;
+            var (_, provider) = CreateProvider(dir, clock);
+            using (provider)
+            {
+                first = IssueTokens(provider, TestIssuer);
+                second = IssueTokens(provider, TestIssuer);
+            }
+
+            File.WriteAllText(revokedPath, "{corrupt-json");
+            var (_, quarantined) = CreateProvider(dir, clock);
+            using (quarantined)
+            {
+                Assert.Throws<OidcRevocationStorageException>(() => quarantined.RevokeToken(second.AccessToken));
+                Assert.Equal("{corrupt-json", File.ReadAllText(revokedPath));
+                Assert.Null(quarantined.ValidateAccessToken(first.AccessToken));
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void Replicas_Sharing_Storage_Keep_Each_Others_Revocations_And_See_Them_Live()
+    {
+        string dir = CreateTempDir("oidc_revoke_replicas");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero));
+            var extra = new Dictionary<string, string?> { ["Oidc:Issuer"] = TestIssuer };
+            var (_, a) = CreateProvider(dir, clock, extra);
+            var (_, b) = CreateProvider(dir, clock, extra);   // both start from an empty revocation file
+            using (a)
+            using (b)
+            {
+                var tokenA = IssueTokens(a, TestIssuer).AccessToken;
+                var tokenB = IssueTokens(b, TestIssuer).AccessToken;
+
+                Assert.True(a.RevokeToken(tokenA));
+                Assert.Null(b.ValidateAccessToken(tokenA));   // B picks up A's revocation without a restart
+                Assert.True(b.RevokeToken(tokenB));           // and B's write keeps A's entry
+
+                var (_, restarted) = CreateProvider(dir, clock, extra);
+                using (restarted)
+                {
+                    Assert.Null(restarted.ValidateAccessToken(tokenA));
+                    Assert.Null(restarted.ValidateAccessToken(tokenB));
+                }
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void Replicas_Without_A_Configured_Issuer_Share_And_Preserve_Each_Others_Issuers()
+    {
+        string dir = CreateTempDir("oidc_issuer_replicas");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero));
+            var (_, a) = CreateProvider(dir, clock);
+            var (_, b) = CreateProvider(dir, clock);
+            using (a)
+            using (b)
+            {
+                var tokenA = IssueTokens(a, "https://a.siem.example").AccessToken;
+                Assert.NotNull(b.ValidateAccessToken(tokenA));   // B never issued for A's issuer: reloaded from disk
+
+                var tokenB = IssueTokens(b, "https://b.siem.example").AccessToken;
+
+                var (_, restarted) = CreateProvider(dir, clock);
+                using (restarted)
+                {
+                    Assert.NotNull(restarted.ValidateAccessToken(tokenA));   // B's write did not drop A's issuer
+                    Assert.NotNull(restarted.ValidateAccessToken(tokenB));
+                }
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }
