@@ -73,7 +73,7 @@ public sealed class LogsController : ControllerBase
         request ??= new QueryLogsRequest();
 
         // Always bounded on both ends: default end is now, default start is one window before the end.
-        DateTimeOffset to = request.ToUtc ?? DateTimeOffset.UtcNow;
+        DateTimeOffset to = (request.ToUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();   // one time basis for checks and maths
         if (request.FromUtc is null && to - DateTimeOffset.MinValue < DefaultQueryWindow)
         {
             return InvalidTimeRange("toUtc is too early to apply the default search window; pass fromUtc.");
