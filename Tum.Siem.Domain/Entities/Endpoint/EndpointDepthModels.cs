@@ -169,6 +169,9 @@ public sealed record AgentVulnerabilityFindingDto
     public string? FixedVersion { get; init; }
     public string Summary { get; init; } = string.Empty;
     public string? ReferenceUrl { get; init; }
+
+    /// <summary>Other ids of the same vulnerability (e.g. the CVE behind an OSV/GHSA id), for KEV matching.</summary>
+    public IReadOnlyList<string> Aliases { get; init; } = Array.Empty<string>();
 }
 
 public sealed record AgentVulnerabilityScanResult

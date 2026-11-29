@@ -5,6 +5,31 @@
 import { TOKEN_STORAGE_KEY } from './oidcApi';
 import type { AgentItem } from './operationsApi';
 
+export interface KevUrgentItem {
+  agentId: string;
+  hostname: string;
+  cveId: string;
+  packageName: string;
+  installedVersion: string;
+  fixedVersion?: string | null;
+  vulnerabilityName: string;
+  dateAdded: string;
+  dueDate: string;
+  daysRemaining: number;
+  overdue: boolean;
+  knownRansomwareUse: boolean;
+  requiredAction: string;
+}
+
+export interface KevUrgentQueue {
+  catalogVersion: string;
+  catalogEntryCount: number;
+  catalogSyncedAtUtc?: string | null;
+  affectedHostCount: number;
+  overdueCount: number;
+  items: KevUrgentItem[];
+}
+
 export interface InventoryPackageItem {
   ecosystem: string;
   name: string;
@@ -231,6 +256,9 @@ export const endpointDepthApi = {
     fetchJson<AgentVulnerabilityScanResult>(`/api/agents/${encodeURIComponent(agentId)}/vulnerabilities/scan`, {
       method: 'POST',
     }),
+
+  getKevUrgentQueue: () =>
+    fetchJson<KevUrgentQueue>('/api/vulnerabilities/kev'),
 
   getFleetVulnerabilities: () =>
     fetchJson<FleetVulnerabilitySummaryResponse>('/api/vulnerabilities/fleet'),

@@ -31,6 +31,7 @@ import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
 import { hasPermission, PERMISSIONS } from '../../utils/permissions';
+import { KevUrgentQueuePanel } from './KevUrgentQueuePanel';
 
 interface PostureCveViewProps {
   lang: Language;
@@ -210,6 +211,8 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
 
   return (
     <div className="space-y-5">
+      <KevUrgentQueuePanel isTh={lang === 'th'} />
+
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-px bg-[var(--border-hairline)] border border-[var(--border-hairline)] rounded-[3px] overflow-hidden">
         <div className="dispatch-surface p-4">
