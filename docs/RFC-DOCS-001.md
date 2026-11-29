@@ -102,16 +102,17 @@ All repository documentation is organized into six cohesive domains (retaining m
 
 ## 5. Source-to-Doc Consistency & Licensing Governance
 
-### 5.1 Apache 2.0 History & Contributors Audit (Verified from `git shortlog -sn --all`)
+### 5.1 Licensing Boundaries & Contributors Audit (Verified from `git shortlog -sn --all`)
 Commit history across all branches contains **4 author identities belonging to 2 core contributors**:
 - `daywakler01 <daywakler01@gmail.com>` (133 commits)
 - `Pasit Boonpanase (Tum) <97074212+PasitTum@users.noreply.github.com>` (19 commits)
 - `Patchanon Wongtangton <patchanon.ohm@gmail.com>` (12 commits)
 - `Patchanon04 <60419702+Patchanon04@users.noreply.github.com>` (8 commits)
 
-No external third-party commits exist in the repository history:
-- Root `LICENSE` is **Apache License 2.0**, and existing `.cs` files carry `Apache-2.0` headers under joint authorship of **Pasit Boonpanase** and **Patchanon Wongtangton** (`Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton`).
-- Per Apache 2.0, **copyright grants (Section 2) on already-published commits and releases remain perpetual and irrevocable**, while patent licenses granted under Section 3 terminate upon specified patent litigation against the work (`LICENSE` Section 3). No corporate legal entity has been incorporated; individual joint authors hold attribution directly in `Tum.Log/Tum.Log.csproj`, `Tum.Siem.Web/package.json`, and `README.md`.
+No external third-party commits exist in the repository history, enabling clean joint licensing under **Pasit Boonpanase** and **Patchanon Wongtangton** (`Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton`):
+- **Core SIEM Modules (`Tum.Siem.*`, `Tum.Siem.Agent`, `Tum.Siem.Web`, `rules/`, `tests/`):** Licensed under **[GNU Affero General Public License v3.0 (AGPL-3.0-or-later)](../LICENSE)**.
+- **`Tum.Log` Standalone SDK (`Tum.Log/`):** Retained under **[Apache License 2.0](../Tum.Log/LICENSE)** so external .NET applications can integrate `Tum.Log` without copyleft propagation.
+- **Historical Commit & Attribution Note:** Historical commits published prior to the `AGPL-3.0-or-later` Core switch retain their perpetual and irrevocable Apache 2.0 Section 2 copyright grants. Separately, Apache 2.0 Section 3 patent licenses granted for those commits terminate solely upon the specified patent litigation triggers in Section 3. Existing `TUM Trust Security` (unincorporated project label used by the two joint authors) copyright notices are preserved verbatim alongside `Pasit Boonpanase and Patchanon Wongtangton` attribution in source headers to satisfy Apache 2.0 Section 4(c), while no corporate legal entity has been incorporated.
 - Public documentation remains strictly scoped to current open-source engineering capabilities and technical potential rather than undisclosed future business or commercial plans.
 
 ---

@@ -6,6 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Tum.Siem.Server</RootNamespace>
     <AssemblyName>Tum.Siem.Server</AssemblyName>
+    <Authors>Pasit Boonpanase, Patchanon Wongtangton</Authors>
+    <Copyright>Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton</Copyright>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
   </PropertyGroup>
 
   <ItemGroup>

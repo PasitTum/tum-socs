@@ -7,7 +7,7 @@
 - **Document ID:** `RFC-SOCS-001`
 - **Tracking Reference:** [`TUMOhm/tum-socs#2`](https://github.com/TUMOhm/tum-socs/issues/2)
 - **Status:** Historical Concept Baseline — Superseded for active implementation details by [`RFC-DOCS-001`](RFC-DOCS-001.md) & [`FEATURES.md`](FEATURES.md)
-- **Current Repository License:** [Apache License 2.0](../LICENSE)
+- **Current Repository License:** Core SIEM under [GNU AGPLv3](../LICENSE) · `Tum.Log` SDK under [Apache License 2.0](../Tum.Log/LICENSE)
 
 ---
 
@@ -16,7 +16,7 @@
 Traditional enterprise SIEM platforms frequently price telemetry by daily ingest volume (`GB/day`) or events per second (`EPS`), penalizing engineering and security teams who retain complete forensic audit trails.
 
 **TUM-OpenSIEM** was initiated as a self-hostable SIEM engineering effort focused on:
-1. **Self-Hosted Open Architecture (Apache 2.0):** Deployable on organization-owned compute without per-GB ingest licensing limits.
+1. **Self-Hosted Open Architecture (AGPLv3 Core + Apache 2.0 SDK):** Deployable on organization-owned compute without per-GB ingest licensing limits.
 2. **Low Memory & CPU Footprint:** Engineered in **.NET 8** with bounded `Channel<T>` / RingBuffer pipelines and streaming WORM JSONL serialization.
 3. **Open Standards & Extensibility:** Native compatibility with **Sigma YAML** detection rules, standard **Syslog (RFC 5424/3164/5426/6587)**, **ClickHouse**, **PostgreSQL**, and an extensible decoder pipeline.
 4. **Cryptographic Integrity First:** Append-only SHA-256 hash chaining with Merkle tree verification and boundary PII redaction.
@@ -78,6 +78,6 @@ flowchart TD
 
 ## 4. Technical Extensibility Foundations
 
-- **Open Source License:** Published under **[Apache License 2.0](../LICENSE)**.
+- **Open Source License:** Core modules are published under **[GNU AGPLv3](../LICENSE)**, and the standalone `Tum.Log` SDK is published under **[Apache License 2.0](../Tum.Log/LICENSE)**.
 - **Sigma Rule Contributions (`IMPLEMENTED` Sandbox):** Detection signatures reside in `rules/` in standard Sigma YAML format and can be tested against raw payloads in the built-in sandbox (`POST /api/sigma/rules/test`; see [`SIGMA_INTEGRATION.md`](features/SIGMA_INTEGRATION.md) & [`FEATURES.md`](FEATURES.md)).
 - **Modular Decoders & Sinks:** Clean interfaces (`Tum.Siem.Application` ports and `Tum.Log` interfaces) separate transport, decoding, ledger persistence, and query adapters.
