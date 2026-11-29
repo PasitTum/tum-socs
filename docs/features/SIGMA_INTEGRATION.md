@@ -4,9 +4,9 @@
 
 ---
 
-## 1. Built-In Rule Corpus (`20` Baseline Rules)
+## 1. Built-In Rule Corpus (`22` Baseline Rules)
 
-The repository ships **20 baseline YAML rules** under `rules/`:
+The repository ships **22 baseline YAML rules** under `rules/` (including 2 Sigma v2 temporal `event_count` and `value_count` correlation rules handled by `SigmaCorrelationEngine`):
 - `rules/web/` — Web exploitation, SQLi, XSS, SSRF, Path Traversal
 - `rules/execution/` — Suspicious PowerShell remote download cradles, reverse shells, Office spawning cmd
 - `rules/credential_access/` — LSASS dumping / Mimikatz, Kerberoasting
