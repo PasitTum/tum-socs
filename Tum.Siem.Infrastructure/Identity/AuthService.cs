@@ -55,6 +55,9 @@ public sealed class AuthService : IAuthService, IDisposable
         RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(100));
 
+    /// <summary>':' never appears in a local username (the API validator rejects it); it marks federated actors.</summary>
+    private static bool IsReservedUsername(string username) => username.Contains(':');
+
     private static readonly Regex ValidGroupIdRegex = new(
         @"^[a-z0-9][a-z0-9_-]{1,47}$",
         RegexOptions.Compiled,
@@ -343,6 +346,12 @@ public sealed class AuthService : IAuthService, IDisposable
                 }
 
                 string username = u.Username.Trim();
+                if (IsReservedUsername(username))
+                {
+                    _logger.LogWarning("Skipping account '{Username}': ':' is reserved for non-local (federated) identities.", username);
+                    continue;
+                }
+
                 if (_users.ContainsKey(username))
                 {
                     continue;
@@ -510,6 +519,12 @@ public sealed class AuthService : IAuthService, IDisposable
             }
 
             string username = entry.Username.Trim();
+            if (IsReservedUsername(username))
+            {
+                _logger.LogWarning("Skipping account '{Username}': ':' is reserved for non-local (federated) identities.", username);
+                continue;
+            }
+
             string role = AdminUserRoles.TryNormalize(entry.Role, out var normalizedRole)
                 ? normalizedRole
                 : AdminUserRoles.SocAnalyst;
@@ -544,6 +559,12 @@ public sealed class AuthService : IAuthService, IDisposable
             }
 
             string username = u.Username.Trim();
+            if (IsReservedUsername(username))
+            {
+                _logger.LogWarning("Skipping account '{Username}': ':' is reserved for non-local (federated) identities.", username);
+                continue;
+            }
+
             if (_users.ContainsKey(username))
             {
                 continue;
@@ -632,6 +653,12 @@ public sealed class AuthService : IAuthService, IDisposable
                 }
 
                 string username = entry.Username.Trim();
+                if (IsReservedUsername(username))
+                {
+                    _logger.LogWarning("Skipping account '{Username}': ':' is reserved for non-local (federated) identities.", username);
+                    continue;
+                }
+
                 string role = AdminUserRoles.TryNormalize(entry.Role, out var normalizedRole)
                     ? normalizedRole
                     : AdminUserRoles.SocAnalyst;
@@ -2089,7 +2116,10 @@ public sealed class AuthService : IAuthService, IDisposable
             return true;
         }
 
-        if (!_users.TryGetValue(actorUsername.Trim(), out var resolved) || !resolved.IsActive)
+        // Federated actors arrive as "federated:<name>": never local authority, whatever the registry holds. Checked
+        // before the lookup so even an account smuggled in with a ':' name (loaders skip those) cannot be borrowed.
+        if (IsReservedUsername(actorUsername.Trim()) ||
+            !_users.TryGetValue(actorUsername.Trim(), out var resolved) || !resolved.IsActive)
         {
             error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' is not an active local user.";
             return false;

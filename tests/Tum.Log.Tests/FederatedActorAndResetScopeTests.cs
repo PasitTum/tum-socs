@@ -19,7 +19,7 @@ using Xunit;
 namespace Tum.Trust.Security.Tests;
 
 /// <summary>
-/// TS-18 / CWE-863 follow-ups to #71: a federated identity whose name equals a local account must not borrow that
+/// CWE-863 follow-ups to #71: a federated identity whose name equals a local account must not borrow that
 /// account's privileges, and a delegated password reset must stay within the caller's own authority.
 /// </summary>
 public class FederatedActorAndResetScopeTests
@@ -94,6 +94,26 @@ public class FederatedActorAndResetScopeTests
         var result = federated.CreateUser(NewAdmin("rogue.admin"));
 
         Assert.IsNotType<CreatedResult>(result);
+        Assert.Contains("Privilege escalation blocked", Detail(result));
+        Assert.DoesNotContain(auth.GetUsers(), u => u.Username == "rogue.admin");
+    }
+
+    [Fact]
+    public void Bootstrapped_Account_Named_With_The_Federated_Prefix_Is_Skipped_And_Cannot_Be_Borrowed()
+    {
+        var auth = AuthService.CreateWithUsers(
+            NullLogger<AuthService>.Instance,
+            new[]
+            {
+                new AuthBootstrapUser { Username = "admin", Password = Password, FullName = "Admin", Role = AdminUserRoles.Administrator },
+                new AuthBootstrapUser { Username = "federated:admin", Password = Password, FullName = "Shadow", Role = AdminUserRoles.Administrator }
+            },
+            storageDirectory: null);
+        var federated = Controller(auth, "admin", AdminUserRoles.SocAnalyst, BearerAuthenticationDefaults.FederatedAuthSource);
+
+        var result = federated.CreateUser(NewAdmin("rogue.admin"));
+
+        Assert.DoesNotContain(auth.GetUsers(), u => u.Username.Contains(':'));
         Assert.Contains("Privilege escalation blocked", Detail(result));
         Assert.DoesNotContain(auth.GetUsers(), u => u.Username == "rogue.admin");
     }
