@@ -5,6 +5,16 @@
 import { TOKEN_STORAGE_KEY } from './oidcApi';
 import type { AgentItem } from './operationsApi';
 
+export interface AiShadowItFinding {
+  agentId: string;
+  hostname: string;
+  runtime: string;
+  severity: 'High' | 'Medium' | 'Low' | string;
+  exposed: boolean;
+  listenAddress?: string | null;
+  evidence: string;
+}
+
 export interface InventoryPackageItem {
   ecosystem: string;
   name: string;
@@ -231,6 +241,9 @@ export const endpointDepthApi = {
     fetchJson<AgentVulnerabilityScanResult>(`/api/agents/${encodeURIComponent(agentId)}/vulnerabilities/scan`, {
       method: 'POST',
     }),
+
+  getAiRuntimeFindings: () =>
+    fetchJson<AiShadowItFinding[]>('/api/agents/ai-runtimes'),
 
   getFleetVulnerabilities: () =>
     fetchJson<FleetVulnerabilitySummaryResponse>('/api/vulnerabilities/fleet'),
