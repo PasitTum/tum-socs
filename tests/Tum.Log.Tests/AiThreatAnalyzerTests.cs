@@ -1001,6 +1001,156 @@ public sealed class AiThreatAnalyzerTests
         }
     }
 
+    // =========================================================================
+    // Abuse limits: response size cap, concurrency cap, per-user rate limit
+    // =========================================================================
+
+    private static async Task<AiThreatAnalyzerService> KeyedOllama(string dir, HttpMessageHandler handler, Dictionary<string, string?>? config = null)
+    {
+        var service = CreateService(dir, handler, configValues: config);
+        await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+        {
+            Enabled = true,
+            Provider = "ollama",
+            BaseUrl = "http://localhost:11434",
+            Model = "llama3.1:8b"
+        });
+        return service;
+    }
+
+    private static AnalyzeAttackRequest InlineEvent() => new()
+    {
+        Mode = "event",
+        Language = "en",
+        Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", Severity = "High", ClientIp = "203.0.113.9" }
+    };
+
+    [Theory]
+    [InlineData(true)]    // announced Content-Length
+    [InlineData(false)]   // chunked / unknown length
+    public async Task Oversized_Provider_Responses_Are_Rejected_With_502(bool announceLength)
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            byte[] big = Encoding.UTF8.GetBytes(new string('x', 64 * 1024));
+            var handler = new StubHttpMessageHandler((_, _, _) =>
+            {
+                HttpContent content = announceLength
+                    ? new ByteArrayContent(big)
+                    : new StreamContent(new NonSeekableStream(big));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            });
+
+            var service = await KeyedOllama(dir, handler, new Dictionary<string, string?> { ["Ai:MaxResponseBytes"] = "4096" });
+            var ex = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(InlineEvent()));
+
+            Assert.Equal(502, ex.StatusCode);
+            Assert.Contains("4096-byte limit", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Calls_Beyond_The_Concurrency_Cap_Fail_Fast_With_503()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var release = new TaskCompletionSource();
+            var handler = new StubHttpMessageHandler(async (_, _, _) =>
+            {
+                await release.Task;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+                };
+            });
+
+            var service = await KeyedOllama(dir, handler, new Dictionary<string, string?> { ["Ai:MaxConcurrentRequests"] = "1" });
+            var first = service.AnalyzeAsync(InlineEvent());
+            while (handler.Requests.Count == 0)
+            {
+                await Task.Delay(10);
+            }
+
+            var busy = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(InlineEvent()));
+            Assert.Equal(503, busy.StatusCode);
+
+            release.SetResult();
+            Assert.Equal("ok", (await first).Summary);
+            Assert.Equal("ok", (await service.AnalyzeAsync(InlineEvent())).Summary);   // slot released
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task HttpPipeline_AiEndpoints_Are_Rate_Limited_Per_User()
+    {
+        string dir = CreateTempDir();
+        WebApplication? app = null;
+        try
+        {
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Siem:StorageDirectory"] = dir,
+                ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_test",
+                ["Auth:SigningKey"] = "ai-integration-test-signing-key-32-bytes-minimum",
+                ["Auth:AdminPassword"] = "AiAdminPass!2026",
+                ["Auth:AnalystPassword"] = "AiAnalystPass!2026",
+                ["Ai:RateLimitPerMinute"] = "2"
+            });
+            builder.Services.AddSiemInfrastructure(builder.Configuration);
+            builder.Services.AddMvcCore().AddApplicationPart(typeof(AiController).Assembly);
+            app = builder.Build();
+            app.UseSiemPipeline();
+            await app.StartAsync();
+
+            async Task<HttpClient> LoginAs(string user, string password)
+            {
+                var c = new HttpClient { BaseAddress = new Uri(app!.Urls.First()) };
+                var login = await c.PostAsJsonAsync("/api/auth/login", new LoginRequest { Username = user, Password = password });
+                c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", (await login.Content.ReadFromJsonAsync<LoginResponse>())!.Token);
+                return c;
+            }
+
+            using var analyst = await LoginAs("analyst", "AiAnalystPass!2026");
+            using var admin = await LoginAs("admin", "AiAdminPass!2026");
+
+            // Unconfigured provider answers 503 quickly; the third call in the window is throttled before it runs.
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await analyst.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await analyst.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await analyst.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+
+            // Same client address, different user: separate budget.
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await admin.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
+
+    private sealed class NonSeekableStream(byte[] data) : MemoryStream(data)
+    {
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+    }
+
     [Theory]
     [InlineData("critical", "medium", "Critical", "Medium")]
     [InlineData("CATASTROPHIC", "very sure", "Unknown", "Low")]
