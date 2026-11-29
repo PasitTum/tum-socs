@@ -574,12 +574,15 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 int statusCode = (int)response.StatusCode >= 500 || response.StatusCode == HttpStatusCode.TooManyRequests
                     ? 503
                     : 502;
-                // The upstream body can echo internal details (stack traces, hostnames, prompts): server log only.
+                // The upstream body can echo internal details (stack traces, hostnames, prompts, or API keys): redact key and log server-side only.
+                string redactedBody = string.IsNullOrEmpty(config.ApiKey)
+                    ? responseBody
+                    : responseBody.Replace(config.ApiKey, "[REDACTED_KEY]", StringComparison.Ordinal);
                 _logger.LogWarning(
                     "AI provider {Provider} returned HTTP {Status}: {Snippet}",
                     LogText.Sanitize(config.Provider),
                     (int)response.StatusCode,
-                    LogText.Sanitize(SanitizeErrorSnippet(responseBody)));
+                    LogText.Sanitize(SanitizeErrorSnippet(redactedBody)));
                 throw new AiProviderUpstreamException(
                     statusCode,
                     $"AI provider '{config.Provider}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}). Details are in the server log.");
