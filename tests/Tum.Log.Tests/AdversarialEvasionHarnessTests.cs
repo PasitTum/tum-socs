@@ -300,6 +300,12 @@ public sealed class AdversarialEvasionHarnessTests
     }
 
     [Theory]
+    [InlineData("{\"password\":\"hunter2-secret\"} \u200B", PiiType.SecretOrPassword)]
+    [InlineData("contact somchai.k@example.co.th \u200B", PiiType.EmailAddress)]
+    public void An_Already_Masked_Value_Is_Not_Reported_Again_By_The_Canonical_Pass(string input, PiiType type)
+        => Assert.Single(new TumPiiSanitizer().SanitizeText(input).Detections, d => d.Type == type);
+
+    [Theory]
     [InlineData("08-1234-5678")]
     [InlineData("081-234-5678")]
     [InlineData("+66 81 234 5678")]
