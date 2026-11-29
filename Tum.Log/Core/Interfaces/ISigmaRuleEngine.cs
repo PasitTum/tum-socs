@@ -58,8 +58,8 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         IReadOnlyList<SigmaMatchResult> Evaluate(TumLogEntry entry);
 
         /// <summary>
-        /// Rebuilds in-memory correlation windows after a restart by replaying already-sealed history (oldest first)
-        /// whose timestamps fall within the longest enabled correlation timespan before <paramref name="nowUtc"/>.
+        /// Rebuilds in-memory correlation windows after a restart by replaying already-sealed history, which must be in
+        /// append order (oldest first), skipping entries stamped after <paramref name="nowUtc"/>.
         /// Matches produced during the replay are discarded: those events were alerted on before the restart.
         /// </summary>
         /// <returns>Number of entries replayed.</returns>
