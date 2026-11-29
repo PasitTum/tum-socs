@@ -306,6 +306,16 @@ public sealed class AdversarialEvasionHarnessTests
         => Assert.Single(new TumPiiSanitizer().SanitizeText(input).Detections, d => d.Type == type);
 
     [Theory]
+    [InlineData("{\"password\":\"[REDACTED_but_actually_the_password]\"}", "actually_the_password", PiiType.SecretOrPassword)]
+    [InlineData("contact *somchai.k@example.co.th", "somchai.k@", PiiType.EmailAddress)]
+    public void Caller_Supplied_Mask_Lookalikes_Are_Still_Masked(string input, string secret, PiiType type)
+    {
+        var (text, detections) = new TumPiiSanitizer().SanitizeText(input);
+        Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
+        Assert.Contains(detections, d => d.Type == type);
+    }
+
+    [Theory]
     [InlineData("08-1234-5678")]
     [InlineData("081-234-5678")]
     [InlineData("+66 81 234 5678")]
