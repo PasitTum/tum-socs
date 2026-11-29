@@ -265,4 +265,49 @@ public sealed class SiemSelfDefenseTests
         await shield.FlushExpired();
         Assert.Equal(1, inner.Delivered.Count(a => a.Title.Contains("Noisy-2", StringComparison.Ordinal) && a.StandardAction == "ALERT_STORM_SUMMARY"));
     }
+
+    private sealed class CancelOnFirstSummary : IAlertDispatcher
+    {
+        public List<AlertNotification> Delivered { get; } = new();
+        public bool CancelNext { get; set; } = true;
+        public void RegisterChannel(AlertChannelConfig channel) { }
+        public Task<int> DispatchAlertAsync(AlertNotification alert, CancellationToken cancellationToken = default)
+        {
+            if (alert.StandardAction == "ALERT_STORM_SUMMARY" && CancelNext)
+            {
+                CancelNext = false;
+                throw new OperationCanceledException();
+            }
+
+            Delivered.Add(alert);
+            return Task.FromResult(1);
+        }
+        public void Dispose() { }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task A_Canceled_Send_Keeps_The_Summaries_It_Never_Attempted()
+    {
+        var clock = new Clock(T0);
+        var inner = new CancelOnFirstSummary();
+        var shield = new AlertStormShield(inner, clock);
+        foreach (string title in new[] { "Storm-A", "Storm-B", "Storm-C" })
+        {
+            for (int i = 0; i < AlertStormShield.BurstPerWindow + 1; i++)
+            {
+                await shield.DispatchAlertAsync(new AlertNotification { Title = title, ClientIp = "203.0.113.9" });
+            }
+        }
+
+        clock.Now = T0 + AlertStormShield.Window;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => shield.FlushExpired());
+        await shield.FlushExpired();
+
+        // The interrupted summary (A) is not replayed; B and C, never attempted, still go out.
+        var summaries = inner.Delivered.Where(a => a.StandardAction == "ALERT_STORM_SUMMARY").Select(a => a.Title).ToList();
+        Assert.Equal(2, summaries.Count);
+        Assert.Contains(summaries, t => t.Contains("Storm-B", StringComparison.Ordinal));
+        Assert.Contains(summaries, t => t.Contains("Storm-C", StringComparison.Ordinal));
+    }
 }
