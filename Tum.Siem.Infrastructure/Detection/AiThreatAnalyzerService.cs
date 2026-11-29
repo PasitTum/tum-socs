@@ -123,6 +123,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     // The saved BaseUrl whose host did not resolve when it was classified; retried before locality is read.
     private volatile string? _unresolvedSavedDestination;
+    private readonly object _unresolvedDestinationLock = new();
 
     public AiThreatAnalyzerService(
         IHttpClientFactory httpClientFactory,
@@ -208,7 +209,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
 
             _currentConfig = next;
-            _unresolvedSavedDestination = nextResolved ? null : next.BaseUrl;
+            lock (_unresolvedDestinationLock)
+            {
+                _unresolvedSavedDestination = nextResolved ? null : next.BaseUrl;
+            }
             _logger.LogInformation(
                 "AI provider configuration updated: provider={Provider}, model={Model}, enabled={Enabled}, local={IsLocal}",
                 LogText.Sanitize(next.Provider),
@@ -1376,18 +1380,33 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// <summary>Best-effort locality for a config loaded at start-up (the connection-time policy still decides).</summary>
     private void ClassifySavedDestination(string baseUrl)
     {
+        bool decided;
         try
         {
             // A DNS failure is not a verdict: keep retrying until the host resolves once.
-            _unresolvedSavedDestination = EnsureNetworkAllowed(baseUrl) ? null : baseUrl;
+            decided = EnsureNetworkAllowed(baseUrl);
         }
         catch (AiProviderValidationException)
         {
             // Not allowed any more: every call will be refused at connection time anyway, and it is not local.
-            _unresolvedSavedDestination = null;
+            decided = true;
             if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
             {
                 _validatedPrivateHosts.TryRemove(uri.DnsSafeHost.Trim().TrimEnd('.'), out _);
+            }
+        }
+
+        // Only this destination's marker is touched: a concurrent save may have marked a newer destination meanwhile.
+        lock (_unresolvedDestinationLock)
+        {
+            string? marker = _unresolvedSavedDestination;
+            if (decided && string.Equals(marker, baseUrl, StringComparison.Ordinal))
+            {
+                _unresolvedSavedDestination = null;
+            }
+            else if (!decided && (marker == null || string.Equals(marker, baseUrl, StringComparison.Ordinal)))
+            {
+                _unresolvedSavedDestination = baseUrl;
             }
         }
     }
