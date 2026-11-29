@@ -73,8 +73,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const pkceSupported = isWebCryptoPkceAvailable();
   const isThRef = useRef(isTh);
   const onLoginSuccessRef = useRef(onLoginSuccess);
-  isThRef.current = isTh;
-  onLoginSuccessRef.current = onLoginSuccess;
+  useEffect(() => {
+    isThRef.current = isTh;
+    onLoginSuccessRef.current = onLoginSuccess;
+  }, [isTh, onLoginSuccess]);
 
   useEffect(() => {
     const interval = setInterval(() => {
