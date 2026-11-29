@@ -17,6 +17,7 @@ using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Application.Contracts.Persistence;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Identity;
 
 /// <summary>
@@ -871,7 +872,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
         if (user == null)
         {
-            _logger.LogWarning("Authentication failed for non-existent user: {Username}", request.Username);
+            _logger.LogWarning("Authentication failed for non-existent user: {Username}", LogText.Sanitize(request.Username));
             return null;
         }
 
@@ -886,7 +887,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
         if (!matched)
         {
-            _logger.LogWarning("Invalid password attempt for user: {Username}", request.Username);
+            _logger.LogWarning("Invalid password attempt for user: {Username}", LogText.Sanitize(request.Username));
             return null;
         }
 
@@ -1160,7 +1161,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 }
             }
 
-            _logger.LogInformation("Created user account '{Username}' with role '{Role}' ({PermissionCount} permissions, active={IsActive})", created.Username, created.Role, created.Permissions.Count, created.IsActive);
+            _logger.LogInformation("Created user account '{Username}' with role '{Role}' ({PermissionCount} permissions, active={IsActive})", LogText.Sanitize(created.Username), LogText.Sanitize(created.Role), created.Permissions.Count, created.IsActive);
             return (ToManagedUserDtoLocked(created), null);
         }
     }
@@ -1740,7 +1741,7 @@ public sealed class AuthService : IAuthService, IDisposable
             }
 
             _logger.LogInformation("Created RBAC group '{GroupId}' ({PermCount} perms, {MemberCount} members) by '{Actor}'",
-                groupId, created.Permissions.Count, created.MemberUsernames.Count, actorUsername ?? "system");
+                LogText.Sanitize(groupId), created.Permissions.Count, created.MemberUsernames.Count, LogText.Sanitize(actorUsername ?? "system"));
 
             return (ToPermissionGroupDto(created), null);
         }
@@ -2043,7 +2044,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 throw;
             }
 
-            _logger.LogInformation("Deleted RBAC group '{GroupId}' by '{Actor}'", key, actorUsername ?? "system");
+            _logger.LogInformation("Deleted RBAC group '{GroupId}' by '{Actor}'", LogText.Sanitize(key), LogText.Sanitize(actorUsername ?? "system"));
             return (true, null);
         }
     }
@@ -2547,8 +2548,7 @@ public sealed class AuthService : IAuthService, IDisposable
             outputLength: HashSizeBytes);
     }
 
-    private static string SanitizeForLog(string? value)
-        => string.IsNullOrEmpty(value) ? string.Empty : value.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
+    private static string SanitizeForLog(string? value) => LogText.Sanitize(value);
 
     public void Dispose()
     {

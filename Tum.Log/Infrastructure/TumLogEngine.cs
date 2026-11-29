@@ -174,7 +174,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     entry.Severity = "Critical";
 
                     _logger.LogWarning("Security Threat detected in request from IP {ClientIp}: {ThreatCount} vector(s)",
-                        entry.ClientIp, threats.Count);
+                        LogText.Sanitize(entry.ClientIp), threats.Count);
                 }
             }
 

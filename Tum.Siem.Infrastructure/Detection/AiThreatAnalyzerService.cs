@@ -30,6 +30,7 @@ using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Application.Contracts.Persistence;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Detection;
 
 /// <summary>
@@ -196,8 +197,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             _currentConfig = next;
             _logger.LogInformation(
                 "AI provider configuration updated: provider={Provider}, model={Model}, enabled={Enabled}, local={IsLocal}",
-                next.Provider,
-                next.Model,
+                LogText.Sanitize(next.Provider),
+                LogText.Sanitize(next.Model),
                 next.Enabled,
                 IsLocalEndpoint(next.BaseUrl));
 

@@ -15,6 +15,7 @@ using Tum.Siem.Server.Controllers;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Domain.Entities.Audit;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Server.Middleware;
 
 /// <summary>
@@ -85,7 +86,7 @@ public sealed class WebAuditMiddleware
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "WebAuditMiddleware failed recording request '{Method} {Path}'.", context.Request.Method, path);
+                _logger.LogWarning(ex, "WebAuditMiddleware failed recording request '{Method} {Path}'.", LogText.Sanitize(context.Request.Method), LogText.Sanitize(path));
             }
         }
     }
