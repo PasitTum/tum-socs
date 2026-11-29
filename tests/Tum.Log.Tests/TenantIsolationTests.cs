@@ -16,6 +16,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Server.Controllers;
@@ -31,7 +32,21 @@ public sealed class TenantIsolationTests : IAsyncDisposable
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "tenancy_" + Guid.NewGuid().ToString("N"));
     private WebApplication? _app;
 
-    private async Task<HttpClient> StartAsync(bool tenancyEnabled)
+    private static string RepoPath(string relative)
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
+            string candidate = Path.Combine(dir.FullName, relative);
+            if (Directory.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        throw new DirectoryNotFoundException(relative);
+    }
+
+    private async Task<HttpClient> StartAsync(bool tenancyEnabled, string? rulesDirectory = null)
     {
         Directory.CreateDirectory(_dir);
         var builder = WebApplication.CreateBuilder();
@@ -39,7 +54,7 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Siem:StorageDirectory"] = _dir,
-            ["Siem:RulesDirectory"] = "nonexistent_rules_tenancy",
+            ["Siem:RulesDirectory"] = rulesDirectory ?? "nonexistent_rules_tenancy",
             ["Siem:Tenancy:Enabled"] = tenancyEnabled ? "true" : "false",
             ["Auth:SigningKey"] = "tenancy-test-signing-key-32-bytes-minimum!!!!!!",
             ["Auth:AdminPassword"] = "TenancyAdmin!2026"
@@ -195,5 +210,31 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         string acmeDir = Path.Combine(_dir, "tenants", "acme");
         Assert.Contains(Directory.GetFiles(acmeDir), f => !f.EndsWith(".jsonl", StringComparison.Ordinal) && File.ReadAllText(f).Contains("ACME-INCIDENT", StringComparison.Ordinal));
         Assert.DoesNotContain(Directory.GetFiles(_dir), f => File.ReadAllText(f).Contains("ACME-INCIDENT", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task One_Tenants_Events_Never_Complete_Another_Tenants_Correlation()
+    {
+        var platform = await StartAsync(tenancyEnabled: true, RepoPath("rules"));
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+
+        async Task<int> Fail(HttpClient client)
+        {
+            var response = await client.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry
+            {
+                EventName = "AUTH.FAILED", ClientIp = "198.51.100.23", PayloadSanitized = "login invalid_credentials", Severity = "Warning"
+            });
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<IngestLogResponse>())!.SigmaMatchesCount;
+        }
+
+        // Five failures per tenant from one IP: ten in total, but the 10-in-5-minutes burst rule is per tenant.
+        int baseline = await Fail(acme);
+        for (int i = 0; i < 4; i++) Assert.Equal(baseline, await Fail(acme));
+        for (int i = 0; i < 5; i++) Assert.Equal(baseline, await Fail(platform));
+
+        for (int i = 0; i < 4; i++) Assert.Equal(baseline, await Fail(acme));
+        Assert.True(await Fail(acme) > baseline);   // acme's own tenth failure completes acme's correlation
     }
 }
