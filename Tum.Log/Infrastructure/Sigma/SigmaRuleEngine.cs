@@ -34,6 +34,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         private readonly object _lock = new();
         private readonly ILogger<SigmaRuleEngine> _logger;
         private readonly SigmaCorrelationEngine _correlations = new();
+        private volatile Dictionary<string, string> _aliasMap = new(StringComparer.OrdinalIgnoreCase);
 
         private static readonly MethodInfo StringContainsMethod = typeof(string).GetMethod(
             nameof(string.Contains),
@@ -179,14 +180,24 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     return;
                 }
 
+                string? collidesWith;
                 lock (_lock)
                 {
+                    collidesWith = FindIdentifierCollisionUnderLock(rule);
                     _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
                     _rules.Add(new CompiledSigmaRule { Rule = rule, Evaluator = evaluator });
                     RebuildIndicesUnderLock();
                     var aliasMap = BuildAliasMapUnderLock();
                     _correlations.Remove(rule.Id, aliasMap);
                 }
+
+                if (collidesWith != null)
+                {
+                    _logger.LogWarning(
+                        "Sigma rule '{Title}' ({Id}) has an id or name that collides with rule {OtherId}; the colliding name is not usable as a correlation reference (ids take precedence).",
+                        SanitizeForLog(rule.Title), SanitizeForLog(rule.Id), SanitizeForLog(collidesWith));
+                }
+
                 _logger.LogInformation("Compiled and registered Sigma rule '{Title}' ({Id})", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id));
             }
             catch (Exception ex)
@@ -294,6 +305,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             var matchedEntries = new List<(SigmaRule Rule, SigmaMatchResult Match)>();
             var matchedIdentifiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var aliasMap = _aliasMap;
             for (int i = 0; i < candidates.Count; i++)
             {
                 var item = candidates[i];
@@ -302,7 +314,10 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     if (item.Evaluator(entry))
                     {
                         matchedIdentifiers.Add(item.Rule.Id);
-                        if (!string.IsNullOrWhiteSpace(item.Rule.Name))
+                        // Only a name that resolves to this rule counts; a shadowed or ambiguous name must not feed another rule's correlation.
+                        if (!string.IsNullOrWhiteSpace(item.Rule.Name) &&
+                            aliasMap.TryGetValue(item.Rule.Name!, out string? owner) &&
+                            string.Equals(owner, item.Rule.Id, StringComparison.OrdinalIgnoreCase))
                         {
                             matchedIdentifiers.Add(item.Rule.Name!);
                         }
@@ -351,34 +366,69 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             }
         }
 
+        /// <summary>
+        /// Maps every correlation reference (rule id or name) to the detection rule id it resolves to.
+        /// Ids always win; a name that equals some rule's id, or that several rules share, is left out
+        /// so it can never resolve to (or feed, or suppress) the wrong rule. The result is also published
+        /// to <see cref="_aliasMap"/> for <see cref="Evaluate"/>.
+        /// </summary>
         private Dictionary<string, string> BuildAliasMapUnderLock()
         {
             var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var compiled in _rules)
             {
                 map[compiled.Rule.Id] = compiled.Rule.Id;
-                if (!string.IsNullOrWhiteSpace(compiled.Rule.Name))
+            }
+
+            var ids = new HashSet<string>(map.Keys, StringComparer.OrdinalIgnoreCase);
+            var ambiguousNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var compiled in _rules)
+            {
+                string? name = compiled.Rule.Name;
+                if (string.IsNullOrWhiteSpace(name) || ids.Contains(name) || ambiguousNames.Contains(name))
                 {
-                    map[compiled.Rule.Name!] = compiled.Rule.Id;
+                    continue; // empty, shadowed by an id, or already known to be ambiguous
+                }
+
+                if (!map.TryAdd(name, compiled.Rule.Id))
+                {
+                    map.Remove(name); // a second rule uses this name: neither keeps it
+                    ambiguousNames.Add(name);
                 }
             }
 
+            _aliasMap = map;
             return map;
         }
 
-        private static string SanitizeForLog(string? input)
+        private static string SanitizeForLog(string? input) => SigmaLogText.Sanitize(input);
+
+        /// <summary>
+        /// A detection rule's <c>name</c> is a second identifier that correlations can reference, so it must not
+        /// shadow another rule's id or name. Returns the conflicting rule's id, or null when there is no conflict.
+        /// </summary>
+        private string? FindIdentifierCollisionUnderLock(SigmaRule rule)
         {
-            if (string.IsNullOrEmpty(input))
+            // ponytail: only detection rules are checked; correlations can't reference correlations yet.
+            foreach (var other in _rules.Select(r => r.Rule))
             {
-                return string.Empty;
+                if (string.Equals(other.Id, rule.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue; // same rule being replaced
+                }
+
+                bool nameHitsOther = !string.IsNullOrWhiteSpace(rule.Name) &&
+                    (string.Equals(rule.Name, other.Id, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(rule.Name, other.Name, StringComparison.OrdinalIgnoreCase));
+                bool idHitsOtherName = !string.IsNullOrWhiteSpace(other.Name) &&
+                    string.Equals(rule.Id, other.Name, StringComparison.OrdinalIgnoreCase);
+                if (nameHitsOther || idHitsOtherName)
+                {
+                    return other.Id;
+                }
             }
 
-            // Strip control sequences, then terminate with explicit CR/LF Replace so static analyzers (CodeQL cs/log-forging) recognize the sanitizer.
-            string stripped = new string(input.Where(ch => !char.IsControl(ch)).ToArray());
-            return stripped
-                .Replace("\r", string.Empty, StringComparison.Ordinal)
-                .Replace("\n", string.Empty, StringComparison.Ordinal)
-                .Replace(Environment.NewLine, string.Empty, StringComparison.Ordinal);
+            return null;
         }
 
         private void RebuildIndicesUnderLock()
@@ -517,7 +567,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     var propExpr = ResolvePropertyExpression(entryParam, fieldName);
                     if (propExpr == null)
                     {
-                        _logger.LogWarning("Unmapped Sigma field '{FieldName}' in rule '{Title}' ({Id}); failing closed.", fieldName, rule.Title, rule.Id);
+                        _logger.LogWarning("Unmapped Sigma field '{FieldName}' in rule '{Title}' ({Id}); failing closed.", SanitizeForLog(fieldName), SanitizeForLog(rule.Title), SanitizeForLog(rule.Id));
                         return null;
                     }
 

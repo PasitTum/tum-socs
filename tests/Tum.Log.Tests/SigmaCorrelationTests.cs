@@ -732,6 +732,74 @@ detection:
             // Rule B has Name="rule-a" == Rule A's Id, but suppressing Rule A must NOT suppress Rule B!
             Assert.Single(earlyHits, h => h.RuleId == "rule-b");
         }
+
+        private static SigmaRule Detection(string id, string? name, string eventName) => new()
+        {
+            Id = id,
+            Name = name,
+            Title = id,
+            Selections =
+            {
+                ["selection"] = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["EventName"] = new() { eventName }
+                }
+            },
+            Condition = "selection"
+        };
+
+        private static TumLogEntry Event(string eventName, int secondsAfterStart) => new()
+        {
+            LogId = Guid.NewGuid().ToString("N"),
+            EventName = eventName,
+            ClientIp = "10.0.0.9",
+            TimestampUtc = T0.AddSeconds(secondsAfterStart)
+        };
+
+        [Fact]
+        public void A_Name_Equal_To_Another_Rules_Id_Never_Resolves_To_The_Wrong_Rule()
+        {
+            // rule-b registers after rule-a with name "rule-a": the id must still win, in both directions.
+            var engine = Engine(
+                Detection("rule-a", "auth-a", "AUTH.A"),
+                Detection("rule-b", "rule-a", "AUTH.B"),
+                Correlation(reference: "rule-a", gte: 2, generate: false));
+
+            // rule-b events must not feed a correlation that references rule-a by id...
+            Assert.Empty(Correlations(engine.Evaluate(Event("AUTH.B", 0))));
+            var second = engine.Evaluate(Event("AUTH.B", 1));
+            Assert.Empty(Correlations(second));
+            // ...and rule-b is not suppressed by it.
+            Assert.Contains(second, m => m.RuleId == "rule-b");
+
+            // rule-a is the one referenced: suppressed, and its events correlate.
+            Assert.DoesNotContain(engine.Evaluate(Event("AUTH.A", 2)), m => m.RuleId == "rule-a");
+            Assert.Single(Correlations(engine.Evaluate(Event("AUTH.A", 3))));
+        }
+
+        [Fact]
+        public void A_Name_Shared_By_Two_Rules_Is_Ambiguous_And_Resolves_To_Neither()
+        {
+            var engine = Engine(
+                Detection("rule-x", "dup", "AUTH.X"),
+                Detection("rule-y", "dup", "AUTH.Y"),
+                Correlation(reference: "dup", gte: 1, generate: false));
+
+            var x = engine.Evaluate(Event("AUTH.X", 0));
+            var y = engine.Evaluate(Event("AUTH.Y", 1));
+
+            Assert.Empty(Correlations(x));
+            Assert.Empty(Correlations(y));
+            Assert.Contains(x, m => m.RuleId == "rule-x"); // neither is suppressed
+            Assert.Contains(y, m => m.RuleId == "rule-y");
+        }
+
+        [Fact]
+        public void Log_Text_Sanitizer_Removes_Line_Breaks_And_Control_Characters()
+        {
+            Assert.Equal("ab cd", SigmaLogText.Sanitize("a\r\nb\u0000 c\td"));
+            Assert.Equal(string.Empty, SigmaLogText.Sanitize(null));
+        }
     }
 
     public class SigmaCorrelationLoaderTests : IDisposable
