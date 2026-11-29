@@ -46,7 +46,7 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         throw new DirectoryNotFoundException(relative);
     }
 
-    private async Task<HttpClient> StartAsync(bool tenancyEnabled, string? rulesDirectory = null)
+    private async Task<HttpClient> StartAsync(bool tenancyEnabled, string? rulesDirectory = null, string? clickHouseEndpoint = null)
     {
         Directory.CreateDirectory(_dir);
         var builder = WebApplication.CreateBuilder();
@@ -57,7 +57,8 @@ public sealed class TenantIsolationTests : IAsyncDisposable
             ["Siem:RulesDirectory"] = rulesDirectory ?? "nonexistent_rules_tenancy",
             ["Siem:Tenancy:Enabled"] = tenancyEnabled ? "true" : "false",
             ["Auth:SigningKey"] = "tenancy-test-signing-key-32-bytes-minimum!!!!!!",
-            ["Auth:AdminPassword"] = "TenancyAdmin!2026"
+            ["Auth:AdminPassword"] = "TenancyAdmin!2026",
+            ["Siem:Storage:ClickHouse:Endpoint"] = clickHouseEndpoint
         });
         builder.Services.AddSiemInfrastructure(builder.Configuration);
         builder.Services.AddMvcCore().AddApplicationPart(typeof(UsersController).Assembly);
@@ -236,5 +237,39 @@ public sealed class TenantIsolationTests : IAsyncDisposable
 
         for (int i = 0; i < 4; i++) Assert.Equal(baseline, await Fail(acme));
         Assert.True(await Fail(acme) > baseline);   // acme's own tenth failure completes acme's correlation
+    }
+
+    [Fact]
+    public async Task With_ClickHouse_Configured_A_Tenant_Queries_Only_Its_Own_Ledger()
+    {
+        // ClickHouse holds the platform projection; an unreachable endpoint proves tenant queries never go there.
+        var platform = await StartAsync(tenancyEnabled: true, clickHouseEndpoint: "http://127.0.0.1:1");
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+        (await acme.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "ACME.QUERY", PayloadSanitized = "q" })).EnsureSuccessStatusCode();
+
+        var response = await acme.GetAsync("/api/logs/query?query=*");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        string body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("ACME.QUERY", body, StringComparison.Ordinal);
+        string backend = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("backend").GetString()!;
+        Assert.DoesNotContain("clickhouse", backend, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Each_Tenant_Has_Its_Own_Ai_Provider_Configuration()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+
+        var update = await acme.PutAsJsonAsync("/api/ai/config", new Tum.Siem.Domain.Entities.Detection.UpdateAiProviderConfigRequest
+        {
+            Enabled = true, Provider = "Ollama", BaseUrl = "http://localhost:11434", Model = "acme-private-model"
+        });
+        Assert.True(update.IsSuccessStatusCode, await update.Content.ReadAsStringAsync());
+
+        Assert.Contains("acme-private-model", await acme.GetStringAsync("/api/ai/config"), StringComparison.Ordinal);
+        Assert.DoesNotContain("acme-private-model", await platform.GetStringAsync("/api/ai/config"), StringComparison.Ordinal);
     }
 }
