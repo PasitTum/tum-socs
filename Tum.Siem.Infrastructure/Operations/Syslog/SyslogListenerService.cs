@@ -425,9 +425,11 @@ public sealed class SyslogListenerService : BackgroundService
             await using var scope = _scopeFactory.CreateAsyncScope();
             var pipeline = scope.ServiceProvider.GetRequiredService<IEventIngestionPipeline>();
 
+            drainToken.ThrowIfCancellationRequested();
+            var entries = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>(batch.Count);
+            var peers = new List<IPAddress>(batch.Count);
             foreach (var message in batch)
             {
-                drainToken.ThrowIfCancellationRequested();
                 try
                 {
                     var decoded = _decoder.Decode(message.Raw);
@@ -438,17 +440,27 @@ public sealed class SyslogListenerService : BackgroundService
                         entry.ClientIp = message.Peer.ToString();
                     }
 
-                    // Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
-                    await pipeline.IngestAsync(entry, drainToken).ConfigureAwait(false);
-                    Interlocked.Increment(ref _ingestedMessages);
-                }
-                catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
-                {
-                    throw;
+                    entries.Add(entry);
+                    peers.Add(message.Peer);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Failed to ingest syslog message from {Peer}.", message.Peer);
+                    _logger.LogError(ex, "Failed to decode syslog message from {Peer}.", message.Peer);
+                }
+            }
+
+            // One batch call: the ledger seals the whole batch with a single fsync (group commit), in arrival order.
+            // Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
+            var results = await pipeline.IngestBatchAsync(entries, drainToken).ConfigureAwait(false);
+            for (int i = 0; i < results.Count; i++)
+            {
+                if (results[i].Error is { } error)
+                {
+                    _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[i]);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _ingestedMessages);
                 }
             }
         }

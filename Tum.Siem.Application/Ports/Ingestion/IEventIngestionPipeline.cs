@@ -16,4 +16,27 @@ public interface IEventIngestionPipeline
     /// Processes an incoming log entry through PII masking, Sigma correlation, risk scoring, and alert dispatch.
     /// </summary>
     Task<IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Ingests a batch: entries are sealed together (one group-commit fsync where the ledger supports it) in list
+    /// order, then evaluated in list order. Returns one result per entry, in order; a failed entry carries its error.
+    /// The default implementation ingests one entry at a time.
+    /// </summary>
+    async Task<IReadOnlyList<IngestBatchResult>> IngestBatchAsync(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+    {
+        var results = new List<IngestBatchResult>(entries.Count);
+        foreach (var entry in entries)
+        {
+            try
+            {
+                results.Add(new IngestBatchResult(await IngestAsync(entry, cancellationToken).ConfigureAwait(false), null));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                results.Add(new IngestBatchResult(null, ex));
+            }
+        }
+
+        return results;
+    }
 }
