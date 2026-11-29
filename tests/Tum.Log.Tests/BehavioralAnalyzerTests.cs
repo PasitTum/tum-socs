@@ -113,6 +113,8 @@ public sealed class BehavioralAnalyzerTests
                 ["Auth:AdminPassword"] = "BehaviorAdmin!2026"
             });
             Tum.Siem.Server.Extensions.ServiceCollectionExtensions.AddSiemInfrastructure(builder.Services, builder.Configuration);
+            var captured = new CapturingDispatcher();
+            Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<Tum.Trust.Security.Core.Interfaces.Logging.IAlertDispatcher>(builder.Services, captured);
             Microsoft.Extensions.DependencyInjection.MvcCoreMvcCoreBuilderExtensions.AddApplicationPart(
                 Microsoft.Extensions.DependencyInjection.MvcCoreServiceCollectionExtensions.AddMvcCore(builder.Services), typeof(Tum.Siem.Server.Controllers.LogsController).Assembly);
             app = builder.Build();
@@ -124,13 +126,20 @@ public sealed class BehavioralAnalyzerTests
                 (await System.Net.Http.Json.HttpClientJsonExtensions.PostAsJsonAsync(client, "/api/auth/login", new Tum.Siem.Application.Contracts.Identity.LoginRequest { Username = "admin", Password = "BehaviorAdmin!2026" })).Content);
             client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", login!.Token);
 
+            DateTimeOffset backfilled = DateTimeOffset.UtcNow.AddHours(-2);
             var resp = await System.Net.Http.Json.HttpClientJsonExtensions.PostAsJsonAsync(client, "/api/logs/ingest",
-                Event("203.0.113.70", DateTimeOffset.UtcNow, "PROCESS.START", "powershell -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBiAEMAbABpAGUAbgB0ACkA"));
+                Event("203.0.113.70", backfilled, "PROCESS.START", "powershell -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBiAEMAbABpAGUAbgB0ACkA"));
             var result = await System.Net.Http.Json.HttpContentJsonExtensions.ReadFromJsonAsync<Tum.Siem.Application.Contracts.Ingestion.IngestLogResponse>(resp.Content);
 
             var finding = Assert.Single(result!.BehavioralFindings);
             Assert.Equal(BehavioralFindingKinds.HighEntropyPayload, finding.Kind);
             Assert.Equal("base64", finding.Features["encoding"]);
+
+            // ...and the alert is actually dispatched, stamped with the event's time.
+            var alert = await captured.Alert.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("BEHAVIORAL_HIGH_ENTROPY_PAYLOAD", alert.StandardAction);
+            Assert.Equal("203.0.113.70", alert.ClientIp);
+            Assert.InRange((alert.TimestampUtc - backfilled).Duration(), TimeSpan.Zero, TimeSpan.FromSeconds(1));
         }
         finally
         {
@@ -143,4 +152,91 @@ public sealed class BehavioralAnalyzerTests
             try { System.IO.Directory.Delete(dir, true); } catch { }
         }
     }
+
+    private sealed class CapturingDispatcher : Tum.Trust.Security.Core.Interfaces.Logging.IAlertDispatcher
+    {
+        public System.Threading.Tasks.TaskCompletionSource<Tum.Trust.Security.Core.Models.Alerts.AlertNotification> Alert { get; } =
+            new(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        public void RegisterChannel(Tum.Trust.Security.Core.Models.Alerts.AlertChannelConfig channel) { }
+        public System.Threading.Tasks.Task<int> DispatchAlertAsync(Tum.Trust.Security.Core.Models.Alerts.AlertNotification alert, System.Threading.CancellationToken cancellationToken = default)
+        {
+            if (alert.StandardAction.StartsWith("BEHAVIORAL_", StringComparison.Ordinal))
+            {
+                Alert.TrySetResult(alert);
+            }
+
+            return System.Threading.Tasks.Task.FromResult(1);
+        }
+        public void Dispose() { }
+        public System.Threading.Tasks.ValueTask DisposeAsync() => System.Threading.Tasks.ValueTask.CompletedTask;
+    }
+
+    private static TumLogEntry Fail(string ip, DateTimeOffset at) => Event(ip, at, "AUTH.FAILED", "sshd: invalid password");
+
+    [Fact]
+    public void A_Late_Event_Does_Not_Form_A_Burst_With_Newer_Failures()
+    {
+        var analyzer = new BehavioralAnalyzer();
+        var events = Enumerable.Range(1, 4).Select(h => Fail("198.51.100.50", T0.AddHours(h)))
+            .Append(Fail("198.51.100.50", T0))                                       // late arrival, hours before the others
+            .Concat(Enumerable.Range(5, 20).Select(h => Fail("198.51.100.50", T0.AddMinutes(h * 50))));
+
+        Assert.Single(Feed(analyzer, events), f => f.Kind == BehavioralFindingKinds.LowAndSlow);
+    }
+
+    [Fact]
+    public void Burst_Suppression_Expires_With_The_Seven_Day_History()
+    {
+        var analyzer = new BehavioralAnalyzer();
+        var burst = Enumerable.Range(0, 6).Select(i => Fail("198.51.100.51", T0.AddSeconds(i * 20)));
+        var dayEight = Enumerable.Range(0, 20).Select(h => Fail("198.51.100.51", T0.AddDays(8).AddHours(h)));
+
+        Assert.Single(Feed(analyzer, burst.Concat(dayEight)), f => f.Kind == BehavioralFindingKinds.LowAndSlow);
+    }
+
+    [Fact]
+    public void Low_And_Slow_Rearms_For_A_New_Episode_But_Not_Within_One()
+    {
+        var analyzer = new BehavioralAnalyzer();
+        var first = Enumerable.Range(0, 30).Select(h => Fail("198.51.100.52", T0.AddHours(h)));             // 30 failures: one finding
+        var second = Enumerable.Range(0, 20).Select(h => Fail("198.51.100.52", T0.AddDays(9).AddHours(h)));  // after 8 idle days
+
+        Assert.Equal(2, Feed(analyzer, first.Concat(second)).Count(f => f.Kind == BehavioralFindingKinds.LowAndSlow));
+    }
+
+    [Fact]
+    public void The_Finding_Reports_The_Peak_Five_Minute_Count()
+    {
+        var analyzer = new BehavioralAnalyzer();
+        var opening = Enumerable.Range(0, 4).Select(i => Fail("198.51.100.53", T0.AddMinutes(i)));
+        var tail = Enumerable.Range(1, 16).Select(h => Fail("198.51.100.53", T0.AddHours(h)));
+
+        var slow = Assert.Single(Feed(analyzer, opening.Concat(tail)), f => f.Kind == BehavioralFindingKinds.LowAndSlow);
+        Assert.Equal("4", slow.Features["maxInBurstWindow"]);
+    }
+
+    [Theory]
+    [InlineData(2000, false)]   // the bound is strict: exactly two seconds is not machine cadence
+    [InlineData(1990, true)]
+    public void Machine_Cadence_Requires_A_Mean_Gap_Under_Two_Seconds(int gapMs, bool expected)
+    {
+        var findings = Feed(new BehavioralAnalyzer(), Enumerable.Range(0, 12).Select(i => Event("203.0.113.60", T0.AddMilliseconds(i * gapMs))));
+        Assert.Equal(expected, findings.Any(f => f.Kind == BehavioralFindingKinds.MachineCadence));
+    }
+
+    [Fact]
+    public void Base64_Padding_Survives_Tokenization_After_A_Key_Separator()
+    {
+        string b64 = Convert.ToBase64String(System.Text.Encoding.ASCII.GetBytes("Run1 the setup2 script now 3ok!"));        // 31 bytes: 42 data chars + "=="
+        Assert.EndsWith("==", b64, StringComparison.Ordinal);
+
+        var finding = Assert.Single(new BehavioralAnalyzer().Observe(Event("203.0.113.61", T0, "HTTP.REQUEST", "POST /upload data=" + b64)));
+        Assert.Equal("base64", finding.Features["encoding"]);
+        Assert.Equal("44", finding.Features["tokenLength"]);
+    }
+
+    [Fact]
+    public void A_Sha256_Digest_With_Mixed_Case_Is_Not_Base64()
+        => Assert.Empty(new BehavioralAnalyzer().Observe(Event("10.0.0.62", T0, "FIM.MODIFIED",
+            "/etc/shadow sha256=9F86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")));
 }
