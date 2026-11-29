@@ -108,26 +108,30 @@ export const siemApi = {
     return profile;
   },
 
-  logout(): void {
+  /**
+   * Signs out locally at once, then revokes both tokens on the server. Resolves false if the server could not
+   * confirm every revocation after its retries, so the caller can tell the user the session may still be valid there.
+   */
+  logout(): Promise<boolean> {
     const accessToken = localStorage.getItem(TOKEN_STORAGE_KEY);
     const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
     const authHeaders = getAuthHeader();
 
-    fetch(`${API_BASE}/auth/logout`, {
+    const serverSide = fetch(`${API_BASE}/auth/logout`, {
       method: 'POST',
       headers: { ...authHeaders },
     })
-      .catch(() => {})
-      .finally(() => {
-        if (accessToken) {
-          void revokeOAuth2Token(accessToken);
-        }
-        if (refreshToken) {
-          void revokeOAuth2Token(refreshToken);
-        }
+      .catch(() => undefined)
+      .then(async () => {
+        const results = await Promise.all([
+          accessToken ? revokeOAuth2Token(accessToken) : Promise.resolve(true),
+          refreshToken ? revokeOAuth2Token(refreshToken) : Promise.resolve(true),
+        ]);
+        return results.every(Boolean);
       });
 
     clearAuthSessionStorage();
+    return serverSide;
   },
 
   // Dataset Management & Production Clean Reset
