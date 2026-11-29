@@ -27,7 +27,7 @@ internal static class AiEvidenceGrounding
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
 
         var refs = analysis.EvidenceRefs
-            .Select(r => r with { Grounded = IsGrounded(r, byId) })
+            .Select(r => Verify(r, byId))
             .ToList();
 
         string corpus = string.Join("\n", evidence.Select(e => e.Text));
@@ -53,6 +53,19 @@ internal static class AiEvidenceGrounding
             GroundingRatio = checkedCount == 0 ? null : Math.Round((double)groundedCount / checkedCount, 3),
             HasUngroundedClaims = refsMissing || analysis.EvidenceRefsTruncated || ungroundedIocs.Count > 0 || refs.Any(r => !r.Grounded)
         };
+    }
+
+    /// <summary>Marks the citation; a grounded one without a timestamp takes the matched event's (for links into the evidence).</summary>
+    private static AiEvidenceReference Verify(AiEvidenceReference reference, IReadOnlyDictionary<string, GroundingEvidence> byId)
+    {
+        bool grounded = IsGrounded(reference, byId);
+        DateTimeOffset? timestamp = reference.TimestampUtc;
+        if (grounded && timestamp == null && byId.TryGetValue(reference.LogId.Trim(), out var matched))
+        {
+            timestamp = matched.TimestampUtc;
+        }
+
+        return reference with { Grounded = grounded, TimestampUtc = timestamp };
     }
 
     private static bool IsGrounded(AiEvidenceReference reference, IReadOnlyDictionary<string, GroundingEvidence> byId)
