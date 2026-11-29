@@ -46,11 +46,14 @@ docker compose up -d
   ```bash
   TOKEN=$(curl -fsS -X POST https://siem.example/api/auth/login -H 'Content-Type: application/json' \
     -d '{"username":"admin","password":"..."}' | jq -r .token)
-  curl -fsS -H "Authorization: Bearer $TOKEN" https://siem.example/swagger/v1/swagger.json -o openapi.json
-  docker run --rm -p 8081:8080 -e SWAGGER_JSON=/spec/openapi.json -v "$PWD:/spec" swaggerapi/swagger-ui
+  curl -fsS -H "Authorization: Bearer $TOKEN" https://siem.example/swagger/v1/swagger.json \
+    | jq '.servers = [{"url": "https://siem.example"}]' > openapi.json   # "Try it out" targets the SIEM, not :8081
+  # Loopback only, and mount just the spec file: the spec is Admin-gated on the server.
+  docker run --rm -p 127.0.0.1:8081:8080 -e SWAGGER_JSON=/spec/openapi.json \
+    -v "$PWD/openapi.json:/spec/openapi.json:ro" swaggerapi/swagger-ui
   ```
 
-  Then open `http://localhost:8081`; use **Authorize** there with the same token for "Try it out" calls (the server's CORS policy must allow that origin).
+  Then open `http://localhost:8081`. For "Try it out", click **Authorize** and enter `Bearer <token>` (with the `Bearer ` prefix: the scheme is an API-key header sent as-is); the server's CORS policy must allow that origin.
 - **Syslog Listener (Container):** Host `514` (UDP/TCP) mapped to container non-root `5514` (`Siem__Syslog__UdpPort` / `Siem__Syslog__TcpPort`)
 
 ---

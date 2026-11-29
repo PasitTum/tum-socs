@@ -120,7 +120,7 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
         int replayed = engine.WarmUpCorrelations(
             new[] { Fail(now.AddMinutes(-30)), Fail(now.AddMinutes(-20)), Fail(now.AddMinutes(-1)), Fail(now.AddMinutes(1)) }, now);
 
-        Assert.Equal(1, replayed);                // -30 and -20 are older than two timespans: not even replayed
+        Assert.Equal(3, replayed);
         Assert.False(Fires(engine, Fail(now)));   // only one in-window failure survives, plus this one
     }
 
@@ -133,6 +133,18 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
         engine.WarmUpCorrelations(new[] { Fail(now.AddMinutes(-6)), Fail(now.AddMinutes(-4)), Fail(now.AddMinutes(-3)) }, now);
 
         Assert.False(Fires(engine, Fail(now)));
+    }
+
+    [Fact]
+    public void Replay_Of_A_Continuous_Burst_Keeps_The_Live_Reset_Phase()
+    {
+        // Live: failures every minute from -11 fire at -9, -6, -3, leaving -2 and -1 pending, so 0 fires. A replay cut
+        // to a horizon would start later, shift the phase (-8, -5, -2), and miss the alert at 0.
+        var now = DateTimeOffset.UtcNow;
+        var engine = NewEngine();
+        engine.WarmUpCorrelations(Enumerable.Range(1, 11).Reverse().Select(m => Fail(now.AddMinutes(-m))), now);
+
+        Assert.True(Fires(engine, Fail(now)));
     }
 
     [Fact]

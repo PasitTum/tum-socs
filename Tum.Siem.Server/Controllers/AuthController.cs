@@ -136,7 +136,9 @@ public sealed class AuthController : ControllerBase
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
                 {
                     Title = "Logout could not be completed",
-                    Detail = ex.Message,
+                    // This bearer is already rejected here, so a retry of /logout would get 401: point clients at the
+                    // anonymous RFC 7009 endpoint. The server also keeps retrying the write in the background.
+                    Detail = ex.Message + " Retry with POST /oauth2/revoke (token=<this token>).",
                     Status = StatusCodes.Status503ServiceUnavailable
                 });
             }
