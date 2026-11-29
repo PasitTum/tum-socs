@@ -48,7 +48,7 @@ Every capability below uses the five mutually exclusive statuses defined in `RFC
 | **Incident Case Management** | `IMPLEMENTED` | `Unit/Mock` | `IncidentManagementService.cs`, `IncidentsController.cs`; `SiemOperationsTests.cs` | `open`, `investigating`, `contained`, `resolved`, `false_positive` lifecycle with analyst assignment & triage notes. |
 | **Kernel eBPF Packet & File Tracing** | `IN_PROGRESS` | `Partial/No Live Proof` | `EbpfPacketSniffer.cs`, `EbpfFileHookMonitor.cs`, `EbpfFileTracingService.cs`; `EbpfPacketSnifferTests.cs`, `EbpfFileHookMonitorTests.cs` | User-space simulated/prototype monitors only; no active Linux/Windows kernel eBPF probe attachment. |
 | **Deployment Generator & AWS EC2 Driver** | `PARTIAL` | `Partial/No Live Proof` | `DeploymentGeneratorService.cs`, `InfraOrchestratorService.cs`; `DeploymentGeneratorTests.cs`, `InfraOrchestrationTests.cs` | Generates Docker/Helm configs (`IMPLEMENTED`); AWS EC2 API provisioning returns fail-closed `[UNIMPLEMENTED_AWS_EC2_SDK]` (`PARTIAL`/`PLANNED`). |
-| **SOAR Playbook Engine** | `PLANNED` | — | — | No automated playbook execution engine exists yet. |
+| **SOAR Playbook Engine** | `IMPLEMENTED` | `In-Process API` | `SoarPlaybookService.cs`, `SoarController.cs`; `SoarPlaybookTests.cs` | Alert-triggered playbooks (rule ids / standard actions / severity), ordered block-ip / revoke-sessions / isolate-host steps via the playbook's https automation webhook and notify via alert channels; containment always needs a justified `incidents:write` approval; SLA escalation; WORM audit. Multi-tenant case isolation and a playbook editor UI are `PLANNED`. |
 
 ---
 
