@@ -90,6 +90,13 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
                 {
                     return Task.FromResult(AuthenticateResult.Fail("Local user account is disabled or no longer exists."));
                 }
+
+                // Usernames can be reused after a delete: a token minted before this account existed belongs to the
+                // deleted one (whose role and permissions are in its claims). Compared at JWT (second) precision.
+                if (oidcPrincipal.IssuedAtUtc.ToUnixTimeSeconds() < currentAccount.CreatedAtUtc.ToUnixTimeSeconds())
+                {
+                    return Task.FromResult(AuthenticateResult.Fail("Token was issued to an earlier account with this username."));
+                }
             }
 
             authSource = oidcPrincipal.IsLocalAccount

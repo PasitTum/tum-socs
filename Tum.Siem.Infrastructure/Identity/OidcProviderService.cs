@@ -789,6 +789,14 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                     "User account is disabled or no longer exists.");
             }
 
+            // A family authenticated before this account was created belongs to a deleted account with the same name.
+            if (entryAuthTimeUtc.ToUnixTimeSeconds() < currentAccount.CreatedAtUtc.ToUnixTimeSeconds())
+            {
+                return OAuth2OperationResult<OAuth2TokenResponse>.Fail(
+                    "invalid_grant",
+                    "Refresh token was issued to an earlier account with this username.");
+            }
+
             freshUser = snapshotUser with
             {
                 Username = currentAccount.Username,

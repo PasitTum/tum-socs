@@ -26,6 +26,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Tum.Siem.Server.Controllers;
 using Xunit;
+using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Identity;
@@ -1823,7 +1824,8 @@ public sealed class OAuth2OidcTests
     // Revocation / issuer persistence: retryable failures, fail-closed reads, shared storage across replicas
     // =========================================================================
 
-    private static OAuth2TokenResponse IssueTokens(OidcProviderService provider, string issuer)
+    private static OAuth2TokenResponse IssueTokens(
+        OidcProviderService provider, string issuer, string username = "admin", string password = "AdminOidcPassword!2026")
     {
         var (verifier, challenge) = CreatePkceS256Pair();
         var auth = provider.AuthorizeWithCredentials(new OAuth2AuthorizeRequest
@@ -1833,8 +1835,8 @@ public sealed class OAuth2OidcTests
             ResponseType = "code",
             CodeChallenge = challenge,
             CodeChallengeMethod = "S256",
-            Username = "admin",
-            Password = "AdminOidcPassword!2026"
+            Username = username,
+            Password = password
         }, issuer);
         Assert.True(auth.Succeeded);
 
@@ -2039,6 +2041,47 @@ public sealed class OAuth2OidcTests
                     Assert.NotNull(restarted.ValidateAccessToken(tokenA));   // B's write did not drop A's issuer
                     Assert.NotNull(restarted.ValidateAccessToken(tokenB));
                 }
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void Tokens_Of_A_Deleted_Account_Do_Not_Authenticate_A_Recreated_Account_With_The_Same_Username()
+    {
+        string dir = CreateTempDir("oidc_recreated_user");
+        try
+        {
+            var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero));
+            var (auth, provider) = CreateProvider(dir, clock);
+            using (provider)
+            {
+                var bob = new CreateUserRequest { Username = "bob", Password = "BobOidcPassword!2026", Role = AdminUserRoles.SocAnalyst };
+                Assert.Null(auth.CreateUser(bob, "admin").Error);
+                string legacyToken = auth.Authenticate(new LoginRequest { Username = "bob", Password = bob.Password })!.Token;
+                var oidc = IssueTokens(provider, TestIssuer, "bob", bob.Password);
+
+                clock.Advance(TimeSpan.FromSeconds(5));
+                Assert.Null(auth.DeleteUser("bob", "admin").Error);
+                clock.Advance(TimeSpan.FromSeconds(5));
+                Assert.Null(auth.CreateUser(bob, "admin").Error);
+
+                Assert.Null(auth.ValidateToken(legacyToken));
+                Assert.True(provider.ValidateAccessToken(oidc.AccessToken)!.IssuedAtUtc
+                            < auth.GetUsers().Single(u => u.Username == "bob").CreatedAtUtc);   // what the Bearer handler rejects
+                Assert.False(provider.ExchangeToken(new OAuth2TokenRequest
+                {
+                    GrantType = "refresh_token",
+                    RefreshToken = oidc.RefreshToken,
+                    ClientId = OidcProviderService.DefaultClientId
+                }, TestIssuer).Succeeded);
+
+                // The recreated account's own sessions work.
+                Assert.NotNull(auth.ValidateToken(auth.Authenticate(new LoginRequest { Username = "bob", Password = bob.Password })!.Token));
+                Assert.NotNull(IssueTokens(provider, TestIssuer, "bob", bob.Password));
             }
         }
         finally

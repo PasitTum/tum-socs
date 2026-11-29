@@ -900,4 +900,37 @@ public sealed class RbacPermissionsTests
         var forbidResult = Assert.IsType<Microsoft.AspNetCore.Mvc.ObjectResult>(controller.AddUserToGroup("super-group", "delegated"));
         Assert.Equal(Microsoft.AspNetCore.Http.StatusCodes.Status403Forbidden, forbidResult.StatusCode);
     }
+
+    [Fact]
+    public void Delegate_Who_Lost_GroupsManage_Cannot_Change_Groups_Even_While_Holding_The_Groups_Permissions()
+    {
+        var bootstrap = new[]
+        {
+            new AuthBootstrapUser { Username = "admin", Password = "AdminPassword!2026", Role = AdminUserRoles.Administrator },
+            new AuthBootstrapUser { Username = "delegated", Password = "DelegatedPassword!2026", Role = AdminUserRoles.SocAnalyst, Permissions = new[] { SiemPermissions.UsersRead, SiemPermissions.GroupsManage, SiemPermissions.LogsRead } },
+            new AuthBootstrapUser { Username = "ordinary", Password = "OrdinaryPassword!2026", Role = AdminUserRoles.ComplianceAuditor }
+        };
+        using var auth = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, bootstrap);
+
+        Assert.Null(auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "readers",
+            Name = "Readers",
+            Permissions = new[] { SiemPermissions.LogsRead }
+        }, "delegated").Error);
+
+        // groups:manage revoked; the delegate's old token may still carry it, so the service must re-check.
+        Assert.Null(auth.UpdateUser("delegated", new UpdateUserRequest { Permissions = new[] { SiemPermissions.UsersRead, SiemPermissions.LogsRead } }, "admin").Error);
+
+        var (_, addErr) = auth.AddUserToGroup("readers", "ordinary", "delegated");
+        Assert.Contains("no longer holds", addErr!, StringComparison.Ordinal);
+        var (_, createErr) = auth.CreatePermissionGroup(new UpsertPermissionGroupRequest
+        {
+            GroupId = "readers-2",
+            Name = "Readers 2",
+            Permissions = new[] { SiemPermissions.LogsRead }
+        }, "delegated");
+        Assert.Contains("no longer holds", createErr!, StringComparison.Ordinal);
+        Assert.Contains("no longer holds", auth.DeletePermissionGroup("readers", "delegated").Error!, StringComparison.Ordinal);
+    }
 }
