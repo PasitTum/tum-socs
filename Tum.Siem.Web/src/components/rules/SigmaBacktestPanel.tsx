@@ -111,7 +111,7 @@ export const SigmaBacktestPanel: React.FC<SigmaBacktestPanelProps> = ({ isTh }) 
                   <span className="text-[var(--ink-muted)]">{new Date(s.timestampUtc).toLocaleString()}</span>
                   <span>{s.eventName}</span>
                   <span className="text-[var(--ink-secondary)]">{s.clientIp}</span>
-                  <a href={`/explorer?q=${encodeURIComponent(`logid:${s.logId}`)}&at=${encodeURIComponent(s.timestampUtc)}`} className="text-[var(--accent-dispatch)]">
+                  <a href={`/explorer?${new URLSearchParams({ q: s.clientIp ? `event:${s.eventName} AND ip:${s.clientIp}` : `event:${s.eventName}`, at: s.timestampUtc, logid: s.logId })}`} className="text-[var(--accent-dispatch)]">
                     {s.logId}
                   </a>
                 </li>

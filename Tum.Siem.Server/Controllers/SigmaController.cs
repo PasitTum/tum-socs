@@ -12,7 +12,6 @@ using Tum.Siem.Application.Contracts.Detection;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Operations;
-using Tum.Siem.Infrastructure.Detection;
 using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Siem.Server.Controllers;
@@ -51,7 +50,7 @@ public sealed class SigmaController : ControllerBase
     [HttpPost("backtest")]
     [ProducesResponseType(typeof(SigmaBacktestResult), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
-    public IActionResult Backtest([FromBody] SigmaBacktestRequest? request, [FromServices] SigmaBacktestService backtest, CancellationToken cancellationToken)
+    public IActionResult Backtest([FromBody] SigmaBacktestRequest? request, [FromServices] ISigmaBacktestService backtest, CancellationToken cancellationToken)
     {
         if (request == null)
         {

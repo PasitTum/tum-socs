@@ -15,18 +15,31 @@ interface LogExplorerViewProps {
   onCreateIncident?: (event: TumLogEntry) => void;
 }
 
+/** Deep link (e.g. from a Sigma backtest sample): ?q=<query>&at=<ISO time>&logid=<id> opens that event, expanded, in a +-1 min window. */
+function readDeepLink(): { q: string; fromUtc?: string; toUtc?: string; logId: string | null } {
+  const params = new URLSearchParams(window.location.search);
+  const at = Date.parse(params.get('at') ?? '');
+  return {
+    q: params.get('q') || '*',
+    fromUtc: Number.isNaN(at) ? undefined : new Date(at - 60_000).toISOString(),
+    toUtc: Number.isNaN(at) ? undefined : new Date(at + 60_000).toISOString(),
+    logId: params.get('logid'),
+  };
+}
+
 export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   lang = 'th',
   onAnalyzeEvent,
   onCreateIncident,
 }) => {
   const isTh = lang === 'th';
-  const [query, setQuery] = useState<string>('*');
+  const [deepLink] = useState(readDeepLink);
+  const [query, setQuery] = useState<string>(deepLink.q);
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(loadTimeRange);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventQueryResult | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(deepLink.logId);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
   // Responses can arrive out of order: only the latest search (by generation) may update result, error or loading.
@@ -61,7 +74,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     const generations = searchGeneration;
     const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
     siemApi
-      .queryLogs('*', 100, 0, fromUtcFor(loadTimeRange()))
+      .queryLogs(deepLink.q, 100, 0, deepLink.fromUtc ?? fromUtcFor(loadTimeRange()), deepLink.toUtc)
       .then((data) => {
         if (generation === generations.current) setResult(data);
       })
@@ -71,7 +84,7 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     return () => {
       generations.current++; // unmounted: drop whatever is still in flight
     };
-  }, []);
+  }, [deepLink]); // deepLink is fixed state: this still runs once
 
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
