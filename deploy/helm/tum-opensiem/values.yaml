@@ -82,6 +82,9 @@ siemConfig:
   ntpServerHost: "time.navy.mi.th"
   corsOrigins:
     - "https://siem.tum-enterprise.internal"
+  # Serve the Swagger/OpenAPI explorer outside Development. Off by default: it publishes the full API surface.
+  # When true, /swagger requires an authenticated Administrator session (Bearer token).
+  enableSwagger: false
 
 # Embedded ClickHouse Sub-Deployment (Can be disabled if external ClickHouse cluster is used)
 clickhouse:
