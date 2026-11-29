@@ -31,6 +31,8 @@ using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Application.Contracts.Persistence;
 
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Siem.Infrastructure.Security;
+
 namespace Tum.Siem.Infrastructure.Detection;
 
 /// <summary>
@@ -117,6 +119,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private bool _storeLoaded;
     private readonly AiNetworkPolicy _networkPolicy;
 
+    /// <summary>Associated data for the stored API key: a ciphertext cannot be replayed into another field.</summary>
+    private const string ApiKeyPurpose = "ai-provider-config:api-key";
+    private readonly SecretProtector _secretProtector;
+
+    /// <summary>A stored key that could not be decrypted: kept untouched on disk/in Postgres until replaced or cleared.</summary>
+    private string? _unreadableStoredApiKey;
+    private bool _apiKeyNeedsReencryption;
+
     public AiThreatAnalyzerService(
         IHttpClientFactory httpClientFactory,
         ITamperProofLogStorage storage,
@@ -141,11 +151,18 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         _configFilePath = Path.Combine(baseDir, ConfigFileName);
         _bootstrapConfig = BuildBootstrapConfig(configuration);
         _networkPolicy = AiNetworkPolicy.FromConfiguration(configuration);
+        _secretProtector = SecretProtector.Create(configuration, baseDir);
 
         if (_controlPlaneStore == null)
         {
             Directory.CreateDirectory(baseDir);
             _currentConfig = LoadInitialConfigFromDisk(_bootstrapConfig);
+            if (_apiKeyNeedsReencryption)
+            {
+                // Legacy plaintext key on disk: rewrite it encrypted now.
+                PersistConfigAtomically(_currentConfig, ProtectApiKey(_currentConfig.ApiKey));
+                _apiKeyNeedsReencryption = false;
+            }
         }
         else
         {
@@ -175,6 +192,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             DateTimeOffset now = DateTimeOffset.UtcNow;
             var next = BuildValidatedConfig(request, _currentConfig, now);
             EnsureNetworkAllowed(next.BaseUrl);
+
+            // A new key or an explicit clear replaces an unreadable stored key; otherwise it stays as it was.
+            bool keyReplaced = request.ClearApiKey || !string.IsNullOrWhiteSpace(request.ApiKey);
+            string? storedApiKey = next.ApiKey != null
+                ? ProtectApiKey(next.ApiKey)
+                : keyReplaced ? null : _unreadableStoredApiKey;
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertAiConfig(new ControlPlaneAiConfigRecord
@@ -184,7 +207,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     Provider = next.Provider,
                     BaseUrl = next.BaseUrl,
                     ModelName = next.Model,
-                    ApiKey = next.ApiKey,
+                    ApiKey = storedApiKey,
                     TimeoutSeconds = next.TimeoutSeconds,
                     Temperature = next.Temperature,
                     MaxTokens = next.MaxTokens,
@@ -194,7 +217,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
             else
             {
-                PersistConfigAtomically(next);
+                PersistConfigAtomically(next, storedApiKey);
+            }
+
+            if (keyReplaced)
+            {
+                _unreadableStoredApiKey = null;
             }
 
             _currentConfig = next;
@@ -1097,7 +1125,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 Provider = persisted.Provider.Trim().ToLowerInvariant(),
                 BaseUrl = (persisted.BaseUrl ?? string.Empty).Trim().TrimEnd('/'),
                 Model = (persisted.ModelName ?? string.Empty).Trim(),
-                ApiKey = persisted.ApiKey,
+                ApiKey = RevealStoredApiKey(persisted.ApiKey),
                 TimeoutSeconds = Math.Clamp(persisted.TimeoutSeconds, MinTimeoutSeconds, MaxTimeoutSeconds),
                 Temperature = Math.Clamp(persisted.Temperature, MinTemperature, MaxTemperature),
                 MaxTokens = Math.Clamp(persisted.MaxTokens, MinMaxTokens, MaxMaxTokens),
@@ -1109,7 +1137,47 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             _currentConfig = _bootstrapConfig;
         }
 
+        if (_apiKeyNeedsReencryption && persisted != null)
+        {
+            // Legacy plaintext row: store it encrypted from now on.
+            _controlPlaneStore.UpsertAiConfig(persisted with { ApiKey = ProtectApiKey(_currentConfig.ApiKey) });
+            _apiKeyNeedsReencryption = false;
+        }
+
         _storeLoaded = true;
+    }
+
+    private string? ProtectApiKey(string? apiKey)
+        => string.IsNullOrEmpty(apiKey) ? null : _secretProtector.Protect(apiKey, ApiKeyPurpose);
+
+    /// <summary>
+    /// Plaintext of a stored key. Legacy plaintext is accepted once and flagged for re-encryption. A value that does
+    /// not decrypt fails closed: no key is used (keyed providers refuse to run) and the stored value is left as is.
+    /// </summary>
+    private string? RevealStoredApiKey(string? stored)
+    {
+        _unreadableStoredApiKey = null;
+        if (string.IsNullOrEmpty(stored))
+        {
+            return null;
+        }
+
+        if (!SecretProtector.IsProtected(stored))
+        {
+            _apiKeyNeedsReencryption = true;
+            return stored;
+        }
+
+        if (_secretProtector.TryUnprotect(stored, ApiKeyPurpose, out string? plaintext))
+        {
+            return plaintext;
+        }
+
+        _unreadableStoredApiKey = stored;
+        _logger.LogError(
+            "The stored AI provider API key cannot be decrypted (different {Variable}, or the value was altered); continuing without it until a new key is saved.",
+            SecretProtector.KeyEnvironmentVariable);
+        return null;
     }
 
     private PersistedAiConfig LoadInitialConfigFromDisk(PersistedAiConfig bootstrap)
@@ -1127,6 +1195,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             {
                 return persisted with
                 {
+                    ApiKey = RevealStoredApiKey(persisted.ApiKey),
                     Provider = persisted.Provider.Trim().ToLowerInvariant(),
                     BaseUrl = (persisted.BaseUrl ?? string.Empty).Trim().TrimEnd('/'),
                     Model = (persisted.Model ?? string.Empty).Trim(),
@@ -1503,8 +1572,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         };
     }
 
-    private void PersistConfigAtomically(PersistedAiConfig config)
+    /// <param name="storedApiKey">The API key exactly as it is stored: ciphertext, an untouched unreadable value, or null.</param>
+    private void PersistConfigAtomically(PersistedAiConfig config, string? storedApiKey)
     {
+        config = config with { ApiKey = storedApiKey };
         string? dir = Path.GetDirectoryName(_configFilePath);
         if (!string.IsNullOrEmpty(dir))
         {
