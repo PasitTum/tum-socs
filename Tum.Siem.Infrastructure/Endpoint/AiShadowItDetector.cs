@@ -34,8 +34,11 @@ internal static class AiShadowItDetector
 
     public static IReadOnlyList<AiShadowItFindingDto> Detect(AgentInventorySnapshotDto inventory)
     {
+        // Stable order, so the representative address of a runtime on several interfaces does not depend on report order.
         var exposedPorts = inventory.ListeningPorts
             .Where(p => !IsLoopback(p.LocalAddress))
+            .OrderBy(p => p.LocalAddress, StringComparer.Ordinal)
+            .ThenBy(p => p.LocalPort)
             .ToList();
         var findings = new List<AiShadowItFindingDto>();
 

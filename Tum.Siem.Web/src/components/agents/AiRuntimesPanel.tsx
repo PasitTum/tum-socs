@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { endpointDepthApi, type AiShadowItFinding } from '../../api/endpointDepthApi';
 
 interface AiRuntimesPanelProps {
@@ -13,6 +13,13 @@ interface AiRuntimesPanelProps {
 export const AiRuntimesPanel: React.FC<AiRuntimesPanelProps> = ({ isTh }) => {
   const [findings, setFindings] = useState<AiShadowItFinding[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
+  const reload = useCallback(() => {
+    setError(null);
+    setLoading(true);
+    setReloadKey((k) => k + 1);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -23,20 +30,33 @@ export const AiRuntimesPanel: React.FC<AiRuntimesPanelProps> = ({ isTh }) => {
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to load AI runtime findings');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadKey]);
 
   const stamp = (severity: string) =>
     severity === 'High' ? 'stamp stamp-critical' : severity === 'Medium' ? 'stamp stamp-warning' : 'stamp stamp-info';
 
   return (
     <section className="dispatch-surface p-4 sm:p-5 space-y-3" aria-label="AI Shadow IT">
-      <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-        {isTh ? 'AI Shadow IT / รันไทม์ AI ที่ค้นพบ' : 'AI Shadow IT / Discovered AI Runtimes'}
-      </h3>
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+          {isTh ? 'AI Shadow IT / รันไทม์ AI ที่ค้นพบ' : 'AI Shadow IT / Discovered AI Runtimes'}
+        </h3>
+        <button
+          type="button"
+          onClick={reload}
+          disabled={loading}
+          className="text-xs px-2 py-1 rounded-[3px] border border-[var(--border-strong)] text-[var(--ink-secondary)] hover:text-[var(--accent-dispatch)] disabled:opacity-50 cursor-pointer"
+        >
+          {loading ? (isTh ? 'กำลังโหลด...' : 'Loading...') : isTh ? 'รีเฟรช' : 'Refresh'}
+        </button>
+      </div>
       {error && <p className="text-xs text-[var(--state-critical)]">{error}</p>}
       {findings && findings.length === 0 && (
         <p className="text-xs text-[var(--ink-muted)]">

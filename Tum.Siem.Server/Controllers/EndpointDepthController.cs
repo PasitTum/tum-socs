@@ -84,6 +84,7 @@ public sealed class EndpointDepthController : ControllerBase
         var known = new HashSet<string>((previous?.AiRuntimeFindings ?? Array.Empty<AiShadowItFindingDto>()).Select(Key), StringComparer.Ordinal);
         foreach (var finding in current.AiRuntimeFindings.Where(f => !known.Contains(Key(f))))
         {
+            // Separate best-effort boundaries: a telemetry failure must not cost the alert, nor the other way round.
             try
             {
                 if (_pipeline != null)
@@ -97,7 +98,14 @@ public sealed class EndpointDepthController : ControllerBase
                         PayloadSanitized = $"agent={current.AgentId} host={current.Hostname} runtime={finding.Runtime} {finding.Evidence}"
                     }, cancellationToken);
                 }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The finding stays visible in the inventory and the fleet view.
+            }
 
+            try
+            {
                 if (finding.Exposed && _alerts != null)
                 {
                     await _alerts.DispatchAlertAsync(new AlertNotification
@@ -113,11 +121,12 @@ public sealed class EndpointDepthController : ControllerBase
             }
             catch (Exception) when (!cancellationToken.IsCancellationRequested)
             {
-                // Reporting is best effort; the finding stays visible in the inventory and the fleet view.
+                // Best effort, as above.
             }
         }
 
-        static string Key(AiShadowItFindingDto f) => $"{f.Runtime}|{f.Exposed}|{f.ListenAddress}";
+        // Severity is part of identity: a Medium port-only finding that becomes High (process seen) is reported again.
+        static string Key(AiShadowItFindingDto f) => $"{f.Runtime}|{f.Severity}|{f.Exposed}|{f.ListenAddress}";
     }
 
     [Authorize(Policy = SiemPermissions.AgentsRead)]
