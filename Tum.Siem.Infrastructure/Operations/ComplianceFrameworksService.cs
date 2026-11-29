@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Tum.Trust.Security.Core.Interfaces.Logging;
@@ -60,6 +61,15 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
     private static bool IsAiTag(string tag)
         => tag.Split(['.', '-', '_', ':', '/'], StringSplitOptions.RemoveEmptyEntries)
               .Any(segment => segment.Equals("ai", StringComparison.OrdinalIgnoreCase) || segment.Equals("llm", StringComparison.OrdinalIgnoreCase));
+
+    private static readonly Regex AiTitleToken = new(@"(?<![A-Za-z])(?:AI|LLM)(?![A-Za-z])", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+
+    /// <summary>
+    /// True when the title has "AI" or "LLM" as a whole token: upper case, with no letter directly before or after it.
+    /// "AI Agent Tool Abuse", "LLM Prompt Injection" and "AI/ML" match, and so do OWASP ids such as "LLM01" (a digit is
+    /// not a letter). "DUBAI network scan", "Mail relay" and "AIRFLOW" do not.
+    /// </summary>
+    public static bool IsAiTitle(string title) => AiTitleToken.IsMatch(title);
 
     public async Task<MultiFrameworkComplianceResponse> EvaluateAllAsync(CancellationToken cancellationToken = default)
     {
@@ -380,7 +390,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         var aiRules = _sigmaEngine.GetRules()
             .Where(r => r.Correlation == null && r.Enabled &&
                         (r.Tags.Any(IsAiTag) ||
-                         r.Title.Contains("LLM", StringComparison.Ordinal) || r.Title.Contains("AI ", StringComparison.Ordinal)))
+                         IsAiTitle(r.Title)))
             .ToList();
         var aiEvents = recentEntries.Where(e => e.EventName.StartsWith("AI.", StringComparison.OrdinalIgnoreCase)).ToList();
         // From the AI entries themselves (not the shared top-20 list, which newer non-AI events could crowd out).
