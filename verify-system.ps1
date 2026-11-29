@@ -58,7 +58,8 @@ Write-Host "  [OK] Authenticated User:   $($auth.user.fullName) ($($auth.user.ro
 
 # Step 3: Injecting Live Attack & Verifying PII Masking + Sigma Detection
 Write-Host "`n[STEP 3] Ingesting SQLi test event with sensitive Thai National ID..." -ForegroundColor Yellow
-$rawNationalId = "1100500123456"
+# Must pass the Thai Modulo-11 checksum: the sanitizer (correctly) leaves invalid IDs alone.
+$rawNationalId = "1100500123451"
 $marker = "verify-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
 $testEvent = @{
     eventName = "HTTP.EXPLOIT.SQLI"
