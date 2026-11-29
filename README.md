@@ -8,7 +8,7 @@
   <a href="docs/architecture/SYSTEM_ARCHITECTURE.md"><img src="https://img.shields.io/badge/Architecture-Clean%204--Layer-0F766E?style=flat-square" alt="Clean Architecture" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Core_License-AGPLv3-DC2626?style=flat-square" alt="Core GNU AGPLv3 License" /></a>
   <a href="Tum.Log/LICENSE"><img src="https://img.shields.io/badge/Tum.Log_SDK-Apache%202.0-2563EB?style=flat-square" alt="Tum.Log Apache 2.0 License" /></a>
-  <a href="docs/development/TESTING.md"><img src="https://img.shields.io/badge/Tests-412%20Passing-16A34A?style=flat-square" alt="412 Passing Tests" /></a>
+  <a href="docs/development/TESTING.md"><img src="https://img.shields.io/badge/Tests-446%20Passing-16A34A?style=flat-square" alt="446 Passing Tests" /></a>
 </p>
 
 <h2 align="center">Sovereign SIEM telemetry, cryptographic integrity, and detection in one architecture.</h2>
@@ -26,7 +26,7 @@
 </h3>
 
 <p align="center">
-  <img src="docs/assets/readme-hero.jpg" alt="TUM-OpenSIEM dark-mode security radar, attack graph, telemetry waveforms, and cryptographic ledger showcase" width="960" />
+  <img src="docs/assets/screenshot-radar-hud.jpg" alt="TUM-OpenSIEM live Threat Detection Radar & Security HUD showing ingested events, intercepted threats, PDPA redactions, Dynamic Risk Index, and correlated topology graph" width="960" />
 </p>
 
 ---
@@ -46,7 +46,7 @@ Every accepted log stream passes through deterministic boundary redaction before
 </td>
 <td width="50%">
   <a href="docs/security/AUDIT_LOGGING.md">
-    <img src="docs/assets/feature-worm-ledger.jpg" alt="Cryptographic WORM ledger chain and boundary PII redaction shield" width="100%" />
+    <img src="docs/assets/screenshot-worm-audit.jpg" alt="TUM-OpenSIEM SHA-256 hash chain verification and WORM-mirrored OWASP audit trail console" width="100%" />
   </a>
 </td>
 </tr>
@@ -62,7 +62,7 @@ Bounded `Channel<T>` ring-buffer ingestion pairs with a non-blocking UDP/TCP Sys
 </td>
 <td width="50%">
   <a href="docs/features/LOG_INGESTION.md">
-    <img src="docs/assets/feature-ingestion-storage.jpg" alt="Multi-source telemetry streams flowing through parallel decoders into columnar storage" width="100%" />
+    <img src="docs/assets/screenshot-decoders.jpg" alt="TUM-OpenSIEM Raw Log Decoders and live normalized telemetry preview console" width="100%" />
   </a>
 </td>
 </tr>
@@ -78,7 +78,7 @@ Run real-time rule matching across 22 baseline Sigma YAML signatures—including
 </td>
 <td width="50%">
   <a href="docs/features/DETECTION_ENGINE.md">
-    <img src="docs/assets/feature-detection-hunting.jpg" alt="Threat radar, risk scoring bars, and MITRE ATT&CK correlation node graph" width="100%" />
+    <img src="docs/assets/screenshot-mitre-hunting.jpg" alt="TUM-OpenSIEM 14-tactic MITRE ATT&CK Enterprise coverage matrix with observed live Sigma hits" width="100%" />
   </a>
 </td>
 </tr>
@@ -94,7 +94,7 @@ Protect console and API boundaries with PBKDF2-SHA256 credentials, OAuth 2.0 PKC
 </td>
 <td width="50%">
   <a href="docs/ai/AI_ARCHITECTURE.md">
-    <img src="docs/assets/feature-identity-ai.jpg" alt="Zero-trust OIDC identity vault routing sanitized vectors to local and cloud AI models" width="100%" />
+    <img src="docs/assets/screenshot-rbac-sso.jpg" alt="TUM-OpenSIEM Users, 35-permission RBAC directory, and OAuth 2.0 OIDC SSO administration view" width="100%" />
   </a>
 </td>
 </tr>
