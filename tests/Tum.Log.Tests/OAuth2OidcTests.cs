@@ -2195,6 +2195,8 @@ public sealed class OAuth2OidcTests
                 Directory.CreateDirectory(revokedPath);                 // a directory appears while running
                 Assert.Null(provider.ValidateAccessToken(token));
                 Directory.Delete(revokedPath);
+                Assert.NotNull(provider.ValidateAccessToken(token));   // directory gone, file missing: first-run state again
+
 
                 File.WriteAllText(revokedPath, "{corrupt-json");
                 Assert.Null(provider.ValidateAccessToken(token));

@@ -399,6 +399,53 @@ detection:
             Assert.Null(invalid);
         }
 
+        private static IConfiguration ReplicaConfig(string dir) => new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Siem:StorageDirectory"] = dir,
+                ["Auth:SigningKey"] = "unit-test-signing-key-at-least-32-bytes-long!!",
+                ["Auth:AdminPassword"] = "StrongTestAdmin#2026!"
+            })
+            .Build();
+
+        [Fact]
+        public async Task Replicas_Seeding_A_Shared_Registry_Concurrently_Agree_On_Account_Identity()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "auth_replicas_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var replicas = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => new AuthService(NullLogger<AuthService>.Instance, ReplicaConfig(dir)))));
+
+                Assert.Single(replicas.Select(r => r.GetUsers().Single(u => u.Username == "admin").AccountId).Distinct());
+                string token = replicas[0].Authenticate(new LoginRequest { Username = "admin", Password = "StrongTestAdmin#2026!" })!.Token;
+                Assert.All(replicas, r => Assert.NotNull(r.ValidateToken(token)));
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void A_Registry_That_Fails_To_Load_Is_Not_Overwritten_By_Seeding()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "auth_badreg_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string registry = Path.Combine(dir, "users_registry.json");
+                File.WriteAllText(registry, "[{ not json");
+
+                _ = new AuthService(NullLogger<AuthService>.Instance, ReplicaConfig(dir));
+
+                Assert.Equal("[{ not json", File.ReadAllText(registry));
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
         [Fact]
         public void AuthService_Should_Fail_Closed_When_No_Bootstrap_Accounts_Configured()
         {
