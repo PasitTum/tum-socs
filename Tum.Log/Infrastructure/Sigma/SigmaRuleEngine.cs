@@ -554,15 +554,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         return null;
                     }
 
-                    string fieldName = fieldWithModifier;
-                    string modifier = "exact";
-
-                    int pipeIdx = fieldWithModifier.IndexOf('|');
-                    if (pipeIdx > 0)
-                    {
-                        fieldName = fieldWithModifier.Substring(0, pipeIdx).Trim();
-                        modifier = fieldWithModifier.Substring(pipeIdx + 1).Trim().ToLowerInvariant();
-                    }
+                    string[] parts = fieldWithModifier.Split('|');
+                    string fieldName = parts[0].Trim();
 
                     var propExpr = ResolvePropertyExpression(entryParam, fieldName);
                     if (propExpr == null)
@@ -571,28 +564,37 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         return null;
                     }
 
-                    // Build OR expressions across values
-                    var valueDisjunctions = new List<Expression>();
-                    foreach (var val in values)
+                    if (!SigmaModifiers.TryParse(parts.Skip(1), out var modifiers, out string? modifierError))
                     {
-                        var valueExpr = BuildFieldComparison(propExpr, val, modifier);
-                        if (valueExpr != null)
-                        {
-                            valueDisjunctions.Add(valueExpr);
-                        }
-                    }
-
-                    if (valueDisjunctions.Count == 0)
-                    {
+                        _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}): {Problem}.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id), SanitizeForLog(modifierError));
                         return null;
                     }
 
-                    Expression combinedValues = valueDisjunctions[0];
-                    for (int v = 1; v < valueDisjunctions.Count; v++)
+                    // Each value expands to its variants (windash / base64 forms): any variant matches the value.
+                    // Values combine with OR, or with AND under the `all` modifier.
+                    var valueExpressions = new List<Expression>();
+                    foreach (var val in values)
                     {
-                        combinedValues = Expression.OrElse(combinedValues, valueDisjunctions[v]);
+                        var variantExpressions = new List<Expression>();
+                        foreach (string variant in modifiers.ExpandValue(val))
+                        {
+                            var variantExpr = BuildFieldComparison(propExpr, variant, modifiers, out string? valueError);
+                            if (variantExpr == null)
+                            {
+                                _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}): {Problem}.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id),
+                                    SanitizeForLog(valueError ?? $"value '{val}' cannot be compared with field '{fieldName}' using '{fieldWithModifier}'"));
+                                return null;
+                            }
+
+                            variantExpressions.Add(variantExpr);
+                        }
+
+                        valueExpressions.Add(variantExpressions.Aggregate(Expression.OrElse));
                     }
-                    fieldExpressions.Add(combinedValues);
+
+                    fieldExpressions.Add(modifiers.All
+                        ? valueExpressions.Aggregate(Expression.AndAlso)
+                        : valueExpressions.Aggregate(Expression.OrElse));
                 }
 
                 if (fieldExpressions.Count == 0)
@@ -785,8 +787,9 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             return Expression.Property(entryParam, prop);
         }
 
-        private static Expression? BuildFieldComparison(Expression propExpr, string value, string modifier)
+        private static Expression? BuildFieldComparison(Expression propExpr, string value, SigmaModifiers modifiers, out string? error)
         {
+            error = null;
             var comparisonConst = Expression.Constant(StringComparison.OrdinalIgnoreCase);
 
             // Handle string properties
@@ -795,20 +798,52 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 var valConst = Expression.Constant(value, typeof(string));
                 var notNullCheck = Expression.NotEqual(propExpr, Expression.Constant(null, typeof(string)));
 
-                Expression matchExpr = modifier switch
+                Expression matchExpr;
+                switch (modifiers.Match)
                 {
-                    "contains" => Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst),
-                    "startswith" => Expression.Call(propExpr, StringStartsWithMethod, valConst, comparisonConst),
-                    "endswith" => Expression.Call(propExpr, StringEndsWithMethod, valConst, comparisonConst),
-                    _ => Expression.Call(propExpr, StringEqualsMethod, valConst, comparisonConst)
-                };
+                    case SigmaMatch.Contains:
+                        matchExpr = Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst);
+                        break;
+                    case SigmaMatch.StartsWith:
+                        matchExpr = Expression.Call(propExpr, StringStartsWithMethod, valConst, comparisonConst);
+                        break;
+                    case SigmaMatch.EndsWith:
+                        matchExpr = Expression.Call(propExpr, StringEndsWithMethod, valConst, comparisonConst);
+                        break;
+                    case SigmaMatch.Regex:
+                        if (!SigmaModifiers.TryCreateRegex(value, out var regex, out error))
+                        {
+                            return null;
+                        }
+
+                        matchExpr = Expression.Call(SigmaModifiers.RegexIsMatchMethod, Expression.Constant(regex), propExpr);
+                        break;
+                    case SigmaMatch.Cidr:
+                        if (!System.Net.IPNetwork.TryParse(value.Trim(), out var network))
+                        {
+                            error = $"'{value}' is not a valid CIDR network";
+                            return null;
+                        }
+
+                        matchExpr = Expression.Call(SigmaModifiers.CidrContainsMethod, Expression.Constant(network), propExpr);
+                        break;
+                    default:
+                        matchExpr = Expression.Call(propExpr, StringEqualsMethod, valConst, comparisonConst);
+                        break;
+                }
 
                 return Expression.AndAlso(notNullCheck, matchExpr);
             }
 
-            // Handle nullable int properties (e.g. StatusCode)
+            // Handle nullable int properties (e.g. StatusCode): exact match only.
             if (propExpr.Type == typeof(int?))
             {
+                if (modifiers.Match != SigmaMatch.Exact)
+                {
+                    error = $"modifier '{modifiers.Match}' is not supported on numeric fields";
+                    return null;
+                }
+
                 if (int.TryParse(value, out int intVal))
                 {
                     var valConst = Expression.Constant((int?)intVal, typeof(int?));
