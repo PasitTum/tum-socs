@@ -50,6 +50,12 @@ if [ "${FORCE_REGENERATE}" != "true" ] \
   exit 0
 fi
 
+# Forced rotation rewrites existing key files in place, keeping their old mode (umask does not apply):
+# make every existing key owner-only before anything is written to it.
+for key in "${CERT_DIR}"/*-key.pem "${CERT_DIR}/root-ca.key"; do
+  if [ -f "${key}" ]; then chmod 600 "${key}"; fi
+done
+
 echo "[INFO] Installing OpenSSL in ephemeral generator container..."
 apk add --no-cache openssl >/dev/null
 

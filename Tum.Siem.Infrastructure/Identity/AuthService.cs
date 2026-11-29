@@ -350,6 +350,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
             bool registryNeedsWrite = LoadPersistedUsersLocked(out bool registryLoadFailed);
+            _registryLoadFailed = registryLoadFailed;
 
             foreach (var u in _pendingBootstrapUsers)
             {
@@ -641,6 +642,19 @@ public sealed class AuthService : IAuthService, IDisposable
     };
 
     /// <returns><c>true</c> if a loaded record had to be back-filled (no creation time) and should be written back.</returns>
+    /// <summary>The registry file exists but could not be loaded: every write to it is refused (it holds accounts this
+    /// process does not know about), until the file is fixed or restored and the service restarts.</summary>
+    private bool _registryLoadFailed;
+
+    private void EnsureRegistryWritableLocked()
+    {
+        if (_registryLoadFailed)
+        {
+            throw new InvalidOperationException(
+                $"The users registry at {_registryFilePath} failed to load; refusing to overwrite it. Fix or restore the file and restart the service.");
+        }
+    }
+
     private bool LoadPersistedUsersLocked(out bool loadFailed)
     {
         loadFailed = false;
@@ -727,8 +741,9 @@ public sealed class AuthService : IAuthService, IDisposable
 
     /// <summary>
     /// Exclusive lock shared by every process using this registry (FileShare.None maps to flock on Unix), or
-    /// <c>null</c> without a file registry. ponytail: advisory lock file with a bounded spin; needs a shared
-    /// filesystem with working locks. Later user writes still persist the in-memory snapshot (single-writer model).
+    /// <c>null</c> without a file registry. Failing to get it fails start-up: seeding without it would let replicas
+    /// mint different identities for the same bootstrap account. ponytail: advisory lock file, 60 s bounded wait;
+    /// needs a shared filesystem with working locks. Later user writes persist the in-memory snapshot (single writer).
     /// </summary>
     private FileStream? AcquireRegistryLock()
     {
@@ -737,30 +752,27 @@ public sealed class AuthService : IAuthService, IDisposable
             return null;
         }
 
-        try
+        string? dir = Path.GetDirectoryName(_registryFilePath);
+        if (!string.IsNullOrEmpty(dir))
         {
-            string? dir = Path.GetDirectoryName(_registryFilePath);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            for (int attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    return new FileStream(_registryFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                }
-                catch (IOException) when (attempt < 250)
-                {
-                    Thread.Sleep(20);
-                }
-            }
+            Directory.CreateDirectory(dir);
         }
-        catch (Exception ex)
+
+        for (int attempt = 0; ; attempt++)
         {
-            _logger.LogWarning(ex, "Could not lock the users registry at {Path}; seeding without cross-process coordination.", _registryFilePath);
-            return null;
+            try
+            {
+                return new FileStream(_registryFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex) when (attempt >= 3000)
+            {
+                throw new InvalidOperationException(
+                    $"Timed out waiting for the users registry lock at {_registryFilePath}.lock; another instance is initializing it.", ex);
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(20);
+            }
         }
     }
 
@@ -789,6 +801,8 @@ public sealed class AuthService : IAuthService, IDisposable
             return;
         }
 
+        EnsureRegistryWritableLocked();
+
         string? dir = Path.GetDirectoryName(_registryFilePath);
         if (!string.IsNullOrEmpty(dir))
         {
@@ -811,6 +825,11 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private void PersistUsersAndGroupsAtomicallyLocked()
     {
+        if (!string.IsNullOrWhiteSpace(_registryFilePath))
+        {
+            EnsureRegistryWritableLocked();
+        }
+
         if (string.IsNullOrWhiteSpace(_registryFilePath) && string.IsNullOrWhiteSpace(_groupsFilePath))
         {
             return;
