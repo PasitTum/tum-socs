@@ -121,10 +121,12 @@ if (-not $inspectedDisk) {
 }
 
 # Step 5: Query Engine Verification & Redaction Check
-Write-Host "`n[STEP 5] Verifying Forensic Event Query (q=$marker)..." -ForegroundColor Yellow
+Write-Host "`n[STEP 5] Verifying Forensic Event Query (query=$marker)..." -ForegroundColor Yellow
 # The query store (e.g. ClickHouse) is fed asynchronously from the ledger: allow it a short catch-up window.
 # Wait for this run's own event (its logId), not any older event that shares a fixed marker.
-$queryUri = "$BaseUrl/api/logs/query?q=$([Uri]::EscapeDataString($marker))"
+# QueryLogsRequest binds "query" (an unknown key such as "q" would be ignored and run "*"); the quoted marker is one
+# free-text term matched against the payload.
+$queryUri = "$BaseUrl/api/logs/query?query=$([Uri]::EscapeDataString('"' + $marker + '"'))"
 $deadline = (Get-Date).AddSeconds(45)
 do {
     $queryRes = Invoke-RestMethod -Uri $queryUri -Headers $headers -TimeoutSec 5
