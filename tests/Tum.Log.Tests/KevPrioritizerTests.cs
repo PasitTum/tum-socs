@@ -200,7 +200,7 @@ public sealed class KevPrioritizerTests : IAsyncLifetime
     [Fact]
     public async Task Sync_Downloads_The_Feed_And_A_Malformed_Catalog_Is_Rejected_Without_Losing_The_Stored_One()
     {
-        _feed.Body = Kev(("CVE-2026-1111", 30, false));
+        _feed.Body = "\uFEFF" + Kev(("CVE-2026-1111", 30, false));   // BOM-prefixed, as some mirrors serve it
         var sync = await _admin!.PostAsync("/api/vulnerabilities/kev/sync", null);
         Assert.Equal(HttpStatusCode.OK, sync.StatusCode);
         Assert.Equal(1, _feed.Calls);
