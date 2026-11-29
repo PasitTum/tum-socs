@@ -66,6 +66,7 @@ public sealed class ProcessLineageTracker
         public int Ppid;
         public string Exe = string.Empty;
         public DateTimeOffset StartedAt;   // when this instance (and so its parent link) was observed starting
+        public DateTimeOffset? ParentStartedAt;   // the parent instance this process was started under (PID-reuse proof)
         public DateTimeOffset? CredentialReadAt;
         public string? CredentialPath;
     }
@@ -130,6 +131,7 @@ public sealed class ProcessLineageTracker
                 if (TryInt(kv, out int ppid, "ppid", "parent_pid", "parent_process_id"))
                 {
                     proc.Ppid = ppid;
+                    proc.ParentStartedAt = h.Procs.TryGetValue(ppid, out var parent) && parent != proc ? parent.StartedAt : null;
                 }
 
                 if (Get(kv, "exe", "image", "process", "comm") is { } exe)
@@ -175,7 +177,7 @@ public sealed class ProcessLineageTracker
         var lineage = new List<Proc>();
         var seen = new HashSet<int>();
         Proc? root = null;
-        for (Proc? p = connector; p != null && lineage.Count < MaxDepth && seen.Add(p.Pid); p = h.Procs.GetValueOrDefault(p.Ppid))
+        for (Proc? p = connector; p != null && lineage.Count < MaxDepth && seen.Add(p.Pid); p = ParentOf(h, p))
         {
             lineage.Add(p);
             if (ServiceBinaries.Contains(p.Exe) && p != connector)
@@ -206,14 +208,20 @@ public sealed class ProcessLineageTracker
         }
 
         // The LotL step and the credential read may come from any process in the service's subtree started in the episode.
-        var subtree = Descendants(h, root.Pid).Where(p => InEpisode(p.StartedAt)).ToList();
-        var lotl = lineage.Where(p => p != root).FirstOrDefault(p => LotlBinaries.Contains(p.Exe)) ?? subtree.FirstOrDefault(p => LotlBinaries.Contains(p.Exe));
-        var credential = lineage.Where(p => p != root).FirstOrDefault(p => p.CredentialReadAt is { } t && InEpisode(t))
-                         ?? subtree.FirstOrDefault(p => p.CredentialReadAt is { } t && InEpisode(t));
-        if (lotl == null || credential == null)
+        var subtree = Descendants(h, root).Where(p => InEpisode(p.StartedAt)).ToList();
+        // The chain's order: a LotL step started at or before the credential read. Lineage candidates are preferred.
+        var candidates = lineage.Where(p => p != root).Concat(subtree).Distinct().ToList();
+        var pair = (from c in candidates
+                    where c.CredentialReadAt is { } t && InEpisode(t)
+                    from l in candidates
+                    where LotlBinaries.Contains(l.Exe) && l.StartedAt <= c.CredentialReadAt
+                    select (Lotl: l, Credential: c)).FirstOrDefault();
+        if (pair.Lotl == null)
         {
             return null;
         }
+
+        var (lotl, credential) = pair;
 
         h.Reported[(root.Pid, root.StartedAt)] = at;
         string chain = string.Join(" -> ", Enumerable.Reverse(lineage).Select(p => $"{(p.Exe.Length > 0 ? p.Exe : "?")}({p.Pid})"));
@@ -237,19 +245,27 @@ public sealed class ProcessLineageTracker
         };
     }
 
-    private static IEnumerable<Proc> Descendants(Host h, int rootPid)
+    /// <summary>A child belongs to the parent instance it started under, not to a later process reusing that PID.</summary>
+    private static bool IsChildOf(Proc child, Proc parent)
+        => child.Ppid == parent.Pid && (child.ParentStartedAt is { } ps ? ps == parent.StartedAt : parent.StartedAt <= child.StartedAt);
+
+    private static Proc? ParentOf(Host h, Proc p)
+        => h.Procs.TryGetValue(p.Ppid, out var parent) && IsChildOf(p, parent) ? parent : null;
+
+    private static IEnumerable<Proc> Descendants(Host h, Proc root)
     {
         var children = h.Procs.Values.ToLookup(p => p.Ppid);
-        var stack = new Stack<int>([rootPid]);
-        var seen = new HashSet<int> { rootPid };
+        var stack = new Stack<Proc>([root]);
+        var seen = new HashSet<int> { root.Pid };
         while (stack.Count > 0)
         {
-            foreach (var child in children[stack.Pop()])
+            var parent = stack.Pop();
+            foreach (var child in children[parent.Pid].Where(c => IsChildOf(c, parent)))
             {
                 if (seen.Add(child.Pid))
                 {
                     yield return child;
-                    stack.Push(child.Pid);
+                    stack.Push(child);
                 }
             }
         }
