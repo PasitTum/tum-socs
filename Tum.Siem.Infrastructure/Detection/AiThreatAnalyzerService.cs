@@ -182,8 +182,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             EnsureStoreLoadedLocked();
             DateTimeOffset now = DateTimeOffset.UtcNow;
             var next = BuildValidatedConfig(request, _currentConfig, now);
-            // A host that does not resolve yet is saved anyway; remember it so locality is classified once it does.
-            _unresolvedSavedDestination = EnsureNetworkAllowed(next.BaseUrl) ? null : next.BaseUrl;
+            // A host that does not resolve yet is saved anyway; it is remembered (after the write) so locality is
+            // classified once it does.
+            bool nextResolved = EnsureNetworkAllowed(next.BaseUrl);
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertAiConfig(new ControlPlaneAiConfigRecord
@@ -207,6 +208,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
 
             _currentConfig = next;
+            _unresolvedSavedDestination = nextResolved ? null : next.BaseUrl;
             _logger.LogInformation(
                 "AI provider configuration updated: provider={Provider}, model={Model}, enabled={Enabled}, local={IsLocal}",
                 LogText.Sanitize(next.Provider),
@@ -1381,8 +1383,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
         catch (AiProviderValidationException)
         {
-            // Not allowed any more: every call will be refused at connection time anyway.
+            // Not allowed any more: every call will be refused at connection time anyway, and it is not local.
             _unresolvedSavedDestination = null;
+            if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
+            {
+                _validatedPrivateHosts.TryRemove(uri.DnsSafeHost.Trim().TrimEnd('.'), out _);
+            }
         }
     }
 
@@ -1513,9 +1519,15 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return false;
         }
 
-        if (_unresolvedSavedDestination is { } pending && string.Equals(pending, config.BaseUrl, StringComparison.Ordinal))
+        // Locality decides whether a key is required, so it must be current: re-classify a destination that has not
+        // resolved yet, and re-check a cached private host whose DNS answer may have changed since (it is dropped from
+        // the cache once it resolves to a public address). ponytail: one DNS lookup per check, OS-cached.
+        bool pending = _unresolvedSavedDestination is { } unresolved && string.Equals(unresolved, config.BaseUrl, StringComparison.Ordinal);
+        bool cachedPrivate = Uri.TryCreate(config.BaseUrl, UriKind.Absolute, out var configUri) &&
+                             _validatedPrivateHosts.ContainsKey(configUri.DnsSafeHost.Trim().TrimEnd('.'));
+        if (pending || cachedPrivate)
         {
-            ClassifySavedDestination(pending);
+            ClassifySavedDestination(config.BaseUrl);
         }
 
         bool isLocal = IsLocal(config.BaseUrl);
