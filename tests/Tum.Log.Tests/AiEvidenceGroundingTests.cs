@@ -152,4 +152,28 @@ public sealed partial class AiThreatAnalyzerTests
         Assert.True(result.EvidenceRefsTruncated);
         Assert.True(result.HasUngroundedClaims);
     }
+
+    [Fact]
+    public async Task A_Malformed_Citation_Entry_Is_Kept_As_Ungrounded()
+    {
+        var result = await AnalyzeWithModelOutput(new
+        {
+            summary = "s",
+            evidenceRefs = new object[] { new { logId = "evt-1", claim = "c" }, "evt-forged" }
+        });
+
+        Assert.Equal(2, result.EvidenceRefs.Count);
+        Assert.True(result.HasUngroundedClaims);
+        Assert.Equal(0.5, result.GroundingRatio);
+    }
+
+    [Fact]
+    public async Task A_Grounded_Citation_Without_A_Timestamp_Takes_The_Matched_Event_Time()
+    {
+        var result = await AnalyzeWithModelOutput(new { summary = "s", evidenceRefs = new object[] { new { logId = "evt-2", claim = "c" } } });
+
+        var cited = Assert.Single(result.EvidenceRefs);
+        Assert.True(cited.Grounded);
+        Assert.Equal(GroundingT0.AddMinutes(1), cited.TimestampUtc);
+    }
 }

@@ -955,6 +955,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             if (item.ValueKind != JsonValueKind.Object)
             {
+                // Kept as an unverifiable citation, so a malformed entry can never vanish from the grounding check.
+                list.Add(new AiEvidenceReference { Claim = "(malformed citation)" });
                 continue;
             }
 

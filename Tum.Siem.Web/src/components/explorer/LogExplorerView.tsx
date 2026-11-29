@@ -25,6 +25,11 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   // A link such as /explorer?q=logid:evt-1 (AI evidence citations) opens with that search.
   const [query, setQuery] = useState<string>(() => getQueryParam('q') || '*');
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(loadTimeRange);
+  // A citation link (?at=<event time>) searches from just before that event; the window stays until a range is picked.
+  const [citationFrom, setCitationFrom] = useState<string | null>(() => {
+    const at = Date.parse(getQueryParam('at') ?? '');
+    return Number.isNaN(at) ? null : new Date(at - 5 * 60_000).toISOString();
+  });
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventQueryResult | null>(null);
@@ -34,20 +39,20 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   // Responses can arrive out of order: only the latest search (by generation) may update result, error or loading.
   const searchGeneration = useRef(0);
 
-  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange) => {
+  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange, from: string | null = citationFrom) => {
     const generation = ++searchGeneration.current;
     const isLatest = () => generation === searchGeneration.current;
     setLoading(true);
     setError(null);
     try {
-      const data = await siemApi.queryLogs(searchTerm, 100, 0, fromUtcFor(range));
+      const data = await siemApi.queryLogs(searchTerm, 100, 0, from ?? fromUtcFor(range));
       if (isLatest()) setResult(data);
     } catch (err) {
       if (isLatest()) setError(err instanceof Error ? err.message : 'Unable to execute log query');
     } finally {
       if (isLatest()) setLoading(false);
     }
-  }, [timeRange]);
+  }, [timeRange, citationFrom]);
 
   const changeTimeRange = (range: TimeRangeKey) => {
     setTimeRange(range);
@@ -56,13 +61,13 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     } catch {
       // storage unavailable (private mode): the choice just isn't remembered
     }
-    void executeSearch(query, range);
+    setCitationFrom(null);
+    void executeSearch(query, range, null);
   };
 
   useEffect(() => {
     const generations = searchGeneration;
     const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
-    // A citation link (?at=<event time>) searches from just before that event, so an older event is still in range.
     const at = Date.parse(getQueryParam('at') ?? '');
     const initialFrom = Number.isNaN(at) ? fromUtcFor(loadTimeRange()) : new Date(at - 5 * 60_000).toISOString();
     siemApi
@@ -182,10 +187,15 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           </div>
           <select
             aria-label={lang === 'th' ? 'ช่วงเวลา' : 'Time range'}
-            value={timeRange}
+            value={citationFrom ? '__citation' : timeRange}
             onChange={(e) => changeTimeRange(e.target.value as TimeRangeKey)}
             className="px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none cursor-pointer"
           >
+            {citationFrom && (
+              <option value="__citation" disabled>
+                {lang === 'th' ? `ตั้งแต่ ${new Date(citationFrom).toLocaleString()}` : `Since ${new Date(citationFrom).toLocaleString()}`}
+              </option>
+            )}
             {TIME_RANGES.map((r) => (
               <option key={r.key} value={r.key}>
                 {lang === 'th' ? `ย้อนหลัง ${r.th}` : `Last ${r.en}`}
