@@ -390,6 +390,20 @@ export interface AiThreatAnalysisResult {
   recommendedActions: string[];
   suggestedRuleYaml?: string | null;
   rawModelOutput: string;
+  /** Model citations, each verified by the server against the evidence it was sent. */
+  evidenceRefs?: AiEvidenceReference[];
+  /** Indicators the model reported that do not occur in the evidence (not in indicatorsOfCompromise). */
+  ungroundedIndicators?: string[];
+  evidenceRefsMissing?: boolean;
+  groundingRatio?: number | null;
+  hasUngroundedClaims?: boolean;
+}
+
+export interface AiEvidenceReference {
+  logId: string;
+  timestampUtc?: string | null;
+  claim: string;
+  grounded: boolean;
 }
 
 

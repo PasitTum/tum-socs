@@ -40,6 +40,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
         ApplicationName,
         Environment,
         StatusCode,
+        LogId,
 
         /// <summary>Unknown field name: falls back to a payload substring match.</summary>
         Payload
@@ -218,6 +219,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 "app" or "application" => QueryField.ApplicationName,
                 "env" or "environment" => QueryField.Environment,
                 "status" or "statuscode" => QueryField.StatusCode,
+                "logid" or "id" => QueryField.LogId,
                 _ => QueryField.Payload
             };
 
