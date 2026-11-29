@@ -3,6 +3,7 @@
 // Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -45,6 +46,23 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// <summary>Hash version stamped on new entries: keyed (v3) when a ledger key is configured, otherwise v2.</summary>
         public int AppendHashVersion => _hmacKey != null ? KeyedHashVersion : CurrentHashVersion;
         private readonly SemaphoreSlim _lock = new(1, 1);
+
+        /// <summary>Appends waiting to be sealed; drained in batches by whichever caller holds <see cref="_lock"/>.</summary>
+        private readonly ConcurrentQueue<PendingAppend> _pendingAppends = new();
+
+        /// <summary>Upper bound on entries sealed by one fsync (bounds batch memory and worst-case latency).</summary>
+        internal const int MaxGroupCommitEntries = 1024;
+
+        private sealed class PendingAppend
+        {
+            public PendingAppend(TumLogEntry entry) => Entry = entry;
+
+            public TumLogEntry Entry { get; }
+            public TaskCompletionSource<TamperProofReceipt> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            /// <summary>0 = queued, 1 = taken into a batch, 2 = cancelled by its caller before being taken.</summary>
+            public int State;
+        }
         private readonly int _recentCapacity;
 
         // Bounded window of the newest entries (oldest first). The ledger files hold the full history;
@@ -60,6 +78,11 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         /// <inheritdoc />
         public long TotalEntryCount => Volatile.Read(ref _totalEntryCount);
+
+        private long _sealedBatchCount;
+
+        /// <summary>Diagnostics: fsynced append batches so far (entries / batches = average group-commit size).</summary>
+        public long SealedBatchCount => Volatile.Read(ref _sealedBatchCount);
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TamperProofLogChain"/> class.
@@ -116,6 +139,13 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         }
 
         /// <inheritdoc />
+        /// <remarks>
+        /// Group commit: concurrent appends queue up while one batch is being fsynced, and the next lock holder seals
+        /// all of them (in queue order, chained one after another) with a single write and a single
+        /// <c>Flush(true)</c>. Every caller's receipt completes only after the fsync that covers its entry, so the
+        /// contract is unchanged: a returned receipt means the entry is durable on disk. A caller cancelled before its
+        /// entry was taken into a batch is not appended; once taken, the append completes regardless.
+        /// </remarks>
         public async Task<TamperProofReceipt> AppendEntryAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
         {
             if (entry == null)
@@ -128,40 +158,139 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 throw new InvalidOperationException(_appendBlockedReason);
             }
 
-            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // A caller that is already cancelled never joins the queue (a batch could otherwise write it anyway).
+            cancellationToken.ThrowIfCancellationRequested();
+            var pending = new PendingAppend(entry);
+
+            // Cancellation claims the entry with the same 0 -> x transition batch selection uses: whichever wins decides
+            // whether it is written (receipt) or not (cancelled), with no window in between.
+            using var cancellation = cancellationToken.Register(static state =>
+            {
+                var (p, token) = ((PendingAppend, CancellationToken))state!;
+                if (Interlocked.CompareExchange(ref p.State, 2, 0) == 0)
+                {
+                    p.Completion.TrySetCanceled(token);
+                }
+            }, (pending, cancellationToken));
+            _pendingAppends.Enqueue(pending);
+
             try
             {
-                // Link previous block hash and compute chain hashes before persisting
-                entry.PreviousEntryHash = _lastBlockHash;
-                entry.HashVersion = AppendHashVersion;
-                entry.TamperProofHash = ComputeEntryHash(entry);
+                await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Either cancelled before batching (completion is cancelled) or already taken (it will be durable).
+                return await pending.Completion.Task.ConfigureAwait(false);
+            }
 
-                string nextMerkleRoot = ComputeMerkleNode(_currentMerkleRoot, entry.TamperProofHash);
-                entry.MerkleRoot = nextMerkleRoot;
-
-                // Persist durably to WORM disk storage BEFORE mutating in-memory head state (fail closed)
-                await PersistEntryToFileAsync(entry, cancellationToken).ConfigureAwait(false);
-
-                _currentMerkleRoot = nextMerkleRoot;
-                _lastBlockHash = entry.TamperProofHash;
-                _totalEntryCount++;
-                AddToRecentWindow(entry);
-
-                return new TamperProofReceipt
+            try
+            {
+                // Another holder may have sealed this entry in its batch while we waited for the lock. Otherwise seal until
+                // it is: one batch takes at most MaxGroupCommitEntries, and this entry may be queued behind more than that.
+                while (!pending.Completion.Task.IsCompleted && await SealPendingBatchLockedAsync().ConfigureAwait(false))
                 {
-                    LogId = entry.LogId,
-                    EntryHashSha256 = entry.TamperProofHash,
-                    PreviousEntryHashSha256 = entry.PreviousEntryHash,
-                    MerkleRootSha256 = entry.MerkleRoot,
-                    NtpTimestampUtc = entry.TimestampUtc,
-                    IsChainIntact = true,
-                    WormRetentionExpiresUtc = entry.TimestampUtc.AddDays(_options.WormRetentionDays)
-                };
+                }
             }
             finally
             {
                 _lock.Release();
             }
+
+            return await pending.Completion.Task.ConfigureAwait(false);
+        }
+
+        /// <summary>Seals up to <see cref="MaxGroupCommitEntries"/> queued appends with one write + fsync. Caller holds <see cref="_lock"/>.</summary>
+        /// <returns><c>false</c> if nothing was queued.</returns>
+        private async Task<bool> SealPendingBatchLockedAsync()
+        {
+            // A failed rollback blocks appends; requests that queued before it was set must not write either.
+            if (_appendBlockedReason != null)
+            {
+                var blocked = new InvalidOperationException(_appendBlockedReason);
+                while (_pendingAppends.TryDequeue(out var queued))
+                {
+                    if (Interlocked.CompareExchange(ref queued.State, 1, 0) == 0)
+                    {
+                        queued.Completion.TrySetException(blocked);
+                    }
+                }
+
+                return false;
+            }
+
+            var batch = new List<PendingAppend>();
+            while (batch.Count < MaxGroupCommitEntries && _pendingAppends.TryDequeue(out var next))
+            {
+                if (Interlocked.CompareExchange(ref next.State, 1, 0) == 0)
+                {
+                    batch.Add(next);
+                }
+            }
+
+            if (batch.Count == 0)
+            {
+                return false;
+            }
+
+            // Chain the batch in queue order against a provisional head; the real head moves only after the fsync.
+            string lastHash = _lastBlockHash;
+            string merkleRoot = _currentMerkleRoot;
+            var receipts = new List<TamperProofReceipt>(batch.Count);
+            try
+            {
+                var buffer = new MemoryStream();
+                foreach (var item in batch)
+                {
+                    var e = item.Entry;
+                    e.PreviousEntryHash = lastHash;
+                    e.HashVersion = AppendHashVersion;
+                    e.TamperProofHash = ComputeEntryHash(e);
+                    merkleRoot = ComputeMerkleNode(merkleRoot, e.TamperProofHash);
+                    e.MerkleRoot = merkleRoot;
+                    lastHash = e.TamperProofHash;
+
+                    JsonSerializer.Serialize(buffer, e, TumLogJsonSerializerContext.Default.TumLogEntry);
+                    buffer.Write(NewLineBytes);
+
+                    // Built before persisting: anything that can throw must fail the whole batch, not strand callers.
+                    receipts.Add(new TamperProofReceipt
+                    {
+                        LogId = e.LogId,
+                        EntryHashSha256 = e.TamperProofHash,
+                        PreviousEntryHashSha256 = e.PreviousEntryHash,
+                        MerkleRootSha256 = e.MerkleRoot,
+                        NtpTimestampUtc = e.TimestampUtc,
+                        IsChainIntact = true,
+                        WormRetentionExpiresUtc = e.TimestampUtc.AddDays(_options.WormRetentionDays)
+                    });
+                }
+
+                // Persist durably to WORM disk storage BEFORE mutating in-memory head state (fail closed)
+                await PersistBatchToFileAsync(buffer.GetBuffer().AsMemory(0, (int)buffer.Length)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Head unchanged: every caller in the batch sees the failure (none is acknowledged).
+                foreach (var item in batch)
+                {
+                    item.Completion.TrySetException(ex);
+                }
+
+                return true;
+            }
+
+            _currentMerkleRoot = merkleRoot;
+            _lastBlockHash = lastHash;
+            Interlocked.Increment(ref _sealedBatchCount);
+            for (int i = 0; i < batch.Count; i++)
+            {
+                _totalEntryCount++;
+                AddToRecentWindow(batch[i].Entry);
+                batch[i].Completion.TrySetResult(receipts[i]);
+            }
+
+            return true;
         }
 
         /// <inheritdoc />
@@ -688,24 +817,83 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
-        private async Task PersistEntryToFileAsync(TumLogEntry entry, CancellationToken cancellationToken)
+        private static readonly byte[] NewLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine);
+
+        /// <summary>
+        /// Appends a batch of complete JSONL lines and fsyncs once. Not cancellable: entries in the batch were already
+        /// promised to their callers, and a half-written batch is exactly what this must avoid.
+        /// </summary>
+        private async Task PersistBatchToFileAsync(ReadOnlyMemory<byte> lines)
         {
             EnsureStorageDirectoryExists();
             string dateFile = Path.Combine(_options.StorageDirectory, $"tumlog_{DateTime.UtcNow:yyyyMMdd}.jsonl");
-            string jsonLine = JsonSerializer.Serialize(entry, TumLogJsonSerializerContext.Default.TumLogEntry) + Environment.NewLine;
-            byte[] bytes = Encoding.UTF8.GetBytes(jsonLine);
 
-            using var fs = new FileStream(
+            var fs = new FileStream(
                 dateFile,
                 FileMode.Append,
                 FileAccess.Write,
                 FileShare.Read,
-                4096,
-                FileOptions.WriteThrough | FileOptions.Asynchronous);
+                64 * 1024,
+                FileOptions.Asynchronous);
+            long startLength = fs.Length;
+            Exception? failure = null;
+            try
+            {
+                await WriteAndSyncAsync(fs, lines).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
 
-            await fs.WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
-            await fs.FlushAsync(cancellationToken).ConfigureAwait(false);
-            fs.Flush(flushToDisk: true);
+            try
+            {
+                // After a successful Flush(true) nothing is buffered, so closing cannot change what is durable; after a
+                // failure, closing may retry the buffered write and throw again - either way reconciliation still runs.
+                await fs.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Success path: already durable, so reporting failure would orphan acknowledged-on-disk lines.
+            }
+
+            if (failure != null)
+            {
+                // The batch is not acknowledged, so none of its bytes may stay: a later batch chains from the old head
+                // and would leave unlinked lines behind it. Cut the file back to its pre-batch length.
+                ReconcileAfterFailedWrite(dateFile, startLength);
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+        }
+
+        /// <summary>
+        /// Writes the batch and makes it durable (<c>Flush(true)</c>). Overridable so storage failures between the
+        /// write and the fsync can be exercised; implementations must leave durability to this method.
+        /// </summary>
+        protected virtual async Task WriteAndSyncAsync(FileStream stream, ReadOnlyMemory<byte> lines)
+        {
+            await stream.WriteAsync(lines).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+            stream.Flush(flushToDisk: true);
+        }
+
+        /// <summary>Truncates the day file to its pre-batch length; if that fails, appends stay blocked (fail closed).</summary>
+        private void ReconcileAfterFailedWrite(string path, long preBatchLength)
+        {
+            try
+            {
+                using var repair = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                if (repair.Length > preBatchLength)
+                {
+                    repair.SetLength(preBatchLength);
+                    repair.Flush(flushToDisk: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _appendBlockedReason =
+                    $"A failed ledger write could not be rolled back ({ex.Message}); appends are blocked until the ledger file is repaired and the service restarted.";
+            }
         }
     }
 }
