@@ -113,8 +113,18 @@ public sealed class SiemServerClient : IDisposable
                 request.Headers.Add(AgentTokenHeaderName, _agentToken);
 
                 using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 int statusCode = (int)response.StatusCode;
+
+                // Fail closed on any redirect: never chase it with the token. Also catch an injected HttpClient whose
+                // handler followed one anyway (the final request then targets a different authority than configured).
+                // Compare against the URL we asked for: a following handler rewrites request.RequestUri in place.
+                string? redirectProblem = DescribeRedirect(response, new Uri(url));
+                if (redirectProblem != null)
+                {
+                    return new SiemPostResult(false, statusCode, redirectProblem);
+                }
+
+                string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
                 if (response.IsSuccessStatusCode)
                 {
@@ -145,6 +155,25 @@ public sealed class SiemServerClient : IDisposable
         }
 
         return new SiemPostResult(false, 0, "Exhausted retry attempts.");
+    }
+
+    private static string? DescribeRedirect(HttpResponseMessage response, Uri? requested)
+    {
+        int status = (int)response.StatusCode;
+        if (status is >= 300 and < 400)
+        {
+            string target = response.Headers.Location?.ToString() ?? "(no Location)";
+            return $"Server answered HTTP {status} redirect to {target}; redirects are refused so the agent token is never re-sent. Point ServerUrl at the final address.";
+        }
+
+        Uri? final = response.RequestMessage?.RequestUri;
+        if (requested != null && final != null &&
+            !string.Equals(requested.GetLeftPart(UriPartial.Authority), final.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
+        {
+            return $"Request was redirected from {requested.GetLeftPart(UriPartial.Authority)} to {final.GetLeftPart(UriPartial.Authority)}; refusing the response. Use an HttpClient with AllowAutoRedirect = false.";
+        }
+
+        return null;
     }
 
     public void Dispose()
