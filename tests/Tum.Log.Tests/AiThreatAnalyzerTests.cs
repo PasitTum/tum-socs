@@ -29,6 +29,8 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Xunit;
 using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Contracts.Persistence;
+using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Infrastructure.Detection;
