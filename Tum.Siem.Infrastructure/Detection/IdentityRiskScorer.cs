@@ -29,16 +29,64 @@ public sealed class IdentityRiskScorer : IIdentityRiskView
         @"^(svc[-_]|sa[-_]|app[:/-]|spn[:/-]|client[_-]?id[:=]|system:serviceaccount:)|(\$|[-_]svc|[-_]bot|[-_]sa)$|@.*\.iam\.gserviceaccount\.com$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
 
+    /// <summary>Contributions kept per identity: the score saturates long before this, so it bounds memory and work.</summary>
+    public const int MaxContributionsPerIdentity = 10_000;
+
     private sealed record Contribution(DateTimeOffset At, double Risk, string? Rule);
 
+    /// <summary>
+    /// One identity's window: contributions sorted by event time (late events are inserted in place), with the score
+    /// and per-rule totals maintained incrementally as contributions enter and expire.
+    /// </summary>
     private sealed class Entity
     {
-        public readonly Queue<Contribution> Contributions = new();
+        public readonly List<Contribution> Contributions = new();
+        public readonly Dictionary<string, double> RuleRisk = new(StringComparer.Ordinal);
+        public double Score;
         public DateTimeOffset LastSeen;
         public DateTimeOffset? AlertedUntil;
+
+        public void Add(Contribution c)
+        {
+            int i = Contributions.Count;
+            while (i > 0 && Contributions[i - 1].At > c.At)
+            {
+                i--;   // usually 0 steps: events arrive roughly in order
+            }
+
+            Contributions.Insert(i, c);
+            Score += c.Risk;
+            if (c.Rule != null)
+            {
+                RuleRisk[c.Rule] = RuleRisk.GetValueOrDefault(c.Rule) + c.Risk;
+            }
+        }
+
+        /// <summary>Drops contributions outside the window ending at <paramref name="now"/> (and any over the cap).</summary>
+        public void Trim(DateTimeOffset now)
+        {
+            int drop = 0;
+            while (drop < Contributions.Count &&
+                   (now - Contributions[drop].At > Window || Contributions.Count - drop > MaxContributionsPerIdentity))
+            {
+                var c = Contributions[drop++];
+                Score -= c.Risk;
+                if (c.Rule != null && (RuleRisk[c.Rule] -= c.Risk) <= 1e-9)
+                {
+                    RuleRisk.Remove(c.Rule);
+                }
+            }
+
+            Contributions.RemoveRange(0, drop);
+            if (Contributions.Count == 0)
+            {
+                Score = 0;   // no floating-point residue on an empty window
+            }
+        }
     }
 
-    private readonly Dictionary<string, Entity> _entities = new(StringComparer.OrdinalIgnoreCase);
+    // Ordinal like the Sigma correlation group keys: "Alice" and "alice" are different identities unless a source folds them.
+    private readonly Dictionary<string, Entity> _entities = new(StringComparer.Ordinal);
     private readonly object _lock = new();
     private readonly TimeProvider _time;
 
@@ -74,18 +122,34 @@ public sealed class IdentityRiskScorer : IIdentityRiskView
                 _entities[identity] = entity;
             }
 
-            entity.LastSeen = at;
-            entity.Contributions.Enqueue(new Contribution(at, Math.Max(riskScore, matches.Count > 0 ? MinEventRisk : 0), rule));
-            Trim(entity, at);
+            // Window end: the newest event seen for this identity, so a late event can't pull expired history back in.
+            DateTimeOffset now = at > entity.LastSeen ? at : entity.LastSeen;
+            entity.LastSeen = now;
+            entity.Add(new Contribution(at, Math.Max(riskScore, matches.Count > 0 ? MinEventRisk : 0), rule));
+            entity.Trim(now);
 
-            var state = Snapshot(identity, entity);
-            if (state.AboveThreshold && (entity.AlertedUntil is null || at > entity.AlertedUntil))
+            if (entity.Score >= Threshold && (entity.AlertedUntil is null || now > entity.AlertedUntil))
             {
-                entity.AlertedUntil = at + Window;   // one RBA alert per identity per window
-                return state;
+                entity.AlertedUntil = now + Window;   // one RBA alert per identity per window
+                return Snapshot(identity, entity);
             }
 
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Lifts the per-window suppression after an RBA alert reached no channel, so the identity's next risky event
+    /// alerts again instead of staying silent for the rest of the window.
+    /// </summary>
+    public void ReleaseAlert(string identity)
+    {
+        lock (_lock)
+        {
+            if (_entities.TryGetValue(identity, out var entity))
+            {
+                entity.AlertedUntil = null;
+            }
         }
     }
 
@@ -97,14 +161,14 @@ public sealed class IdentityRiskScorer : IIdentityRiskView
         {
             foreach (var entity in _entities.Values)
             {
-                Trim(entity, now);
+                entity.Trim(now);
             }
 
             return _entities
                 .Where(kv => kv.Value.Contributions.Count > 0)
-                .Select(kv => Snapshot(kv.Key, kv.Value))
-                .OrderByDescending(e => e.RiskScore)
+                .OrderByDescending(kv => kv.Value.Score)
                 .Take(Math.Clamp(limit, 1, 500))
+                .Select(kv => Snapshot(kv.Key, kv.Value))
                 .ToList();
         }
     }
@@ -121,25 +185,16 @@ public sealed class IdentityRiskScorer : IIdentityRiskView
         }
     }
 
-    private static void Trim(Entity entity, DateTimeOffset now)
-    {
-        while (entity.Contributions.Count > 0 && now - entity.Contributions.Peek().At > Window)
-        {
-            entity.Contributions.Dequeue();
-        }
-    }
-
     private static IdentityRiskDto Snapshot(string identity, Entity entity)
     {
-        double score = Math.Round(entity.Contributions.Sum(c => c.Risk), 1);
+        double score = Math.Round(entity.Score, 1);
         return new IdentityRiskDto
         {
             Identity = identity,
             Kind = KindOf(identity),
             RiskScore = score,
             Contributions = entity.Contributions.Count,
-            TopRules = entity.Contributions.Where(c => c.Rule != null).GroupBy(c => c.Rule!)
-                .OrderByDescending(g => g.Sum(c => c.Risk)).Take(5).Select(g => g.Key).ToList(),
+            TopRules = entity.RuleRisk.OrderByDescending(kv => kv.Value).Take(5).Select(kv => kv.Key).ToList(),
             LastSeenUtc = entity.LastSeen,
             AboveThreshold = score >= Threshold
         };

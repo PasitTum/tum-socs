@@ -17,6 +17,14 @@ public class IdentityRiskTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 11, 30, 8, 0, 0, TimeSpan.Zero);
 
+    private sealed class Clock(DateTimeOffset start) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = start;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static readonly SigmaMatchResult[] High = [new SigmaMatchResult { RuleTitle = "OAuth consent", Level = SigmaRuleLevel.High }];
+
     private static SigmaRuleEngine IdentityEngine()
     {
         string dir = Directory.GetCurrentDirectory();
@@ -67,7 +75,8 @@ public class IdentityRiskTests
     [Fact]
     public void Scorer_Accumulates_Per_Identity_And_Alerts_Once_Per_Window()
     {
-        var scorer = new IdentityRiskScorer();
+        var clock = new Clock(T0);
+        var scorer = new IdentityRiskScorer(clock);
         var high = new[] { new SigmaMatchResult { RuleTitle = "OAuth consent", Level = SigmaRuleLevel.High } };
         var info = new[] { new SigmaMatchResult { RuleTitle = "Token used", Level = SigmaRuleLevel.Low } };
         TumLogEntry E(int min, string user = "alice") => new() { UserId = user, TimestampUtc = T0.AddMinutes(min) };
@@ -78,6 +87,7 @@ public class IdentityRiskTests
             Assert.Null(scorer.Observe(E(i), info, 5));
         }
 
+        clock.Now = T0.AddMinutes(20);
         Assert.Empty(scorer.Top());
         Assert.Null(scorer.Observe(E(30), high, 60));
         Assert.Null(scorer.Observe(E(31), Array.Empty<SigmaMatchResult>(), 50));
@@ -89,12 +99,45 @@ public class IdentityRiskTests
 
         Assert.Null(scorer.Observe(E(33), high, 60));  // already alerted this window
         Assert.Null(scorer.Observe(E(34, "bob"), high, 60));
+        clock.Now = T0.AddMinutes(34);
         Assert.Equal(new[] { "alice", "bob" }, scorer.Top().Select(t => t.Identity));
 
         // Old contributions roll out of the 24h window; a fresh crossing alerts again.
         Assert.Null(scorer.Observe(E(60 * 25), high, 60));
         Assert.Null(scorer.Observe(E(60 * 25 + 1), high, 60));
         Assert.NotNull(scorer.Observe(E(60 * 25 + 2), high, 60));
+    }
+
+    [Fact]
+    public void Identities_Are_Case_Sensitive_Like_Correlation_Group_Keys()
+    {
+        var scorer = new IdentityRiskScorer(new Clock(T0));
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "Alice", TimestampUtc = T0 }, High, 100));
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "alice", TimestampUtc = T0 }, High, 60));   // not merged into 160
+    }
+
+    [Fact]
+    public void A_Late_Contribution_Outside_The_Window_Does_Not_Count()
+    {
+        var clock = new Clock(T0.AddHours(26));
+        var scorer = new IdentityRiskScorer(clock);
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "carol", TimestampUtc = T0.AddHours(26) }, High, 100));
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "carol", TimestampUtc = T0 }, High, 100));   // 26 h older: expired on arrival
+
+        var carol = Assert.Single(scorer.Top());
+        Assert.Equal(100, carol.RiskScore);
+        Assert.Equal(1, carol.Contributions);
+    }
+
+    [Fact]
+    public void Releasing_An_Undelivered_Alert_Lets_The_Next_Risky_Event_Alert_Again()
+    {
+        var scorer = new IdentityRiskScorer(new Clock(T0));
+        Assert.NotNull(scorer.Observe(new TumLogEntry { UserId = "dave", TimestampUtc = T0 }, High, 160));
+        Assert.Null(scorer.Observe(new TumLogEntry { UserId = "dave", TimestampUtc = T0.AddMinutes(1) }, High, 60));   // suppressed
+
+        scorer.ReleaseAlert("dave");                                                                                  // no channel accepted it
+        Assert.NotNull(scorer.Observe(new TumLogEntry { UserId = "dave", TimestampUtc = T0.AddMinutes(2) }, High, 60));
     }
 
     [Theory]

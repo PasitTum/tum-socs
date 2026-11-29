@@ -1,3 +1,7 @@
+# Copyright (c) 2026 TUM Trust Security. All rights reserved.
+# Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
 title: Session Token Replayed From Several Addresses
 id: 6d0e2f4a-8b1c-4d3e-a5f7-6b8d0f2a4c56
 status: experimental
