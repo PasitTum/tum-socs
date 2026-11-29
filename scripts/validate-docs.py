@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
 Documentation quality gate for TUM-SOCS (RFC-DOCS-001):
-1. Validates UTF-8 encoding and rejects U+FFFD replacement chars and stray control characters (\r, \f, \b) in governed Markdown files.
+1. Validates UTF-8 encoding and rejects U+FFFD replacement chars, stray control chars (\r, \f, \b), and untranslated Thai prose in English-only governed Markdown files.
 2. Uses a single CommonMark-compatible fence scanner (` ``` ` and `~~~`, matching char and length) to verify balanced fences and ignore code blocks during link checking.
-3. Verifies inline and reference-style relative Markdown links resolve to existing files in the repository.
-4. Validates YAML files (.coderabbit.yaml and .github/workflows/*.yml) with PyYAML enabled and duplicate mapping keys rejected.
+3. Verifies inline Markdown links, reference-style Markdown links, and HTML <img src> relative paths resolve to existing files in the repository.
+4. Validates YAML files (.coderabbit.yaml and .github/workflows/*.yml) with PyYAML enabled, YAML 1.2 bool scalar resolution, and duplicate mapping key rejection.
 """
 
 from __future__ import annotations
 
 import argparse
+from html.parser import HTMLParser
 import pathlib
 import re
 import sys
@@ -27,10 +28,10 @@ GOVERNED_LINK_FILES = [
     REPO_ROOT / "AGENTS.md",
     REPO_ROOT / "docs" / "RFC-DOCS-001.md",
     REPO_ROOT / "docs" / "PROJECT_VISION.md",
-    REPO_ROOT / "docs" / "ROADMAP.md",
     REPO_ROOT / "docs" / "FEATURES.md",
     REPO_ROOT / "docs" / "RFC_TUM_OPEN_SIEM.md",
     REPO_ROOT / "docs" / "AI_CODE_REVIEW_STRATEGY.md",
+    REPO_ROOT / "docs" / "CENTRAL_DIRECTOR_CONSOLE_HANDOVER.md",
     REPO_ROOT / "docs" / "INSTALL.md",
     REPO_ROOT / "docs" / "INSTALL_AND_QUICKSTART_GUIDE.md",
     REPO_ROOT / ".github" / "copilot-instructions.md",
@@ -49,6 +50,7 @@ SHORTCUT_IMG_REF_RE = re.compile(r"!\[([^\[\]]+)\](?![\(\[:])")
 OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 CLOSE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 STRAY_CR_RE = re.compile(r"\r(?!\n)")
+THAI_CHAR_RE = re.compile(r"[\u0E00-\u0E7F]")
 
 
 def scan_outside_fences(
@@ -114,23 +116,143 @@ def check_markdown_text(
         if ctrl_char in text:
             errors.append(f"{rel_label}: contains stray control character {ctrl_name}")
 
+    thai_match = THAI_CHAR_RE.search(text)
+    if thai_match:
+        line_no = text[: thai_match.start()].count("\n") + 1
+        errors.append(f"{rel_label}:{line_no}: contains non-English Thai text in English-only governed documentation")
+
     return scan_outside_fences(text, rel_label, errors)
+
+
+class _ImgSrcParser(HTMLParser):
+    def __init__(self, start_line: int) -> None:
+        super().__init__(convert_charrefs=True)
+        self.start_line = start_line
+        self.results: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "img":
+            return
+        line_no = self.start_line + self.getpos()[0] - 1
+        for attr_name, attr_val in attrs:
+            if attr_name.lower() == "src" and attr_val is not None:
+                self.results.append((line_no, attr_val))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+
+_COMMONMARK_HTML_TAG_RE = re.compile(
+    r"<!--[\s\S]*?-->"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t\r\n]*>"
+    r"|<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:[ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t\r\n]*=[ \t\r\n]*(?:\"[^\"]*\"|'[^']*'|[^ \t\r\n\"'=<>`]+))?)*"
+    r"[ \t\r\n]*/?>"
+)
+
+
+def _find_html_tag_end(text: str, start: int) -> int:
+    """Return exclusive end index of a CommonMark-valid HTML tag or comment starting at `start`, or -1."""
+    match = _COMMONMARK_HTML_TAG_RE.match(text, start)
+    return match.end() if match else -1
+
+
+def _strip_inline_code_in_block(block: str) -> str:
+    """Blank out CommonMark inline code spans within a single non-blank paragraph block."""
+    out: list[str] = []
+    i = 0
+    n = len(block)
+    while i < n:
+        ch = block[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(block[i : i + 2])
+            i += 2
+            continue
+
+        if ch == "<":
+            tag_end = _find_html_tag_end(block, i)
+            if tag_end != -1:
+                out.append(block[i:tag_end])
+                i = tag_end
+                continue
+
+        if ch != "`":
+            out.append(ch)
+            i += 1
+            continue
+
+        tick_start = i
+        while i < n and block[i] == "`":
+            i += 1
+        tick_len = i - tick_start
+        search_pos = i
+        matched_end = -1
+        while search_pos < n:
+            idx = block.find("`", search_pos)
+            if idx == -1:
+                break
+            run_end = idx
+            while run_end < n and block[run_end] == "`":
+                run_end += 1
+            if run_end - idx == tick_len:
+                matched_end = run_end
+                break
+            search_pos = run_end
+
+        if matched_end != -1:
+            span = block[tick_start:matched_end]
+            out.append("".join("\n" if c == "\n" else " " for c in span))
+            i = matched_end
+        else:
+            out.append(block[tick_start:i])
+    return "".join(out)
+
+
+def strip_inline_code_spans(text: str) -> str:
+    """Blank out CommonMark inline backtick code spans per paragraph block, preserving line numbers."""
+    parts = re.split(r"(\n[ \t]*\n)", text)
+    return "".join(
+        part if idx % 2 == 1 else _strip_inline_code_in_block(part)
+        for idx, part in enumerate(parts)
+    )
+
+
+def extract_img_srcs(html_block: str, start_line: int) -> list[tuple[int, str]]:
+    stripped = strip_inline_code_spans(html_block)
+    results: list[tuple[int, str]] = []
+    for match in _COMMONMARK_HTML_TAG_RE.finditer(stripped):
+        tag_text = match.group(0)
+        if not tag_text[:4].lower().startswith("<img"):
+            continue
+        if len(tag_text) > 4 and tag_text[4] not in (" ", "\t", "\r", "\n", "/", ">"):
+            continue
+        tag_line = start_line + stripped[: match.start()].count("\n")
+        parser = _ImgSrcParser(tag_line)
+        parser.feed(tag_text)
+        parser.close()
+        results.extend(parser.results)
+    return results
 
 
 def validate_link_target(
     base_dir: pathlib.Path,
+    repo_root: pathlib.Path,
     rel_label: str,
     line_no: int,
     raw_target: str,
     errors: list[str],
+    *,
+    is_html_attr: bool = False,
 ) -> None:
     target = raw_target.strip()
     if not target:
         return
-    if target.startswith("<") and ">" in target:
-        target = target[1:target.index(">")]
-    elif " " in target:
-        target = target.split(" ", 1)[0]
+    if not is_html_attr:
+        if target.startswith("<") and ">" in target:
+            target = target[1 : target.index(">")]
+        elif " " in target:
+            target = target.split(" ", 1)[0]
 
     if not target or target.startswith(("http://", "https://", "mailto:", "#")):
         return
@@ -140,7 +262,11 @@ def validate_link_target(
     if not rel_path:
         return
 
-    resolved = (base_dir / rel_path).resolve()
+    resolved = (
+        (repo_root / rel_path.lstrip("/")).resolve()
+        if rel_path.startswith("/")
+        else (base_dir / rel_path).resolve()
+    )
     if not resolved.exists():
         errors.append(f"{rel_label}:{line_no}: broken relative link '{target}'")
 
@@ -150,11 +276,19 @@ def check_links(
     outside_lines: list[tuple[int, str]],
     rel_label: str,
     errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
 ) -> None:
     ref_defs: dict[str, tuple[int, str]] = {}
     used_refs: list[tuple[int, str]] = []
+    contiguous_blocks: list[list[tuple[int, str]]] = []
 
     for line_no, line in outside_lines:
+        if contiguous_blocks and contiguous_blocks[-1][-1][0] + 1 == line_no:
+            contiguous_blocks[-1].append((line_no, line))
+        else:
+            contiguous_blocks.append([(line_no, line)])
+
         ref_def = REF_DEF_RE.match(line)
         if ref_def:
             ref_id = " ".join(ref_def.group(1).split()).lower()
@@ -162,7 +296,7 @@ def check_links(
             continue
 
         for match in INLINE_LINK_RE.finditer(line):
-            validate_link_target(path.parent, rel_label, line_no, match.group(1), errors)
+            validate_link_target(path.parent, repo_root, rel_label, line_no, match.group(1), errors)
 
         for match in FULL_OR_COLLAPSED_REF_RE.finditer(line):
             text_part = match.group(1)
@@ -177,12 +311,26 @@ def check_links(
                 if ref_id:
                     used_refs.append((line_no, ref_id))
 
+    for block in contiguous_blocks:
+        start_line = block[0][0]
+        joined = "\n".join(text for _, text in block)
+        for match_line, src_val in extract_img_srcs(joined, start_line):
+            validate_link_target(
+                path.parent,
+                repo_root,
+                rel_label,
+                match_line,
+                src_val,
+                errors,
+                is_html_attr=True,
+            )
+
     validated_ref_defs: set[str] = set()
     for _use_line, ref_id in used_refs:
         if ref_id in ref_defs and ref_id not in validated_ref_defs:
             validated_ref_defs.add(ref_id)
             def_line, def_target = ref_defs[ref_id]
-            validate_link_target(path.parent, rel_label, def_line, def_target, errors)
+            validate_link_target(path.parent, repo_root, rel_label, def_line, def_target, errors)
 
 
 def load_yaml_strict(yaml_text: str):
@@ -252,23 +400,25 @@ def check_yaml_files(errors: list[str]) -> None:
 def run_self_tests() -> int:
     failures: list[str] = []
 
-    def expect_ok(label: str, text: str, base_dir: pathlib.Path) -> None:
+    def expect_ok(label: str, text: str, base_dir: pathlib.Path, root_dir: pathlib.Path | None = None) -> None:
         errs: list[str] = []
         outside = check_markdown_text(text, label, errs)
-        check_links(base_dir / "doc.md", outside, label, errs)
+        check_links(base_dir / "doc.md", outside, label, errs, repo_root=root_dir or base_dir)
         if errs:
             failures.append(f"Expected PASS for '{label}', got: {errs}")
 
-    def expect_fail(label: str, text: str, base_dir: pathlib.Path, substr: str) -> None:
+    def expect_fail(label: str, text: str, base_dir: pathlib.Path, substr: str, root_dir: pathlib.Path | None = None) -> None:
         errs: list[str] = []
         outside = check_markdown_text(text, label, errs)
-        check_links(base_dir / "doc.md", outside, label, errs)
+        check_links(base_dir / "doc.md", outside, label, errs, repo_root=root_dir or base_dir)
         if not any(substr in e for e in errs):
             failures.append(f"Expected FAIL containing '{substr}' for '{label}', got: {errs}")
 
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         (root / "exists.md").write_text("# Target\n", encoding="utf-8")
+        (root / "pic.png").write_bytes(b"PNG")
+        (root / "guide with spaces.md").write_text("# Spaced Target\n", encoding="utf-8")
 
         # Fence scanner controls
         expect_ok(
@@ -283,16 +433,65 @@ def run_self_tests() -> int:
             "unclosed '~~~' fenced code block",
         )
 
-        # Carriage return & control char controls
+        # Carriage return, control char, and English-only controls
         expect_ok("valid-crlf", "Line 1\r\nLine 2\r\n", root)
         expect_fail("stray-cr", "left\rright\n", root, "stray carriage return")
         expect_fail("stray-ff", "left\fright\n", root, "stray control character \\f")
+        expect_fail("thai-text", "English line\nภาษาไทย\n", root, "English-only governed documentation")
 
-        # Reference-style link controls
-        (root / "guide with spaces.md").write_text("# Spaced Target\n", encoding="utf-8")
+        # Reference-style and HTML img link controls (spaces, data-src vs src, repo-root, multiline)
+        (root / "pic with spaces.png").write_bytes(b"PNG")
+        (root / "root-hero.png").write_bytes(b"PNG")
+        (root / "sub").mkdir()
         expect_ok("valid-ref-link", "See [guide][ref].\n\n[ref]: exists.md\n", root)
         expect_ok("valid-angle-ref-link", "See [guide][ref].\n\n[ref]: <guide with spaces.md>\n", root)
+        expect_ok("valid-html-img", '<img src="pic.png" alt="ok" />\n', root)
+        expect_ok("valid-spaced-html-img", '<img src="pic with spaces.png" alt="ok" />\n', root)
+        expect_ok("valid-root-html-img", '<img src="/root-hero.png" alt="ok" />\n', root / "sub", root)
         expect_fail("broken-ref-link", "See [guide][ref].\n\n[ref]: missing.md\n", root, "missing.md")
+        expect_fail("broken-html-img", '<img src="missing.png" alt="bad" />\n', root, "missing.png")
+        expect_fail(
+            "broken-data-src-html-img",
+            '<img data-src="pic.png" src="missing-real-src.png" />\n',
+            root,
+            "missing-real-src.png",
+        )
+        expect_fail(
+            "broken-multiline-html-img",
+            '<img\n  alt="multiline"\n  src="missing-multiline.png" />\n',
+            root,
+            "missing-multiline.png",
+        )
+        expect_fail(
+            "inline-script-then-broken-img",
+            'Use `<script>` here.\n<img src="missing-after-script.png" />\n',
+            root,
+            "missing-after-script.png",
+        )
+        expect_fail(
+            "escaped-backticks-around-broken-img",
+            'Escaped \\` <img src="missing-escaped.png" /> \\`\n',
+            root,
+            "missing-escaped.png",
+        )
+        expect_fail(
+            "unclosed-backtick-across-blank-line",
+            'Literal `\n\n<img src="missing-across-blocks.png" />\n\nAnother `\n',
+            root,
+            "missing-across-blocks.png",
+        )
+        expect_fail(
+            "backticks-inside-html-img-attrs",
+            '<img alt="`left`" src="missing-in-backtick-attrs.png" title="`right`" />\n',
+            root,
+            "missing-in-backtick-attrs.png",
+        )
+        expect_fail(
+            "pseudo-tag-with-backtick",
+            'Text <x`>y` <img src="missing-pseudo-tag.png" /> `z`\n',
+            root,
+            "missing-pseudo-tag.png",
+        )
 
         # YAML duplicate-key & YAML 1.2 GitHub-compatible passing controls
         try:

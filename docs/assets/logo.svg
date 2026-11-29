@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="tumBg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#042F2E"/>
+    </linearGradient>
+    <linearGradient id="tumStroke" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#tumBg)" stroke="url(#tumStroke)" stroke-width="2"/>
+  <path d="M32 13L47 19.5V31.5C47 41.2 40.6 48.9 32 52C23.4 48.9 17 41.2 17 31.5V19.5L32 13Z" fill="#0B1324" stroke="url(#tumStroke)" stroke-width="2.2" stroke-linejoin="round"/>
+  <circle cx="32" cy="24" r="3" fill="#2DD4BF"/>
+  <circle cx="24" cy="36" r="2.8" fill="#38BDF8"/>
+  <circle cx="40" cy="36" r="2.8" fill="#38BDF8"/>
+  <path d="M32 27V32M32 32L26 35M32 32L38 35" stroke="#2DD4BF" stroke-width="2" stroke-linecap="round"/>
+</svg>

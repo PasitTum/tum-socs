@@ -33,4 +33,4 @@ flowchart LR
 
 - **Transport Note:** `ValidateBaseUrl` permits both `http` and `https` schemes while blocking SSRF cloud-metadata hosts/IPs; TLS is **not** enforced in code on remote `http://` URLs, so operators must explicitly configure `https://` endpoints for external/cloud providers.
 - **Configuration Persistence Paths:** When `ConnectionStrings:AppDatabase` is configured, `UpdateConfigAsync` persists configuration and API keys via PostgreSQL `IControlPlaneStore` rather than disk JSON; otherwise, configuration persists atomically in `{StorageDirectory}/ai_provider_config.json`. Operators must protect, rotate, and purge credentials from whichever backing store is active (API keys are never echoed unmasked in `AiProviderConfigResponse`).
-- **Planned Capabilities (`PLANNED`):** Automated multi-agent SOC playbook reasoning, autonomous correlation loops, and cross-case memory synthesis belong to `Phase 4+` in [ROADMAP.md](../ROADMAP.md).
+- **Current Scope Boundary (`PARTIAL`):** Multi-agent SOC playbook orchestration and automated correlation loops remain unimplemented (`PLANNED` in [`FEATURES.md`](../FEATURES.md)).

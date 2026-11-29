@@ -56,7 +56,7 @@ Every permission above operates at **Single-Tenant Instance Scope**:
 - **Agent Ingest Endpoints:** Anonymous ingestion routes (`AgentIngestController`, `AgentsController.Heartbeat`, `EndpointDepthController`) bypass user permission policies and authenticate instead via constant-time `X-Agent-Token` hash verification.
 
 ### Multi-Tenant Isolation Model (`PLANNED`)
-A repository-wide search across `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, and `Tum.Log` confirms **no `TenantId` isolation layer is currently implemented in C# code** (`Phase 3` / `Phase 6` Commercial Enterprise milestone). Before supporting multi-tenant hosting:
+A repository-wide search across `Tum.Siem.Domain`, `Tum.Siem.Application`, `Tum.Siem.Infrastructure`, `Tum.Siem.Server`, and `Tum.Log` confirms **no `TenantId` isolation layer is currently implemented in C# code** (`PLANNED`). Before supporting multi-tenant hosting:
 1. **Identity Claim Binding:** Add an immutable server-verified `tenant_id` claim issued during login/OIDC exchange (never trusted from client query/body parameters).
 2. **Row-Level / Partition Scoping:** Scope PostgreSQL control-plane tables (`tenant_id` composite keys / Row-Level Security), WORM ledger directories (`{StorageDirectory}/{tenant_id}/`), and ClickHouse `WHERE tenant_id = {t_id:String}` mandatory query filters.
 3. **Agent Enrollment Isolation:** Bind each endpoint agent token (`agents_registry`) to a single `tenant_id` so compromised agent credentials cannot ingest into or query another tenant.
