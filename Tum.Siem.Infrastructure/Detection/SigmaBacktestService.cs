@@ -3,45 +3,13 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Diagnostics;
+using Tum.Siem.Application.Contracts.Detection;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Sigma;
 
 namespace Tum.Siem.Infrastructure.Detection;
-
-/// <summary>Candidate rule(s) to backtest, and the bounds of the replay.</summary>
-public sealed record SigmaBacktestRequest
-{
-    public string Yaml { get; init; } = string.Empty;
-    public DateTimeOffset? FromUtc { get; init; }
-    public DateTimeOffset? ToUtc { get; init; }
-    public int MaxEvents { get; init; } = SigmaBacktestService.DefaultMaxEvents;
-    public int SampleLimit { get; init; } = 20;
-}
-
-public sealed record SigmaBacktestSample(string LogId, DateTimeOffset TimestampUtc, string EventName, string ClientIp, string RuleId);
-
-public sealed record SigmaBacktestResult
-{
-    public int RulesCompiled { get; init; }
-    public IReadOnlyList<string> RuleIds { get; init; } = Array.Empty<string>();
-    public int EventsScanned { get; init; }
-
-    /// <summary>The replay stopped at the event cap or the time budget before the end of the window.</summary>
-    public bool Truncated { get; init; }
-
-    public int MatchCount { get; init; }
-    public IReadOnlyDictionary<string, int> MatchesByRule { get; init; } = new Dictionary<string, int>();
-    public int BenignCorpusSize { get; init; }
-    public int BenignMatches { get; init; }
-
-    /// <summary>Share of the approved benign corpus the candidate fires on (a false-positive preview).</summary>
-    public double? FalsePositiveRate { get; init; }
-
-    public IReadOnlyList<SigmaBacktestSample> Samples { get; init; } = Array.Empty<SigmaBacktestSample>();
-    public long DurationMs { get; init; }
-}
 
 /// <summary>
 /// Detection-as-code dry run: compiles candidate Sigma YAML (detection and correlation documents) in an isolated
@@ -50,9 +18,9 @@ public sealed record SigmaBacktestResult
 /// ponytail: replays the WORM ledger stream; a ClickHouse-side translation of the selections is the upgrade path for
 /// windows of hundreds of millions of events.
 /// </summary>
-public sealed class SigmaBacktestService
+public sealed class SigmaBacktestService : ISigmaBacktestService
 {
-    public const int DefaultMaxEvents = 50_000;
+    public const int DefaultMaxEvents = SigmaBacktestRequest.DefaultMaxEvents;
     public const int HardMaxEvents = 500_000;
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);
 
@@ -101,12 +69,19 @@ public sealed class SigmaBacktestService
         foreach (var entry in _storage.ReadSealedEntries())
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // Budget first: a window that excludes most of the ledger must not scan it all unbounded.
+            if (sw.Elapsed > Budget)
+            {
+                truncated = true;
+                break;
+            }
+
             if ((request.FromUtc is { } from && entry.TimestampUtc < from) || (request.ToUtc is { } to && entry.TimestampUtc > to))
             {
                 continue;
             }
 
-            if (scanned >= maxEvents || sw.Elapsed > Budget)
+            if (scanned >= maxEvents)
             {
                 truncated = true;
                 break;
