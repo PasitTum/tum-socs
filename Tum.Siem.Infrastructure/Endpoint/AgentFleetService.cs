@@ -14,6 +14,9 @@ using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Application.Contracts.Persistence;
 
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Entities.Identity;
+
 namespace Tum.Siem.Infrastructure.Endpoint;
 
 /// <summary>
@@ -46,12 +49,14 @@ public sealed class AgentFleetService : IAgentFleetService
         public string TokenHashHex { get; set; } = string.Empty;
         public DateTimeOffset EnrolledAtUtc { get; set; }
         public DateTimeOffset? LastHeartbeatUtc { get; set; }
+        public string? TenantId { get; set; }
     }
 
     private readonly string _registryFilePath;
     private readonly ILogger<AgentFleetService> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly IControlPlaneStore? _controlPlaneStore;
+    private readonly ITenantContext? _tenants;
     private readonly object _lock = new();
     private readonly List<PersistedAgentRecord> _agents = new();
     private bool _storeLoaded;
@@ -60,8 +65,10 @@ public sealed class AgentFleetService : IAgentFleetService
         IOptions<SiemServerOptions> options,
         ILogger<AgentFleetService> logger,
         TimeProvider? timeProvider = null,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        ITenantContext? tenants = null)
     {
+        _tenants = tenants;
         var opts = options?.Value ?? new SiemServerOptions();
         string storageDir = Path.IsPathRooted(opts.StorageDirectory)
             ? opts.StorageDirectory
@@ -85,6 +92,7 @@ public sealed class AgentFleetService : IAgentFleetService
             EnsureStoreLoadedNoLock();
             DateTimeOffset now = _timeProvider.GetUtcNow();
             var dtos = _agents
+                .Where(VisibleToCaller)
                 .Select(a => ToSummaryDto(a, now))
                 .OrderByDescending(a => a.LastHeartbeatUtc ?? a.EnrolledAtUtc)
                 .ToList();
@@ -131,7 +139,8 @@ public sealed class AgentFleetService : IAgentFleetService
             OsPlatform = osPlatform,
             TokenHashHex = tokenHashHex,
             EnrolledAtUtc = now,
-            LastHeartbeatUtc = null
+            LastHeartbeatUtc = null,
+            TenantId = CallerTenant
         };
 
         lock (_lock)
@@ -241,7 +250,8 @@ public sealed class AgentFleetService : IAgentFleetService
                     InstalledPackagesCount = nextPackages,
                     TokenHashHex = record.TokenHashHex,
                     EnrolledAtUtc = record.EnrolledAtUtc,
-                    LastHeartbeatUtc = now
+                    LastHeartbeatUtc = now,
+                    TenantId = record.TenantId
                 };
                 _controlPlaneStore.UpsertAgent(ToStoreRecord(candidate, now));
             }
@@ -276,9 +286,9 @@ public sealed class AgentFleetService : IAgentFleetService
             string trimmedId = agentId.Trim();
             var existing = _agents.FirstOrDefault(a =>
                 string.Equals(a.AgentId, trimmedId, StringComparison.OrdinalIgnoreCase));
-            if (existing == null)
+            if (existing == null || !VisibleToCaller(existing))
             {
-                return false;
+                return false;   // another tenant's agent is reported as not found
             }
 
             if (_controlPlaneStore != null)
@@ -348,9 +358,16 @@ public sealed class AgentFleetService : IAgentFleetService
             DiskUsagePercent = record.DiskUsagePercent,
             InstalledPackagesCount = record.InstalledPackagesCount,
             EnrolledAtUtc = record.EnrolledAtUtc,
-            LastHeartbeatUtc = record.LastHeartbeatUtc
+            LastHeartbeatUtc = record.LastHeartbeatUtc,
+            TenantId = TenantIds.Normalize(record.TenantId)
         };
     }
+
+    private string CallerTenant => _tenants?.TenantId ?? TenantIds.Default;
+
+    /// <summary>Platform (default-tenant) callers see the whole fleet; a tenant sees only the agents it enrolled.</summary>
+    private bool VisibleToCaller(PersistedAgentRecord record)
+        => CallerTenant == TenantIds.Default || TenantIds.Normalize(record.TenantId) == CallerTenant;
 
     private static string ComputeSha256Hex(string value)
     {
@@ -387,7 +404,8 @@ public sealed class AgentFleetService : IAgentFleetService
                 InstalledPackagesCount = item.InstalledPackagesCount,
                 TokenHashHex = Convert.ToHexString(item.TokenHash ?? Array.Empty<byte>()).ToLowerInvariant(),
                 EnrolledAtUtc = item.EnrolledAtUtc,
-                LastHeartbeatUtc = item.LastHeartbeatUtc
+                LastHeartbeatUtc = item.LastHeartbeatUtc,
+                TenantId = item.TenantId
             });
         }
 
@@ -416,7 +434,8 @@ public sealed class AgentFleetService : IAgentFleetService
             DiskUsagePercent = record.DiskUsagePercent,
             InstalledPackagesCount = record.InstalledPackagesCount,
             LastHeartbeatUtc = record.LastHeartbeatUtc,
-            EnrolledAtUtc = record.EnrolledAtUtc
+            EnrolledAtUtc = record.EnrolledAtUtc,
+            TenantId = TenantIds.Normalize(record.TenantId)
         };
     }
 

@@ -15,7 +15,7 @@ public sealed class HttpTenantContext : ITenantContext
     public HttpTenantContext(IHttpContextAccessor http) => _http = http ?? throw new ArgumentNullException(nameof(http));
 
     public string TenantId
-        => _http.HttpContext?.User.FindFirst(BearerAuthenticationDefaults.TenantClaimType)?.Value is { Length: > 0 } tenant
+        => TenantScope.Current ?? (_http.HttpContext?.User.FindFirst(BearerAuthenticationDefaults.TenantClaimType)?.Value is { Length: > 0 } tenant
             ? tenant
-            : TenantIds.Default;
+            : TenantIds.Default);
 }

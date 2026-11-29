@@ -10,6 +10,7 @@ using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -145,6 +146,9 @@ public sealed class AgentIngestController : ControllerBase
             : HttpContext?.Connection?.RemoteIpAddress?.ToString() ?? "unknown";
 
         string applicationName = $"agent:{agent.Hostname}";
+
+        // The agent's events belong to the tenant that enrolled it (the request itself is anonymous).
+        using var tenantScope = TenantScope.Use(agent.TenantId);
         var logIds = new List<string>(request.Events.Count);
         var results = new List<IngestLogResponse>(request.Events.Count);
 

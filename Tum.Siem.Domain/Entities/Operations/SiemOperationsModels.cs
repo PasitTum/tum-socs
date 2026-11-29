@@ -93,6 +93,9 @@ public sealed record AgentSummaryDto
     public int? InstalledPackagesCount { get; init; }
     public DateTimeOffset EnrolledAtUtc { get; init; }
     public DateTimeOffset? LastHeartbeatUtc { get; init; }
+
+    /// <summary>The tenant that enrolled the agent; its events go to that tenant's stores.</summary>
+    public string TenantId { get; init; } = Tum.Siem.Domain.Entities.Identity.TenantIds.Default;
 }
 
 public sealed record AgentFleetSummaryResponse

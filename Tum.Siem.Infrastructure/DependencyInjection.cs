@@ -228,7 +228,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<ILogger<AgentFleetService>>(),
             sp.GetService<TimeProvider>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<ITenantContext>()));
         services.AddSingleton<IIncidentManagementService>(sp => new IncidentManagementService(
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<ILogger<IncidentManagementService>>(),

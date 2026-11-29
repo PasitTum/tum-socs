@@ -23,3 +23,30 @@ public static class TenantIds
     /// <summary>Blank becomes <see cref="Default"/>; anything else is trimmed and lower-cased (validate separately).</summary>
     public static string Normalize(string? tenantId) => string.IsNullOrWhiteSpace(tenantId) ? Default : tenantId.Trim().ToLowerInvariant();
 }
+
+/// <summary>
+/// Runs code as a tenant outside an authenticated user request (e.g. an agent's events): the tenant context reads
+/// this before the caller's claim. Flows with async code; ends when disposed.
+/// </summary>
+public static class TenantScope
+{
+    private static readonly System.Threading.AsyncLocal<string?> Ambient = new();
+
+    public static string? Current => Ambient.Value;
+
+    public static IDisposable Use(string tenantId)
+    {
+        string? previous = Ambient.Value;
+        Ambient.Value = tenantId;
+        return new Restore(previous);
+    }
+
+    private sealed class Restore : IDisposable
+    {
+        private readonly string? _previous;
+
+        public Restore(string? previous) => _previous = previous;
+
+        public void Dispose() => Ambient.Value = _previous;
+    }
+}

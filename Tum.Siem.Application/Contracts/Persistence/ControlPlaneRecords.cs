@@ -106,6 +106,7 @@ public sealed record ControlPlaneAgentRecord
     public int? InstalledPackagesCount { get; init; }
     public DateTimeOffset? LastHeartbeatUtc { get; init; }
     public DateTimeOffset EnrolledAtUtc { get; init; }
+    public string TenantId { get; init; } = TenantIds.Default;
 }
 
 public sealed record ControlPlaneIncidentRecord
