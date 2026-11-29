@@ -56,6 +56,11 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         _controlPlaneStore = controlPlaneStore;
     }
 
+    /// <summary>A tag whose dot/dash/underscore-separated segments include "ai" or "llm" (attack.reconnaissance does not).</summary>
+    private static bool IsAiTag(string tag)
+        => tag.Split(['.', '-', '_', ':', '/'], StringSplitOptions.RemoveEmptyEntries)
+              .Any(segment => segment.Equals("ai", StringComparison.OrdinalIgnoreCase) || segment.Equals("llm", StringComparison.OrdinalIgnoreCase));
+
     public async Task<MultiFrameworkComplianceResponse> EvaluateAllAsync(CancellationToken cancellationToken = default)
     {
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -374,11 +379,23 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         const string AiReadinessNote = " Technical Control Readiness & Evidence Mapping only: not a legal assessment or certification.";
         var aiRules = _sigmaEngine.GetRules()
             .Where(r => r.Correlation == null && r.Enabled &&
-                        (r.Tags.Any(t => t.Contains("ai", StringComparison.OrdinalIgnoreCase) || t.Contains("llm", StringComparison.OrdinalIgnoreCase)) ||
+                        (r.Tags.Any(IsAiTag) ||
                          r.Title.Contains("LLM", StringComparison.Ordinal) || r.Title.Contains("AI ", StringComparison.Ordinal)))
             .ToList();
         var aiEvents = recentEntries.Where(e => e.EventName.StartsWith("AI.", StringComparison.OrdinalIgnoreCase)).ToList();
-        var aiMappedEvents = mappedEvents.Where(e => e.EventName.StartsWith("AI.", StringComparison.OrdinalIgnoreCase)).ToList();
+        // From the AI entries themselves (not the shared top-20 list, which newer non-AI events could crowd out).
+        var aiMappedEvents = aiEvents
+            .OrderByDescending(e => e.TimestampUtc)
+            .Select(e => new ComplianceFrameworkEventDto
+            {
+                LogId = e.LogId,
+                TimestampUtc = e.TimestampUtc,
+                EventName = e.EventName,
+                Severity = e.Severity,
+                ClientIp = e.ClientIp,
+                Summary = e.PayloadSanitized
+            })
+            .ToList();
 
         ComplianceControlCheckDto AiPiiBeforeEgress(string id, string requirement) => new()
         {
