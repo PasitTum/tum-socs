@@ -1198,6 +1198,7 @@ public sealed class AiThreatAnalyzerTests
     [InlineData("{\"access-key\":\"[REDACTED]opaqueCredentialValue\"}", "opaqueCredentialValue")]
     [InlineData("{\"api_key\":\"[REDACTED_SECRET]tailSecretValue\"}", "tailSecretValue")]
     [InlineData("{\"api_key\":\"abc\\\"escapedTailSecretValue\"}", "escapedTailSecretValue")]   // site masking on
+    [InlineData("{'password': 'singleQuotedSecret1'}", "singleQuotedSecret1")]
     public async Task A_Value_That_Only_Starts_With_A_Redaction_Marker_Is_Still_Redacted(string payload, string secret)
     {
         string dir = CreateTempDir();
@@ -1298,6 +1299,65 @@ public sealed class AiThreatAnalyzerTests
             }
 
             Assert.All(handler.Requests, r => Assert.DoesNotContain("forgedDigestSecret", r.Body, StringComparison.Ordinal));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Single_Quoted_Secrets_Are_Redacted_With_Site_Masking_Off()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler, sanitizer: new TumPiiSanitizer(new TumLogOptions { EnableAutoPiiMasking = false }));
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", ClientIp = "203.0.113.9", PayloadSanitized = "{'password': 'singleQuotedSecret2', 'api_key': 'singleQuotedKey3'}" }
+            });
+
+            string body = Assert.Single(handler.Requests).Body;
+            Assert.DoesNotContain("singleQuotedSecret2", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("singleQuotedKey3", body, StringComparison.Ordinal);
+            Assert.True(result.PiiSanitizedBeforeSend);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task A_Forged_Marker_In_The_Raw_Custom_Question_Is_Redacted()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                CustomQuestion = "Authorization:[REDACTED_CREDENTIAL]\"Digest response=\"questionDigestSecret\"\"",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            });
+
+            Assert.DoesNotContain("questionDigestSecret", Assert.Single(handler.Requests).Body, StringComparison.Ordinal);
+            Assert.True(result.PiiSanitizedBeforeSend);
         }
         finally
         {
