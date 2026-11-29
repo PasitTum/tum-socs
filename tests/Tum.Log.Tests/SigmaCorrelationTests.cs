@@ -98,9 +98,8 @@ correlation:
         }
 
         [Theory]
-        [InlineData("temporal")]
-        [InlineData("temporal_ordered")]
         [InlineData("bogus")]
+        [InlineData("temporal_proximity")]
         public void Unsupported_Types_Are_Rejected_Explicitly(string type)
             => Assert.Throws<ArgumentException>(() => SigmaRuleParser.ParseYaml($"title: t\ncorrelation:\n  type: {type}\n"));
 

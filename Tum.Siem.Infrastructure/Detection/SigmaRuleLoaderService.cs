@@ -781,7 +781,13 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
     private static void AppendCorrelationYaml(StringBuilder sb, SigmaCorrelation correlation)
     {
         sb.AppendLine("correlation:");
-        sb.Append("  type: ").AppendLine(correlation.Type == SigmaCorrelationType.ValueCount ? "value_count" : "event_count");
+        sb.Append("  type: ").AppendLine(correlation.Type switch
+        {
+            SigmaCorrelationType.ValueCount => "value_count",
+            SigmaCorrelationType.Temporal => "temporal",
+            SigmaCorrelationType.TemporalOrdered => "temporal_ordered",
+            _ => "event_count"
+        });
         sb.AppendLine("  rules:");
         foreach (var reference in correlation.Rules)
         {
@@ -804,8 +810,13 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         }
 
         sb.Append("  generate: ").AppendLine(correlation.Generate ? "true" : "false");
-        sb.AppendLine("  condition:");
         var c = correlation.Condition;
+        if (!c.Gt.HasValue && !c.Gte.HasValue && !c.Eq.HasValue && !c.Lt.HasValue && !c.Lte.HasValue)
+        {
+            return; // temporal correlations carry no count condition
+        }
+
+        sb.AppendLine("  condition:");
         if (c.Gt.HasValue) sb.Append("    gt: ").AppendLine(c.Gt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (c.Gte.HasValue) sb.Append("    gte: ").AppendLine(c.Gte.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (c.Eq.HasValue) sb.Append("    eq: ").AppendLine(c.Eq.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
