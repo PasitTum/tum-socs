@@ -54,7 +54,9 @@ public sealed class PersonaReportService : IPersonaReportService
         var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(_readLimit, cancellationToken).ConfigureAwait(false);
         int sampled = snapshot.RecentEntries.Count;
         DateTimeOffset? oldest = sampled == 0 ? null : snapshot.RecentEntries.Min(e => e.TimestampUtc);
-        bool coversBothPeriods = sampled < _readLimit || oldest <= previousStart;
+        // Only a sample that holds the whole ledger proves coverage: entries are kept newest-appended, not time-ordered,
+        // so one old (backdated) timestamp in a full window says nothing about what was evicted.
+        bool coversBothPeriods = sampled < _readLimit || snapshot.TotalEntryCount is { } total && total <= sampled;
         var current = snapshot.RecentEntries.Where(e => e.TimestampUtc > start && e.TimestampUtc <= now).ToList();
         var previous = snapshot.RecentEntries.Where(e => e.TimestampUtc > previousStart && e.TimestampUtc <= start).ToList();
         var kev = _kev.GetUrgentQueue();

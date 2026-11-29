@@ -206,6 +206,35 @@ public sealed class PersonaReportTests : IAsyncLifetime
         Assert.Contains(partial.Executive.Brief, b => b.Contains("no comparison", StringComparison.Ordinal));
     }
 
+    /// <summary>A ledger whose verified snapshot is fixed (a full window plus the ledger's real total).</summary>
+    public class FixedSnapshotLedger : System.Reflection.DispatchProxy
+    {
+        public LedgerVerificationSnapshot Snapshot { get; set; } = null!;
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+            => targetMethod!.Name == nameof(ITamperProofLogStorage.VerifyChainWithRecentEntriesAsync)
+                ? Task.FromResult(Snapshot)
+                : throw new NotSupportedException(targetMethod.Name);
+    }
+
+    [Fact]
+    public async Task A_Full_Window_Is_Not_Coverage_Even_With_One_Old_Timestamp()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var entries = Enumerable.Range(0, 3).Select(i => new TumLogEntry { EventName = "X", Severity = "High", TimestampUtc = now.AddMinutes(-i) })
+            .Append(new TumLogEntry { EventName = "X", Severity = "High", TimestampUtc = now.AddDays(-90) })   // backdated
+            .ToList();
+        var ledger = System.Reflection.DispatchProxy.Create<ITamperProofLogStorage, FixedSnapshotLedger>();
+        ((FixedSnapshotLedger)(object)ledger).Snapshot = new LedgerVerificationSnapshot(true, entries, TotalEntryCount: 5_000);
+
+        var report = await new PersonaReportService(ledger, new StubKev(new KevUrgentQueueResponse()), new StubFleet([]),
+            _app!.Services.GetRequiredService<ISigmaRuleEngine>(), logOptions: new TumLogOptions { RecentEntryCacheSize = 4 }).BuildAsync(30);
+
+        Assert.False(report.Technical.SampleCoversBothPeriods);
+        Assert.Null(report.Executive.Kpis.Single(k => k.Key == "serious-alerts").PreviousValue);
+        Assert.Contains(report.Executive.Brief, b => b.Contains("no comparison", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task The_Report_Endpoint_Is_Readable_With_Compliance_Read()
     {
