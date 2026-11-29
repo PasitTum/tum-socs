@@ -122,7 +122,7 @@ public static class WebApplicationExtensions
             var storage = scope.ServiceProvider.GetRequiredService<ITamperProofLogStorage>();
             var sigma = scope.ServiceProvider.GetRequiredService<ISigmaRuleEngine>();
             var history = storage.GetRecentEntriesAsync(int.MaxValue).GetAwaiter().GetResult();
-            sigma.WarmUpCorrelations(history, DateTimeOffset.UtcNow);
+            sigma.WarmUpCorrelations(history.Reverse(), DateTimeOffset.UtcNow);   // newest-first -> append order
         }
 
         return app;

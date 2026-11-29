@@ -1,6 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -83,7 +83,7 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
 
         var restartedChain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
         var restartedEngine = NewEngine();
-        int replayed = restartedEngine.WarmUpCorrelations(await restartedChain.GetRecentEntriesAsync(int.MaxValue), now);
+        int replayed = restartedEngine.WarmUpCorrelations((await restartedChain.GetRecentEntriesAsync(int.MaxValue)).Reverse(), now);
 
         Assert.Equal(2, replayed);
         Assert.True(Fires(restartedEngine, Fail(now)));
@@ -98,15 +98,40 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
     }
 
     [Fact]
-    public void Entries_Older_Than_The_Longest_Timespan_Are_Not_Replayed()
+    public void Old_Entries_Expire_Out_Of_The_Window_And_Future_Entries_Are_Skipped()
     {
         var now = DateTimeOffset.UtcNow;
         var engine = NewEngine();
 
-        int replayed = engine.WarmUpCorrelations(new[] { Fail(now.AddMinutes(-30)), Fail(now.AddMinutes(-20)), Fail(now.AddMinutes(-1)) }, now);
+        int replayed = engine.WarmUpCorrelations(
+            new[] { Fail(now.AddMinutes(-30)), Fail(now.AddMinutes(-20)), Fail(now.AddMinutes(-1)), Fail(now.AddMinutes(1)) }, now);
 
-        Assert.Equal(1, replayed);
-        Assert.False(Fires(engine, Fail(now)));   // only one in-window failure was restored, plus this one
+        Assert.Equal(3, replayed);
+        Assert.False(Fires(engine, Fail(now)));   // only one in-window failure survives, plus this one
+    }
+
+    [Fact]
+    public void Replay_Reproduces_A_Threshold_Reset_That_Happened_Before_The_Last_Timespan()
+    {
+        // Live: -6, -4, -3 reach the threshold at -3 and reset the group. A restart must not leave -4 and -3 pending.
+        var now = DateTimeOffset.UtcNow;
+        var engine = NewEngine();
+        engine.WarmUpCorrelations(new[] { Fail(now.AddMinutes(-6)), Fail(now.AddMinutes(-4)), Fail(now.AddMinutes(-3)) }, now);
+
+        Assert.False(Fires(engine, Fail(now)));
+    }
+
+    [Fact]
+    public void Replay_Uses_Append_Order_Not_Timestamp_Order()
+    {
+        // Arrival -1, -3, -2, -4: live, -2 completes the burst and resets; only -4 stays pending.
+        var now = DateTimeOffset.UtcNow;
+        var engine = NewEngine();
+        engine.WarmUpCorrelations(new[] { Fail(now.AddMinutes(-1)), Fail(now.AddMinutes(-3)), Fail(now.AddMinutes(-2)), Fail(now.AddMinutes(-4)) }, now);
+
+        // A timestamp-sorted replay would leave -1 pending, and -1, +1.5, +1.6 would raise an alert live never raised.
+        Assert.False(Fires(engine, Fail(now.AddSeconds(90))));
+        Assert.False(Fires(engine, Fail(now.AddSeconds(96))));
     }
 
     [Fact]
