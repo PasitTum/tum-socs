@@ -410,4 +410,20 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         Assert.Empty(hook.Bodies);
         Assert.Contains("no host", run.Results[0].Detail, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task An_Escalated_Run_Stays_Marked_Escalated_After_It_Completes()
+    {
+        var (soar, dispatcher, _, _, clock) = Build();
+        soar.UpsertPlaybook(Containment, "admin");
+        await dispatcher.DispatchAlertAsync(SqliAlert());
+        clock.Now = T0.AddMinutes(16);
+        Assert.Equal(1, await soar.EscalateOverdueAsync());
+
+        var done = await soar.ApproveAsync(soar.GetRuns()[0].Id, "analyst", "Confirmed SQLi in WAF logs");
+
+        Assert.Equal(SoarRunStatuses.Completed, done.Status);
+        Assert.True(done.Escalated);
+        Assert.True(soar.GetRuns()[0].Escalated);
+    }
 }
