@@ -22,7 +22,9 @@ TUM-OpenSIEM (`TUMOhm/tum-socs`) bundles, links, or references the following thi
 | `DuckDB.NET.Data.Full` | `1.5.6.1` | MIT | DuckDB .NET bindings (embeds DuckDB engine) |
 | `Swashbuckle.AspNetCore` | `6.6.2` | MIT | OpenAPI / Swagger UI generation |
 | `Microsoft.NET.Test.Sdk` | `16.11.0`, `17.12.0` | MIT | Test runner host (test project only) |
-| `xunit`, `xunit.runner.visualstudio` | `2.9.2`, `2.4.5`, `2.8.2` | Apache-2.0 | Test framework (test project only) |
+| `xunit` | `2.9.2` | Apache-2.0 | Test framework (test project only) |
+| `xunit.runner.visualstudio` | `2.8.2` | Apache-2.0 | Visual Studio / `dotnet test` adapter (`net8.0` / `net10.0`, test project only) |
+| `xunit.runner.visualstudio` | `2.4.5` | MIT | Legacy `net5.0` test adapter (test project only) |
 | `Newtonsoft.Json` | `13.0.3` | MIT | JSON helpers (test project only) |
 
 ---

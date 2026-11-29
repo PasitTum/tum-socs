@@ -305,7 +305,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
       name: 'ISO/IEC 27001:2022 Control A.12.4 (Logging & Monitoring)',
       detail: isTh
         ? 'บันทึกเหตุการณ์แบบตรวจสอบการแก้ไขได้ พร้อมสถานะการเทียบเวลา NTP ตามจริง (ยังไม่ผ่านการรับรองจาก External Audit Lab)'
-        : 'Tamper-evident event logging with live NTP sync status telemetry (not externally certified by an accredited audit body)',
+        : 'Tamper-evident event logging with configured NTP reference-host metadata (not externally certified by an accredited audit body)',
       badge: statusStamp(report?.iso27001Compliant, 'CERTIFIED', 'SELF-ASSESSED'),
       evidence: report
         ? `NTP Stratum-1: ${report.ntpStratum1Synchronized ? 'SYNCHRONIZED' : 'UNSYNCHRONIZED (Local UTC)'}`
