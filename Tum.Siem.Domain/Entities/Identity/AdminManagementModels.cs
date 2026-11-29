@@ -61,6 +61,13 @@ public sealed record ManagedUserDto
     public IReadOnlyList<UserGroupRefDto> Groups { get; init; } = Array.Empty<UserGroupRefDto>();
     public DateTimeOffset CreatedAtUtc { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; }
+
+    /// <summary>
+    /// Immutable identity of this account incarnation: a username that is deleted and recreated gets a new value, so
+    /// tokens bound to it cannot authenticate the replacement. Derived from the creation instant at microsecond
+    /// precision (what every user store round-trips), so it needs no extra column.
+    /// </summary>
+    public string AccountId { get; init; } = string.Empty;
 }
 
 /// <summary>

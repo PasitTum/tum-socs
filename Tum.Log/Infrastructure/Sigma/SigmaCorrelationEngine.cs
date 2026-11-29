@@ -313,6 +313,20 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             private bool AdvanceOrdered(TemporalProgress progress, List<int> matchedIndexes, DateTimeOffset ts)
             {
                 int n = progress.Stages.Length;
+
+                // The group's active window is [Newest - Timespan, Newest] (LastTouched is the newest timestamp seen):
+                // prefixes that started before it have expired, and an arrival older than it is outside the window.
+                DateTimeOffset windowStart = SafeSubtractWindow(progress.LastTouched, Correlation.Timespan);
+                foreach (var stage in progress.Stages)
+                {
+                    stage?.RemoveAll(p => p.Start < windowStart);
+                }
+
+                if (ts < windowStart)
+                {
+                    return false;
+                }
+
                 // Highest stage first, so one event never counts as two consecutive steps of the same prefix.
                 for (int k = n - 1; k >= 1; k--)
                 {

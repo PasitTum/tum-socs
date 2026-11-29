@@ -117,13 +117,11 @@ public static class WebApplicationExtensions
             var ruleLoader = scope.ServiceProvider.GetRequiredService<ISigmaRuleLoaderService>();
             ruleLoader.LoadAllRules();
 
-            // 9. Restore correlation windows that were in progress before the restart, from the sealed ledger.
-            //    ponytail: bounded by the ledger's recent-entry window (RecentEntryCacheSize); a full-file tail scan if
-            //    a correlation timespan ever covers more events than that.
+            // 9. Restore correlation windows that were in progress before the restart, from the sealed ledger files
+            //    (not the bounded recent-entry cache, which may hold fewer events than a correlation window).
             var storage = scope.ServiceProvider.GetRequiredService<ITamperProofLogStorage>();
             var sigma = scope.ServiceProvider.GetRequiredService<ISigmaRuleEngine>();
-            var history = storage.GetRecentEntriesAsync(int.MaxValue).GetAwaiter().GetResult();
-            sigma.WarmUpCorrelations(history.Reverse(), DateTimeOffset.UtcNow);   // newest-first -> append order
+            sigma.WarmUpCorrelations(storage.ReadSealedEntries(), DateTimeOffset.UtcNow);
         }
 
         return app;

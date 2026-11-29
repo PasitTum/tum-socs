@@ -256,6 +256,9 @@ public sealed record OidcUserIdentity
     public string? Email { get; init; }
     public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
     public bool IsLocalAccount { get; init; }
+
+    /// <summary>Local accounts only: the account incarnation that authenticated (see <c>ManagedUserDto.AccountId</c>).</summary>
+    public string? AccountId { get; init; }
     public string? ExternalSubject { get; init; }
     public string? ExternalProvider { get; init; }
 }
@@ -274,6 +277,9 @@ public sealed record OidcTokenPrincipal
     public string Scope { get; init; } = string.Empty;
     public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
     public bool IsLocalAccount { get; init; }
+
+    /// <summary>Local accounts only: the account incarnation the token was issued to (<c>aid</c> claim).</summary>
+    public string? AccountId { get; init; }
     public DateTimeOffset IssuedAtUtc { get; init; }
     public DateTimeOffset ExpiresAtUtc { get; init; }
 }

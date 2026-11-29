@@ -262,7 +262,6 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         }
 
         /// <inheritdoc />
-        /// <inheritdoc />
         public int WarmUpCorrelations(IEnumerable<TumLogEntry> history, DateTimeOffset nowUtc)
         {
             ArgumentNullException.ThrowIfNull(history);
@@ -272,9 +271,10 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return 0;
             }
 
-            // Replay the whole retained history in append order (the order live processing saw), not just the last
-            // timespan sorted by time: threshold resets and out-of-order arrivals then leave the same pending state.
-            // ponytail: exact only as far back as the history given; persist correlation state if that ever matters.
+            // Replay the whole retained history in append order (the order live processing saw), not sorted by time
+            // and not cut to a horizon: a threshold group's reset phase depends on every earlier match, so any shorter
+            // replay can leave a different pending state than live processing did (a continuous burst shows it).
+            // ponytail: O(ledger) evaluation at start-up; persist correlation state instead if that gets too slow.
             int replayed = 0;
             foreach (var entry in history.Where(e => e.TimestampUtc <= nowUtc))
             {

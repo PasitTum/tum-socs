@@ -43,6 +43,16 @@ services:
         soft: 262144
         hard: 262144
 
+  # One-shot: images before 2.0.0 ran as an auto-allocated system UID. Hand an existing ledger volume to the
+  # fixed runtime UID 1000 so upgrades keep appending; a no-op once everything is owned by 1000.
+  ledger-permissions:
+    image: busybox:1.36
+    user: "0:0"
+    command: ["sh", "-c", "find /ledger ! -user 1000 -exec chown 1000:1000 {} +"]
+    volumes:
+      - tum_worm_storage:/ledger
+    restart: "no"
+
   tum-siem-appliance:
     build:
       context: .
@@ -74,6 +84,8 @@ services:
       - tum_worm_storage:/app/tum_logs
       - ./rules:/app/rules:ro
     depends_on:
+      ledger-permissions:
+        condition: service_completed_successfully
       clickhouse:
         condition: service_healthy
     healthcheck:
