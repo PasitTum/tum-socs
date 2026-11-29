@@ -6,6 +6,10 @@ metadata:
     {{- include "tum-opensiem.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- if and .Values.persistence.enabled (eq .Values.persistence.accessMode "ReadWriteOnce") }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "tum-opensiem.selectorLabels" . | nindent 6 }}
@@ -65,6 +69,26 @@ spec:
                   optional: {{ not .Values.clickhouse.enabled }}
             - name: TUM_RISK_THRESHOLD
               value: {{ .Values.siemConfig.alertRiskThreshold | quote }}
+            {{- if .Values.auth.existingSecret }}
+            - name: Auth__SigningKey
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | quote }}
+                  key: {{ .Values.auth.signingKeyKey | default "signing-key" | quote }}
+            {{- end }}
+            {{- if .Values.controlPlane.existingSecret }}
+            - name: ConnectionStrings__AppDatabase
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.existingSecret | quote }}
+                  key: {{ .Values.controlPlane.postgresKey | default "app-database-connection-string" | quote }}
+            - name: ConnectionStrings__Redis
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.existingSecret | quote }}
+                  key: {{ .Values.controlPlane.redisKey | default "redis-connection-string" | quote }}
+                  optional: true
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /health

@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' != 'Tum.Log'">
+    <VersionPrefix>2.0.0</VersionPrefix>
+  </PropertyGroup>
+</Project>

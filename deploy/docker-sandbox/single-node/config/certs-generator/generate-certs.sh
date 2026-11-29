@@ -126,9 +126,11 @@ for node in tum-siem-server tum-app-db tum-app-cache tum-agent-client; do
   openssl verify -CAfile "${CERT_DIR}/root-ca.pem" "${CERT_DIR}/${node}.pem"
 done
 
-# Permissions: readable by non-root service containers (PG wrapper enforces 600 inside container)
+# Permissions: restrict private keys strictly; match container runtime UIDs where read directly on :ro mount.
 chmod 644 "${CERT_DIR}"/*.pem
-chmod 644 "${CERT_DIR}"/*-key.pem
-chmod 600 "${CERT_DIR}/root-ca.key"
+chmod 600 "${CERT_DIR}/root-ca.key" "${CERT_DIR}/tum-app-db-key.pem" "${CERT_DIR}/tum-agent-client-key.pem"
+chown 1000:1000 "${CERT_DIR}/tum-siem-server-key.pem"
+chmod 600 "${CERT_DIR}/tum-siem-server-key.pem"
+chmod 644 "${CERT_DIR}/tum-app-cache-key.pem"
 
 echo "[OK] TUM-OpenSIEM X.509 SSL/TLS PKI generated and verified in ${CERT_DIR}."

@@ -1,9 +1,9 @@
 # ==============================================================================
 # TUM-OpenSIEM Enterprise Commercial Appliance Dockerfile
 # Multi-stage Turnkey Container Build:
-#   Stage 1: Web HUD Build (Node.js 20 Alpine)
+#   Stage 1: Web HUD Build (Node.js 22 Alpine)
 #   Stage 2: .NET 8.0 SDK Publish (Tum.Siem.Server with Web HUD and Sigma Rules)
-#   Stage 3: Hardened Enterprise Runtime Image (.NET 8.0 ASP.NET Alpine)
+#   Stage 3: Hardened Enterprise Runtime Image (.NET 8.0 ASP.NET Debian Bookworm Slim)
 # ==============================================================================
 
 # STAGE 1: Web HUD Production Bundle
@@ -60,8 +60,8 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends curl wget ca-certificates tzdata && \
     rm -rf /var/lib/apt/lists/*
 
-# Create non-root system user and groups for security hardening
-RUN groupadd -r tumsiem && useradd -r -g tumsiem -d /app -s /sbin/nologin tumsiem && \
+# Create deterministic non-root user (UID/GID 1000 matches Helm securityContext)
+RUN groupadd -r -g 1000 tumsiem && useradd -r -u 1000 -g 1000 -d /app -s /sbin/nologin tumsiem && \
     mkdir -p /app/tum_logs /app/rules /app/certs && \
     chown -R tumsiem:tumsiem /app
 
