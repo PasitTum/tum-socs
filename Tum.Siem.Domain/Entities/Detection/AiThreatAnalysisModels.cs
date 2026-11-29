@@ -122,6 +122,9 @@ public sealed record AiThreatAnalysisResponse
     public string Model { get; init; } = string.Empty;
     public bool IsLocalEndpoint { get; init; }
     public bool PiiSanitizedBeforeSend { get; init; } = true;
+
+    /// <summary>SHA-256 (hex) of the exact prompt sent (system + user), for audit evidence without storing its content.</summary>
+    public string PromptSha256 { get; init; } = string.Empty;
     public int EventsAnalyzedCount { get; init; }
     public long LatencyMs { get; init; }
     public DateTimeOffset AnalyzedAtUtc { get; init; }
@@ -205,9 +208,14 @@ public sealed class AiProviderUpstreamException : Exception
 {
     public int StatusCode { get; }
 
-    public AiProviderUpstreamException(int statusCode, string message, Exception? innerException = null)
+    /// <summary>A server-side abuse limit (concurrency or response size), not a provider failure: connectivity tests
+    /// report it with its HTTP status instead of as a failed probe.</summary>
+    public bool IsLimit { get; }
+
+    public AiProviderUpstreamException(int statusCode, string message, Exception? innerException = null, bool isLimit = false)
         : base(message, innerException)
     {
         StatusCode = statusCode;
+        IsLimit = isLimit;
     }
 }

@@ -31,8 +31,12 @@ function readDeepLink(): { q: string; fromUtc?: string; toUtc?: string; logId: s
 async function fetchLogs(q: string, fromUtc: string, toUtc: string | undefined, pinnedLogId: string | null): Promise<EventQueryResult> {
   const data = await siemApi.queryLogs(q, 100, 0, fromUtc, toUtc);
   if (!pinnedLogId || data.items.some((e) => e.logId === pinnedLogId)) return data;
-  const pinned = await siemApi.queryLogs(`logid:${pinnedLogId}`, 1, 0, fromUtc, toUtc);
-  return pinned.items.length > 0 ? { ...data, items: [...pinned.items, ...data.items] } : data;
+  try {
+    const pinned = await siemApi.queryLogs(`logid:${pinnedLogId}`, 1, 0, fromUtc, toUtc);
+    return pinned.items.length > 0 ? { ...data, items: [...pinned.items, ...data.items] } : data;
+  } catch {
+    return data; // the pinned lookup is a supplement: its failure must not discard the page we have
+  }
 }
 
 export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
@@ -63,7 +67,9 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchLogs(searchTerm, window?.fromUtc ?? fromUtcFor(range), window?.toUtc, window ? deepLink.logId : null);
+      // Pin the deep-linked event only for the deep link's own query: another query must not show it unmatched.
+      const pin = window && searchTerm === deepLink.q ? deepLink.logId : null;
+      const data = await fetchLogs(searchTerm, window?.fromUtc ?? fromUtcFor(range), window?.toUtc, pin);
       if (isLatest()) setResult(data);
     } catch (err) {
       if (isLatest()) setError(err instanceof Error ? err.message : 'Unable to execute log query');
