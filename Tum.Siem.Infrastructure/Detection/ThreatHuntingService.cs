@@ -70,6 +70,15 @@ public sealed class ThreatHuntingService : IThreatHuntingService
             ["T1505.003"] = ("Web Shell", "persistence"),
             ["T1082"] = ("System Information Discovery", "discovery"),
             ["T1562"] = ("Impair Defenses", "defense_evasion"),
+
+            // ATT&CK v20 (October 2026) AI-enabled systems. The tactic is the matrix column used here.
+            ["T1699"] = ("Direct Prompt Injection", "execution"),
+            ["T1698"] = ("Indirect Prompt Injection", "execution"),
+            ["T1700"] = ("AI-Enabled Exfiltration", "exfiltration"),
+            ["T1608"] = ("Stage Capabilities", "resource_development"),
+            ["T1608.007"] = ("AI Result Poisoning", "resource_development"),
+            ["T1685"] = ("Disable or Modify Tools", "defense_evasion"),
+            ["T1685.007"] = ("Impair Autonomous Defenses", "defense_evasion"),
         };
 
     private static readonly HashSet<string> SuspiciousProcessNames = new(StringComparer.OrdinalIgnoreCase)

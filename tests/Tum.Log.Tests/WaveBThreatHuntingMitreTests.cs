@@ -87,6 +87,20 @@ public sealed class WaveBThreatHuntingMitreTests
                 Condition = "selection"
             });
 
+            // An ATT&CK v20 AI technique: the matrix must name it from the catalog, not just echo the id.
+            sigmaEngine.RegisterRule(new SigmaRule
+            {
+                Id = "test-ai-egress-01",
+                Title = "AI Egress",
+                Level = SigmaRuleLevel.High,
+                Tags = ["attack.exfiltration", "attack.t1700"],
+                Selections = new Dictionary<string, Dictionary<string, List<string>>>
+                {
+                    ["selection"] = new() { ["PayloadSanitized|contains"] = ["egress_volume=high"] }
+                },
+                Condition = "selection"
+            });
+
             var storage = app.Services.GetRequiredService<ITamperProofLogStorage>();
             await storage.AppendEntryAsync(new TumLogEntry
             {
@@ -143,6 +157,8 @@ public sealed class WaveBThreatHuntingMitreTests
             var cell = Assert.Single(credCol.Techniques, c => c.TechniqueId == "T1003.001");
             Assert.True(cell.AlertHitCount >= 1);
             Assert.Contains(cell.Rules, r => r.RuleId == "test-mimikatz-01");
+            var aiCell = Assert.Single(mitre.Tactics.Single(t => t.TacticKey == "exfiltration").Techniques, c => c.TechniqueId == "T1700");
+            Assert.Equal("AI-Enabled Exfiltration", aiCell.TechniqueName);
 
             // 3. Malware & Process Anomaly Summary
             var malwareResp = await client.GetAsync("/api/malware/summary");
