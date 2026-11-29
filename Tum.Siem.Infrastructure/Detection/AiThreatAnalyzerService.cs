@@ -1213,6 +1213,15 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         else
         {
             resolvedApiKey = existing.ApiKey;
+
+            // A stored key belongs to the provider/origin it was entered for (CWE-201). Re-pointing BaseUrl (or the
+            // provider) without supplying a key would otherwise send the stored secret to the new host, so anyone
+            // able to edit or test the AI config could exfiltrate it to a server they control.
+            if (!string.IsNullOrWhiteSpace(existing.ApiKey) && !IsSameKeyDestination(existing, provider, baseUrl))
+            {
+                throw new AiProviderValidationException(
+                    "The stored API key is bound to the provider and endpoint it was entered for. Re-enter the API key (or clear it) when changing Provider or BaseUrl.");
+            }
         }
 
         ValidateBaseUrl(baseUrl, !string.IsNullOrWhiteSpace(resolvedApiKey));
@@ -1229,6 +1238,19 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             MaxTokens = maxTokens,
             UpdatedAtUtc = updatedAtUtc
         };
+    }
+
+    /// <summary>Same provider and same origin (scheme, host, port); a path change on the same origin keeps the key.</summary>
+    private static bool IsSameKeyDestination(PersistedAiConfig existing, string provider, string baseUrl)
+        => string.Equals(existing.Provider, provider, StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(KeyOrigin(existing.BaseUrl), KeyOrigin(baseUrl), StringComparison.Ordinal);
+
+    private static string KeyOrigin(string? url)
+    {
+        string trimmed = (url ?? string.Empty).Trim();
+        return Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            ? uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant()
+            : trimmed.ToLowerInvariant();
     }
 
     internal static void ValidateBaseUrl(string baseUrl)
