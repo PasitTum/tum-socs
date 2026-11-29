@@ -90,6 +90,20 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
     }
 
     [Fact]
+    public async Task Warmup_From_The_Ledger_Files_Is_Not_Limited_By_The_Recent_Entry_Cache()
+    {
+        var now = await SealTwoFailuresBeforeRestart(DateTimeOffset.UtcNow);
+
+        var restartedChain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir, RecentEntryCacheSize = 1 });
+        Assert.Single(await restartedChain.GetRecentEntriesAsync(int.MaxValue));
+        var restartedEngine = NewEngine();
+        int replayed = restartedEngine.WarmUpCorrelations(restartedChain.ReadSealedEntries(), now);
+
+        Assert.Equal(2, replayed);
+        Assert.True(Fires(restartedEngine, Fail(now)));
+    }
+
+    [Fact]
     public async Task Without_Warmup_The_Restart_Would_Lose_The_Burst()
     {
         var now = await SealTwoFailuresBeforeRestart(DateTimeOffset.UtcNow);
@@ -119,6 +133,18 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
         engine.WarmUpCorrelations(new[] { Fail(now.AddMinutes(-6)), Fail(now.AddMinutes(-4)), Fail(now.AddMinutes(-3)) }, now);
 
         Assert.False(Fires(engine, Fail(now)));
+    }
+
+    [Fact]
+    public void Replay_Of_A_Continuous_Burst_Keeps_The_Live_Reset_Phase()
+    {
+        // Live: failures every minute from -11 fire at -9, -6, -3, leaving -2 and -1 pending, so 0 fires. A replay cut
+        // to a horizon would start later, shift the phase (-8, -5, -2), and miss the alert at 0.
+        var now = DateTimeOffset.UtcNow;
+        var engine = NewEngine();
+        engine.WarmUpCorrelations(Enumerable.Range(1, 11).Reverse().Select(m => Fail(now.AddMinutes(-m))), now);
+
+        Assert.True(Fires(engine, Fail(now)));
     }
 
     [Fact]

@@ -41,7 +41,20 @@ docker compose up -d
 ```
 
 - **Server HTTP Endpoint:** `http://localhost:5200` (Docker Compose / default appliance binding; Swagger UI available in Development)
-- **Swagger outside Development:** disabled by default (`/swagger` returns 404). Set `Siem:Api:EnableSwagger=true` (env `Siem__Api__EnableSwagger=true`, Helm `siemConfig.enableSwagger`) to serve it; it then requires an authenticated Administrator Bearer token.
+- **Swagger outside Development:** disabled by default (`/swagger` returns 404). Set `Siem:Api:EnableSwagger=true` (env `Siem__Api__EnableSwagger=true`, Helm `siemConfig.enableSwagger`) to serve it; it then requires an authenticated Administrator Bearer token. Browsers do not attach that token to a plain navigation, so opening `/swagger` in a browser tab returns 401. Fetch the spec with the token and browse it locally instead:
+
+  ```bash
+  TOKEN=$(curl -fsS -X POST https://siem.example/api/auth/login -H 'Content-Type: application/json' \
+    -d '{"username":"admin","password":"..."}' | jq -r .token)
+  curl -fsS -H "Authorization: Bearer $TOKEN" https://siem.example/swagger/v1/swagger.json \
+    | jq '.servers = [{"url": "https://siem.example"}]' > openapi.json   # "Try it out" targets the SIEM, not :8081
+  # Loopback only, and mount just the spec file: the spec is Admin-gated on the server.
+  # CORS=false: the image otherwise sends Access-Control-Allow-Origin: *, letting any page read the local spec.
+  docker run --rm -p 127.0.0.1:8081:8080 -e CORS=false -e SWAGGER_JSON=/spec/openapi.json \
+    -v "$PWD/openapi.json:/spec/openapi.json:ro" swaggerapi/swagger-ui
+  ```
+
+  Then open `http://localhost:8081`. For "Try it out", click **Authorize** and enter `Bearer <token>` (with the `Bearer ` prefix: the scheme is an API-key header sent as-is); the server's CORS policy must allow that origin.
 - **Syslog Listener (Container):** Host `514` (UDP/TCP) mapped to container non-root `5514` (`Siem__Syslog__UdpPort` / `Siem__Syslog__TcpPort`)
 
 ---

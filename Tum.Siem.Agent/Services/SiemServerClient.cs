@@ -22,14 +22,17 @@ public sealed class SiemServerClient : IDisposable
     public const string AgentTokenHeaderName = "X-Agent-Token";
 
     private readonly HttpClient _httpClient;
-    private readonly bool _ownsHttpClient;
     private readonly string _serverUrl;
     private readonly string _agentId;
     private readonly string _agentToken;
     private readonly int _maxRetryAttempts;
     private readonly TimeSpan _initialBackoff;
 
-    public SiemServerClient(AgentOptions options, HttpClient? httpClient = null, TimeSpan? initialBackoff = null)
+    /// <param name="handler">Optional transport (tests). The caller keeps ownership. Every redirect-capable handler in
+    /// its chain is forced to <c>AllowAutoRedirect = false</c> before the first send, so the agent token is never
+    /// forwarded to a redirect target. (An injected <see cref="HttpClient"/> is not accepted: its redirect policy
+    /// can no longer be changed and .NET re-sends custom headers on redirect.)</param>
+    public SiemServerClient(AgentOptions options, HttpMessageHandler? handler = null, TimeSpan? initialBackoff = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -39,24 +42,34 @@ public sealed class SiemServerClient : IDisposable
         _maxRetryAttempts = Math.Clamp(options.MaxRetryAttempts, 0, 10);
         _initialBackoff = initialBackoff ?? TimeSpan.FromMilliseconds(500);
 
-        if (httpClient != null)
+        bool ownsHandler = handler == null;
+        handler ??= new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) };
+        // CWE-441/CWE-201 defense: never automatically follow HTTP redirects so X-Agent-Token cannot leak cross-origin.
+        DisableAutoRedirect(handler);
+        _httpClient = new HttpClient(handler, disposeHandler: ownsHandler)
         {
-            _httpClient = httpClient;
-            _ownsHttpClient = false;
-        }
-        else
+            Timeout = TimeSpan.FromSeconds(Math.Clamp(options.HttpTimeoutSeconds, 1, 120))
+        };
+    }
+
+    private static void DisableAutoRedirect(HttpMessageHandler? handler)
+    {
+        while (handler != null)
         {
-            var handler = new SocketsHttpHandler
+            switch (handler)
             {
-                // CWE-441 defense: never automatically follow HTTP redirects so X-Agent-Token cannot leak cross-origin.
-                AllowAutoRedirect = false,
-                PooledConnectionLifetime = TimeSpan.FromMinutes(2)
-            };
-            _httpClient = new HttpClient(handler, disposeHandler: true)
-            {
-                Timeout = TimeSpan.FromSeconds(Math.Clamp(options.HttpTimeoutSeconds, 1, 120))
-            };
-            _ownsHttpClient = true;
+                case SocketsHttpHandler sockets:
+                    sockets.AllowAutoRedirect = false;
+                    return;
+                case HttpClientHandler legacy:
+                    legacy.AllowAutoRedirect = false;
+                    return;
+                case DelegatingHandler delegating:
+                    handler = delegating.InnerHandler;
+                    break;
+                default:
+                    return;
+            }
         }
     }
 
@@ -117,8 +130,8 @@ public sealed class SiemServerClient : IDisposable
                     .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 int statusCode = (int)response.StatusCode;
 
-                // Fail closed on any redirect: never chase it with the token. Also catch an injected HttpClient whose
-                // handler followed one anyway (the final request then targets a different authority than configured).
+                // Fail closed on any redirect: never chase it with the token. Also catch a custom handler that
+                // followed one anyway (the final request then targets a different authority than configured).
                 // Compare against the URL we asked for: a following handler rewrites request.RequestUri in place.
                 string? redirectProblem = DescribeRedirect(response, new Uri(url));
                 if (redirectProblem != null)
@@ -179,7 +192,7 @@ public sealed class SiemServerClient : IDisposable
         if (requested != null && final != null &&
             !string.Equals(requested.GetLeftPart(UriPartial.Authority), final.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
         {
-            return $"Request was redirected from {requested.GetLeftPart(UriPartial.Authority)} to {final.GetLeftPart(UriPartial.Authority)}; refusing the response. Use an HttpClient with AllowAutoRedirect = false.";
+            return $"Request was redirected from {requested.GetLeftPart(UriPartial.Authority)} to {final.GetLeftPart(UriPartial.Authority)}; refusing the response. Use a handler with AllowAutoRedirect = false.";
         }
 
         return null;
@@ -187,9 +200,6 @@ public sealed class SiemServerClient : IDisposable
 
     public void Dispose()
     {
-        if (_ownsHttpClient)
-        {
-            _httpClient.Dispose();
-        }
+        _httpClient.Dispose();
     }
 }

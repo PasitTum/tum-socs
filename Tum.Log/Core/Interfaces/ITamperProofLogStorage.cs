@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -48,6 +49,14 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>List of recent log entries.</returns>
         Task<IReadOnlyList<TumLogEntry>> GetRecentEntriesAsync(int count = 100, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Streams the sealed entries oldest first (append order), for start-up replay such as restoring Sigma
+        /// correlation windows. Stores that keep full history on disk override this to read it; the default falls
+        /// back to the bounded recent window.
+        /// </summary>
+        IEnumerable<TumLogEntry> ReadSealedEntries()
+            => GetRecentEntriesAsync(int.MaxValue).GetAwaiter().GetResult().Reverse();
 
         /// <summary>
         /// Verifies the chain and returns the newest entries of that same verified state, so a reported head

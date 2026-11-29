@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Tum.Siem.Server.Extensions;
+using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Infrastructure.Identity;
@@ -194,8 +195,20 @@ public sealed class OAuth2OidcController : ControllerBase
             });
         }
 
-        bool revoked = _oidcProvider.RevokeToken(revokeRequest.Token);
-        return Ok(new { revoked });
+        try
+        {
+            bool revoked = _oidcProvider.RevokeToken(revokeRequest.Token);
+            return Ok(new { revoked });
+        }
+        catch (OidcRevocationStorageException ex)
+        {
+            // RFC 7009 clients ignore the body of a 200: only a 503 tells them the token is still live and to retry.
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new OAuth2ErrorResponse
+            {
+                Error = "temporarily_unavailable",
+                ErrorDescription = ex.Message
+            });
+        }
     }
 
     private async Task<OAuth2TokenRequest?> ReadTokenRequestAsync(CancellationToken cancellationToken)

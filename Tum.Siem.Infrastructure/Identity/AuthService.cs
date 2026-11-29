@@ -114,7 +114,16 @@ public sealed class AuthService : IAuthService, IDisposable
         string Department,
         string Jti,
         long Iat,
-        long Exp);
+        long Exp,
+        string? Aid = null);
+
+    /// <summary>
+    /// Account incarnation id: the creation instant in microseconds. Immutable for an account, new for a recreated
+    /// username, and stable through the JSON registry and Postgres (timestamptz keeps microseconds).
+    /// ponytail: derived, not stored; a delete + recreate inside the same microsecond would collide.
+    /// </summary>
+    private static string AccountIdOf(UserRecord user)
+        => "acct-" + (user.CreatedAtUtc.UtcTicks / 10).ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     private sealed record PermissionGroupRecord(
         string GroupId,
@@ -335,8 +344,13 @@ public sealed class AuthService : IAuthService, IDisposable
     {
         lock (_usersLock)
         {
+            // Replicas sharing the registry seed under one cross-process lock: the second one reads what the first
+            // wrote and adopts its account identities instead of minting its own.
+            using FileStream? registryLock = AcquireRegistryLock();
+
             // Load persisted users BEFORE bootstrap seeding so persisted updates survive restarts.
-            LoadPersistedUsersLocked();
+            bool registryNeedsWrite = LoadPersistedUsersLocked(out bool registryLoadFailed);
+            _registryLoadFailed = registryLoadFailed;
 
             foreach (var u in _pendingBootstrapUsers)
             {
@@ -369,7 +383,24 @@ public sealed class AuthService : IAuthService, IDisposable
                     (u.Department ?? string.Empty).Trim(),
                     isActive: true,
                     permissions: SiemPermissions.ResolveEffectivePermissions(role, u.Permissions));
+                registryNeedsWrite = true;
             }
+
+            // Persist seeded (or back-filled) accounts now: their creation instant is their identity, and an
+            // in-memory-only seed would get a new one at the next start, signing every session out.
+            // Never replace a registry that exists but failed to load with a bootstrap-only snapshot.
+            if (registryNeedsWrite && !registryLoadFailed && !string.IsNullOrWhiteSpace(_registryFilePath))
+            {
+                try
+                {
+                    PersistUsersAtomicallyLocked();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to persist seeded accounts to {Path}; sessions will not survive a restart until a user write succeeds.", _registryFilePath);
+                }
+            }
+
             LoadPersistedGroupsLocked();
             if (_users.Count == 0)
             {
@@ -610,11 +641,27 @@ public sealed class AuthService : IAuthService, IDisposable
         UpdatedAtUtc = user.UpdatedAtUtc
     };
 
-    private void LoadPersistedUsersLocked()
+    /// <returns><c>true</c> if a loaded record had to be back-filled (no creation time) and should be written back.</returns>
+    /// <summary>The registry file exists but could not be loaded: every write to it is refused (it holds accounts this
+    /// process does not know about), until the file is fixed or restored and the service restarts.</summary>
+    private bool _registryLoadFailed;
+
+    private void EnsureRegistryWritableLocked()
     {
+        if (_registryLoadFailed)
+        {
+            throw new InvalidOperationException(
+                $"The users registry at {_registryFilePath} failed to load; refusing to overwrite it. Fix or restore the file and restart the service.");
+        }
+    }
+
+    private bool LoadPersistedUsersLocked(out bool loadFailed)
+    {
+        loadFailed = false;
+        bool backfilled = false;
         if (string.IsNullOrWhiteSpace(_registryFilePath) || !File.Exists(_registryFilePath))
         {
-            return;
+            return false;
         }
 
         try
@@ -623,7 +670,8 @@ public sealed class AuthService : IAuthService, IDisposable
             var persisted = JsonSerializer.Deserialize<List<PersistedUserRecord>>(json, RegistryJsonOptions);
             if (persisted == null)
             {
-                return;
+                loadFailed = true;
+                return false;
             }
 
             foreach (var entry in persisted)
@@ -665,6 +713,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
                 DateTimeOffset now = _timeProvider.GetUtcNow();
                 DateTimeOffset created = entry.CreatedAtUtc == default ? now : entry.CreatedAtUtc;
+                backfilled |= entry.CreatedAtUtc == default;
                 DateTimeOffset updated = entry.UpdatedAtUtc == default ? created : entry.UpdatedAtUtc;
 
                 _users[username] = new UserRecord(
@@ -683,6 +732,47 @@ public sealed class AuthService : IAuthService, IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to load persisted users registry from {Path}.", _registryFilePath);
+            loadFailed = true;
+            return false;
+        }
+
+        return backfilled;
+    }
+
+    /// <summary>
+    /// Exclusive lock shared by every process using this registry (FileShare.None maps to flock on Unix), or
+    /// <c>null</c> without a file registry. Failing to get it fails start-up: seeding without it would let replicas
+    /// mint different identities for the same bootstrap account. ponytail: advisory lock file, 60 s bounded wait;
+    /// needs a shared filesystem with working locks. Later user writes persist the in-memory snapshot (single writer).
+    /// </summary>
+    private FileStream? AcquireRegistryLock()
+    {
+        if (string.IsNullOrWhiteSpace(_registryFilePath))
+        {
+            return null;
+        }
+
+        string? dir = Path.GetDirectoryName(_registryFilePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return new FileStream(_registryFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex) when (attempt >= 3000)
+            {
+                throw new InvalidOperationException(
+                    $"Timed out waiting for the users registry lock at {_registryFilePath}.lock; another instance is initializing it.", ex);
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(20);
+            }
         }
     }
 
@@ -711,6 +801,8 @@ public sealed class AuthService : IAuthService, IDisposable
             return;
         }
 
+        EnsureRegistryWritableLocked();
+
         string? dir = Path.GetDirectoryName(_registryFilePath);
         if (!string.IsNullOrEmpty(dir))
         {
@@ -733,6 +825,11 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private void PersistUsersAndGroupsAtomicallyLocked()
     {
+        if (!string.IsNullOrWhiteSpace(_registryFilePath))
+        {
+            EnsureRegistryWritableLocked();
+        }
+
         if (string.IsNullOrWhiteSpace(_registryFilePath) && string.IsNullOrWhiteSpace(_groupsFilePath))
         {
             return;
@@ -924,7 +1021,8 @@ public sealed class AuthService : IAuthService, IDisposable
             FullName = user.FullName,
             Role = user.Role,
             Department = user.Department,
-            Permissions = effectivePermissions
+            Permissions = effectivePermissions,
+            AccountId = AccountIdOf(user)
         };
 
         string token = IssueSignedToken(profile);
@@ -967,7 +1065,9 @@ public sealed class AuthService : IAuthService, IDisposable
             effectivePermissions = currentUser != null ? ResolveEffectivePermissionsForUserLocked(currentUser) : Array.Empty<string>();
         }
 
-        if (currentUser == null || !currentUser.IsActive)
+        // Bound to the account incarnation that logged in: a token of a deleted account (or one minted before account
+        // binding existed) never authenticates a recreated account with the same username.
+        if (currentUser == null || !currentUser.IsActive || !string.Equals(payload.Aid, AccountIdOf(currentUser), StringComparison.Ordinal))
         {
             return null;
         }
@@ -978,7 +1078,8 @@ public sealed class AuthService : IAuthService, IDisposable
             FullName = currentUser.FullName,
             Role = currentUser.Role,
             Department = currentUser.Department,
-            Permissions = effectivePermissions
+            Permissions = effectivePermissions,
+            AccountId = AccountIdOf(currentUser)
         };
     }
 
@@ -1034,7 +1135,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1198,7 +1299,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1511,7 +1612,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, "Cannot delete the last active account with 'users:manage' permission.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersDelete, out var actorUser, out string? actorError))
             {
                 return (false, actorError);
             }
@@ -1650,7 +1751,8 @@ public sealed class AuthService : IAuthService, IDisposable
             .Select(g => new UserGroupRefDto { GroupId = g.GroupId, Name = g.Name })
             .ToArray(),
         CreatedAtUtc = user.CreatedAtUtc,
-        UpdatedAtUtc = user.UpdatedAtUtc
+        UpdatedAtUtc = user.UpdatedAtUtc,
+        AccountId = AccountIdOf(user)
     };
 
     private IReadOnlyList<string> ResolveEffectivePermissionsForUserLocked(UserRecord user)
@@ -1694,7 +1796,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1779,7 +1881,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1900,14 +2002,18 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"User '{username}' not found.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
             string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, new[] { group.GroupId });
             if (groupEscalationError != null)
             {
                 return (null, groupEscalationError);
             }
 
-            if (TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out _) &&
-                actorUser != null && !IsAdministrator(actorUser.Role) &&
+            if (actorUser != null && !IsAdministrator(actorUser.Role) &&
                 IsAdministrator(user.Role))
             {
                 return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator group memberships.");
@@ -1954,7 +2060,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Permission group '{groupId}' not found.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -2029,7 +2135,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, $"Permission group '{key}' not found.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (false, actorError);
             }
@@ -2106,7 +2212,12 @@ public sealed class AuthService : IAuthService, IDisposable
         return false;
     }
 
-    private bool TryResolveActorAuthorityLocked(string? actorUsername, out UserRecord? actorUser, out string? error)
+    /// <summary>
+    /// Resolves the calling local actor and, when <paramref name="requiredPermission"/> is given, checks that the actor
+    /// holds it <em>now</em> (current grants, Administrators included), under the same lock as the write. A bearer token's permission
+    /// claims are a snapshot from issue time; a delegate who lost the permission since must not keep using it.
+    /// </summary>
+    private bool TryResolveActorAuthorityLocked(string? actorUsername, string? requiredPermission, out UserRecord? actorUser, out string? error)
     {
         actorUser = null;
         error = null;
@@ -2122,6 +2233,13 @@ public sealed class AuthService : IAuthService, IDisposable
             !_users.TryGetValue(actorUsername.Trim(), out var resolved) || !resolved.IsActive)
         {
             error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' is not an active local user.";
+            return false;
+        }
+
+        if (requiredPermission != null &&
+            !ResolveEffectivePermissionsForUserLocked(resolved).Contains(requiredPermission, StringComparer.OrdinalIgnoreCase))
+        {
+            error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' no longer holds '{requiredPermission}'.";
             return false;
         }
 
@@ -2148,7 +2266,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
     {
-        if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+        if (!TryResolveActorAuthorityLocked(actorUsername, null, out var actorUser, out string? actorError))
         {
             return actorError;
         }
@@ -2547,7 +2665,8 @@ public sealed class AuthService : IAuthService, IDisposable
             Department: profile.Department,
             Jti: Guid.NewGuid().ToString("N"),
             Iat: nowUnix,
-            Exp: nowUnix + _tokenLifetimeSeconds);
+            Exp: nowUnix + _tokenLifetimeSeconds,
+            Aid: profile.AccountId);
 
         byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         using var hmac = new HMACSHA256(_tokenSigningSecret);
