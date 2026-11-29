@@ -24,6 +24,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Core.Models.Alerts;
+using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
@@ -108,6 +110,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private readonly ITamperProofLogStorage _storage;
     private readonly ITumPiiSanitizer _piiSanitizer;
     private readonly ILogger<AiThreatAnalyzerService> _logger;
+    private readonly IAlertDispatcher? _alertDispatcher;
     private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly string _configFilePath;
     private readonly PersistedAiConfig _bootstrapConfig;
@@ -124,8 +127,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         IOptions<SiemServerOptions> options,
         IConfiguration configuration,
         ILogger<AiThreatAnalyzerService>? logger = null,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        IAlertDispatcher? alertDispatcher = null)
     {
+        _alertDispatcher = alertDispatcher;
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _piiSanitizer = piiSanitizer ?? throw new ArgumentNullException(nameof(piiSanitizer));
@@ -344,7 +349,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         List<SanitizedTelemetryEvent> sanitizedEvents = await CollectAndSanitizeEventsAsync(request, mode, cancellationToken).ConfigureAwait(false);
         var quarantinedFields = new List<string>();
+        var originalEvents = sanitizedEvents;
         sanitizedEvents = sanitizedEvents.Select(e => QuarantineInjectedFields(e, quarantinedFields)).ToList();
+        if (quarantinedFields.Count > 0)
+        {
+            await RaiseQuarantineAlertAsync(originalEvents, sanitizedEvents, quarantinedFields, cancellationToken).ConfigureAwait(false);
+        }
 
         string? sanitizedQuestion = string.IsNullOrWhiteSpace(request.CustomQuestion)
             ? null
@@ -439,6 +449,43 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// SIEM alert for an indirect prompt-injection attempt found in telemetry (MITRE ATLAS AML.T0051.001). Best effort:
+    /// a dispatch failure is logged and never blocks the analysis, which already withholds the field.
+    /// </summary>
+    private async Task RaiseQuarantineAlertAsync(
+        IReadOnlyList<SanitizedTelemetryEvent> original,
+        IReadOnlyList<SanitizedTelemetryEvent> quarantined,
+        IReadOnlyList<string> fields,
+        CancellationToken cancellationToken)
+    {
+        if (_alertDispatcher == null)
+        {
+            return;
+        }
+
+        // The source of the first event that carried an injection (its original, pre-placeholder address).
+        int first = Enumerable.Range(0, quarantined.Count).FirstOrDefault(i => original[i] != quarantined[i]);
+        string clientIp = original.Count > 0 ? original[first].ClientIp : string.Empty;
+        try
+        {
+            await _alertDispatcher.DispatchAlertAsync(new AlertNotification
+            {
+                Title = "AI Prompt Injection Quarantined",
+                Description = $"Indirect prompt injection found in telemetry was withheld from the AI provider: {string.Join("; ", fields)}. The sealed record is unchanged.",
+                RiskScore = 60,
+                SeverityBand = RiskSeverityBand.Medium,
+                ClientIp = string.IsNullOrWhiteSpace(clientIp) || clientIp.StartsWith("[QUARANTINED", StringComparison.Ordinal) ? "0.0.0.0" : clientIp,
+                StandardAction = "AI_PROMPT_INJECTION_QUARANTINED",
+                MitreTechniques = ["AML.T0051.001 - LLM Prompt Injection: Indirect"]
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to dispatch the AI prompt-injection quarantine alert.");
+        }
     }
 
     /// <summary>
