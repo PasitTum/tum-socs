@@ -128,6 +128,42 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
         }
 
         /// <inheritdoc />
+        public async Task TruncateAsync(CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_options.IsEnabled)
+            {
+                return;
+            }
+
+            ValidateTableName();
+            string sql = $"DELETE FROM {_options.TableName}";
+            if (_options.CustomCommandExecutor != null)
+            {
+                await _options.CustomCommandExecutor(sql, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            ValidateNativeDatabasePath();
+            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (!_isInitialized || _connection == null)
+                {
+                    await InitializeLockedAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                using var command = _connection!.CreateCommand();
+                command.CommandText = sql;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        /// <inheritdoc />
         public string GetSchemaDefinitionSql()
         {
             ValidateTableName();

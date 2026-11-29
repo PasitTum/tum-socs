@@ -164,6 +164,47 @@ namespace Tum.Trust.Security.Tests
             Assert.NotEqual(baseline, Name("http://clickhouse:8123", db: "other"));
             Assert.NotEqual(baseline, Name("http://clickhouse:8123", table: "events_v2"));
             Assert.NotEqual(Name("https://clickhouse:8443/TenantA"), Name("https://clickhouse:8443/tenanta")); // path case preserved
+
+            // Path case is significant: a reverse proxy may route /Blue and /blue to different servers.
+            Assert.NotEqual(Name("https://proxy.example/Blue"), Name("https://proxy.example/blue"));
+            Assert.Equal(Name("https://proxy.example/Blue"), Name("HTTPS://PROXY.example/Blue/"));
+        }
+
+        [Fact]
+        public void Checkpoint_Name_Is_Unchanged_For_Existing_Lowercase_Endpoints()
+        {
+            // Deployments upgrading must keep their checkpoint (no surprise full replay).
+            static string Legacy(string endpoint)
+            {
+                string identity = $"{endpoint.Trim().TrimEnd('/').ToLowerInvariant()}|tum_siem|tum_security_logs";
+                string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
+                return $"clickhouse-{hash[..12].ToLowerInvariant()}.checkpoint.json";
+            }
+
+            foreach (string endpoint in new[] { "http://clickhouse:8123", "https://ch.internal:8443", "http://localhost", "http://ch:8123/sub/path" })
+            {
+                Assert.Equal(Legacy(endpoint), new ClickHouseStorageOptions { Endpoint = endpoint }.CheckpointFileName);
+            }
+        }
+
+        [Fact]
+        public async Task Verify_Snapshot_Head_Belongs_To_The_Verified_Ledger()
+        {
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
+            ITamperProofLogStorage storage = chain;
+
+            var genesis = await storage.VerifyChainWithRecentEntriesAsync(500);
+            Assert.True(genesis.ChainIntact);
+            Assert.Empty(genesis.RecentEntries);
+
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "e1" });
+            var receipt = await chain.AppendEntryAsync(new TumLogEntry { LogId = "e2" });
+
+            var snapshot = await storage.VerifyChainWithRecentEntriesAsync(500);
+            Assert.True(snapshot.ChainIntact);
+            Assert.Equal("e2", snapshot.RecentEntries[0].LogId);
+            Assert.Equal(receipt.EntryHashSha256, snapshot.RecentEntries[0].TamperProofHash);
+            Assert.Equal(receipt.MerkleRootSha256, snapshot.RecentEntries[0].MerkleRoot);
         }
 
         [Theory]
@@ -438,6 +479,98 @@ namespace Tum.Trust.Security.Tests
             Assert.True(service.ExecuteTask!.IsCompletedSuccessfully);
         }
 
+        private sealed class NoopPipeline : Tum.Siem.Application.Ports.Ingestion.IEventIngestionPipeline
+        {
+            public Task<Tum.Siem.Application.Contracts.Ingestion.IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
+                => throw new NotSupportedException();
+        }
+
+        private Tum.Siem.Infrastructure.Ingestion.DatasetIngestionService Purger(ITamperProofLogStorage chain, params ColumnarLedgerReplicator[] replicators)
+            => new(new NoopPipeline(), chain, Microsoft.Extensions.Options.Options.Create(new SiemServerOptions { StorageDirectory = Dir }),
+                NullLogger<Tum.Siem.Infrastructure.Ingestion.DatasetIngestionService>.Instance, replicators);
+
+        private static readonly string[] ControlPlaneFiles =
+        {
+            "users_registry.json", "permission_groups.json", "ai_provider_config.json", "alert_channels.json", "oidc_federation_config.json"
+        };
+
+        [Fact]
+        public async Task Purge_Empties_The_Projection_Resets_The_Checkpoint_And_Keeps_Control_Plane_Files()
+        {
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo1" });
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo2" });
+            foreach (string name in ControlPlaneFiles)
+            {
+                File.WriteAllText(Path.Combine(Dir, name), "{\"keep\":true}");
+            }
+
+            var sink = new FakeSink();
+            var replicator = Create(sink, batchSize: 100);
+            Assert.Equal(2, await replicator.ReplicateBatchAsync());
+            Assert.True(File.Exists(CheckpointPath));
+
+            var result = await Purger(chain, replicator).PurgeAllDataAsync();
+
+            Assert.True(result.Success, result.Message);
+            Assert.Equal(1, sink.TruncateCalls);
+            Assert.Empty(sink.Written);                       // /api/logs/query no longer serves demo rows
+            Assert.False(File.Exists(CheckpointPath));
+            Assert.Null(replicator.Checkpoint);
+            Assert.Empty(Directory.GetFiles(Dir, LedgerFileReader.FilePattern));
+            foreach (string name in ControlPlaneFiles)
+            {
+                Assert.True(File.Exists(Path.Combine(Dir, name)), $"{name} must survive a telemetry purge");
+            }
+
+            // Replication resumes on the new ledger from its start.
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "real1" });
+            Assert.Equal(1, await replicator.ReplicateBatchAsync());
+            Assert.Equal(new[] { "real1" }, sink.Written.Select(e => e.LogId));
+        }
+
+        [Fact]
+        public async Task Purge_Fails_Without_Touching_The_Ledger_When_The_Projection_Cannot_Be_Emptied()
+        {
+            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo1" });
+            var sink = new FakeSink();
+            var replicator = Create(sink, batchSize: 100);
+            await replicator.ReplicateBatchAsync();
+            sink.FailTruncate = true;
+
+            var result = await Purger(chain, replicator).PurgeAllDataAsync();
+
+            Assert.False(result.Success);
+            Assert.NotEmpty(Directory.GetFiles(Dir, LedgerFileReader.FilePattern));
+            Assert.True(File.Exists(CheckpointPath));
+            // The replicator is released again after the failed purge.
+            sink.FailTruncate = false;
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo2" });
+            Assert.Equal(1, await replicator.ReplicateBatchAsync());
+        }
+
+        [Fact]
+        public async Task Paused_Replicator_Starts_No_Batch_And_Reset_Requires_A_Pause()
+        {
+            WriteLedger("20261101", "a1");
+            var sink = new FakeSink();
+            var replicator = Create(sink);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => replicator.ResetProjectionAsync());
+
+            var pause = await replicator.PauseAsync();
+            var batch = replicator.ReplicateBatchAsync();
+            await Task.Delay(100);
+            Assert.False(batch.IsCompleted);                  // blocked while paused
+            Assert.Empty(sink.Written);
+
+            await pause.DisposeAsync();
+            Assert.Equal(1, await batch);
+            await pause.DisposeAsync();                       // idempotent: must not over-release the gate
+            Assert.Equal(0, await replicator.ReplicateBatchAsync());
+        }
+
         private sealed class FakeSink : IColumnarSinkAdapter
         {
             private readonly object _gate = new();
@@ -470,6 +603,18 @@ namespace Tum.Trust.Security.Tests
             }
 
             public string GetSchemaDefinitionSql() => string.Empty;
+
+            public int TruncateCalls { get; private set; }
+            public bool FailTruncate { get; set; }
+
+            public Task TruncateAsync(CancellationToken cancellationToken = default)
+            {
+                if (FailTruncate) throw new HttpRequestException("store down");
+                TruncateCalls++;
+                lock (_gate) _written.Clear();
+                return Task.CompletedTask;
+            }
+
             public void Dispose() { }
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }

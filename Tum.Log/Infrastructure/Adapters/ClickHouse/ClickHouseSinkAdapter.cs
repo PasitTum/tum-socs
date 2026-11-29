@@ -245,6 +245,28 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         }
 
         /// <inheritdoc />
+        public async Task TruncateAsync(CancellationToken cancellationToken = default)
+        {
+            if (!_options.IsEnabled)
+            {
+                return;
+            }
+
+            ValidateTransportSecurity(_options);
+            string endpoint = _options.EndpointUri.TrimEnd('/');
+            string sql = $"TRUNCATE TABLE IF EXISTS {_options.Database}.{_options.TableName}";
+            using var content = new StringContent(sql, Encoding.UTF8, "text/plain");
+            using var response = await _httpClient.PostAsync($"{endpoint}/", content, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                string errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                throw new HttpRequestException($"ClickHouse truncate failed ({response.StatusCode}): {errorBody}");
+            }
+
+            _logger.LogWarning("Truncated ClickHouse table '{Database}.{TableName}' (ledger purge).", _options.Database, _options.TableName);
+        }
+
+        /// <inheritdoc />
         /// <remarks>
         /// ReplacingMergeTree keyed on (timestamp, log_id): the table is a projection of the WORM ledger, and
         /// a batch re-sent after a crash (between insert and checkpoint) collapses to one row per entry on merge.
