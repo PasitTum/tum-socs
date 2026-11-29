@@ -44,6 +44,9 @@ spec:
               value: {{ .Values.siemConfig.environment | quote }}
             - name: ASPNETCORE_URLS
               value: "http://+:5200"
+            # Env, not only the mounted appsettings.Production.json: that file is ignored in other environments (Staging).
+            - name: Siem__Api__EnableSwagger
+              value: {{ .Values.siemConfig.enableSwagger | default false | quote }}
             - name: Siem__Syslog__UdpPort
               value: {{ .Values.service.syslogContainerPort | quote }}
             - name: Siem__Syslog__TcpPort
