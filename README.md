@@ -112,7 +112,7 @@ TUM-OpenSIEM strictly distinguishes verified runtime behavior from opt-in or in-
 | **WORM Ledger, Syslog & Decoders** | `IMPLEMENTED` | Append-only SHA-256 Merkle chain, PII boundary redaction, UDP/TCP Syslog listener, 5 structured parsers, and offline `ledger scrub-raw-pii` CLI. *(Third-party legal certification not yet performed.)* |
 | **Sigma, Hunting, RBAC & OIDC** | `IMPLEMENTED` | 22 baseline Sigma rules (with correlation) + sandbox, 14-tactic MITRE hunting, OAuth 2.0 PKCE/RS256 OIDC + IdP SSO, and 35 granular RBAC permissions in single-instance scope. |
 | **ClickHouse Storage & Pushdown** | `PARTIAL` | Parameterized `ReplacingMergeTree FINAL` query pushdown & background replicator unit/integration-tested; sustained multi-hour live ClickHouse disk soak remains uncertified. |
-| **DuckDB, Native AOT & BYOM AI** | `PARTIAL` | `DuckDbSinkAdapter` is opt-in only; `PublishAot` is not enabled on `Tum.Siem.Server`; BYOM AI triage works locally or via cloud APIs without automated fine-tuning loops. |
+| **DuckDB, Native AOT & BYOM AI** | `PARTIAL` | the DuckDB analytical projection is opt-in (`Siem:Storage:DuckDb:DatabasePath`, replicated from the WORM ledger like ClickHouse; not yet a query store); `PublishAot` is not enabled on `Tum.Siem.Server`; BYOM AI triage works locally or via cloud APIs without automated fine-tuning loops. |
 | **Kernel eBPF Monitors** | `IN_PROGRESS` | `EbpfPacketSniffer` and `EbpfFileHookMonitor` operate as user-space prototype monitors rather than attached OS kernel probes. |
 | **Multi-Tenant `TenantId` Isolation** | `PLANNED` | Current server & persistence layers operate at single-instance RBAC scope; row/partition-level `tenant_id` isolation is specified in [`RBAC.md`](docs/security/RBAC.md). |
 

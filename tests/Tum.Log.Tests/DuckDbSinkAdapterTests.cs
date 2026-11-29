@@ -53,7 +53,7 @@ namespace Tum.Trust.Security.Tests
 
             string sql = adapter.FormatBatchInsertSql(batch);
 
-            Assert.StartsWith("INSERT INTO audit_events VALUES (", sql);
+            Assert.StartsWith("INSERT OR IGNORE INTO audit_events VALUES (", sql);
             Assert.EndsWith(");", sql);
             Assert.Contains("'log-001'", sql);
             Assert.Contains("O''''Reilly", sql);
@@ -88,7 +88,7 @@ namespace Tum.Trust.Security.Tests
 
             Assert.Equal(1, count);
             Assert.NotNull(capturedSql);
-            Assert.Contains("INSERT INTO telemetry_logs VALUES", capturedSql);
+            Assert.Contains("INSERT OR IGNORE INTO telemetry_logs VALUES", capturedSql);
             Assert.Contains("exec-test-1", capturedSql);
         }
 
