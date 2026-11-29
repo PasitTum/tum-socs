@@ -47,6 +47,7 @@ public sealed class SyslogListenerService : BackgroundService
     private TcpListener? _tcp;
     private TcpListener? _tls;
     private X509Certificate2? _tlsCertificate;
+    private X509Certificate2Collection? _clientCaRoots;
     private long _droppedMessages;
     private long _ingestedMessages;
 
@@ -108,6 +109,20 @@ public sealed class SyslogListenerService : BackgroundService
         {
             // Fail start-up loudly on a missing or unreadable certificate rather than silently running without TLS.
             _tlsCertificate = LoadTlsCertificate(_options);
+            if (!string.IsNullOrWhiteSpace(_options.TlsClientCaPath))
+            {
+                if (!File.Exists(_options.TlsClientCaPath))
+                {
+                    throw new InvalidOperationException("Siem:Syslog:TlsClientCaPath does not point to an existing CA file.");
+                }
+
+                _clientCaRoots = new X509Certificate2Collection();
+                _clientCaRoots.ImportFromPemFile(_options.TlsClientCaPath);
+                if (_clientCaRoots.Count == 0)
+                {
+                    throw new InvalidOperationException("Siem:Syslog:TlsClientCaPath contains no certificates.");
+                }
+            }
             _tls = new TcpListener(address, tlsPort);
             _tls.Start();
             TlsEndpoint = (IPEndPoint)_tls.LocalEndpoint;
@@ -293,7 +308,8 @@ public sealed class SyslogListenerService : BackgroundService
                 {
                     ServerCertificate = tlsCertificate,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                    ClientCertificateRequired = false
+                    ClientCertificateRequired = _clientCaRoots != null,
+                    RemoteCertificateValidationCallback = _clientCaRoots == null ? null : ValidateClientCertificate
                 }, handshake.Token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is AuthenticationException or IOException or OperationCanceledException)
@@ -421,6 +437,23 @@ public sealed class SyslogListenerService : BackgroundService
                 }
             }
         }
+    }
+
+    /// <summary>Mutual TLS: the sender's certificate must chain to a configured CA (not the machine trust store).</summary>
+    private bool ValidateClientCertificate(object sender, X509Certificate? certificate, X509Chain? _, SslPolicyErrors errors)
+    {
+        if (certificate == null || _clientCaRoots == null)
+        {
+            return false;
+        }
+
+        using var client = new X509Certificate2(certificate);
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.AddRange(_clientCaRoots);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck; // ponytail: no CRL/OCSP; add when a CA publishes one
+        chain.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.2")); // clientAuth
+        return chain.Build(client);
     }
 
     /// <summary>Loads the TLS server certificate (PKCS#12, or PEM certificate + key) with its private key.</summary>

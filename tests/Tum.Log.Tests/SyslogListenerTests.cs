@@ -542,6 +542,94 @@ namespace Tum.Trust.Security.Tests
             }
         }
 
+        private static (X509Certificate2 Ca, X509Certificate2 Client) IssueClientCertificate(string caName)
+        {
+            using var caKey = RSA.Create(2048);
+            var caRequest = new CertificateRequest($"CN={caName}", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
+            var ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+
+            var clientKey = RSA.Create(2048);
+            var clientRequest = new CertificateRequest("CN=forwarder01", clientKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            clientRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }, false));
+            using var issued = clientRequest.Create(ca, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(30), Guid.NewGuid().ToByteArray());
+            // Round-trip through PKCS#12 so the private key is usable for the TLS client handshake on every platform.
+            var client = new X509Certificate2(issued.CopyWithPrivateKey(clientKey).Export(X509ContentType.Pkcs12));
+            return (ca, client);
+        }
+
+        private static async Task<bool> TlsSendAsync(IPEndPoint endpoint, X509Certificate2 server, X509Certificate2? clientCertificate, string message)
+        {
+            try
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(endpoint);
+                await using var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                    (_, presented, _, _) => presented != null && presented.GetCertHashString() == server.GetCertHashString());
+                await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    // TLS 1.2 for the client-auth handshake: Windows SChannel cannot sign a TLS 1.3 client CertificateVerify
+                    // with a CAPI-stored test key. The server itself accepts 1.2 and 1.3.
+                    EnabledSslProtocols = SslProtocols.Tls12,
+                    ClientCertificates = clientCertificate == null ? null : new X509CertificateCollection { clientCertificate },
+                    // Always offer our certificate: SChannel otherwise filters it against the issuers the server lists.
+                    LocalCertificateSelectionCallback = (_, _, _, _, _) => clientCertificate!
+                });
+                await tls.WriteAsync(Encoding.UTF8.GetBytes($"{Encoding.UTF8.GetByteCount(message)} {message}"));
+                await tls.FlushAsync();
+                return true;
+            }
+            catch (Exception ex) when (ex is AuthenticationException or IOException)
+            {
+                return false;
+            }
+        }
+
+        [Fact]
+        public async Task Mutual_Tls_Accepts_Only_Senders_With_A_Certificate_From_The_Configured_Ca()
+        {
+            using var server = SelfSignedCertificate(out var serverKey);
+            using var _ = serverKey;
+            string pfx = WritePfx(server, "pfx-pass");
+            var (ca, trustedClient) = IssueClientCertificate("Syslog Sender CA");
+            var (_, untrustedClient) = IssueClientCertificate("Some Other CA");
+            string caPath = Path.Combine(Path.GetTempPath(), "syslog_ca_" + Guid.NewGuid().ToString("N") + ".pem");
+            File.WriteAllText(caPath, ca.ExportCertificatePem());
+
+            var (service, pipeline) = Create(o =>
+            {
+                o.UdpPort = null;
+                o.TcpPort = null;
+                o.TlsPort = 0;
+                o.TlsCertificatePath = pfx;
+                o.TlsCertificatePassword = "pfx-pass";
+                o.TlsClientCaPath = caPath;
+            });
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                await TlsSendAsync(service.TlsEndpoint!, server, clientCertificate: null, NoIp);
+                await TlsSendAsync(service.TlsEndpoint!, server, untrustedClient, NoIp);
+                Assert.True(await TlsSendAsync(service.TlsEndpoint!, server, trustedClient, SshdWithIp));
+
+                var entry = Assert.Single(await pipeline.WaitForAsync(1));
+                Assert.Equal("203.0.113.9", entry.ClientIp);   // only the trusted sender's message
+                await Task.Delay(200);
+                Assert.Single(pipeline.Entries);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+                File.Delete(pfx);
+                File.Delete(caPath);
+                ca.Dispose();
+                trustedClient.Dispose();
+                untrustedClient.Dispose();
+            }
+        }
+
         [Fact]
         public async Task Tls_Port_Without_A_Certificate_Fails_Start_Up()
         {

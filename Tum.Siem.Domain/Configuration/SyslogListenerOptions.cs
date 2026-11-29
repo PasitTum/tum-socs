@@ -49,5 +49,11 @@ public sealed class SyslogListenerOptions
     /// <summary>Password of the PKCS#12 file, if any. Supply via a secret, not appsettings.</summary>
     public string? TlsCertificatePassword { get; set; }
 
+    /// <summary>
+    /// Mutual TLS: a PEM CA certificate (bundle) that senders' client certificates must chain to. When set, the
+    /// TLS listener requires a client certificate and rejects senders without one issued by this CA.
+    /// </summary>
+    public string? TlsClientCaPath { get; set; }
+
     public bool IsEnabled => UdpPort.HasValue || TcpPort.HasValue || TlsPort.HasValue;
 }
