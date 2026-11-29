@@ -142,34 +142,20 @@ class _ImgSrcParser(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
+_COMMONMARK_HTML_TAG_RE = re.compile(
+    r"<!--[\s\S]*?-->"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t\r\n]*>"
+    r"|<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:[ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t\r\n]*=[ \t\r\n]*(?:\"[^\"]*\"|'[^']*'|[^ \t\r\n\"'=<>`]+))?)*"
+    r"[ \t\r\n]*/?>"
+)
+
+
 def _find_html_tag_end(text: str, start: int) -> int:
-    """Return exclusive end index of an HTML comment or open/close tag starting at `start`, or -1."""
-    n = len(text)
-    if text.startswith("<!--", start):
-        close = text.find("-->", start + 4)
-        return close + 3 if close != -1 else -1
-
-    pos = start + 1
-    if pos < n and text[pos] == "/":
-        pos += 1
-    if pos >= n or not text[pos].isalpha():
-        return -1
-
-    quote: str | None = None
-    while pos < n:
-        ch = text[pos]
-        if quote is not None:
-            if ch == quote:
-                quote = None
-        else:
-            if ch in ("'", '"'):
-                quote = ch
-            elif ch == ">":
-                return pos + 1
-            elif ch == "<":
-                return -1
-        pos += 1
-    return -1
+    """Return exclusive end index of a CommonMark-valid HTML tag or comment starting at `start`, or -1."""
+    match = _COMMONMARK_HTML_TAG_RE.match(text, start)
+    return match.end() if match else -1
 
 
 def _strip_inline_code_in_block(block: str) -> str:
@@ -233,10 +219,20 @@ def strip_inline_code_spans(text: str) -> str:
 
 
 def extract_img_srcs(html_block: str, start_line: int) -> list[tuple[int, str]]:
-    parser = _ImgSrcParser(start_line)
-    parser.feed(strip_inline_code_spans(html_block))
-    parser.close()
-    return parser.results
+    stripped = strip_inline_code_spans(html_block)
+    results: list[tuple[int, str]] = []
+    for match in _COMMONMARK_HTML_TAG_RE.finditer(stripped):
+        tag_text = match.group(0)
+        if not tag_text[:4].lower().startswith("<img"):
+            continue
+        if len(tag_text) > 4 and tag_text[4] not in (" ", "\t", "\r", "\n", "/", ">"):
+            continue
+        tag_line = start_line + stripped[: match.start()].count("\n")
+        parser = _ImgSrcParser(tag_line)
+        parser.feed(tag_text)
+        parser.close()
+        results.extend(parser.results)
+    return results
 
 
 def validate_link_target(
@@ -489,6 +485,12 @@ def run_self_tests() -> int:
             '<img alt="`left`" src="missing-in-backtick-attrs.png" title="`right`" />\n',
             root,
             "missing-in-backtick-attrs.png",
+        )
+        expect_fail(
+            "pseudo-tag-with-backtick",
+            'Text <x`>y` <img src="missing-pseudo-tag.png" /> `z`\n',
+            root,
+            "missing-pseudo-tag.png",
         )
 
         # YAML duplicate-key & YAML 1.2 GitHub-compatible passing controls
