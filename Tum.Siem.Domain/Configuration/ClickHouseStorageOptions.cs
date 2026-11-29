@@ -52,6 +52,7 @@ public sealed class ClickHouseStorageOptions
         }
     }
 
+
     /// <summary>
     /// Fails start-up if credentials would cross a network in cleartext without an explicit opt-in.
     /// </summary>

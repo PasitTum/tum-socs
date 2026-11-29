@@ -222,8 +222,10 @@ public sealed class ComplianceController : ControllerBase
     [ProducesResponseType(typeof(WormVerifyResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> VerifyWormChain(CancellationToken cancellationToken)
     {
-        bool intact = await _storage.VerifyChainIntegrityAsync(cancellationToken);
-        var entries = await _storage.GetRecentEntriesAsync(500, cancellationToken);
+        // One storage operation: the head hash / Merkle root reported below belong to the ledger state the verdict describes.
+        var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(500, cancellationToken);
+        bool intact = snapshot.ChainIntact;
+        var entries = snapshot.RecentEntries;
         int checkedCount = _storage is ILedgerEntryCountProvider counter
             ? (int)Math.Min(counter.TotalEntryCount, int.MaxValue)
             : entries.Count;
@@ -276,8 +278,10 @@ public sealed class ComplianceController : ControllerBase
 
     private async Task<CompliancePolicyResponse> BuildPolicyResponseAsync(CancellationToken cancellationToken)
     {
-        bool intact = await _storage.VerifyChainIntegrityAsync(cancellationToken);
-        var entries = await _storage.GetRecentEntriesAsync(500, cancellationToken);
+        // One storage operation: the head hash / Merkle root reported below belong to the ledger state the verdict describes.
+        var snapshot = await _storage.VerifyChainWithRecentEntriesAsync(500, cancellationToken);
+        bool intact = snapshot.ChainIntact;
+        var entries = snapshot.RecentEntries;
         int redactedEvents = entries.Count(e => e.PiiRedactedCount > 0);
         int redactedElements = entries.Sum(e => e.PiiRedactedCount);
 

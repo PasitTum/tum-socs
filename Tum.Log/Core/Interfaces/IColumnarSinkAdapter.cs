@@ -43,5 +43,12 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         /// Returns the standard DDL SQL statement used to create the log schema table.
         /// </summary>
         string GetSchemaDefinitionSql();
+
+        /// <summary>
+        /// Removes every row from the log table (keeping the table). Used when the WORM ledger is purged, so the
+        /// projection stops serving data that no longer exists in the source of truth.
+        /// </summary>
+        /// <param name="cancellationToken">Cancellation token.</param>
+        Task TruncateAsync(CancellationToken cancellationToken = default);
     }
 }
