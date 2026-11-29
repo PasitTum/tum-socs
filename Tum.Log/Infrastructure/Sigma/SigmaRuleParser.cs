@@ -37,9 +37,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             string currentSelector = string.Empty;
             string currentField = string.Empty;
             int? detectionSelectorIndent = null;
+            var correlationLines = new List<(int Indent, string Text)>();
 
             while ((line = reader.ReadLine()) != null)
             {
+                line = StripInlineComment(line);
                 string trimmed = line.Trim();
                 if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith("#"))
                 {
@@ -66,6 +68,20 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         {
                             case "title":
                                 rule.Title = val;
+                                break;
+                            case "name":
+                                rule.Name = val;
+                                break;
+                            case "correlation":
+                                if (val.Length > 0)
+                                {
+                                    rule.Correlation = SigmaCorrelationParser.ParseYamlInline(val);
+                                    currentSection = string.Empty;
+                                }
+                                else
+                                {
+                                    currentSection = "correlation";
+                                }
                                 break;
                             case "id":
                                 rule.Id = val;
@@ -97,7 +113,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
 
                 // Sub-sections
-                if (currentSection == "tags" && trimmed.StartsWith("-"))
+                if (currentSection == "correlation")
+                {
+                    correlationLines.Add((indent, trimmed));
+                }
+                else if (currentSection == "tags" && trimmed.StartsWith("-"))
                 {
                     rule.Tags.Add(trimmed.Substring(1).Trim().Trim('\'', '"'));
                 }
@@ -177,13 +197,18 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
+            if (correlationLines.Count > 0)
+            {
+                rule.Correlation = SigmaCorrelationParser.ParseYamlBlock(correlationLines);
+            }
+
             return rule;
         }
 
         /// <summary>
-        /// Parses one or more Sigma rules from a single or multi-document YAML string (separated by '---').
+        /// Splits a single or multi-document YAML string (separated by '---' or '...') into non-empty documents.
         /// </summary>
-        public static IReadOnlyList<SigmaRule> ParseYamlDocuments(string yaml)
+        public static IReadOnlyList<string> SplitYamlDocuments(string yaml)
         {
             if (string.IsNullOrWhiteSpace(yaml))
             {
@@ -215,12 +240,21 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 documents.Add(current.ToString());
             }
 
+            return documents;
+        }
+
+        /// <summary>
+        /// Parses one or more Sigma rules from a single or multi-document YAML string (separated by '---').
+        /// </summary>
+        public static IReadOnlyList<SigmaRule> ParseYamlDocuments(string yaml)
+        {
+            var documents = SplitYamlDocuments(yaml);
             var results = new List<SigmaRule>();
             foreach (var doc in documents)
             {
                 if (string.IsNullOrWhiteSpace(doc)) continue;
                 var rule = ParseYaml(doc);
-                if (!string.IsNullOrWhiteSpace(rule.Title) || rule.Selections.Count > 0)
+                if (!string.IsNullOrWhiteSpace(rule.Title) || rule.Selections.Count > 0 || rule.Correlation != null)
                 {
                     results.Add(rule);
                 }
@@ -298,6 +332,10 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 rule.Id = id;
             if (TryGetStringIgnoreCase(obj, "title", out var title))
                 rule.Title = title;
+            if (TryGetStringIgnoreCase(obj, "name", out var name) && !string.IsNullOrWhiteSpace(name))
+                rule.Name = name;
+            if (TryGetPropertyIgnoreCase(obj, "correlation", out var correlationEl) && correlationEl.ValueKind == JsonValueKind.Object)
+                rule.Correlation = SigmaCorrelationParser.ParseJson(correlationEl);
             if (TryGetStringIgnoreCase(obj, "description", out var desc))
                 rule.Description = desc;
             if (TryGetStringIgnoreCase(obj, "status", out var status) && !string.IsNullOrWhiteSpace(status))
@@ -426,6 +464,45 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             }
             value = string.Empty;
             return false;
+        }
+
+        /// <summary>
+        /// Removes a YAML end-of-line comment: a '#' preceded by whitespace and outside single or double quotes
+        /// (so <c>- f6a7... # rule name</c> yields the id, while <c>'a #b'</c> and <c>C#</c> are kept).
+        /// </summary>
+        internal static string StripInlineComment(string line)
+        {
+            char quote = '\0';
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (quote != '\0')
+                {
+                    if (quote == '"' && c == '\\' && i + 1 < line.Length)
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    if (quote == '\'' && c == '\'' && i + 1 < line.Length && line[i + 1] == '\'')
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    if (c == quote) quote = '\0';
+                }
+                else if (c is '\'' or '"')
+                {
+                    quote = c;
+                }
+                else if (c == '#' && i > 0 && char.IsWhiteSpace(line[i - 1]))
+                {
+                    return line.Substring(0, i).TrimEnd();
+                }
+            }
+
+            return line;
         }
 
         private static SigmaRuleLevel ParseLevel(string level)

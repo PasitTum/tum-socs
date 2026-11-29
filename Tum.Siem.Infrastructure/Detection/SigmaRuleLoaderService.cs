@@ -140,9 +140,14 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         }
 
         var rule = SigmaRuleParser.ParseYaml(yamlContent);
-        if (rule.Selections.Count == 0)
+        if (rule.Selections.Count == 0 && rule.Correlation == null)
         {
-            throw new InvalidOperationException("Sigma rule must contain at least one detection selection block.");
+            throw new InvalidOperationException("Sigma rule must contain at least one detection selection block or a correlation block.");
+        }
+
+        if (rule.Correlation != null && SigmaCorrelationParser.Validate(rule.Correlation) is { } correlationProblem)
+        {
+            throw new InvalidOperationException($"Sigma correlation rule '{rule.Title}' ({rule.Id}) is invalid: {correlationProblem}.");
         }
 
         rule.Source = "custom";
@@ -388,14 +393,58 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         List<SigmaRuleImportedItemDto> imported,
         List<SigmaRuleImportErrorDto> errors)
     {
-        IReadOnlyList<SigmaRule> parsedRules = isJson
-            ? SigmaRuleParser.ParseJson(content)
-            : SigmaRuleParser.ParseYamlDocuments(content);
+        var parsedRules = new List<(string Label, SigmaRule Rule)>();
+        if (isJson)
+        {
+            var jsonRules = SigmaRuleParser.ParseJson(content);
+            for (int i = 0; i < jsonRules.Count; i++)
+            {
+                string label = jsonRules.Count > 1 ? $"{sourceName} [#{i + 1}]" : sourceName;
+                parsedRules.Add((label, jsonRules[i]));
+            }
+        }
+        else
+        {
+            var rawDocs = SigmaRuleParser.SplitYamlDocuments(content);
+            int nonEmptyCount = 0;
+            foreach (var doc in rawDocs)
+            {
+                if (!string.IsNullOrWhiteSpace(doc)) nonEmptyCount++;
+            }
+
+            int docIndex = 0;
+            foreach (var doc in rawDocs)
+            {
+                if (string.IsNullOrWhiteSpace(doc)) continue;
+                docIndex++;
+                string label = nonEmptyCount > 1 ? $"{sourceName} [#{docIndex}]" : sourceName;
+                try
+                {
+                    var rule = SigmaRuleParser.ParseYaml(doc);
+                    if (!string.IsNullOrWhiteSpace(rule.Title) || rule.Selections.Count > 0 || rule.Correlation != null)
+                    {
+                        parsedRules.Add((label, rule));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(new SigmaRuleImportErrorDto
+                    {
+                        SourceFile = label,
+                        Error = ex.Message
+                    });
+                }
+            }
+
+            if (parsedRules.Count == 0 && errors.Count == 0)
+            {
+                throw new ArgumentException("No valid Sigma rule documents were found in YAML content.");
+            }
+        }
 
         for (int i = 0; i < parsedRules.Count; i++)
         {
-            var rule = parsedRules[i];
-            string label = parsedRules.Count > 1 ? $"{sourceName} [#{i + 1}]" : sourceName;
+            var (label, rule) = parsedRules[i];
 
             if (string.IsNullOrWhiteSpace(rule.Title))
             {
@@ -407,12 +456,22 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
                 continue;
             }
 
-            if (rule.Selections.Count == 0)
+            if (rule.Selections.Count == 0 && rule.Correlation == null)
             {
                 errors.Add(new SigmaRuleImportErrorDto
                 {
                     SourceFile = label,
-                    Error = $"Rule '{rule.Title}' has no detection selections."
+                    Error = $"Rule '{rule.Title}' has no detection selections or correlation block."
+                });
+                continue;
+            }
+
+            if (rule.Correlation != null && SigmaCorrelationParser.Validate(rule.Correlation) is { } correlationProblem)
+            {
+                errors.Add(new SigmaRuleImportErrorDto
+                {
+                    SourceFile = label,
+                    Error = $"Correlation rule '{rule.Title}' ({rule.Id}) is invalid: {correlationProblem}."
                 });
                 continue;
             }
@@ -623,6 +682,10 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         var sb = new StringBuilder();
         sb.Append("title: ").AppendLine(FormatYamlScalar(rule.Title));
         sb.Append("id: ").AppendLine(FormatYamlScalar(rule.Id));
+        if (!string.IsNullOrWhiteSpace(rule.Name))
+        {
+            sb.Append("name: ").AppendLine(FormatYamlScalar(rule.Name));
+        }
         sb.Append("status: ").AppendLine(FormatYamlScalar(string.IsNullOrWhiteSpace(rule.Status) ? "stable" : rule.Status));
 
         if (!string.IsNullOrWhiteSpace(rule.Description))
@@ -664,6 +727,13 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             }
         }
 
+        if (rule.Correlation != null)
+        {
+            AppendCorrelationYaml(sb, rule.Correlation);
+            AppendFalsePositivesYaml(sb, rule);
+            return sb.ToString();
+        }
+
         sb.AppendLine("detection:");
         foreach (var selection in rule.Selections)
         {
@@ -689,7 +759,12 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             ? "selection"
             : rule.Condition.Replace("\r", " ").Replace("\n", " ").Trim();
         sb.Append("  condition: ").AppendLine(condition);
+        AppendFalsePositivesYaml(sb, rule);
+        return sb.ToString();
+    }
 
+    private static void AppendFalsePositivesYaml(StringBuilder sb, SigmaRule rule)
+    {
         if (rule.FalsePositives.Count > 0)
         {
             sb.AppendLine("falsepositives:");
@@ -701,8 +776,51 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
                 }
             }
         }
+    }
 
-        return sb.ToString();
+    private static void AppendCorrelationYaml(StringBuilder sb, SigmaCorrelation correlation)
+    {
+        sb.AppendLine("correlation:");
+        sb.Append("  type: ").AppendLine(correlation.Type == SigmaCorrelationType.ValueCount ? "value_count" : "event_count");
+        sb.AppendLine("  rules:");
+        foreach (var reference in correlation.Rules)
+        {
+            sb.Append("    - ").AppendLine(FormatYamlScalar(reference));
+        }
+
+        if (correlation.GroupBy.Count > 0)
+        {
+            sb.AppendLine("  group-by:");
+            foreach (var field in correlation.GroupBy)
+            {
+                sb.Append("    - ").AppendLine(FormatYamlScalar(field));
+            }
+        }
+
+        sb.Append("  timespan: ").AppendLine(FormatSigmaTimespan(correlation.Timespan));
+        if (!string.IsNullOrWhiteSpace(correlation.Field))
+        {
+            sb.Append("  field: ").AppendLine(FormatYamlScalar(correlation.Field));
+        }
+
+        sb.Append("  generate: ").AppendLine(correlation.Generate ? "true" : "false");
+        sb.AppendLine("  condition:");
+        var c = correlation.Condition;
+        if (c.Gt.HasValue) sb.Append("    gt: ").AppendLine(c.Gt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (c.Gte.HasValue) sb.Append("    gte: ").AppendLine(c.Gte.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (c.Eq.HasValue) sb.Append("    eq: ").AppendLine(c.Eq.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (c.Lt.HasValue) sb.Append("    lt: ").AppendLine(c.Lt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (c.Lte.HasValue) sb.Append("    lte: ").AppendLine(c.Lte.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>Largest whole Sigma unit (d, h, m, s) that represents the timespan exactly.</summary>
+    private static string FormatSigmaTimespan(TimeSpan span)
+    {
+        long seconds = (long)span.TotalSeconds;
+        if (seconds % 86400 == 0) return $"{seconds / 86400}d";
+        if (seconds % 3600 == 0) return $"{seconds / 3600}h";
+        if (seconds % 60 == 0) return $"{seconds / 60}m";
+        return $"{seconds}s";
     }
 
     private static string FormatYamlScalar(string? value)

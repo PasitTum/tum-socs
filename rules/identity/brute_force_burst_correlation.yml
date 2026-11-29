@@ -1,0 +1,21 @@
+title: Authentication Failure Burst From One Source
+id: 02b4861b-318c-45f2-aafb-ed5e2796e45f
+status: experimental
+description: Ten or more authentication failures from the same client IP within five minutes (brute force / credential stuffing).
+level: high
+tags:
+    - attack.credential_access
+    - attack.t1110.001
+correlation:
+    type: event_count
+    rules:
+        - f6a7b8c9-d0e1-2345-fabc-456789012345
+    group-by:
+        - ClientIp
+    timespan: 5m
+    condition:
+        gte: 10
+    # Keep the per-event detection of the referenced rule as well.
+    generate: true
+falsepositives:
+    - Misconfigured service account retrying with an expired password

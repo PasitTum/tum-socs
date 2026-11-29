@@ -41,5 +41,22 @@ namespace Tum.Trust.Security.Core.Models.Sigma
         /// Gets or sets the timestamp when the match occurred.
         /// </summary>
         public DateTimeOffset MatchedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+
+        /// <summary>
+        /// Gets or sets whether this match comes from a correlation rule (an aggregate over several events);
+        /// <see cref="LogId"/> is then the event that completed the threshold.
+        /// </summary>
+        public bool IsCorrelation { get; set; }
+
+        /// <summary>
+        /// Gets or sets the correlation group, e.g. <c>ClientIp=203.0.113.9</c> (correlation matches only).
+        /// </summary>
+        public string? GroupKey { get; set; }
+
+        /// <summary>
+        /// Gets or sets the aggregated value that met the condition: the event count, or the distinct value
+        /// count for value_count (correlation matches only).
+        /// </summary>
+        public long? CorrelatedValue { get; set; }
     }
 }
