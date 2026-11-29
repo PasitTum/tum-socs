@@ -22,7 +22,7 @@ using Xunit;
 
 namespace Tum.Trust.Security.Tests;
 
-/// <summary>TS-23: the OpenAPI surface is not published outside Development unless an operator opts in (Admin only).</summary>
+/// <summary>The OpenAPI surface is not published outside Development unless an operator opts in (Admin only).</summary>
 public class SwaggerExposureTests
 {
     private const string AdminPassword = "SwaggerAdmin!2026";
@@ -107,6 +107,8 @@ public class SwaggerExposureTests
         try
         {
             Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/swagger/v1/swagger.json")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/swagger/index.html")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/swaggerindex.html")).StatusCode);   // alternate UI path
 
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TokenAsync(client, "analyst", AnalystPassword));
             Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/swagger/v1/swagger.json")).StatusCode);
