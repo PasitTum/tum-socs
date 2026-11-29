@@ -162,6 +162,29 @@ public sealed class LedgerHmacTests : IDisposable
     }
 
     [Fact]
+    public async Task Malformed_Keyed_Tail_Blocks_Appends_But_Construction_And_Verification_Still_Work()
+    {
+        await Chain(Key).AppendEntryAsync(Entry("e1"));
+        File.WriteAllText(LedgerFile, File.ReadAllText(LedgerFile).Replace("\"RedactedDetails\":[]", "\"RedactedDetails\":[null]"));
+
+        var chain = Chain(Key);                                   // must not throw
+        Assert.False(await chain.VerifyChainIntegrityAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => chain.AppendEntryAsync(Entry("e2")));
+    }
+
+    [Fact]
+    public async Task Genesis_Reset_Clears_The_Append_Block()
+    {
+        await Chain(Key).AppendEntryAsync(Entry("e1"));
+        var unkeyed = Chain(null);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => unkeyed.AppendEntryAsync(Entry("blocked")));
+
+        await unkeyed.ResetGenesisForAdminPurgeAsync();
+        await unkeyed.AppendEntryAsync(Entry("fresh"));
+        Assert.True(await unkeyed.VerifyChainIntegrityAsync());
+    }
+
+    [Fact]
     public async Task Pii_Scrubber_Verifies_A_Keyed_Ledger_With_The_Key()
     {
         await Chain(Key).AppendEntryAsync(Entry("e1"));
