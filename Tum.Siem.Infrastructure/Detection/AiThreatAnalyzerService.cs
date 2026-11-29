@@ -182,7 +182,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             EnsureStoreLoadedLocked();
             DateTimeOffset now = DateTimeOffset.UtcNow;
             var next = BuildValidatedConfig(request, _currentConfig, now);
-            EnsureNetworkAllowed(next.BaseUrl);
+            // A host that does not resolve yet is saved anyway; remember it so locality is classified once it does.
+            _unresolvedSavedDestination = EnsureNetworkAllowed(next.BaseUrl) ? null : next.BaseUrl;
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertAiConfig(new ControlPlaneAiConfigRecord
@@ -1527,6 +1528,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private AiProviderConfigResponse ToResponse(PersistedAiConfig config)
     {
         bool hasApiKey = !string.IsNullOrWhiteSpace(config.ApiKey);
+        bool isConfigured = IsConfigured(config);   // first: it may finish a pending classification that isLocal reads
         bool isLocal = IsLocal(config.BaseUrl);
 
         return new AiProviderConfigResponse
@@ -1540,7 +1542,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             TimeoutSeconds = config.TimeoutSeconds,
             Temperature = config.Temperature,
             MaxTokens = config.MaxTokens,
-            IsConfigured = IsConfigured(config),
+            IsConfigured = isConfigured,
             IsLocalEndpoint = isLocal,
             UpdatedAtUtc = config.UpdatedAtUtc
         };
