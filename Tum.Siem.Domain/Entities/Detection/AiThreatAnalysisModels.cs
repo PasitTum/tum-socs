@@ -141,6 +141,9 @@ public sealed record AiThreatAnalysisResponse
     /// <summary>Indicators the model reported that do not occur in the evidence (removed from <see cref="IndicatorsOfCompromise"/>).</summary>
     public IReadOnlyList<string> UngroundedIndicators { get; init; } = Array.Empty<string>();
 
+    /// <summary>The model returned more citations than are verified (the rest were not checked): treated as ungrounded.</summary>
+    public bool EvidenceRefsTruncated { get; init; }
+
     /// <summary>Events with ids were analyzed but the model cited none of them.</summary>
     public bool EvidenceRefsMissing { get; init; }
 
@@ -157,6 +160,9 @@ public sealed record AiEvidenceReference
     public string LogId { get; init; } = string.Empty;
     public DateTimeOffset? TimestampUtc { get; init; }
     public string Claim { get; init; } = string.Empty;
+
+    /// <summary>The model supplied a timestamp that is not a valid date (an omitted one is fine): never grounded.</summary>
+    public bool TimestampInvalid { get; init; }
 
     /// <summary>Set by the server: the cited event was in the evidence batch (at the cited time, if one was given).</summary>
     public bool Grounded { get; init; }

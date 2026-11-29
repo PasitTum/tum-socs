@@ -404,6 +404,7 @@ export interface AiEvidenceReference {
   timestampUtc?: string | null;
   claim: string;
   grounded: boolean;
+  timestampInvalid?: boolean;
 }
 
 

@@ -35,7 +35,8 @@ internal static class AiEvidenceGrounding
         var ungroundedIocs = new List<string>();
         foreach (string ioc in analysis.IndicatorsOfCompromise)
         {
-            (corpus.Contains(ioc.Trim(), StringComparison.OrdinalIgnoreCase) && ioc.Trim().Length > 0 ? groundedIocs : ungroundedIocs).Add(ioc);
+            // Verbatim means case-sensitive: /Admin is not /admin, and a path or URL of another case is not the evidence.
+            (ioc.Trim().Length > 0 && corpus.Contains(ioc.Trim(), StringComparison.Ordinal) ? groundedIocs : ungroundedIocs).Add(ioc);
         }
 
         // Events with ids were sent, so the answer must cite them; with inline events (no ids) there is nothing to cite.
@@ -50,13 +51,14 @@ internal static class AiEvidenceGrounding
             UngroundedIndicators = ungroundedIocs,
             EvidenceRefsMissing = refsMissing,
             GroundingRatio = checkedCount == 0 ? null : Math.Round((double)groundedCount / checkedCount, 3),
-            HasUngroundedClaims = refsMissing || ungroundedIocs.Count > 0 || refs.Any(r => !r.Grounded)
+            HasUngroundedClaims = refsMissing || analysis.EvidenceRefsTruncated || ungroundedIocs.Count > 0 || refs.Any(r => !r.Grounded)
         };
     }
 
     private static bool IsGrounded(AiEvidenceReference reference, IReadOnlyDictionary<string, GroundingEvidence> byId)
     {
-        if (string.IsNullOrWhiteSpace(reference.LogId) || !byId.TryGetValue(reference.LogId.Trim(), out var evidence))
+        if (reference.TimestampInvalid ||
+            string.IsNullOrWhiteSpace(reference.LogId) || !byId.TryGetValue(reference.LogId.Trim(), out var evidence))
         {
             return false;   // missing or fabricated event id
         }
