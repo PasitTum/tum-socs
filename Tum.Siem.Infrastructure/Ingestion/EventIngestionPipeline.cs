@@ -10,6 +10,8 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Trust.Security.Core.Models.Risk;
 
 using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Ingestion;
@@ -27,6 +29,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly ISmartSamplingGovernor _governor;
     private readonly SiemServerOptions _options;
     private readonly ILogger<EventIngestionPipeline> _logger;
+    private readonly IdentityRiskScorer? _identityRisk;
 
     public EventIngestionPipeline(
         ITumLogEngine engine,
@@ -36,8 +39,10 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         IAlertDispatcher alertDispatcher,
         IOptions<SiemServerOptions> options,
         ILogger<EventIngestionPipeline> logger,
-        ISmartSamplingGovernor? governor = null)
+        ISmartSamplingGovernor? governor = null,
+        IdentityRiskScorer? identityRisk = null)
     {
+        _identityRisk = identityRisk;
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _sigma = sigma ?? throw new ArgumentNullException(nameof(sigma));
         _riskEngine = riskEngine ?? throw new ArgumentNullException(nameof(riskEngine));
@@ -115,6 +120,33 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // 4. Record into threat analytics and attack graph
         _analytics.RecordEvent(processed, sigmaMatches);
+
+        // 4b. Risk-based alerting per identity: many low signals about one account become one prioritized alert.
+        if (_identityRisk?.Observe(processed, sigmaMatches, risk.Score) is { } identityRisk)
+        {
+            var rba = new AlertNotification
+            {
+                Title = $"Identity risk threshold crossed: {identityRisk.Identity} ({identityRisk.Kind})",
+                Description = $"Risk {identityRisk.RiskScore:F0} from {identityRisk.Contributions} signal(s) in {IdentityRiskScorer.Window.TotalHours:F0} h (threshold {IdentityRiskScorer.Threshold:F0}). Top rules: {string.Join(", ", identityRisk.TopRules)}.",
+                RiskScore = Math.Min(100, identityRisk.RiskScore / IdentityRiskScorer.Threshold * 80),
+                SeverityBand = RiskSeverityBand.High,
+                ClientIp = processed.ClientIp,
+                Environment = processed.Environment,
+                StandardAction = "IDENTITY_RBA",
+                LogEntry = processed
+            };
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _alertDispatcher.DispatchAlertAsync(rba);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch identity RBA alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
+                }
+            }, CancellationToken.None);
+        }
 
         // 5. If risk exceeds alert threshold, dispatch real-time alerts asynchronously
         if (risk.ShouldAlert(_options.AlertRiskThreshold))
