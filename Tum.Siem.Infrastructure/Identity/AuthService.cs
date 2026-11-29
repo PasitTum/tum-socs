@@ -967,7 +967,8 @@ public sealed class AuthService : IAuthService, IDisposable
             effectivePermissions = currentUser != null ? ResolveEffectivePermissionsForUserLocked(currentUser) : Array.Empty<string>();
         }
 
-        if (currentUser == null || !currentUser.IsActive)
+        // A token issued before this account was created belongs to a deleted account that had the same username.
+        if (currentUser == null || !currentUser.IsActive || payload.Iat < currentUser.CreatedAtUtc.ToUnixTimeSeconds())
         {
             return null;
         }
@@ -1034,7 +1035,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1198,7 +1199,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1511,7 +1512,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, "Cannot delete the last active account with 'users:manage' permission.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersDelete, out var actorUser, out string? actorError))
             {
                 return (false, actorError);
             }
@@ -1694,7 +1695,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1779,7 +1780,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1900,14 +1901,18 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"User '{username}' not found.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
             string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, new[] { group.GroupId });
             if (groupEscalationError != null)
             {
                 return (null, groupEscalationError);
             }
 
-            if (TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out _) &&
-                actorUser != null && !IsAdministrator(actorUser.Role) &&
+            if (actorUser != null && !IsAdministrator(actorUser.Role) &&
                 IsAdministrator(user.Role))
             {
                 return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator group memberships.");
@@ -1954,7 +1959,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Permission group '{groupId}' not found.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -2029,7 +2034,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, $"Permission group '{key}' not found.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (false, actorError);
             }
@@ -2106,7 +2111,12 @@ public sealed class AuthService : IAuthService, IDisposable
         return false;
     }
 
-    private bool TryResolveActorAuthorityLocked(string? actorUsername, out UserRecord? actorUser, out string? error)
+    /// <summary>
+    /// Resolves the calling local actor and, when <paramref name="requiredPermission"/> is given, checks that the actor
+    /// holds it <em>now</em> (current grants, Administrators included), under the same lock as the write. A bearer token's permission
+    /// claims are a snapshot from issue time; a delegate who lost the permission since must not keep using it.
+    /// </summary>
+    private bool TryResolveActorAuthorityLocked(string? actorUsername, string? requiredPermission, out UserRecord? actorUser, out string? error)
     {
         actorUser = null;
         error = null;
@@ -2122,6 +2132,13 @@ public sealed class AuthService : IAuthService, IDisposable
             !_users.TryGetValue(actorUsername.Trim(), out var resolved) || !resolved.IsActive)
         {
             error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' is not an active local user.";
+            return false;
+        }
+
+        if (requiredPermission != null &&
+            !ResolveEffectivePermissionsForUserLocked(resolved).Contains(requiredPermission, StringComparer.OrdinalIgnoreCase))
+        {
+            error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' no longer holds '{requiredPermission}'.";
             return false;
         }
 
@@ -2148,7 +2165,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
     {
-        if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+        if (!TryResolveActorAuthorityLocked(actorUsername, null, out var actorUser, out string? actorError))
         {
             return actorError;
         }
