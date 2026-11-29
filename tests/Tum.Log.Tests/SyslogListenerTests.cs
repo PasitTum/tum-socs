@@ -427,6 +427,26 @@ namespace Tum.Trust.Security.Tests
             return path;
         }
 
+        /// <summary>
+        /// close_notify, then wait for the server to close. An abrupt close with unread TLS 1.3 session tickets makes the
+        /// client send RST, and Windows discards data the server had received but not yet read.
+        /// </summary>
+        private static async Task CloseGracefullyAsync(SslStream tls)
+        {
+            await tls.ShutdownAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                var buffer = new byte[256];
+                while (await tls.ReadAsync(buffer, timeout.Token) > 0)
+                {
+                }
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException)
+            {
+            }
+        }
+
         private static async Task<SslStream> ConnectTlsAsync(IPEndPoint endpoint, X509Certificate2 expected)
         {
             var tcp = new TcpClient();
@@ -462,6 +482,7 @@ namespace Tum.Trust.Security.Tests
                 {
                     string frame = $"{Encoding.UTF8.GetByteCount(SshdWithIp)} {SshdWithIp}";
                     await tls.WriteAsync(Encoding.UTF8.GetBytes(frame + frame));
+                    await CloseGracefullyAsync(tls);
                 }
 
                 var entries = await pipeline.WaitForAsync(2);
@@ -530,6 +551,7 @@ namespace Tum.Trust.Security.Tests
                 await using (var tls = await ConnectTlsAsync(service.TlsEndpoint!, certificate))
                 {
                     await tls.WriteAsync(Encoding.UTF8.GetBytes($"{Encoding.UTF8.GetByteCount(NoIp)} {NoIp}"));
+                    await CloseGracefullyAsync(tls);
                 }
 
                 Assert.Single(await pipeline.WaitForAsync(1));
@@ -542,7 +564,7 @@ namespace Tum.Trust.Security.Tests
             }
         }
 
-        private static (X509Certificate2 Ca, X509Certificate2 Client) IssueClientCertificate(string caName)
+        private static (X509Certificate2 Ca, X509Certificate2 Client) IssueClientCertificate(string caName, string? eku = "1.3.6.1.5.5.7.3.2")
         {
             using var caKey = RSA.Create(2048);
             var caRequest = new CertificateRequest($"CN={caName}", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -552,7 +574,11 @@ namespace Tum.Trust.Security.Tests
 
             var clientKey = RSA.Create(2048);
             var clientRequest = new CertificateRequest("CN=forwarder01", clientKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-            clientRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }, false));
+            if (eku != null)
+            {
+                clientRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid(eku) }, false));
+            }
+
             using var issued = clientRequest.Create(ca, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(30), Guid.NewGuid().ToByteArray());
             // Round-trip through PKCS#12 so the private key is usable for the TLS client handshake on every platform.
             var client = new X509Certificate2(issued.CopyWithPrivateKey(clientKey).Export(X509ContentType.Pkcs12));
@@ -579,6 +605,7 @@ namespace Tum.Trust.Security.Tests
                 });
                 await tls.WriteAsync(Encoding.UTF8.GetBytes($"{Encoding.UTF8.GetByteCount(message)} {message}"));
                 await tls.FlushAsync();
+                await CloseGracefullyAsync(tls);
                 return true;
             }
             catch (Exception ex) when (ex is AuthenticationException or IOException)
@@ -627,6 +654,99 @@ namespace Tum.Trust.Security.Tests
                 ca.Dispose();
                 trustedClient.Dispose();
                 untrustedClient.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task Mutual_Tls_Rejects_A_Ca_Issued_Certificate_Without_An_Explicit_ClientAuth_Eku()
+        {
+            using var server = SelfSignedCertificate(out var serverKey);
+            using var _ = serverKey;
+            string pfx = WritePfx(server, "pfx-pass");
+            var (ca, noEkuClient) = IssueClientCertificate("Syslog Sender CA", eku: null);
+            string caPath = Path.Combine(Path.GetTempPath(), "syslog_ca_" + Guid.NewGuid().ToString("N") + ".pem");
+            File.WriteAllText(caPath, ca.ExportCertificatePem());
+            var (service, pipeline) = Create(o =>
+            {
+                o.UdpPort = null;
+                o.TcpPort = null;
+                o.TlsPort = 0;
+                o.TlsCertificatePath = pfx;
+                o.TlsCertificatePassword = "pfx-pass";
+                o.TlsClientCaPath = caPath;
+            });
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                await TlsSendAsync(service.TlsEndpoint!, server, noEkuClient, NoIp);
+                await Task.Delay(300);
+                Assert.Empty(pipeline.Entries);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+                File.Delete(pfx);
+                File.Delete(caPath);
+                ca.Dispose();
+                noEkuClient.Dispose();
+            }
+        }
+
+        [Fact]
+        public void ClientAuth_Eku_Must_Be_Explicit()
+        {
+            var (ca1, withEku) = IssueClientCertificate("A");
+            var (ca2, noEku) = IssueClientCertificate("B", eku: null);
+            var (ca3, serverOnly) = IssueClientCertificate("C", eku: "1.3.6.1.5.5.7.3.1");
+            using (ca1) using (ca2) using (ca3) using (withEku) using (noEku) using (serverOnly)
+            {
+                Assert.True(SyslogListenerService.HasExplicitClientAuthEku(withEku));
+                Assert.False(SyslogListenerService.HasExplicitClientAuthEku(noEku));
+                Assert.False(SyslogListenerService.HasExplicitClientAuthEku(serverOnly));
+            }
+        }
+
+        [Fact]
+        public void Pem_Bundle_Intermediates_Are_Kept_For_The_Server_Chain()
+        {
+            using var rootKey = RSA.Create(2048);
+            var rootRequest = new CertificateRequest("CN=Root", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            rootRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            using var root = rootRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+
+            using var intermediateKey = RSA.Create(2048);
+            var intermediateRequest = new CertificateRequest("CN=Intermediate", intermediateKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            intermediateRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            using var intermediatePublic = intermediateRequest.Create(root, DateTimeOffset.UtcNow.AddMinutes(-4), DateTimeOffset.UtcNow.AddMinutes(50), Guid.NewGuid().ToByteArray());
+            using var intermediate = intermediatePublic.CopyWithPrivateKey(intermediateKey);
+
+            using var leafKey = RSA.Create(2048);
+            var leafRequest = new CertificateRequest("CN=localhost", leafKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            using var leaf = leafRequest.Create(intermediate, DateTimeOffset.UtcNow.AddMinutes(-3), DateTimeOffset.UtcNow.AddMinutes(40), Guid.NewGuid().ToByteArray());
+
+            string certPath = Path.Combine(Path.GetTempPath(), "syslog_tls_" + Guid.NewGuid().ToString("N") + ".crt");
+            string keyPath = Path.ChangeExtension(certPath, ".key");
+            File.WriteAllText(certPath, leaf.ExportCertificatePem() + "\n" + intermediatePublic.ExportCertificatePem());
+            File.WriteAllText(keyPath, leafKey.ExportPkcs8PrivateKeyPem());
+            try
+            {
+                var (loadedLeaf, intermediates) = SyslogListenerService.LoadTlsCertificate(new SyslogListenerOptions
+                {
+                    TlsCertificatePath = certPath,
+                    TlsCertificateKeyPath = keyPath
+                });
+                using (loadedLeaf)
+                {
+                    Assert.True(loadedLeaf.HasPrivateKey);
+                    Assert.Equal(leaf.Thumbprint, loadedLeaf.Thumbprint);
+                    var only = Assert.Single(intermediates);
+                    Assert.Equal(intermediatePublic.Thumbprint, only.Thumbprint);
+                }
+            }
+            finally
+            {
+                File.Delete(certPath);
+                File.Delete(keyPath);
             }
         }
 
