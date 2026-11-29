@@ -145,6 +145,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS memory_usage_percent DOUBLE PRECISION;
         ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS disk_usage_percent DOUBLE PRECISION;
         ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS installed_packages_count INT;
+        ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(32) NOT NULL DEFAULT 'default';
         CREATE INDEX IF NOT EXISTS idx_agents_status ON endpoint_agents (status);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_endpoint_agents_external_id ON endpoint_agents (external_id) WHERE external_id IS NOT NULL;
         """,
@@ -324,7 +325,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         SELECT COALESCE(external_id, agent_id::text) AS resolved_id,
                hostname, ip_address, os_platform, os_version, agent_group, status, token_hash,
                cpu_usage_percent, memory_usage_percent, disk_usage_percent, installed_packages_count,
-               last_heartbeat, enrolled_at_utc
+               last_heartbeat, enrolled_at_utc, tenant_id
         FROM endpoint_agents
         ORDER BY enrolled_at_utc DESC;
         """;
@@ -333,12 +334,12 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         INSERT INTO endpoint_agents (
             agent_id, external_id, hostname, ip_address, os_platform, os_version, agent_group,
             status, token_hash, cpu_usage_percent, memory_usage_percent, disk_usage_percent,
-            installed_packages_count, last_heartbeat, enrolled_at_utc
+            installed_packages_count, last_heartbeat, enrolled_at_utc, tenant_id
         )
         VALUES (
             @agent_id, @external_id, @hostname, @ip_address, @os_platform, @os_version, @agent_group,
             @status, @token_hash, @cpu_usage_percent, @memory_usage_percent, @disk_usage_percent,
-            @installed_packages_count, @last_heartbeat, @enrolled_at_utc
+            @installed_packages_count, @last_heartbeat, @enrolled_at_utc, @tenant_id
         )
         ON CONFLICT (agent_id) DO UPDATE SET
             external_id = EXCLUDED.external_id,
@@ -943,7 +944,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                     DiskUsagePercent = reader.IsDBNull(10) ? null : reader.GetDouble(10),
                     InstalledPackagesCount = reader.IsDBNull(11) ? null : reader.GetInt32(11),
                     LastHeartbeatUtc = reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12),
-                    EnrolledAtUtc = reader.GetFieldValue<DateTimeOffset>(13)
+                    EnrolledAtUtc = reader.GetFieldValue<DateTimeOffset>(13),
+                    TenantId = reader.GetString(14)
                 });
             }
 
@@ -1001,6 +1003,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                 Value = agent.LastHeartbeatUtc.HasValue ? agent.LastHeartbeatUtc.Value.ToUniversalTime() : DBNull.Value
             });
             cmd.Parameters.Add(new NpgsqlParameter("enrolled_at_utc", NpgsqlDbType.TimestampTz) { Value = agent.EnrolledAtUtc.ToUniversalTime() });
+            cmd.Parameters.Add(new NpgsqlParameter("tenant_id", NpgsqlDbType.Varchar) { Value = TenantIds.Normalize(agent.TenantId) });
             cmd.ExecuteNonQuery();
             return 0;
         });

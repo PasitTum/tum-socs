@@ -17,6 +17,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Server.Controllers;
 using Tum.Siem.Server.Extensions;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -138,5 +139,34 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("Siem:Tenancy:Enabled", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "plain.user", tenantId: null, AdminUserRoles.SocAnalyst)).StatusCode);
+    }
+
+    [Fact]
+    public async Task An_Agent_Writes_To_The_Tenant_That_Enrolled_It_And_Fleets_Are_Scoped()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+
+        var acmeAgent = (await (await acme.PostAsJsonAsync("/api/agents/enroll", new EnrollAgentRequest { Hostname = "acme-web-01" })).Content.ReadFromJsonAsync<EnrollAgentResponse>())!;
+        var platformAgent = (await (await platform.PostAsJsonAsync("/api/agents/enroll", new EnrollAgentRequest { Hostname = "core-01" })).Content.ReadFromJsonAsync<EnrollAgentResponse>())!;
+        Assert.Equal("acme", acmeAgent.Agent.TenantId);
+
+        // The agent's request is anonymous (X-Agent-Token only), yet its events land in acme's ledger.
+        using var agentClient = new HttpClient { BaseAddress = new Uri(_app!.Urls.First()) };
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/agents/{acmeAgent.Agent.AgentId}/events")
+        {
+            Content = JsonContent.Create(new AgentEventBatchRequest { Events = [new AgentSubmittedEventDto { EventName = "FIM.ACME", Message = "changed" }] })
+        };
+        request.Headers.Add(AgentsController.AgentTokenHeaderName, acmeAgent.EnrollmentToken);
+        (await agentClient.SendAsync(request)).EnsureSuccessStatusCode();
+
+        Assert.Contains(await Live(acme), e => e.EventName == "FIM.ACME");
+        Assert.DoesNotContain(await Live(platform), e => e.EventName == "FIM.ACME");
+
+        var acmeFleet = (await acme.GetFromJsonAsync<AgentFleetSummaryResponse>("/api/agents"))!;
+        Assert.Equal([acmeAgent.Agent.AgentId], acmeFleet.Agents.Select(a => a.AgentId).ToArray());
+        Assert.Equal(2, (await platform.GetFromJsonAsync<AgentFleetSummaryResponse>("/api/agents"))!.TotalAgents);
+        Assert.Equal(HttpStatusCode.NotFound, (await acme.DeleteAsync($"/api/agents/{platformAgent.Agent.AgentId}")).StatusCode);
     }
 }
