@@ -178,7 +178,13 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal(HttpStatusCode.OK, fwResp.StatusCode);
             var frameworks = await fwResp.Content.ReadFromJsonAsync<MultiFrameworkComplianceResponse>();
             Assert.NotNull(frameworks);
-            Assert.Equal(5, frameworks!.Frameworks.Count);
+            Assert.Equal(10, frameworks!.Frameworks.Count);   // 5 security frameworks + the 5-framework AI readiness pack
+            foreach (string id in new[] { "th-pdpc-ai", "eu-ai-act", "iso-42001", "nist-ai-600-1", "owasp-llm-top10" })
+            {
+                var ai = frameworks.Frameworks.Single(f => f.FrameworkId == id);
+                Assert.Contains("not a legal assessment or certification", ai.Description, StringComparison.Ordinal);
+                Assert.NotEmpty(ai.Controls);
+            }
             Assert.Contains(frameworks.Frameworks, f => f.FrameworkId == "pci-dss");
             Assert.Contains(frameworks.Frameworks, f => f.FrameworkId == "gdpr");
             Assert.Contains(frameworks.Frameworks, f => f.FrameworkId == "hipaa");
@@ -220,4 +226,26 @@ public sealed class WaveCComplianceAndConnectorsTests
             CleanupDir(dir);
         }
     }
+
+    [Theory]
+    [InlineData("AI Agent Tool Abuse", true)]
+    [InlineData("LLM Prompt Injection", true)]
+    [InlineData("LLM01 jailbreak attempt", true)]
+    [InlineData("Shadow AI/ML endpoint", true)]
+    [InlineData("Suspicious AI", true)]
+    [InlineData("DUBAI network scan", false)]
+    [InlineData("Mail relay abuse", false)]
+    [InlineData("AIRFLOW DAG tampering", false)]
+    [InlineData("Brute force", false)]
+    public void Ai_Coverage_Counts_Only_Whole_AI_Or_LLM_Title_Tokens(string title, bool expected)
+        => Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.ComplianceFrameworksService.IsAiTitle(title));
+
+    [Theory]
+    [InlineData("atlas.ai.prompt_injection", true)]
+    [InlineData("ai_security", true)]
+    [InlineData("owasp.llm-top10", true)]
+    [InlineData("tum.provenance.ai-suggested", false)]   // who wrote the rule, not AI attack coverage
+    [InlineData("attack.reconnaissance", false)]
+    public void Ai_Coverage_Tags_Exclude_Provenance(string tag, bool expected)
+        => Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.ComplianceFrameworksService.IsAiTag(tag));
 }
