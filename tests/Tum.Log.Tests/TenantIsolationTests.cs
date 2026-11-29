@@ -243,23 +243,6 @@ public sealed class TenantIsolationTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task With_ClickHouse_Configured_A_Tenant_Queries_Only_Its_Own_Ledger()
-    {
-        // ClickHouse holds the platform projection; an unreachable endpoint proves tenant queries never go there.
-        var platform = await StartAsync(tenancyEnabled: true, clickHouseEndpoint: "http://127.0.0.1:1");
-        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
-        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
-        (await acme.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "ACME.QUERY", PayloadSanitized = "q" })).EnsureSuccessStatusCode();
-
-        var response = await acme.GetAsync("/api/logs/query?query=*");
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        string body = await response.Content.ReadAsStringAsync();
-        Assert.Contains("ACME.QUERY", body, StringComparison.Ordinal);
-        string backend = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("backend").GetString()!;
-        Assert.DoesNotContain("clickhouse", backend, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
     public async Task Each_Tenant_Has_Its_Own_Ai_Provider_Configuration()
     {
         var platform = await StartAsync(tenancyEnabled: true);
@@ -274,5 +257,56 @@ public sealed class TenantIsolationTests : IAsyncDisposable
 
         Assert.Contains("acme-private-model", await acme.GetStringAsync("/api/ai/config"), StringComparison.Ordinal);
         Assert.DoesNotContain("acme-private-model", await platform.GetStringAsync("/api/ai/config"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Each_Tenant_Ledger_Replicates_Into_Its_Own_ClickHouse_Table()
+    {
+        var handler = new RecordingClickHouse();
+        var tables = new Tum.Siem.Infrastructure.Tenancy.TenantClickHouse(
+            new Tum.Trust.Security.Infrastructure.Adapters.ClickHouse.ClickHouseSinkOptions
+            {
+                EndpointUri = "http://clickhouse.test:8123", AllowInsecureTransport = true, CustomHttpMessageHandler = handler
+            },
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
+        Assert.Equal("tum_security_logs_t_acme_eu", Tum.Siem.Infrastructure.Tenancy.TenantClickHouse.TableName("tum_security_logs", "acme-eu"));
+        Assert.Same(tables.For("acme"), tables.For("acme"));
+
+        string acmeDir = Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger.TenantDirectory(_dir, "acme");
+        await new Tum.Trust.Security.Infrastructure.Logging.TamperProofLogChain(new TumLogOptions { StorageDirectory = acmeDir })
+            .AppendEntryAsync(new TumLogEntry { EventName = "ACME.COLUMNAR", PayloadSanitized = "x" });
+
+        var replication = new Tum.Siem.Infrastructure.Tenancy.TenantColumnarReplicationService(
+            _dir, "clickhouse.checkpoint.json", 100, tables, Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
+        await replication.StartNewTenantsAsync(default);
+        try
+        {
+            Assert.Equal(["acme"], replication.Tenants.ToArray());
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (!handler.Sent.Any(r => r.Contains("tum_security_logs_t_acme", StringComparison.Ordinal) && r.Contains("ACME.COLUMNAR", StringComparison.Ordinal)))
+            {
+                Assert.True(DateTime.UtcNow < deadline, "the tenant ledger was not replicated into its own table: " + string.Join(" | ", handler.Sent));
+                await Task.Delay(100);
+            }
+
+            Assert.DoesNotContain(handler.Sent, r => r.Contains("INSERT INTO tum_siem.tum_security_logs ", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await replication.StopAsync(default);
+        }
+    }
+
+    /// <summary>Accepts every ClickHouse call and records its URL and body.</summary>
+    private sealed class RecordingClickHouse : HttpMessageHandler
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<string> Sent { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, System.Threading.CancellationToken cancellationToken)
+        {
+            string body = request.Content == null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+            Sent.Enqueue(Uri.UnescapeDataString(request.RequestUri!.Query) + " " + body);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(string.Empty) };
+        }
     }
 }

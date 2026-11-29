@@ -96,6 +96,16 @@ public static class DependencyInjection
                     logger);
             });
             services.AddHostedService<ColumnarReplicationService>();
+
+            // Store per tenant: each tenant ledger replicates into its own ClickHouse table.
+            if (bool.TryParse(configuration["Siem:Tenancy:Enabled"], out bool tenantTables) && tenantTables)
+            {
+                services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantClickHouse(sp.GetRequiredService<ClickHouseSinkOptions>(), sp.GetRequiredService<ILoggerFactory>()));
+                services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantColumnarReplicationService(
+                    storageDirectory, clickHouseOptions.CheckpointFileName, clickHouseOptions.BatchSize,
+                    sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantClickHouse>(), sp.GetRequiredService<ILoggerFactory>()));
+                services.AddHostedService(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantColumnarReplicationService>());
+            }
         }
 
         // 0.6 Embedded DuckDB analytical projection (registered ONLY when Siem:Storage:DuckDb:DatabasePath is set).
@@ -180,11 +190,10 @@ public static class DependencyInjection
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
         if (clickHouseOptions.IsConfigured)
         {
-            // ClickHouse holds the default tenant's projection only: other tenants query their own ledger window.
-            // ponytail: no per-tenant ClickHouse tables yet; a tenant's history beyond the recent window isn't queryable.
+            // Each tenant queries its own ClickHouse table (full history); the default tenant the configured one.
             services.AddSingleton<ILogQueryStore>(sp => Tenanted<ILogQueryStore>(sp,
                 sp.GetRequiredService<ClickHouseSinkAdapter>(),
-                _ => new InMemoryRecentLogQueryStore(sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetRequiredService<IEventQueryEngine>())));
+                tenant => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantClickHouse>().For(tenant)));
         }
         else
         {
