@@ -1,0 +1,24 @@
+{
+  "knownBypasses": [
+    "sigma|attack-01|base64-wrapped",
+    "sigma|attack-02|base64-wrapped",
+    "sigma|attack-03|base64-wrapped",
+    "sigma|attack-04|base64-wrapped",
+    "sigma|attack-05|base64-wrapped",
+    "sigma|attack-06|base64-wrapped",
+    "sigma|attack-07|base64-wrapped",
+    "sigma|attack-08|base64-wrapped",
+    "sigma|attack-09|base64-wrapped",
+    "sigma|attack-10|base64-wrapped",
+    "sigma|attack-11|base64-wrapped",
+    "sigma|attack-12|base64-wrapped",
+    "sigma|attack-13|base64-wrapped",
+    "sigma|attack-14|base64-wrapped",
+    "sigma|attack-15|base64-wrapped",
+    "sigma|attack-16|base64-wrapped",
+    "sigma|attack-17|base64-wrapped",
+    "sigma|attack-18|base64-wrapped",
+    "sigma|attack-19|base64-wrapped",
+    "sigma|attack-20|base64-wrapped"
+  ]
+}

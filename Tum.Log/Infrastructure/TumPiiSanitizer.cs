@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Text.RegularExpressions;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -17,10 +18,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     public class TumPiiSanitizer : ITumPiiSanitizer
     {
         private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(100);
-        private static readonly Regex ThaiIdCandidateRegex = new(@"\b\d{13}\b|\b\d{1}-\d{4}-\d{5}-\d{2}-\d{1}\b", RegexOptions.Compiled, RegexTimeout);
-        private static readonly Regex CardCandidateRegex = new(@"\b(?:\d{4}[ -]?){3}\d{4}\b|\b\d{15,16}\b", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex ThaiIdCandidateRegex = new(@"(?<!\d)\d(?:[ .-]?\d){12}(?!\d)", RegexOptions.Compiled, RegexTimeout);   // any separators; checksum decides
+        private static readonly Regex CardCandidateRegex = new(@"(?<!\d)\d(?:[ .-]?\d){14,15}(?!\d)", RegexOptions.Compiled, RegexTimeout);   // 15-16 digits, any separators; Luhn decides
         private static readonly Regex PassportRegex = new(@"\b[A-Z]{1,2}\d{7,8}\b", RegexOptions.Compiled, RegexTimeout);
-        private static readonly Regex ThaiPhoneRegex = new(@"(?:\b0[689]\d{1}[ -]?\d{3}[ -]?\d{4}|(?<!\w)\+66[ -]?[689]\d{1}[ -]?\d{3}[ -]?\d{4})\b", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex ThaiPhoneRegex = new(@"(?:(?<!\d)0[689]\d(?:[ .-]?\d){7}|(?<!\w)\+66[ .-]?[689]\d(?:[ .-]?\d){7})(?!\d)", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex EmailRegex = new(@"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex BearerJwtRegex = new(@"Bearer\s+(eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+)", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex SecretJsonRegex = new(@"(""(?i)(?:password|secret|apiKey|api_key|token|access_token|private_key|pin)""\s*:\s*"")([^""]+)("")", RegexOptions.Compiled, RegexTimeout);
@@ -67,7 +68,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             var detections = new List<PiiDetectionResult>();
-            string sanitized = input;
+            string sanitized = Canonicalize(input);
 
             // 1. Bearer JWT Tokens
             if (IsCategoryEnabled(PiiType.BearerToken))
@@ -105,7 +106,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             sanitized = ThaiIdCandidateRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
-                string digits = raw.Replace("-", string.Empty);
+                string digits = Regex.Replace(raw, @"[ .-]", string.Empty);
                 if (digits.Length == 13 && IsValidThaiNationalId(digits))
                 {
                     string masked = $"{digits[0]}-XXXX-XXXXX-XX-{digits[12]}";
@@ -126,7 +127,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             sanitized = CardCandidateRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
-                string digits = Regex.Replace(raw, @"[ -]", string.Empty);
+                string digits = Regex.Replace(raw, @"[ .-]", string.Empty);
                 if (digits.Length >= 13 && digits.Length <= 19 && IsValidCreditCard(digits))
                 {
                     string first4 = digits.Substring(0, 4);
@@ -149,7 +150,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             sanitized = ThaiPhoneRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
-                string digits = Regex.Replace(raw, @"[ -]", string.Empty);
+                string digits = Regex.Replace(raw, @"[ .+-]", string.Empty);
                 string masked;
                 if (digits.Length >= 10)
                 {
@@ -212,6 +213,33 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             return (sanitized, detections);
+        }
+
+        /// <summary>
+        /// Undoes cheap obfuscation before matching: format characters (zero-width space/joiners, BOM) are removed and
+        /// fullwidth ASCII (e.g. fullwidth digits) becomes plain ASCII, so a value can't slip past the patterns that way.
+        /// </summary>
+        private static string Canonicalize(string input)
+        {
+            StringBuilder? sb = null;
+            for (int i = 0; i < input.Length; i++)
+            {
+                char c = input[i];
+                bool format = char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format;
+                bool fullwidth = c >= (char)0xFF01 && c <= (char)0xFF5E;
+                if (sb == null && !format && !fullwidth)
+                {
+                    continue;
+                }
+
+                sb ??= new StringBuilder(input, 0, i, input.Length);
+                if (!format)
+                {
+                    sb.Append(fullwidth ? (char)(c - 0xFF01 + '!') : c);
+                }
+            }
+
+            return sb?.ToString() ?? input;
         }
 
         /// <inheritdoc />
