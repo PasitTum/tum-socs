@@ -204,6 +204,8 @@ public static class DependencyInjection
         services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
+            sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),

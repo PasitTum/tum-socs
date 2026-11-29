@@ -135,6 +135,12 @@ public sealed record AiThreatAnalysisResponse
     public IReadOnlyList<string> MitreTechniques { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> IndicatorsOfCompromise { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> RecommendedActions { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Structured containment the model recommends, as pending proposals. Never executed from model output: an analyst
+    /// approves each one (POST /api/containment/proposals/{id}/approve) before anything is dispatched.
+    /// </summary>
+    public IReadOnlyList<ContainmentProposalDto> ContainmentProposals { get; init; } = Array.Empty<ContainmentProposalDto>();
     public string? SuggestedRuleYaml { get; init; }
     public string RawModelOutput { get; init; } = string.Empty;
 }
