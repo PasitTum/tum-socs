@@ -16,15 +16,33 @@ function originOf(url) {
   }
 }
 
-/** The origins the console itself is served from: the Vite dev server, the SIEM backend, and the packaged file. */
+/** The network origins the console itself is served from: the Vite dev server and the SIEM backend. */
 function allowedOrigins(devUrl, backendUrl) {
-  return new Set([originOf(devUrl), originOf(backendUrl), 'file://'].filter(Boolean));
+  return new Set([originOf(devUrl), originOf(backendUrl)].filter(Boolean));
 }
 
-/** In-window navigation is allowed only within the console's own origins. */
-function isNavigationAllowed(url, origins) {
-  const origin = originOf(url);
-  return origin !== null && origins.has(origin);
+/**
+ * In-window navigation is allowed only within the console's own network origins, or to the packaged console entry
+ * file itself (any query/fragment). Every `file:` URL shares one origin, so file URLs are compared by path: another
+ * local HTML file must never load with the preload bridge.
+ */
+function isNavigationAllowed(url, origins, packagedEntryUrl = null) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol === 'file:') {
+    if (!packagedEntryUrl) {
+      return false;
+    }
+    const entry = new URL(packagedEntryUrl);
+    return parsed.host === entry.host && parsed.pathname === entry.pathname;
+  }
+
+  return origins.has(parsed.origin);
 }
 
 /** window.open: never a new Electron window; only https links may be handed to the system browser. */

@@ -4,11 +4,15 @@
 
 const { app, BrowserWindow, ipcMain, Notification, shell } = require('electron');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const { allowedOrigins, isNavigationAllowed, windowOpenDecision } = require('./navigation-policy.cjs');
 
 const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
 const backendUrl = process.env.SIEM_URL || 'http://localhost:5200';
 const consoleOrigins = allowedOrigins(devUrl, backendUrl);
+const packagedEntryPath = app.isPackaged ? path.join(process.resourcesPath, 'wwwroot', 'index.html') : null;
+const packagedEntryUrl = packagedEntryPath ? pathToFileURL(packagedEntryPath).href : null;
+const isConsoleUrl = (url) => isNavigationAllowed(url, consoleOrigins, packagedEntryUrl);
 
 let mainWindow = null;
 
@@ -37,9 +41,9 @@ function createWindow() {
     mainWindow.show();
   });
 
-  // Never leave the console's own origins, and never open extra Electron windows (TS-24).
+  // Never leave the console's own origins (or its packaged entry file), and never open extra Electron windows.
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!isNavigationAllowed(url, consoleOrigins)) {
+    if (!isConsoleUrl(url)) {
       event.preventDefault();
     }
   });
@@ -52,9 +56,8 @@ function createWindow() {
 
   // Load URL: try Vite dev server, fallback to local backend or packaged file
 
-  if (app.isPackaged) {
-    const packagedPath = path.join(process.resourcesPath, 'wwwroot', 'index.html');
-    mainWindow.loadFile(packagedPath).catch(() => {
+  if (packagedEntryPath) {
+    mainWindow.loadFile(packagedEntryPath).catch(() => {
       mainWindow.loadURL(backendUrl);
     });
   } else {
@@ -71,7 +74,7 @@ function createWindow() {
 // Handle native OS Notifications
 ipcMain.handle('show-notification', async (event, { title, body, isCritical } = {}) => {
   // Only the console itself may raise OS notifications.
-  if (!isNavigationAllowed(event.senderFrame?.url ?? '', consoleOrigins)) {
+  if (!isConsoleUrl(event.senderFrame?.url ?? '')) {
     return false;
   }
 
