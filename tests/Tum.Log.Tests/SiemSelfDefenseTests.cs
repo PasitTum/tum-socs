@@ -169,4 +169,61 @@ public sealed class SiemSelfDefenseTests
 
         Assert.Equal(2 + SensorSilenceMonitor.MaxDeliveryAttempts, alerts.Delivered.Count);
     }
+
+    [Fact]
+    public async Task The_Flusher_Sends_A_Held_Back_Summary_After_The_Flood_Stops()
+    {
+        var clock = new Clock(T0);
+        var inner = new Recorder();
+        var shield = new AlertStormShield(inner, clock);
+        for (int i = 0; i < AlertStormShield.BurstPerWindow + 2; i++)
+        {
+            await shield.DispatchAlertAsync(new AlertNotification { Title = "Noisy", ClientIp = "203.0.113.1" });
+        }
+
+        clock.Now = T0 + AlertStormShield.Window;                            // the flood stopped; no further alert arrives
+        var flusher = new AlertStormFlusher(shield, NullLogger<AlertStormFlusher>.Instance, TimeSpan.FromMilliseconds(20));
+        await flusher.StartAsync(CancellationToken.None);
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!inner.Delivered.Any(a => a.StandardAction == "ALERT_STORM_SUMMARY") && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20);
+            }
+        }
+        finally
+        {
+            await flusher.StopAsync(CancellationToken.None);
+        }
+
+        Assert.Contains(inner.Delivered, a => a.StandardAction == "ALERT_STORM_SUMMARY" && a.Title.Contains("2 more", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Retry_State_Of_A_Deleted_Agent_Is_Dropped()
+    {
+        var clock = new Clock(T0);
+        var alerts = new Recorder { Result = 0 };
+        var agent = new AgentSummaryDto { AgentId = "agt-tmp", Hostname = "tmp-01", LastHeartbeatUtc = T0 };
+        var fleet = new StubFleet([agent]);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Siem:SelfDefense:SensorSilenceMinutes"] = "10" }).Build();
+        var monitor = new SensorSilenceMonitor(fleet, alerts, config, NullLogger<SensorSilenceMonitor>.Instance, clock);
+
+        clock.Now = T0.AddMinutes(11);
+        await monitor.CheckAsync();                                          // attempt 1
+        clock.Now = T0.AddMinutes(12);
+        await monitor.CheckAsync();                                          // attempt 2
+        fleet.Agents.Clear();                                                // deleted mid-retry
+        await monitor.CheckAsync();
+        fleet.Agents.Add(agent);                                             // re-enrolled with the same id
+        for (int m = 13; m < 20; m++)
+        {
+            clock.Now = T0.AddMinutes(m);
+            await monitor.CheckAsync();
+        }
+
+        // Without the cleanup the stale count (2) would allow just one more attempt.
+        Assert.Equal(2 + SensorSilenceMonitor.MaxDeliveryAttempts, alerts.Delivered.Count);
+    }
 }

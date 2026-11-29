@@ -176,9 +176,14 @@ public sealed class AiProviderUpstreamException : Exception
 {
     public int StatusCode { get; }
 
-    public AiProviderUpstreamException(int statusCode, string message, Exception? innerException = null)
+    /// <summary>A server-side abuse limit (concurrency or response size), not a provider failure: connectivity tests
+    /// report it with its HTTP status instead of as a failed probe.</summary>
+    public bool IsLimit { get; }
+
+    public AiProviderUpstreamException(int statusCode, string message, Exception? innerException = null, bool isLimit = false)
         : base(message, innerException)
     {
         StatusCode = statusCode;
+        IsLimit = isLimit;
     }
 }

@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Server.Middleware;
+using Tum.Siem.Server.Extensions;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Authorization;
@@ -85,6 +87,10 @@ public sealed class AiController : ControllerBase
     /// </summary>
     [Authorize(Policy = SiemPermissions.AiConfigure)]
     [HttpPost("test")]
+    [EnableRateLimiting(ServiceCollectionExtensions.AiRateLimitPolicyName)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status502BadGateway)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
     [ProducesResponseType(typeof(AiConnectionTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> TestConnection(
@@ -116,6 +122,16 @@ public sealed class AiController : ControllerBase
                 Status = StatusCodes.Status400BadRequest
             });
         }
+        catch (AiProviderUpstreamException ex) when (ex.IsLimit)
+        {
+            // Limits keep their status (503 busy / 502 oversized); ordinary failed probes stay HTTP 200 with Success=false.
+            return StatusCode(ex.StatusCode, new ProblemDetails
+            {
+                Title = ex.StatusCode == StatusCodes.Status503ServiceUnavailable ? "AI Provider Busy" : "AI Provider Response Too Large",
+                Detail = ex.Message,
+                Status = ex.StatusCode
+            });
+        }
     }
 
     /// <summary>
@@ -124,6 +140,8 @@ public sealed class AiController : ControllerBase
     /// </summary>
     [Authorize(Policy = SiemPermissions.AiAnalyze)]
     [HttpPost("analyze")]
+    [EnableRateLimiting(ServiceCollectionExtensions.AiRateLimitPolicyName)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
     [ProducesResponseType(typeof(AiThreatAnalysisResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
