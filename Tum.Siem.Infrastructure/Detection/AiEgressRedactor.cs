@@ -23,7 +23,7 @@ internal static class AiEgressRedactor
     // when it is the whole value up to a real line end (or the end of the text), so raw text such as a custom question
     // cannot pass "[REDACTED_CREDENTIAL]\"Digest ..." through.
     private static readonly Regex HeaderAuthorization = new(
-        @"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*)(?!\[REDACTED_CREDENTIAL\][ \t]*(?:\r?\n|$))(?:""(?:\\.|[^""\\\r\n])*""|[^""\r\n])+",
+        @"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*)(?!\[REDACTED_CREDENTIAL\][ \t]*(?:\r?\n|$))[^\r\n]+",
         RegexOptions.Compiled, Timeout);
 
     // The pre-send guard reads the assembled prompt, where event fields are JSON strings: a redacted value there also
