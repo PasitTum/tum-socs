@@ -315,6 +315,8 @@ public static class DependencyInjection
                 (IAlertDispatcher)(dispatcher.ImplementationInstance
                     ?? dispatcher.ImplementationFactory?.Invoke(sp)
                     ?? ActivatorUtilities.CreateInstance(sp, dispatcher.ImplementationType!))));
+            services.AddHostedService(sp => new AlertStormFlusher(
+                sp.GetRequiredService<IAlertDispatcher>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
         }
 
         return services;
