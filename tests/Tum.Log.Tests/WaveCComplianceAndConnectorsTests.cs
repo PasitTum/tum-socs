@@ -226,4 +226,17 @@ public sealed class WaveCComplianceAndConnectorsTests
             CleanupDir(dir);
         }
     }
+
+    [Theory]
+    [InlineData("AI Agent Tool Abuse", true)]
+    [InlineData("LLM Prompt Injection", true)]
+    [InlineData("LLM01 jailbreak attempt", true)]
+    [InlineData("Shadow AI/ML endpoint", true)]
+    [InlineData("Suspicious AI", true)]
+    [InlineData("DUBAI network scan", false)]
+    [InlineData("Mail relay abuse", false)]
+    [InlineData("AIRFLOW DAG tampering", false)]
+    [InlineData("Brute force", false)]
+    public void Ai_Coverage_Counts_Only_Whole_AI_Or_LLM_Title_Tokens(string title, bool expected)
+        => Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.ComplianceFrameworksService.IsAiTitle(title));
 }
