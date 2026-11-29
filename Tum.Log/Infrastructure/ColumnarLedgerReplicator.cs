@@ -118,7 +118,12 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 Directory.CreateDirectory(dir);
             }
 
-            File.WriteAllText(ResetMarkerPath, DateTimeOffset.UtcNow.ToString("O"));
+            // Flushed to the device before truncation starts: a host crash must not lose the marker while the sink is
+            // already empty and the old checkpoint still on disk.
+            // ponytail: the directory entry is not fsynced (no portable .NET API); add a platform call if that matters.
+            using var marker = new FileStream(ResetMarkerPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            marker.Write(System.Text.Encoding.UTF8.GetBytes(DateTimeOffset.UtcNow.ToString("O")));
+            marker.Flush(flushToDisk: true);
         }
 
         private async Task CompleteResetAsync(CancellationToken cancellationToken)
