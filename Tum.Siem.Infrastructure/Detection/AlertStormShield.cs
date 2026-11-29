@@ -31,6 +31,10 @@ public sealed class AlertStormShield : IAlertDispatcher
     private readonly IAlertDispatcher _inner;
     private readonly TimeProvider _time;
     private readonly Dictionary<string, Bucket> _buckets = new(StringComparer.Ordinal);
+
+    // Buckets in creation (= window start) order, so expiry pops only what has ended instead of scanning every bucket.
+    // ponytail: assumes a non-decreasing clock; if it steps back, later buckets just expire behind the head.
+    private readonly Queue<(DateTimeOffset Start, string Key)> _expiry = new();
     private readonly object _lock = new();
 
     public AlertStormShield(IAlertDispatcher inner, TimeProvider? timeProvider = null)
@@ -59,6 +63,7 @@ public sealed class AlertStormShield : IAlertDispatcher
             {
                 bucket = new Bucket { WindowStart = now };
                 _buckets[key] = bucket;
+                _expiry.Enqueue((now, key));
             }
 
             bucket.Count++;
@@ -71,18 +76,13 @@ public sealed class AlertStormShield : IAlertDispatcher
             }
         }
 
-        int delivered = 0;
         foreach (var summary in summaries)
         {
-            delivered += await _inner.DispatchAlertAsync(summary, cancellationToken).ConfigureAwait(false);
+            await _inner.DispatchAlertAsync(summary, cancellationToken).ConfigureAwait(false);
         }
 
-        if (forward)
-        {
-            delivered += await _inner.DispatchAlertAsync(alert, cancellationToken).ConfigureAwait(false);
-        }
-
-        return delivered;
+        // The result is this alert's own delivery count (0 when held back), never the summaries'.
+        return forward ? await _inner.DispatchAlertAsync(alert, cancellationToken).ConfigureAwait(false) : 0;
     }
 
     /// <summary>Sends the summaries of windows that have ended (also done on every dispatch).</summary>
@@ -103,8 +103,14 @@ public sealed class AlertStormShield : IAlertDispatcher
     private List<AlertNotification> CollectExpiredLocked(DateTimeOffset now)
     {
         var summaries = new List<AlertNotification>();
-        foreach (var (key, bucket) in _buckets.Where(kv => now - kv.Value.WindowStart >= Window).ToList())
+        while (_expiry.Count > 0 && now - _expiry.Peek().Start >= Window)
         {
+            var (start, key) = _expiry.Dequeue();
+            if (!_buckets.TryGetValue(key, out var bucket) || bucket.WindowStart != start)
+            {
+                continue;
+            }
+
             if (bucket.Suppressed > 0 && bucket.Sample is { } sample)
             {
                 summaries.Add(new AlertNotification
