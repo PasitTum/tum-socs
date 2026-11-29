@@ -18,7 +18,10 @@ data:
         "RulesDirectory": "rules",
         "AlertRiskThreshold": {{ .Values.siemConfig.alertRiskThreshold }},
         "NtpServerHost": "{{ .Values.siemConfig.ntpServerHost }}",
-        "CorsOrigins": {{ .Values.siemConfig.corsOrigins | toJson }}
+        "CorsOrigins": {{ .Values.siemConfig.corsOrigins | toJson }},
+        "Api": {
+          "EnableSwagger": {{ .Values.siemConfig.enableSwagger | default false }}
+        }
       },
       "Logging": {
         "LogLevel": {
