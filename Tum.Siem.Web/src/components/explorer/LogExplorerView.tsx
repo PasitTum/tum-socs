@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Search, Copy, Check, ChevronDown, ChevronRight, Cpu, Briefcase } from 'lucide-react';
 import { siemApi } from '../../api/siemApi';
 import type { EventQueryResult, TumLogEntry } from '../../types/siem';
@@ -29,16 +29,21 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
+  // Responses can arrive out of order: only the latest search (by generation) may update result, error or loading.
+  const searchGeneration = useRef(0);
+
   const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange) => {
+    const generation = ++searchGeneration.current;
+    const isLatest = () => generation === searchGeneration.current;
     setLoading(true);
     setError(null);
     try {
       const data = await siemApi.queryLogs(searchTerm, 100, 0, fromUtcFor(range));
-      setResult(data);
+      if (isLatest()) setResult(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to execute log query');
+      if (isLatest()) setError(err instanceof Error ? err.message : 'Unable to execute log query');
     } finally {
-      setLoading(false);
+      if (isLatest()) setLoading(false);
     }
   }, [timeRange]);
 
@@ -53,17 +58,18 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   };
 
   useEffect(() => {
-    let active = true;
+    const generations = searchGeneration;
+    const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
     siemApi
       .queryLogs('*', 100, 0, fromUtcFor(loadTimeRange()))
       .then((data) => {
-        if (active) setResult(data);
+        if (generation === generations.current) setResult(data);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Unable to execute log query');
+        if (generation === generations.current) setError(err instanceof Error ? err.message : 'Unable to execute log query');
       });
     return () => {
-      active = false;
+      generations.current++; // unmounted: drop whatever is still in flight
     };
   }, []);
 
