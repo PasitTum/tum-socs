@@ -1258,6 +1258,18 @@ public sealed class AuthService : IAuthService, IDisposable
                     return (null, "Privilege escalation blocked: Non-administrators cannot promote accounts to Administrator.");
                 }
 
+                // A delegated password reset is an account takeover, so it is only allowed for accounts entirely within
+                // the caller's own authority (TS-18): resetting someone holding permissions the caller lacks escalates.
+                if (passwordToReset != null)
+                {
+                    string? resetEscalationError = GetUnheldDelegatedPermissionsErrorLocked(
+                        actorUser, ResolveEffectivePermissionsForUserLocked(existing), "take over (by password reset) an account holding");
+                    if (resetEscalationError != null)
+                    {
+                        return (null, resetEscalationError);
+                    }
+                }
+
                 if (explicitPermissions != null || nextRole != null)
                 {
                     var existingSet = new HashSet<string>(existing.Permissions, StringComparer.OrdinalIgnoreCase);
