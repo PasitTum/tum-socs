@@ -11,19 +11,20 @@ using Tum.Trust.Security.Core.Models.Logging;
 namespace Tum.Siem.Infrastructure.Detection;
 
 /// <summary>
-/// Process-tree lineage per host and Living-off-the-Land intent chains. Process, file and network events are linked
+/// Process-tree lineage per endpoint and Living-off-the-Land intent chains. Process, file and network events are linked
 /// through <c>pid</c>/<c>ppid</c> (key=value tokens in the payload; see docs/features/DETECTION_ENGINE.md), and a chain
-/// is reported once when, within <see cref="Window"/>, all of these line up in one process subtree:
+/// is reported once per service-process instance and episode when, inside one service's process subtree:
 /// <list type="number">
-/// <item>a network-facing service or AI agent process (web server, app runtime, agent framework) as the ancestor,</item>
-/// <item>a shell, script interpreter or LotL tool (curl, kubectl, cloud CLIs, ...) below it,</item>
-/// <item>a credential or secret read (<c>/etc/shadow</c>, cloud/kube/ssh credentials, <c>.env</c>, process environ),</item>
-/// <item>an outbound connection to a public address.</item>
+/// <item>a network-facing service or AI agent process is the root,</item>
+/// <item>a shell, interpreter or LotL tool started below it within <see cref="Window"/> before the connection,</item>
+/// <item>a credential or secret was read (read-capable access) within <see cref="Window"/> before the connection,</item>
+/// <item>a successful outbound connection reached a public IP address.</item>
 /// </list>
 /// Steps are classified by binary name and path category, never by command-line flags, so polymorphic variants of the
-/// same intent (curl or wget or python, cat or head or base64) land in the same chain.
-/// ponytail: in-memory per instance and per host (capped); ClickHouse lineage queries are the upgrade path for
-/// multi-replica or multi-day chains.
+/// same intent land in the same chain. Endpoints are keyed by the agent id (falling back to the application name), and
+/// a process record is replaced on each confirmed start, so evidence never survives PID reuse.
+/// ponytail: in-memory per instance (capped per endpoint and in endpoints); ClickHouse lineage queries are the upgrade
+/// path for multi-replica or multi-day chains.
 /// </summary>
 public sealed class ProcessLineageTracker
 {
@@ -33,7 +34,7 @@ public sealed class ProcessLineageTracker
     public const int MaxHosts = 5_000;
     private const int MaxDepth = 12;
 
-    private static readonly Regex Token = new(@"(?<k>[A-Za-z_]+)=(?<v>""[^""]*""|\S+)", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex Token = new(@"(?<k>[A-Za-z_]+)=(?<v>""[^""]*""|[^\s|]+)", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
 
     private static readonly HashSet<string> ServiceBinaries = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -49,19 +50,22 @@ public sealed class ProcessLineageTracker
         "certutil", "bitsadmin", "mshta", "rundll32", "regsvr32", "wmic", "env", "printenv"
     };
 
+    /// <summary>Credential locations; a leading '/' also matches at the start of a relative path (".env").</summary>
     private static readonly string[] CredentialPaths =
     [
         "/etc/shadow", "/etc/gshadow", "/.aws/credentials", "/.aws/config", "/.kube/config", "/.ssh/id_", "/.docker/config.json",
         "/.git-credentials", "/.netrc", "/.config/gcloud/", "/.azure/", "/environ", "/.env", "/var/run/secrets/kubernetes.io/",
-        "\\sam", "\\security", "\\ntds.dit", "id_rsa", "id_ed25519", ".pgpass", "credentials.json"
+        "/windows/system32/config/sam", "/windows/system32/config/security", "/ntds.dit", "/id_rsa", "/id_ed25519", "/.pgpass", "/credentials.json"
     ];
+
+    private static readonly string[] FailureWords = ["FAIL", "DENIED", "BLOCK", "REJECT", "REFUSED", "TIMEOUT", "ERROR", "DROP"];
 
     private sealed class Proc
     {
         public int Pid;
         public int Ppid;
         public string Exe = string.Empty;
-        public DateTimeOffset Seen;
+        public DateTimeOffset StartedAt;   // when this instance (and so its parent link) was observed starting
         public DateTimeOffset? CredentialReadAt;
         public string? CredentialPath;
     }
@@ -69,7 +73,7 @@ public sealed class ProcessLineageTracker
     private sealed class Host
     {
         public readonly Dictionary<int, Proc> Procs = new();
-        public readonly HashSet<int> ReportedRoots = new();
+        public readonly Dictionary<(int Pid, DateTimeOffset Started), DateTimeOffset> Reported = new();   // service instance -> episode end
         public DateTimeOffset LastSeen;
     }
 
@@ -79,7 +83,7 @@ public sealed class ProcessLineageTracker
 
     public ProcessLineageTracker(TimeProvider? timeProvider = null) => _time = timeProvider ?? TimeProvider.System;
 
-    /// <summary>Records the event in its host's process tree; returns the finding when it completes an intent chain.</summary>
+    /// <summary>Records the event in its endpoint's process tree; returns the finding when it completes an intent chain.</summary>
     public BehavioralFinding? Observe(TumLogEntry entry)
     {
         string name = entry.EventName ?? string.Empty;
@@ -97,28 +101,30 @@ public sealed class ProcessLineageTracker
             return null;
         }
 
-        string host = string.IsNullOrWhiteSpace(entry.ApplicationName) ? entry.ClientIp : entry.ApplicationName;
+        // The agent id is unique per endpoint (hostnames are not); the ingest controller appends it last.
+        string host = Get(kv, "agentId", "agent_id") ?? (string.IsNullOrWhiteSpace(entry.ApplicationName) ? entry.ClientIp : entry.ApplicationName);
         DateTimeOffset now = _time.GetUtcNow();
         DateTimeOffset at = entry.TimestampUtc == default || entry.TimestampUtc > now + TimeSpan.FromMinutes(5) ? now : entry.TimestampUtc;
 
         lock (_lock)
         {
             var h = HostFor(host, now);
-            if (!h.Procs.TryGetValue(pid, out var proc))
+            bool isStart = isProcess && (name.Contains("START", StringComparison.OrdinalIgnoreCase) || name.Contains("CREATE", StringComparison.OrdinalIgnoreCase) ||
+                                         name.Contains("EXEC", StringComparison.OrdinalIgnoreCase) || name.Contains("SPAWN", StringComparison.OrdinalIgnoreCase));
+            if (!h.Procs.TryGetValue(pid, out var proc) || isStart)
             {
-                if (h.Procs.Count >= MaxProcessesPerHost)
+                if (proc == null && h.Procs.Count >= MaxProcessesPerHost)
                 {
-                    foreach (int old in h.Procs.Values.OrderBy(p => p.Seen).Take(MaxProcessesPerHost / 10).Select(p => p.Pid).ToList())
+                    foreach (int old in h.Procs.Values.OrderBy(p => p.StartedAt).Take(MaxProcessesPerHost / 10).Select(p => p.Pid).ToList())
                     {
                         h.Procs.Remove(old);
                     }
                 }
 
-                proc = new Proc { Pid = pid };
+                proc = new Proc { Pid = pid, StartedAt = at };   // a confirmed start is a new instance: no evidence carries over
                 h.Procs[pid] = proc;
             }
 
-            proc.Seen = at;
             if (isProcess)
             {
                 if (TryInt(kv, out int ppid, "ppid", "parent_pid", "parent_process_id"))
@@ -143,7 +149,7 @@ public sealed class ProcessLineageTracker
 
             if (isFile)
             {
-                if (Get(kv, "path", "file", "target") is { } path && CredentialPathIn(path) is { } cred)
+                if (IsReadAccess(name, kv) && Get(kv, "path", "file", "target") is { } path && CredentialPathIn(path) is { } cred)
                 {
                     proc.CredentialReadAt = at;
                     proc.CredentialPath = cred;
@@ -152,66 +158,79 @@ public sealed class ProcessLineageTracker
                 return null;
             }
 
-            // Network: an outbound connection to a public address completes a chain if the subtree has the other steps.
-            if (Get(kv, "dst", "dest_ip", "dst_ip", "remote_ip", "daddr") is not { } dst || !IsPublic(dst))
+            if (!IsSuccessfulOutbound(name, kv) || PublicPeer(kv) is not { } peer)
             {
                 return null;
             }
 
-            return Chain(h, proc, dst, at, host);
+            return Chain(h, proc, peer, at, host);
         }
     }
 
-    private static BehavioralFinding? Chain(Host h, Proc connector, string dst, DateTimeOffset at, string host)
+    private static BehavioralFinding? Chain(Host h, Proc connector, string peer, DateTimeOffset at, string host)
     {
-        // Walk up from the connecting process: collect the lineage until a service ancestor is found.
+        bool InEpisode(DateTimeOffset t) => t <= at && at - t <= Window;
+
+        // Walk up from the connector to the service root. Every link below the root must have started in the episode.
         var lineage = new List<Proc>();
         var seen = new HashSet<int>();
+        Proc? root = null;
         for (Proc? p = connector; p != null && lineage.Count < MaxDepth && seen.Add(p.Pid); p = h.Procs.GetValueOrDefault(p.Ppid))
         {
-            if (at - p.Seen > Window && p != connector && !ServiceBinaries.Contains(p.Exe))
+            lineage.Add(p);
+            if (ServiceBinaries.Contains(p.Exe) && p != connector)
             {
-                break;   // a stale link: not one episode
+                root = p;
+                break;
             }
 
-            lineage.Add(p);
-            if (ServiceBinaries.Contains(p.Exe) && lineage.Count > 1)
+            if (!InEpisode(p.StartedAt))
             {
-                break;
+                return null;   // a stale link: not one episode
             }
         }
 
-        Proc root = lineage[^1];
-        if (lineage.Count < 2 || !ServiceBinaries.Contains(root.Exe) || h.ReportedRoots.Contains(root.Pid))
+        if (root == null)
         {
             return null;
         }
 
-        var below = lineage.Take(lineage.Count - 1).ToList();   // everything under the service
-        var lotl = below.FirstOrDefault(p => LotlBinaries.Contains(p.Exe));
-        // The credential read may come from any process of the subtree under the service (a sibling of the connector too).
-        var subtree = Descendants(h, root.Pid).Where(p => p.CredentialReadAt is { } t && at - t <= Window).ToList();
-        var credential = below.FirstOrDefault(p => p.CredentialReadAt is { } t && at - t <= Window) ?? subtree.FirstOrDefault();
+        foreach (var expired in h.Reported.Where(r => at - r.Value > Window).Select(r => r.Key).ToList())
+        {
+            h.Reported.Remove(expired);
+        }
+
+        if (h.Reported.TryGetValue((root.Pid, root.StartedAt), out _))
+        {
+            return null;   // this service instance already reported this episode
+        }
+
+        // The LotL step and the credential read may come from any process in the service's subtree started in the episode.
+        var subtree = Descendants(h, root.Pid).Where(p => InEpisode(p.StartedAt)).ToList();
+        var lotl = lineage.Where(p => p != root).FirstOrDefault(p => LotlBinaries.Contains(p.Exe)) ?? subtree.FirstOrDefault(p => LotlBinaries.Contains(p.Exe));
+        var credential = lineage.Where(p => p != root).FirstOrDefault(p => p.CredentialReadAt is { } t && InEpisode(t))
+                         ?? subtree.FirstOrDefault(p => p.CredentialReadAt is { } t && InEpisode(t));
         if (lotl == null || credential == null)
         {
             return null;
         }
 
-        h.ReportedRoots.Add(root.Pid);
+        h.Reported[(root.Pid, root.StartedAt)] = at;
         string chain = string.Join(" -> ", Enumerable.Reverse(lineage).Select(p => $"{(p.Exe.Length > 0 ? p.Exe : "?")}({p.Pid})"));
         return new BehavioralFinding
         {
             Kind = Kind,
             Source = host,
             Score = 90,
-            Summary = $"{root.Exe} spawned {lotl.Exe}, read {credential.CredentialPath}, then connected to {dst}: {chain}",
+            Summary = $"{root.Exe} subtree: {lotl.Exe}({lotl.Pid}) ran, {credential.Exe}({credential.Pid}) read {credential.CredentialPath}, then {connector.Exe}({connector.Pid}) connected to {peer}: {chain}",
             Features = new Dictionary<string, string>
             {
                 ["host"] = host,
                 ["service"] = root.Exe,
-                ["lotlBinary"] = lotl.Exe,
+                ["lotlBinary"] = $"{lotl.Exe}({lotl.Pid})",
                 ["credentialPath"] = credential.CredentialPath!,
-                ["destination"] = dst,
+                ["credentialReader"] = $"{credential.Exe}({credential.Pid})",
+                ["destination"] = peer,
                 ["lineage"] = chain,
                 ["depth"] = lineage.Count.ToString(CultureInfo.InvariantCulture)
             }
@@ -236,6 +255,100 @@ public sealed class ProcessLineageTracker
         }
     }
 
+    /// <summary>FILE.READ / FILE.OPEN / FILE.ACCESS, or any FILE.* event whose access/op/mode says read.</summary>
+    private static bool IsReadAccess(string name, Dictionary<string, string> kv)
+    {
+        if (Get(kv, "access", "op", "operation", "mode") is { } access)
+        {
+            return access.Contains("read", StringComparison.OrdinalIgnoreCase) || access is "r" or "rw" or "r+";
+        }
+
+        return name.EndsWith(".READ", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".OPEN", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".ACCESS", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>An outbound connection that succeeded: no failure word in the event or its result, not inbound.</summary>
+    private static bool IsSuccessfulOutbound(string name, Dictionary<string, string> kv)
+    {
+        if (FailureWords.Any(w => name.Contains(w, StringComparison.OrdinalIgnoreCase)) ||
+            name.Contains("ACCEPT", StringComparison.OrdinalIgnoreCase) || name.Contains("LISTEN", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (Get(kv, "result", "status", "outcome") is { } result &&
+            (FailureWords.Any(w => result.Contains(w, StringComparison.OrdinalIgnoreCase)) || result is "0" or "false"))
+        {
+            return false;
+        }
+
+        return Get(kv, "direction", "dir") is not { } dir || dir.StartsWith("out", StringComparison.OrdinalIgnoreCase) ||
+               dir.Equals("egress", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The connection's peer when it is a public IP. A name without an IP is unknown scope, never assumed public.</summary>
+    private static string? PublicPeer(Dictionary<string, string> kv)
+    {
+        foreach (string? candidate in new[] { Get(kv, "dst_ip", "dest_ip", "remote_ip", "daddr"), Get(kv, "dst", "dest", "remote") })
+        {
+            if (candidate != null && ParseIp(candidate) is { } ip)
+            {
+                return IsPublic(ip) ? (Get(kv, "dst", "dest", "remote") is { } named && named != candidate ? $"{named} ({ip})" : ip.ToString()) : null;
+            }
+        }
+
+        return null;
+    }
+
+    private static IPAddress? ParseIp(string endpoint)
+    {
+        string s = endpoint.Trim();
+        if (s.StartsWith('['))
+        {
+            int close = s.IndexOf(']');
+            if (close < 0)
+            {
+                return null;
+            }
+
+            string port = s[(close + 1)..];
+            if (port.Length > 0 && !(port[0] == ':' && int.TryParse(port.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out _)))
+            {
+                return null;
+            }
+
+            s = s[1..close];
+        }
+        else if (s.Count(c => c == ':') == 1)
+        {
+            s = s[..s.IndexOf(':')];   // IPv4 (or name) with port; more colons = bare IPv6
+        }
+
+        return IPAddress.TryParse(s, out var ip) ? ip : null;
+    }
+
+    private static bool IsPublic(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+        {
+            return false;
+        }
+
+        byte[] b = ip.GetAddressBytes();
+        if (b.Length == 4)
+        {
+            return !(b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) ||
+                     (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || b[0] == 0 || b[0] >= 224);
+        }
+
+        return !(ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal || ip.IsIPv6Multicast);
+    }
+
     private Host HostFor(string host, DateTimeOffset now)
     {
         if (!_hosts.TryGetValue(host, out var h))
@@ -256,6 +369,7 @@ public sealed class ProcessLineageTracker
         return h;
     }
 
+    /// <summary>key=value tokens; the last occurrence wins (metadata the server appends overrides the client's text).</summary>
     private static Dictionary<string, string> Parse(string? payload)
     {
         var kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -268,7 +382,7 @@ public sealed class ProcessLineageTracker
         {
             foreach (Match m in Token.Matches(payload))
             {
-                kv.TryAdd(m.Groups["k"].Value, m.Groups["v"].Value.Trim('"'));
+                kv[m.Groups["k"].Value] = m.Groups["v"].Value.Trim('"');
             }
         }
         catch (RegexMatchTimeoutException)
@@ -295,41 +409,19 @@ public sealed class ProcessLineageTracker
     }
 
     private static string? CredentialPathIn(string text)
-        => CredentialPaths.FirstOrDefault(p => text.Contains(p, StringComparison.OrdinalIgnoreCase)) is { } hit
-            ? text.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(t => t.Contains(hit, StringComparison.OrdinalIgnoreCase)) ?? hit
-            : null;
-
-    private static bool IsPublic(string dst)
     {
-        string host = dst.Split(':')[0];
-        if (dst.Count(c => c == ':') > 1)
+        foreach (string token in text.Replace('\\', '/').Split([' ', '\t', '"', '\''], StringSplitOptions.RemoveEmptyEntries))
         {
-            host = dst.Trim('[', ']');   // IPv6
+            foreach (string p in CredentialPaths)
+            {
+                if (token.Contains(p, StringComparison.OrdinalIgnoreCase) ||
+                    (p[1] == '.' && token.StartsWith(p[1..], StringComparison.OrdinalIgnoreCase)))   // relative dotfile: ".env", ".aws/credentials"
+                {
+                    return token;
+                }
+            }
         }
 
-        if (!IPAddress.TryParse(host, out var ip))
-        {
-            return !host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) && !host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) &&
-                   host.Contains('.');   // a DNS name: outbound unless clearly internal
-        }
-
-        if (ip.IsIPv4MappedToIPv6)
-        {
-            ip = ip.MapToIPv4();
-        }
-
-        if (IPAddress.IsLoopback(ip))
-        {
-            return false;
-        }
-
-        byte[] b = ip.GetAddressBytes();
-        if (b.Length == 4)
-        {
-            return !(b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) ||
-                     (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || b[0] == 0);
-        }
-
-        return !(ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal);
+        return null;
     }
 }
