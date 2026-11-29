@@ -89,8 +89,10 @@ public class LogQueryTimeWindowTests
         var (controller, store) = Create();
 
         var result = await controller.Query(new QueryLogsRequest { ToUtc = DateTimeOffset.MinValue });
+        var offsetResult = await controller.Query(new QueryLogsRequest { ToUtc = new DateTimeOffset(1, 1, 1, 12, 0, 0, TimeSpan.FromHours(-12)) });
 
         Assert.IsType<BadRequestObjectResult>(result);
+        Assert.IsType<BadRequestObjectResult>(offsetResult);
         Assert.Null(store.Last);
     }
 
