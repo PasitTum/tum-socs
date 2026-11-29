@@ -183,8 +183,11 @@ namespace Tum.Log.Infrastructure.Decoders
             }
         }
 
-        /// <summary>Spaces would break the key=value message: they become underscores.</summary>
-        private static string Token(string value) => value.Trim().Replace(' ', '_');
+        /// <summary>
+        /// A value can't break or forge the key=value message: spaces become underscores and '=' becomes U+2261
+        /// (a tool named "egress_volume=high" stays one inert token).
+        /// </summary>
+        private static string Token(string value) => value.Trim().Replace(' ', '_').Replace('=', '\u2261');
 
         private static JsonElement? Find(JsonElement root, string[] path)
         {
