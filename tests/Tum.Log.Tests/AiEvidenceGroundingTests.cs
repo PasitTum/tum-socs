@@ -154,6 +154,15 @@ public sealed partial class AiThreatAnalyzerTests
     }
 
     [Fact]
+    public async Task A_Citation_Container_That_Is_Not_An_Array_Is_Kept_As_Ungrounded()
+    {
+        var result = await AnalyzeWithModelOutput(new { summary = "s", evidenceRefs = new { logId = "evt-forged" } });
+
+        Assert.False(Assert.Single(result.EvidenceRefs).Grounded);
+        Assert.True(result.HasUngroundedClaims);
+    }
+
+    [Fact]
     public async Task A_Malformed_Citation_Entry_Is_Kept_As_Ungrounded()
     {
         var result = await AnalyzeWithModelOutput(new
