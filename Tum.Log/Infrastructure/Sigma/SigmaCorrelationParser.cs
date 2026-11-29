@@ -108,7 +108,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             if (!hasType)
             {
-                throw new ArgumentException("correlation.type is required and must be 'event_count' or 'value_count'.");
+                throw new ArgumentException("correlation.type is required and must be event_count, value_count, temporal or temporal_ordered.");
             }
 
             return correlation;
@@ -233,7 +233,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             if (!hasType)
             {
-                throw new ArgumentException("correlation.type is required and must be 'event_count' or 'value_count'.");
+                throw new ArgumentException("correlation.type is required and must be event_count, value_count, temporal or temporal_ordered.");
             }
 
             return correlation;
@@ -246,6 +246,23 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return "correlation.rules must reference at least one rule";
             if (correlation.Timespan <= TimeSpan.Zero)
                 return "correlation.timespan must be a positive duration such as 5m";
+
+            if (correlation.Type is SigmaCorrelationType.Temporal or SigmaCorrelationType.TemporalOrdered)
+            {
+                // Temporal correlations fire when all referenced rules occur; no count condition is involved.
+                if (correlation.Rules.Count < 2)
+                    return "temporal correlations must reference at least two rules";
+                if (correlation.Rules.Distinct(StringComparer.OrdinalIgnoreCase).Count() != correlation.Rules.Count)
+                    return "temporal correlations must not reference the same rule twice";
+                foreach (string field in correlation.GroupBy)
+                {
+                    if (!SigmaFieldMap.TryResolve(field, out _))
+                        return $"correlation.group-by field '{field}' is not a known log field";
+                }
+
+                return null;
+            }
+
             if (!correlation.Condition.HasLowerBound)
                 return "correlation.condition needs gt, gte or eq (absence of events cannot be detected in streaming mode)";
 
@@ -334,8 +351,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         {
             "event_count" => SigmaCorrelationType.EventCount,
             "value_count" => SigmaCorrelationType.ValueCount,
-            "temporal" or "temporal_ordered" => throw new ArgumentException(
-                $"Correlation type '{value}' is not supported yet; supported types are event_count and value_count."),
+            "temporal" => SigmaCorrelationType.Temporal,
+            "temporal_ordered" => SigmaCorrelationType.TemporalOrdered,
             _ => throw new ArgumentException($"Unknown correlation type '{value}'.")
         };
 
