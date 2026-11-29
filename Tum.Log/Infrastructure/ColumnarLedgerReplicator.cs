@@ -29,6 +29,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private readonly string _checkpointPath;
         private readonly int _batchSize;
         private readonly ILogger _logger;
+        private readonly SemaphoreSlim _gate = new(1, 1);
         private bool _initialized;
 
         public ColumnarLedgerReplicator(
@@ -60,6 +61,64 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// Throws if the sink is unreachable; the checkpoint is then unchanged and the batch is retried.
         /// </summary>
         public async Task<int> ReplicateBatchAsync(CancellationToken cancellationToken = default)
+        {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await ReplicateBatchLockedAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Stops replication until the returned handle is disposed: waits for an in-flight batch to finish and
+        /// keeps new ones from starting. A ledger purge holds this so no batch can re-insert purged rows.
+        /// </summary>
+        public async Task<IAsyncDisposable> PauseAsync(CancellationToken cancellationToken = default)
+        {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return new GateRelease(_gate);
+        }
+
+        /// <summary>
+        /// Empties the sink and forgets the checkpoint, so the projection matches a purged ledger and later
+        /// replication starts from the beginning of whatever the ledger then holds. Call only while paused.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">Replication is not paused.</exception>
+        public async Task ResetProjectionAsync(CancellationToken cancellationToken = default)
+        {
+            if (_gate.CurrentCount != 0)
+            {
+                throw new InvalidOperationException("Pause replication (PauseAsync) before resetting the projection.");
+            }
+
+            await _sink.TruncateAsync(cancellationToken).ConfigureAwait(false);
+            if (File.Exists(_checkpointPath))
+            {
+                File.Delete(_checkpointPath);
+            }
+
+            Checkpoint = null;
+            _logger.LogWarning("Reset {Sink} projection and replication checkpoint (ledger purge).", _sink.SinkType);
+        }
+
+        private sealed class GateRelease : IAsyncDisposable
+        {
+            private SemaphoreSlim? _gate;
+
+            public GateRelease(SemaphoreSlim gate) => _gate = gate;
+
+            public ValueTask DisposeAsync()
+            {
+                Interlocked.Exchange(ref _gate, null)?.Release();
+                return ValueTask.CompletedTask;
+            }
+        }
+
+        private async Task<int> ReplicateBatchLockedAsync(CancellationToken cancellationToken)
         {
             if (!_initialized)
             {

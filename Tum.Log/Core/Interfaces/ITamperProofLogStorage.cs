@@ -14,6 +14,11 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
     /// Storage engine for immutable, tamper-evident log records chained via SHA-256 Merkle proofs,
     /// enforcing 90-day WORM retention under Thai Computer Crime Act B.E. 2560 Section 26.
     /// </summary>
+    /// <summary>A chain-integrity verdict together with the newest entries of the state that was verified.</summary>
+    /// <param name="ChainIntact">True if the whole chain verified.</param>
+    /// <param name="RecentEntries">Newest entries of the verified state, newest first (empty for a genesis ledger).</param>
+    public sealed record LedgerVerificationSnapshot(bool ChainIntact, IReadOnlyList<TumLogEntry> RecentEntries);
+
     public interface ITamperProofLogStorage
     {
         /// <summary>
@@ -42,6 +47,18 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>List of recent log entries.</returns>
         Task<IReadOnlyList<TumLogEntry>> GetRecentEntriesAsync(int count = 100, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Verifies the chain and returns the newest entries of that same verified state, so a reported head
+        /// hash / Merkle root always belongs to the ledger the verdict describes (no append can land between).
+        /// The default implementation is two calls and is only as consistent as the storage makes it;
+        /// implementations with a write lock should override it to do both under one lock.
+        /// </summary>
+        /// <param name="recentCount">Maximum recent entries to return, newest first.</param>
+        /// <param name="cancellationToken">A cancellation token.</param>
+        async Task<LedgerVerificationSnapshot> VerifyChainWithRecentEntriesAsync(int recentCount, CancellationToken cancellationToken = default)
+            => new(await VerifyChainIntegrityAsync(cancellationToken).ConfigureAwait(false),
+                   await GetRecentEntriesAsync(recentCount, cancellationToken).ConfigureAwait(false));
 
         /// <summary>
         /// Generates a standardized audit report export for regulatory submission to the Thai Ministry of Digital Economy and Society (MDES).

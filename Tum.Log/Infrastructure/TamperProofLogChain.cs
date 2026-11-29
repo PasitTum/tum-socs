@@ -152,26 +152,46 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         }
 
         /// <inheritdoc />
-        public async Task<IReadOnlyList<TumLogEntry>> GetRecentEntriesAsync(int count = 100, CancellationToken cancellationToken = default)
+        public async Task<LedgerVerificationSnapshot> VerifyChainWithRecentEntriesAsync(int recentCount, CancellationToken cancellationToken = default)
         {
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                int available = Math.Min(_recentEntries.Count, _recentCapacity);
-                int take = Math.Min(Math.Max(count, 0), available);
-                if (take == 0)
-                {
-                    return Array.Empty<TumLogEntry>();
-                }
-
-                var slice = _recentEntries.GetRange(_recentEntries.Count - take, take);
-                slice.Reverse();
-                return slice.AsReadOnly();
+                bool intact = await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
+                return new LedgerVerificationSnapshot(intact, RecentEntriesLocked(recentCount));
             }
             finally
             {
                 _lock.Release();
             }
+        }
+
+        /// <inheritdoc />
+        public async Task<IReadOnlyList<TumLogEntry>> GetRecentEntriesAsync(int count = 100, CancellationToken cancellationToken = default)
+        {
+            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return RecentEntriesLocked(count);
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        private IReadOnlyList<TumLogEntry> RecentEntriesLocked(int count)
+        {
+            int available = Math.Min(_recentEntries.Count, _recentCapacity);
+            int take = Math.Min(Math.Max(count, 0), available);
+            if (take == 0)
+            {
+                return Array.Empty<TumLogEntry>();
+            }
+
+            var slice = _recentEntries.GetRange(_recentEntries.Count - take, take);
+            slice.Reverse();
+            return slice.AsReadOnly();
         }
 
         /// <inheritdoc />
