@@ -1151,6 +1151,55 @@ public sealed class AiThreatAnalyzerTests
         public override long Length => throw new NotSupportedException();
     }
 
+    [Fact]
+    public async Task Connection_Tests_Keep_Limit_Statuses_But_Report_Dropped_Connections_As_Failed_Probes()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            // Oversized probe response: a limit, so it surfaces as 502 rather than Success=false.
+            var big = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[8192]) }));
+            var bigService = await KeyedOllama(dir, big, new Dictionary<string, string?> { ["Ai:MaxResponseBytes"] = "1024" });
+            var tooLarge = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => bigService.TestConnectionAsync());
+            Assert.Equal(502, tooLarge.StatusCode);
+            Assert.True(tooLarge.IsLimit);
+
+            // Connection dropped mid-body: an upstream failure, so analysis gets 503 and the probe reports failure.
+            var dropped = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new DroppingStream()) }));
+            string dir2 = CreateTempDir();
+            try
+            {
+                var droppedService = await KeyedOllama(dir2, dropped);
+                var analyzeError = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => droppedService.AnalyzeAsync(InlineEvent()));
+                Assert.Equal(503, analyzeError.StatusCode);
+                Assert.False(analyzeError.IsLimit);
+                Assert.False((await droppedService.TestConnectionAsync()).Success);
+            }
+            finally
+            {
+                CleanupDir(dir2);
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    private sealed class DroppingStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("The response ended prematurely.");
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     [Theory]
     [InlineData("critical", "medium", "Critical", "Medium")]
     [InlineData("CATASTROPHIC", "very sure", "Unknown", "Low")]
