@@ -137,7 +137,8 @@ public sealed class AuthController : ControllerBase
                 {
                     Title = "Logout could not be completed",
                     // This bearer is already rejected here, so a retry of /logout would get 401: point clients at the
-                    // anonymous RFC 7009 endpoint. The server also keeps retrying the write in the background.
+                    // anonymous RFC 7009 endpoint. A revocation held in memory is also retried on a 5 s timer, but a
+                    // client that gets 503 should still retry: a token never recorded here is not covered by that.
                     Detail = ex.Message + " Retry with POST /oauth2/revoke (token=<this token>).",
                     Status = StatusCodes.Status503ServiceUnavailable
                 });

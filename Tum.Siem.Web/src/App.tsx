@@ -105,8 +105,10 @@ export const App: React.FC = () => {
     localStorage.setItem('tum_siem_lang', newLang);
   };
 
+  const [revocationIncomplete, setRevocationIncomplete] = useState(false);
   const handleLogout = useCallback(() => {
-    siemApi.logout();
+    setRevocationIncomplete(false);
+    void siemApi.logout().then((complete) => setRevocationIncomplete(!complete));
     setUser(null);
   }, []);
 
@@ -417,11 +419,20 @@ export const App: React.FC = () => {
 
   if (!user) {
     return (
-      <LoginPage
-        onLoginSuccess={handleLoginSuccess}
-        lang={lang}
-        onLanguageChange={handleLanguageChange}
-      />
+      <>
+        {revocationIncomplete && (
+          <div role="alert" className="bg-amber-500/15 border-b border-amber-500/40 text-amber-200 text-sm px-4 py-2 text-center">
+            {lang === 'th'
+              ? 'ออกจากระบบบนอุปกรณ์นี้แล้ว แต่เซิร์ฟเวอร์ยังยืนยันการเพิกถอนโทเค็นไม่สำเร็จ เซสชันอาจยังใช้งานได้จนกว่าจะหมดอายุ โปรดแจ้งผู้ดูแลระบบ'
+              : 'Signed out on this device, but the server could not confirm token revocation. The session may stay valid until it expires; tell your administrator.'}
+          </div>
+        )}
+        <LoginPage
+          onLoginSuccess={handleLoginSuccess}
+          lang={lang}
+          onLanguageChange={handleLanguageChange}
+        />
+      </>
     );
   }
 

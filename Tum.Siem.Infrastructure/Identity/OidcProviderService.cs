@@ -135,6 +135,9 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
     private long _revokedJtisFileStamp = long.MinValue;
     private long _issuersFileStamp = long.MinValue;
     private volatile bool _revocationPersistPending;
+    // Retries an unwritten revocation on its own, so it does not depend on this instance receiving authenticated
+    // requests before a restart would drop it from memory.
+    private readonly ITimer? _pendingRevocationTimer;
     private long _nextPendingPersistAttemptTicks;
     private const string AccountIdClaim = "aid";
     private bool _disposed;
@@ -170,6 +173,11 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             _revokedJtisFilePath = Path.Combine(storageDirectory, RevokedJtisFileName);
             _issuedIssuersFilePath = Path.Combine(storageDirectory, IssuedIssuersFileName);
             LoadPersistedTokenMetadata();
+            _pendingRevocationTimer = _timeProvider.CreateTimer(
+                static state => ((OidcProviderService)state!).RetryPendingRevocationPersist(),
+                this,
+                TimeSpan.FromSeconds(5),
+                TimeSpan.FromSeconds(5));
         }
 
         _signingRsa = LoadOrCreateSigningKey(storageDirectory);
@@ -651,6 +659,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         }
 
         _disposed = true;
+        _pendingRevocationTimer?.Dispose();
         _signingRsa.Dispose();
         _publicRsa.Dispose();
     }
@@ -1692,11 +1701,12 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
     /// <summary>
     /// Retries an unwritten revocation (one answered with 503) without waiting for the client: a logout retry may
-    /// never reach the endpoint, because this process already rejects the revoked token. Throttled to every 5 s.
+    /// never reach the endpoint, because this process already rejects the revoked token. Runs from a 5 s timer and
+    /// on token validation, throttled to every 5 s.
     /// </summary>
     private void RetryPendingRevocationPersist()
     {
-        if (!_revocationPersistPending)
+        if (_disposed || !_revocationPersistPending)
         {
             return;
         }
