@@ -191,12 +191,15 @@ export const siemApi = {
     return handleResponse<TumLogEntry[]>(res);
   },
 
-  async queryLogs(query = '*', limit = 100, offset = 0): Promise<EventQueryResult> {
+  async queryLogs(query = '*', limit = 100, offset = 0, fromUtc?: string, toUtc?: string): Promise<EventQueryResult> {
     const params = new URLSearchParams({
       query,
       limit: limit.toString(),
       offset: offset.toString(),
     });
+    // Without fromUtc the server searches its default window (last 24h); queries are never unbounded.
+    if (fromUtc) params.set('fromUtc', fromUtc);
+    if (toUtc) params.set('toUtc', toUtc);
     const res = await fetch(`${API_BASE}/logs/query?${params.toString()}`, {
       headers: { ...getAuthHeader() },
     });
