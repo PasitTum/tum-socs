@@ -37,8 +37,15 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
     internal const int MinTokenLength = 24;
     internal const double MinEntropy = 4.5;
     internal const int MaxSources = 50_000;
+    internal static readonly TimeSpan History = TimeSpan.FromDays(7);
 
-    private static readonly Regex TokenSplit = new(@"[\s""'<>(),;&|?=]+", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
+    /// <summary>Failure timestamps kept per source: counts saturate past the thresholds, so this bounds memory and work.</summary>
+    internal const int MaxFailuresPerSource = 2 * LowSlow7d;
+
+    private static readonly Regex TokenSplit = new(@"[\s""'<>(),;&|?]+", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
+
+    // Key separators: '=' followed by more token ("data=QUJD"), never trailing base64 padding ("QUJD==").
+    private static readonly Regex KeySplit = new(@"=+(?=[^=])", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     private static readonly Regex Base64Token = new(@"^[A-Za-z0-9+/]{40,}={0,2}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     private static readonly Regex HexToken = new(@"^[0-9a-fA-F]{48,}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     private static readonly string[] FailureMarkers = ["FAIL", "DENIED", "INVALID", "UNAUTHORIZED", "REJECT"];
@@ -46,11 +53,11 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
     private sealed class SourceState
     {
         public readonly Queue<DateTimeOffset> Recent = new();         // last CadenceWindow arrivals (any event)
-        public readonly Queue<DateTimeOffset> Failures = new();       // failure arrivals within 7 d
+        public readonly List<DateTimeOffset> Failures = new();        // failure times, sorted, within History of the newest, capped
         public DateTimeOffset LastSeen;
         public DateTimeOffset? CadenceReportedUntil;
-        public bool BurstSeen;
-        public bool LowSlowReported;
+        public DateTimeOffset? LastBurstAt;                            // end of the latest burst; suppresses while within History
+        public DateTimeOffset? LowSlowReportedAt;                      // newest failure when reported; rearms once it expired
     }
 
     private readonly Dictionary<string, SourceState> _sources = new(StringComparer.OrdinalIgnoreCase);
@@ -114,41 +121,92 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
                 });
             }
 
-            if (IsFailure(entry))
+            if (IsFailure(entry) && LowAndSlow(state, at, source) is { } slow)
             {
-                state.Failures.Enqueue(at);
-                while (state.Failures.Count > 0 && at - state.Failures.Peek() > TimeSpan.FromDays(7))
-                {
-                    state.Failures.Dequeue();
-                }
-
-                int inBurstWindow = state.Failures.Count(t => at - t <= BurstWindow);
-                state.BurstSeen |= inBurstWindow >= BurstCount;
-                int in24h = state.Failures.Count(t => at - t <= TimeSpan.FromHours(24));
-                int in7d = state.Failures.Count;
-
-                // Bursts are Sigma's job; this catches the attacker who never forms one.
-                if (!state.BurstSeen && !state.LowSlowReported && (in24h >= LowSlow24h || in7d >= LowSlow7d))
-                {
-                    state.LowSlowReported = true;
-                    findings.Add(new BehavioralFinding
-                    {
-                        Kind = BehavioralFindingKinds.LowAndSlow,
-                        Source = source,
-                        Score = Math.Min(100, 50 + in24h + in7d / 4.0),
-                        Summary = $"{in24h} failures in 24 h / {in7d} in 7 d, never {BurstCount} within {BurstWindow.TotalMinutes:F0} min: paced under burst thresholds",
-                        Features = new Dictionary<string, string>
-                        {
-                            ["failures24h"] = in24h.ToString(CultureInfo.InvariantCulture),
-                            ["failures7d"] = in7d.ToString(CultureInfo.InvariantCulture),
-                            ["maxInBurstWindow"] = inBurstWindow.ToString(CultureInfo.InvariantCulture)
-                        }
-                    });
-                }
+                findings.Add(slow);
             }
         }
 
         return findings;
+    }
+
+    /// <summary>
+    /// Records a failure and reports low-and-slow pacing. Works on event time in sorted order, so a late (out-of-order)
+    /// event neither forms a fake burst nor counts stale history; per-source work and memory are bounded by
+    /// <see cref="MaxFailuresPerSource"/>.
+    /// </summary>
+    private static BehavioralFinding? LowAndSlow(SourceState state, DateTimeOffset at, string source)
+    {
+        var failures = state.Failures;
+        int index = failures.BinarySearch(at);
+        index = index < 0 ? ~index : index;
+        failures.Insert(index, at);
+
+        DateTimeOffset newest = failures[^1];
+        int expired = 0;
+        while (expired < failures.Count && newest - failures[expired] > History)
+        {
+            expired++;
+        }
+
+        expired = Math.Max(expired, failures.Count - MaxFailuresPerSource);
+        failures.RemoveRange(0, expired);
+        index -= expired;
+        if (index < 0)
+        {
+            return null;   // a late event older than the history window
+        }
+
+        // A burst: BurstCount consecutive failures (in time order) spanning at most BurstWindow, including this one.
+        for (int start = Math.Max(0, index - BurstCount + 1); start <= index && start + BurstCount - 1 < failures.Count; start++)
+        {
+            DateTimeOffset end = failures[start + BurstCount - 1];
+            if (end - failures[start] <= BurstWindow && (state.LastBurstAt is null || end > state.LastBurstAt))
+            {
+                state.LastBurstAt = end;
+            }
+        }
+
+        if (state.LowSlowReportedAt is { } reported && failures[0] > reported)
+        {
+            state.LowSlowReportedAt = null;   // the reported episode has left the history: a new one may be reported
+        }
+
+        bool burstInHistory = state.LastBurstAt is { } burst && newest - burst <= History;
+        int in24h = failures.Count(t => newest - t <= TimeSpan.FromHours(24));
+        int in7d = failures.Count;
+
+        // Bursts are Sigma's job; this catches the attacker who never forms one.
+        if (burstInHistory || state.LowSlowReportedAt is not null || (in24h < LowSlow24h && in7d < LowSlow7d))
+        {
+            return null;
+        }
+
+        state.LowSlowReportedAt = newest;
+        int peak = 0;
+        for (int lo = 0, hi = 0; hi < failures.Count; hi++)
+        {
+            while (failures[hi] - failures[lo] > BurstWindow)
+            {
+                lo++;
+            }
+
+            peak = Math.Max(peak, hi - lo + 1);
+        }
+
+        return new BehavioralFinding
+        {
+            Kind = BehavioralFindingKinds.LowAndSlow,
+            Source = source,
+            Score = Math.Min(100, 50 + in24h + in7d / 4.0),
+            Summary = $"{in24h} failures in 24 h / {in7d} in 7 d, never {BurstCount} within {BurstWindow.TotalMinutes:F0} min: paced under burst thresholds",
+            Features = new Dictionary<string, string>
+            {
+                ["failures24h"] = in24h.ToString(CultureInfo.InvariantCulture),
+                ["failures7d"] = in7d.ToString(CultureInfo.InvariantCulture),
+                ["maxInBurstWindow"] = peak.ToString(CultureInfo.InvariantCulture)
+            }
+        };
     }
 
     private SourceState StateFor(string source, DateTimeOffset at)
@@ -176,7 +234,7 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
         var times = arrivals.OrderBy(t => t).ToList();
         var gaps = times.Zip(times.Skip(1), (a, b) => (b - a).TotalMilliseconds).ToList();
         double mean = gaps.Average();
-        if (mean <= 0 || mean > MaxMachineMeanGap.TotalMilliseconds)
+        if (mean <= 0 || mean >= MaxMachineMeanGap.TotalMilliseconds)
         {
             return null;
         }
@@ -205,7 +263,7 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
         string[] tokens;
         try
         {
-            tokens = TokenSplit.Split(text);
+            tokens = TokenSplit.Split(text).SelectMany(t => KeySplit.Split(t)).ToArray();
         }
         catch (RegexMatchTimeoutException)
         {
@@ -235,10 +293,11 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
     {
         try
         {
-            // Exact SHA-256/512 lengths are file or record hashes (FIM, ledger), not encoded payloads.
-            if (HexToken.IsMatch(token) && token.Length is not (64 or 128))
+            if (HexToken.IsMatch(token))
             {
-                return "hex";
+                // Exact SHA-256/512 lengths are file or record hashes (FIM, ledger), not encoded payloads, in any case
+                // mix: checked before base64, which would otherwise accept a digest with one upper-case letter.
+                return token.Length is 64 or 128 ? "none" : "hex";
             }
 
             if (Base64Token.IsMatch(token) && token.Length % 4 == 0 &&

@@ -119,6 +119,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 ClientIp = processed.ClientIp,
                 Environment = processed.Environment,
                 StandardAction = "BEHAVIORAL_" + finding.Kind.ToUpperInvariant().Replace('-', '_'),
+                TimestampUtc = processed.TimestampUtc,   // the event's time, so a backfilled event lands right on the timeline
                 LogEntry = processed
             };
             _ = Task.Run(async () =>
