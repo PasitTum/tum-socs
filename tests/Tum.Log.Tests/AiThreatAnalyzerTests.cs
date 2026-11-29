@@ -1112,6 +1112,59 @@ public sealed class AiThreatAnalyzerTests
         }
     }
 
+    [Fact]
+    public async Task An_Unreadable_Key_Blocks_Calls_And_Stays_Bound_To_Its_Destination()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            await SaveKeyedConfig(CreateService(dir));
+            var wrongKey = new Dictionary<string, string?> { ["TUM_AI_KEY_ENCRYPTION_KEY"] = Convert.ToBase64String(new byte[32]) };
+            var service = CreateService(dir, configValues: wrongKey);
+
+            await Assert.ThrowsAsync<AiProviderUnconfiguredException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+            await Assert.ThrowsAsync<AiProviderUnconfiguredException>(() => service.TestConnectionAsync());
+
+            // Re-pointing the endpoint without a new key would hand the old ciphertext to the new host later.
+            var moved = await Assert.ThrowsAsync<AiProviderValidationException>(() => service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "openai-compatible",
+                BaseUrl = "https://attacker.example.net",
+                Model = "m"
+            }));
+            Assert.Contains("bound to the provider and endpoint", moved.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task An_Empty_Environment_Key_Falls_Back_To_The_Configured_Key()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string configured = Convert.ToBase64String(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
+            var emptyEnv = new Dictionary<string, string?> { ["TUM_AI_KEY_ENCRYPTION_KEY"] = "", ["Siem:Ai:KeyEncryptionKey"] = configured };
+            await SaveKeyedConfig(CreateService(dir, configValues: emptyEnv));
+
+            Assert.False(File.Exists(Path.Combine(dir, "ai_key_encryption.key")));
+            var reloaded = CreateService(dir, configValues: new Dictionary<string, string?> { ["Siem:Ai:KeyEncryptionKey"] = configured });
+            Assert.True(reloaded.GetConfig().HasApiKey);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
     [Theory]
     [InlineData("critical", "medium", "Critical", "Medium")]
     [InlineData("CATASTROPHIC", "very sure", "Unknown", "Low")]

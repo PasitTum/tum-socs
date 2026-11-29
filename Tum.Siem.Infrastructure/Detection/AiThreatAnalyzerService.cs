@@ -193,8 +193,15 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             var next = BuildValidatedConfig(request, _currentConfig, now);
             EnsureNetworkAllowed(next.BaseUrl);
 
-            // A new key or an explicit clear replaces an unreadable stored key; otherwise it stays as it was.
+            // A new key or an explicit clear replaces an unreadable stored key; otherwise it stays as it was, and stays
+            // bound to the destination it was entered for (it would decrypt again once the encryption key returns).
             bool keyReplaced = request.ClearApiKey || !string.IsNullOrWhiteSpace(request.ApiKey);
+            if (!keyReplaced && _unreadableStoredApiKey != null && !IsSameKeyDestination(_currentConfig, next.Provider, next.BaseUrl))
+            {
+                throw new AiProviderValidationException(
+                    "The stored API key is bound to the provider and endpoint it was entered for. Re-enter the API key (or clear it) when changing Provider or BaseUrl.");
+            }
+
             string? storedApiKey = next.ApiKey != null
                 ? ProtectApiKey(next.ApiKey)
                 : keyReplaced ? null : _unreadableStoredApiKey;
@@ -248,6 +255,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             effectiveConfig = overrideRequest != null
                 ? BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc)
                 : _currentConfig;
+        }
+
+        bool usesStoredKey = overrideRequest == null || (!overrideRequest.ClearApiKey && string.IsNullOrWhiteSpace(overrideRequest.ApiKey));
+        if (usesStoredKey)
+        {
+            EnsureStoredKeyReadable();
         }
 
         string endpoint = ResolveCompletionEndpoint(effectiveConfig.Provider, effectiveConfig.BaseUrl, effectiveConfig.Model);
@@ -348,6 +361,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             throw new AiProviderUnconfiguredException(
                 "AI Threat Analyzer is not configured or disabled. Configure an enabled AI provider via PUT /api/ai/config before requesting analysis.");
         }
+
+        EnsureStoredKeyReadable();
 
         string mode = string.IsNullOrWhiteSpace(request.Mode)
             ? "batch"
@@ -1147,12 +1162,26 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         _storeLoaded = true;
     }
 
+    /// <summary>
+    /// A stored key that cannot be decrypted blocks every provider call (keyed or not), so nothing silently runs
+    /// without the credential the administrator configured; saving a new key or clearing it lifts the block.
+    /// </summary>
+    private void EnsureStoredKeyReadable()
+    {
+        if (_unreadableStoredApiKey != null)
+        {
+            throw new AiProviderUnconfiguredException(
+                $"The stored AI provider API key cannot be decrypted (different {SecretProtector.KeyEnvironmentVariable}, or the value was altered). Restore the encryption key, or re-enter or clear the API key.");
+        }
+    }
+
     private string? ProtectApiKey(string? apiKey)
         => string.IsNullOrEmpty(apiKey) ? null : _secretProtector.Protect(apiKey, ApiKeyPurpose);
 
     /// <summary>
     /// Plaintext of a stored key. Legacy plaintext is accepted once and flagged for re-encryption. A value that does
-    /// not decrypt fails closed: no key is used (keyed providers refuse to run) and the stored value is left as is.
+    /// not decrypt fails closed: every provider call is refused (see <see cref="EnsureStoredKeyReadable"/>) and the
+    /// stored value is left as is.
     /// </summary>
     private string? RevealStoredApiKey(string? stored)
     {

@@ -39,7 +39,8 @@ public sealed class SecretProtector
     /// </summary>
     public static SecretProtector Create(IConfiguration configuration, string storageDirectory)
     {
-        string? configured = configuration[KeyEnvironmentVariable] ?? configuration[KeyConfigKey];
+        // An empty variable (compose passes TUM_AI_KEY_ENCRYPTION_KEY="" by default) counts as unset.
+        string? configured = NonEmpty(configuration[KeyEnvironmentVariable]) ?? NonEmpty(configuration[KeyConfigKey]);
         if (!string.IsNullOrWhiteSpace(configured))
         {
             byte[] key;
@@ -59,22 +60,42 @@ public sealed class SecretProtector
         string path = Path.Combine(storageDirectory, KeyFileName);
         if (!File.Exists(path))
         {
+            // Owner-only from creation (umask can only remove bits), fully written and fsynced under a temporary
+            // name, then published without overwrite: no window where the key is readable, never a partial key.
+            string temp = $"{path}.{Guid.NewGuid():N}.tmp";
             try
             {
-                using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                fs.Write(RandomNumberGenerator.GetBytes(32));
-                fs.Flush(flushToDisk: true);
+                var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+                if (!OperatingSystem.IsWindows())
+                {
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                }
+
+                using (var fs = new FileStream(temp, options))
+                {
+                    fs.Write(RandomNumberGenerator.GetBytes(32));
+                    fs.Flush(flushToDisk: true);
+                }
+
+                File.Move(temp, path, overwrite: false);
             }
             catch (IOException) when (File.Exists(path))
             {
-                // Another process created it first: use theirs.
+                // Another process published its key first: use theirs.
             }
-
-            OutboundHttpSecurity.RestrictUnixFilePermissions(path);
+            finally
+            {
+                if (File.Exists(temp))
+                {
+                    try { File.Delete(temp); } catch { }
+                }
+            }
         }
 
         return new SecretProtector(File.ReadAllBytes(path));
     }
+
+    private static string? NonEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
     public string Protect(string plaintext, string purpose)
     {
