@@ -29,6 +29,9 @@ public interface ISigmaRuleLoaderService
     /// </summary>
     SigmaRule RegisterAiSuggestedFromYaml(string yamlContent);
 
+    /// <summary>The approved benign corpus shipped with the rules (empty if it is missing or empty).</summary>
+    IReadOnlyList<Tum.Trust.Security.Core.Models.Logging.TumLogEntry> GetBenignBaseline();
+
     /// <summary>
     /// Imports and compiles one or more Sigma rules from an uploaded configuration file (.yml, .yaml, .json, .zip).
     /// </summary>
