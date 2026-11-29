@@ -104,6 +104,11 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             if (IsCategoryEnabled(PiiType.SecretOrPassword))
             sanitized = SecretJsonRegex.Replace(sanitized, match =>
             {
+                if (match.Groups[2].Value.StartsWith("[REDACTED", StringComparison.Ordinal))
+                {
+                    return match.Value;   // masked by the first pass: not a second secret
+                }
+
                 string masked = "[REDACTED_SECRET]";
                 detections.Add(new PiiDetectionResult
                 {
@@ -202,10 +207,16 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 7. Emails
+            string beforeEmails = sanitized;
             if (IsCategoryEnabled(PiiType.EmailAddress))
             sanitized = EmailRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
+                if (match.Index > 0 && beforeEmails[match.Index - 1] == '*')
+                {
+                    return raw;   // the tail of an address the first pass already masked (a***z@...)
+                }
+
                 int atIdx = raw.IndexOf('@');
                 if (atIdx > 0)
                 {
