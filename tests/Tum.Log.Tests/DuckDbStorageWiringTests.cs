@@ -102,6 +102,17 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public void Checkpoint_Identity_Is_Case_Sensitive_And_Stable()
+        {
+            var upper = new Tum.Siem.Domain.Configuration.DuckDbStorageOptions { DatabasePath = "analytics/Events.duckdb" };
+            var lower = new Tum.Siem.Domain.Configuration.DuckDbStorageOptions { DatabasePath = "analytics/events.duckdb" };
+            string dir = Path.GetTempPath();
+
+            Assert.NotEqual(upper.CheckpointFileName(dir), lower.CheckpointFileName(dir));   // distinct databases on Linux
+            Assert.Equal(upper.CheckpointFileName(dir), new Tum.Siem.Domain.Configuration.DuckDbStorageOptions { DatabasePath = "analytics/Events.duckdb" }.CheckpointFileName(dir));
+        }
+
+        [Fact]
         public void Invalid_Table_Name_Fails_Start_Up()
             => Assert.Throws<InvalidOperationException>(() => BuildProvider(new Dictionary<string, string?>
             {

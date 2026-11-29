@@ -5,7 +5,7 @@
 - Build: `tum-trust/tum-opensiem:2.0.0` built from `develop` (includes the ClickHouse healthcheck fix), root `docker-compose.yml` stack (appliance + `clickhouse/clickhouse-server`)
 - Host: single Windows 11 workstation, Docker Desktop (WSL 2), 16 logical CPUs, 19.5 GiB available to Docker; other unrelated containers were running on the same host
 - Load: `tests/stress-test/stress-test-50k-eps.mjs` with `TARGET_EPS=500`, 7200 s, UDP syslog to `127.0.0.1:514`
-- Sampling: `tests/stress-test/soak-sampler.sh`, one sample per ~66 s (92 samples), raw data in [`2026-11-29-clickhouse-soak-samples.csv`](2026-11-29-clickhouse-soak-samples.csv)
+- Sampling: `tests/stress-test/soak-sampler.sh` (the run used an earlier revision without the `probe_ok` column), one sample per ~66 s (92 samples), raw data in [`2026-11-29-clickhouse-soak-samples.csv`](2026-11-29-clickhouse-soak-samples.csv)
 
 ## Summary
 
@@ -24,7 +24,7 @@
 ## Findings
 
 1. **Sustained ingest ceiling ≈ 350 EPS on this host (Major).** Every received event is sealed into the WORM chain before it is queued for sinks, and `TamperProofLogChain.PersistEntryToFileAsync` opens the ledger file, writes with `WriteThrough` and calls `Flush(true)` for each entry under a single global lock. At 500 EPS the bounded UDP queue fills and about 29 % of messages are dropped. The drops are logged and counted, so no event is silently lost after it was accepted, but UDP senders get no back-pressure. Group commit (batching several entries per fsync while keeping "durable before acknowledged") is the fix; it changes the durability contract and is tracked as a separate task.
-2. **Replication stays exact under load.** After the run the WORM ledger held 2,536,003 entries and ClickHouse held 2,536,003 rows with 2,536,003 distinct `log_id`s: nothing sealed was lost and nothing was duplicated (also verified across an appliance restart in the earlier smoke run).
+2. **Replication stays exact under load.** After the run the WORM ledger held 2,536,003 entries (`wc -l` over the ledger files) and ClickHouse held 2,536,003 rows with 2,536,003 distinct `log_id`s (`SELECT count(), uniqExact(log_id)`). An ID-level comparison run later on the same volume (after three further short load runs, 2,930,830 entries in total) found 0 ledger `log_id`s missing from ClickHouse and 0 ClickHouse `log_id`s missing from the ledger, with no duplicate IDs on either side. `tests/stress-test/soak-verify.sh` reproduces this check (ledger `log_id`s missing from ClickHouse, and the reverse).
 3. **Memory growth flattens and is released.** Appliance memory rose quickly in the first 30 minutes (ingest buffers, recent-entry cache filling up to `RecentEntryCacheSize = 10 000`, JIT/tiered compilation) and then grew slowly (+18 MiB per 30 min in the last hour). After the load stopped it fell to 494 MiB. Two hours is not long enough to rule out a slow leak; the 24 h disk-flushed soak remains the gate for a zero-leak claim.
 4. **Query latency spikes.** The median point query is fast, but p95 reached 10 s. The probe ran through `docker exec` on a host shared with other workloads, during heavy merges; this needs a dedicated re-measurement before it is used as a product number.
 
