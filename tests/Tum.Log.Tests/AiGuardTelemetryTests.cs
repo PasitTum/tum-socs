@@ -196,4 +196,35 @@ public sealed class AiGuardTelemetryTests : IAsyncLifetime
         Assert.True(result.Blocked);
         Assert.False(result.Reported);
     }
+
+    [Theory]
+    [InlineData("{\"app\":\"x\\n\"}", "app")]                                      // '$' would accept a trailing newline
+    [InlineData("{\"app\":\"x\",\"piiCategories\":[\"5\"]}", "piiCategories")]          // numeric enum value
+    [InlineData("{\"app\":\"x\",\"piiCategories\":[\"EmailAddress, CreditCard\"]}", "piiCategories")]
+    [InlineData("{\"app\":\"x\",\"injectionSignals\":[null]}", "injection")]
+    [InlineData("{\"app\":\"x\",\"contentSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\"}", "contentSha256")]
+    public async Task Malformed_Fields_Get_A_400_Not_A_Crash(string json, string message)
+    {
+        var response = await _client!.PostAsync("/api/ai-guard/events", new StringContent(json, System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains(message, await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_Preview_Is_Masked_Even_When_The_Callers_Sanitizer_Is_Off_And_Can_Be_Turned_Off()
+    {
+        var lenient = new TumPiiSanitizer(new Tum.Trust.Security.Core.Models.Logging.TumLogOptions { EnableAutoPiiMasking = false });
+        var result = await new TumAiGuard(_client!, "lenient-app", AiGuardMode.Redact, lenient).CheckAsync("mail somchai.k@example.co.th please");
+        Assert.True(result.Reported);
+        Assert.Contains("somchai.k@example.co.th", result.Text, StringComparison.Ordinal);   // the caller chose no redaction for its own text
+
+        var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        var sent = (await storage.GetRecentEntriesAsync(20)).Single(e => e.ApplicationName == "ai-guard:lenient-app");
+        Assert.DoesNotContain("somchai.k@example.co.th", sent.PayloadSanitized, StringComparison.Ordinal);
+
+        Assert.True((await new TumAiGuard(_client!, "no-preview-app", AiGuardMode.Monitor, sendPreview: false).CheckAsync("internal roadmap text")).Reported);
+        var hashOnly = (await storage.GetRecentEntriesAsync(20)).Single(e => e.ApplicationName == "ai-guard:no-preview-app");
+        Assert.DoesNotContain("roadmap", hashOnly.PayloadSanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("preview:", hashOnly.PayloadSanitized, StringComparison.Ordinal);
+    }
 }

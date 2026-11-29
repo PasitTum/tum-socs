@@ -18,7 +18,7 @@ await llm.SendAsync(check.Text);   // masked in Redact/Block mode
 ```
 
 - `Monitor` reports only; `Redact` masks PII; `Block` also refuses text with prompt-injection signals.
-- Only the masked preview (at most 2,000 characters) and a SHA-256 of the original are sent; raw text stays in the app.
+- What is sent: a SHA-256 of the original, the PII categories and injection signals found, and a preview (at most 2,000 characters) masked by a default `TumPiiSanitizer` with every rule on, whatever sanitizer the app passes for its own redaction. The preview masks recognized PII only; other text is sent as is. Pass `sendPreview: false` to send no preview (server-side Sigma then sees only the signals).
 - If the SIEM is unreachable the local decision still stands and `Reported` is `false`.
 
 ## Endpoint
