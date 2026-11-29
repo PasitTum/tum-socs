@@ -120,6 +120,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private bool _storeLoaded;
     private readonly AiNetworkPolicy _networkPolicy;
 
+    /// <summary>Hosts whose resolved address was validated as an allowlisted private address (locality uses this,
+    /// so response formatting never has to resolve DNS itself).</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _validatedPrivateHosts = new(StringComparer.OrdinalIgnoreCase);
+
+    // The saved BaseUrl whose host did not resolve when it was classified; retried before locality is read.
+    private volatile string? _unresolvedSavedDestination;
+    private readonly object _unresolvedDestinationLock = new();
+
     /// <summary>Upstream calls in flight at once (<c>Ai:MaxConcurrentRequests</c>, default 4); extra calls get 503.</summary>
     private readonly SemaphoreSlim _providerSlots;
     private readonly int _maxConcurrentRequests;
@@ -168,6 +176,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             Directory.CreateDirectory(baseDir);
             _currentConfig = LoadInitialConfigFromDisk(_bootstrapConfig);
+            ClassifySavedDestination(_currentConfig.BaseUrl);
             if (_apiKeyNeedsReencryption)
             {
                 // Legacy plaintext key on disk: rewrite it encrypted now.
@@ -203,7 +212,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             EnsureStoreLoadedLocked();
             DateTimeOffset now = DateTimeOffset.UtcNow;
             var next = BuildValidatedConfig(request, _currentConfig, now);
-            EnsureNetworkAllowed(next.BaseUrl);
+            // A host that does not resolve yet is saved anyway; it is remembered (after the write) so locality is
+            // classified once it does.
+            bool nextResolved = EnsureNetworkAllowed(next.BaseUrl);
 
             // A new key or an explicit clear replaces an unreadable stored key; otherwise it stays as it was, and stays
             // bound to the destination it was entered for (it would decrypt again once the encryption key returns).
@@ -245,6 +256,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
 
             _currentConfig = next;
+            lock (_unresolvedDestinationLock)
+            {
+                _unresolvedSavedDestination = nextResolved ? null : next.BaseUrl;
+            }
             _logger.LogInformation(
                 "AI provider configuration updated: provider={Provider}, model={Model}, enabled={Enabled}, local={IsLocal}",
                 LogText.Sanitize(next.Provider),
@@ -1278,13 +1293,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             _currentConfig = _bootstrapConfig;
         }
 
+        ClassifySavedDestination(_currentConfig.BaseUrl);
         if (_apiKeyNeedsReencryption && persisted != null)
         {
             // Legacy plaintext row: store it encrypted from now on.
             _controlPlaneStore.UpsertAiConfig(persisted with { ApiKey = ProtectApiKey(_currentConfig.ApiKey) });
             _apiKeyNeedsReencryption = false;
         }
-
         _storeLoaded = true;
     }
 
@@ -1582,18 +1597,54 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// <summary>Local for display and key requirements: loopback/RFC 1918 literals, localhost, or an allowlisted private host.</summary>
     private bool IsLocal(string? baseUrl)
         => IsLocalEndpoint(baseUrl) ||
-           (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) && _networkPolicy.IsAllowlistedHost(uri.DnsSafeHost));
+           (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
+            (_networkPolicy.IsAllowlistedHost(uri.DnsSafeHost) || _validatedPrivateHosts.ContainsKey(uri.DnsSafeHost.Trim().TrimEnd('.'))));
+
+    /// <summary>Best-effort locality for a config loaded at start-up (the connection-time policy still decides).</summary>
+    private void ClassifySavedDestination(string baseUrl)
+    {
+        bool decided;
+        try
+        {
+            // A DNS failure is not a verdict: keep retrying until the host resolves once.
+            decided = EnsureNetworkAllowed(baseUrl);
+        }
+        catch (AiProviderValidationException)
+        {
+            // Not allowed any more: every call will be refused at connection time anyway, and it is not local.
+            decided = true;
+            if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
+            {
+                _validatedPrivateHosts.TryRemove(uri.DnsSafeHost.Trim().TrimEnd('.'), out _);
+            }
+        }
+
+        // Only this destination's marker is touched: a concurrent save may have marked a newer destination meanwhile.
+        lock (_unresolvedDestinationLock)
+        {
+            string? marker = _unresolvedSavedDestination;
+            if (decided && string.Equals(marker, baseUrl, StringComparison.Ordinal))
+            {
+                _unresolvedSavedDestination = null;
+            }
+            else if (!decided && (marker == null || string.Equals(marker, baseUrl, StringComparison.Ordinal)))
+            {
+                _unresolvedSavedDestination = baseUrl;
+            }
+        }
+    }
 
     /// <summary>
     /// Save/test-time check of the private-network policy (the SSRF handler enforces it again on every connection).
     /// Names are resolved here so the operator gets a clear error; a name that does not resolve now is left to the
     /// connection-time check rather than blocking the save.
     /// </summary>
-    private void EnsureNetworkAllowed(string baseUrl)
+    /// <returns><c>false</c> if the host name did not resolve (nothing was decided).</returns>
+    private bool EnsureNetworkAllowed(string baseUrl)
     {
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
         {
-            return;
+            return true;
         }
 
         string host = uri.DnsSafeHost.Trim().TrimEnd('.');
@@ -1610,7 +1661,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
             catch (System.Net.Sockets.SocketException)
             {
-                return;
+                return false;
             }
         }
 
@@ -1619,6 +1670,18 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             throw new AiProviderValidationException(
                 $"BaseUrl host '{host}' is on a private network. Add it to Ai:AllowedPrivateHosts (TUM_AI_ALLOWED_PRIVATE_HOSTS) to allow it.");
         }
+
+        // Accepted through an allowlisted private address (e.g. ai.corp -> listed 10.0.0.7): local, same as a listed name.
+        if (addresses.Length > 0 && addresses.All(AiNetworkPolicy.IsPrivate))
+        {
+            _validatedPrivateHosts[host] = 0;
+        }
+        else
+        {
+            _validatedPrivateHosts.TryRemove(host, out _);   // now (also) public: no longer local
+        }
+
+        return true;
     }
 
     internal static bool IsLocalEndpoint(string? baseUrl)
@@ -1698,6 +1761,17 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return false;
         }
 
+        // Locality decides whether a key is required, so it must be current: re-classify a destination that has not
+        // resolved yet, and re-check a cached private host whose DNS answer may have changed since (it is dropped from
+        // the cache once it resolves to a public address). ponytail: one DNS lookup per check, OS-cached.
+        bool pending = _unresolvedSavedDestination is { } unresolved && string.Equals(unresolved, config.BaseUrl, StringComparison.Ordinal);
+        bool cachedPrivate = Uri.TryCreate(config.BaseUrl, UriKind.Absolute, out var configUri) &&
+                             _validatedPrivateHosts.ContainsKey(configUri.DnsSafeHost.Trim().TrimEnd('.'));
+        if (pending || cachedPrivate)
+        {
+            ClassifySavedDestination(config.BaseUrl);
+        }
+
         bool isLocal = IsLocal(config.BaseUrl);
         bool hasApiKey = !string.IsNullOrWhiteSpace(config.ApiKey);
         return string.Equals(config.Provider, AiProviders.Ollama, StringComparison.OrdinalIgnoreCase) ||
@@ -1708,6 +1782,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private AiProviderConfigResponse ToResponse(PersistedAiConfig config)
     {
         bool hasApiKey = !string.IsNullOrWhiteSpace(config.ApiKey);
+        bool isConfigured = IsConfigured(config);   // first: it may finish a pending classification that isLocal reads
         bool isLocal = IsLocal(config.BaseUrl);
 
         return new AiProviderConfigResponse
@@ -1721,7 +1796,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             TimeoutSeconds = config.TimeoutSeconds,
             Temperature = config.Temperature,
             MaxTokens = config.MaxTokens,
-            IsConfigured = IsConfigured(config),
+            IsConfigured = isConfigured,
             IsLocalEndpoint = isLocal,
             UpdatedAtUtc = config.UpdatedAtUtc
         };
