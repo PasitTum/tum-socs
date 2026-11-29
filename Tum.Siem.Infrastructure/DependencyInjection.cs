@@ -219,22 +219,44 @@ public static class DependencyInjection
             sp.GetRequiredService<IConfiguration>(),
             sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
             sp.GetService<IControlPlaneStore>()));
-        services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
-            sp.GetRequiredService<TumLogOptions>(),
-            sp.GetRequiredService<IHttpClientFactory>(),
-            sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
-            sp.GetService<IControlPlaneStore>()));
+        // Store per tenant: alert channels and incidents get one instance (and one store) per tenant.
+        IControlPlaneStore? TenantStore(IServiceProvider sp, string tenant)
+            => sp.GetService<IControlPlaneStore>() == null
+                ? null
+                : new PostgresControlPlaneStore(appDatabaseConnectionString!.Trim(), sp.GetRequiredService<ILogger<PostgresControlPlaneStore>>(),
+                    schema: Tum.Siem.Infrastructure.Tenancy.TenantStores.SchemaName(tenant));
+        string TenantDir(string tenant) => Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger.TenantDirectory(storageDirectory, tenant);
+
+        services.AddSingleton<IAlertChannelManagerService>(sp => Tum.Siem.Infrastructure.Tenancy.TenantRouter<IAlertChannelManagerService>.Create(
+            new AlertChannelManagerService(
+                sp.GetRequiredService<TumLogOptions>(),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
+                sp.GetService<IControlPlaneStore>()),
+            tenant => new AlertChannelManagerService(
+                sp.GetRequiredService<TumLogOptions>().WithStorageDirectory(TenantDir(tenant)),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
+                TenantStore(sp, tenant)),
+            sp.GetService<ITenantContext>()));
         services.AddSingleton<IAgentFleetService>(sp => new AgentFleetService(
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<ILogger<AgentFleetService>>(),
             sp.GetService<TimeProvider>(),
             sp.GetService<IControlPlaneStore>(),
             sp.GetService<ITenantContext>()));
-        services.AddSingleton<IIncidentManagementService>(sp => new IncidentManagementService(
-            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
-            sp.GetRequiredService<ILogger<IncidentManagementService>>(),
-            sp.GetService<TimeProvider>(),
-            sp.GetService<IControlPlaneStore>()));
+        services.AddSingleton<IIncidentManagementService>(sp => Tum.Siem.Infrastructure.Tenancy.TenantRouter<IIncidentManagementService>.Create(
+            new IncidentManagementService(
+                sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+                sp.GetRequiredService<ILogger<IncidentManagementService>>(),
+                sp.GetService<TimeProvider>(),
+                sp.GetService<IControlPlaneStore>()),
+            tenant => new IncidentManagementService(
+                Options.Create(new SiemServerOptions { StorageDirectory = TenantDir(tenant) }),
+                sp.GetRequiredService<ILogger<IncidentManagementService>>(),
+                sp.GetService<TimeProvider>(),
+                TenantStore(sp, tenant)),
+            sp.GetService<ITenantContext>()));
         services.AddSingleton<ILogDecoderPipeline>(_ => LogDecoderPipeline.CreateDefault());
         services.AddSingleton<IPostureAndCveService>(sp => new PostureAndCveService(
             sp.GetRequiredService<TumLogOptions>(),

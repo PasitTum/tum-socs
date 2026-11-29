@@ -63,9 +63,10 @@ Built (`TenantIsolationTests.cs`):
 2. **WORM ledger per tenant:** `TenantRoutedLedger` sends every `ITamperProofLogStorage` call to the caller's tenant chain: `default` keeps `{StorageDirectory}`, other tenants get `{StorageDirectory}/tenants/{tenant_id}/` with their own hash chain. Tenant ids are `^[a-z0-9][a-z0-9-]{0,31}$`; anything else fails closed. Purge is a default-tenant operation.
 3. **Tenant-scoped administration:** a tenant admin creates accounts only in its own tenant, cannot update or delete accounts of other tenants, sees only its tenant's users, and cannot change the shared permission groups. Only `default`-tenant admins pick another tenant.
 4. **Agent binding:** an agent belongs to the tenant that enrolled it (`endpoint_agents.tenant_id`). Its anonymous `X-Agent-Token` requests run in that tenant (`TenantScope`), so its events go to that tenant's ledger; a tenant sees and revokes only its own agents.
+5. **Incidents and alert channels:** `TenantRouter` gives each tenant its own service instance with its own store: files under `tenants/{tenant_id}/`, or the Postgres schema `tenant_{tenant_id}` (created on first use, `search_path` pinned to it). Alerts from a tenant's events go to that tenant's channels.
 
 `PLANNED` (do not enable tenancy for untrusted tenants until these land):
-1. **Postgres:** a schema per tenant for incidents, alert channels, agents and settings.
+1. **Other settings:** AI provider configuration and the remaining control-plane settings are still shared.
 2. **ClickHouse:** a table per tenant for the columnar projection and query pushdown.
 3. **Other background ingestion:** syslog and other listeners without a tenant credential still write to `default`.
 4. **Detection state:** Sigma correlation and risk-engine state are still shared across tenants.

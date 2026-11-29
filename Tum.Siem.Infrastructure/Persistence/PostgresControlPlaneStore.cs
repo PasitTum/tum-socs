@@ -406,6 +406,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
     private readonly ILogger<PostgresControlPlaneStore> _logger;
     private readonly int _commandTimeoutSeconds;
     private readonly bool _autoEnsureSchema;
+    private readonly string? _schema;
     private readonly SemaphoreSlim _schemaGate = new(1, 1);
     private volatile bool _schemaEnsured;
 
@@ -415,7 +416,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         string connectionString,
         ILogger<PostgresControlPlaneStore>? logger = null,
         int commandTimeoutSeconds = DefaultCommandTimeoutSeconds,
-        bool autoEnsureSchema = true)
+        bool autoEnsureSchema = true,
+        string? schema = null)
     {
         if (string.IsNullOrWhiteSpace(connectionString))
         {
@@ -430,6 +432,18 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         if (csb.CommandTimeout <= 0)
         {
             csb.CommandTimeout = _commandTimeoutSeconds;
+        }
+
+        // A tenant's store: its own schema, and every unqualified table name resolves inside it.
+        if (schema != null)
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(schema, "^[a-z][a-z0-9_]{0,62}$"))
+            {
+                throw new ArgumentException($"Invalid schema name '{schema}'.", nameof(schema));
+            }
+
+            _schema = schema;
+            csb.SearchPath = schema;
         }
 
         _dataSource = NpgsqlDataSource.Create(csb.ConnectionString);
@@ -1174,6 +1188,12 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             }
 
             using var conn = _dataSource.OpenConnection();
+            if (_schema != null)
+            {
+                using var createSchema = CreateCommand($"CREATE SCHEMA IF NOT EXISTS \"{_schema}\";", conn);
+                createSchema.ExecuteNonQuery();
+            }
+
             foreach (string statement in SchemaStatements)
             {
                 using var cmd = CreateCommand(statement, conn);
