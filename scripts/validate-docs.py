@@ -397,6 +397,45 @@ def check_yaml_files(errors: list[str]) -> None:
             errors.append(f"{ypath.relative_to(REPO_ROOT)}: invalid YAML ({exc})")
 
 
+FEATURE_STATUSES = {"IMPLEMENTED", "PARTIAL", "IN_PROGRESS", "PLANNED", "DEPRECATED"}
+VERIFICATION_LEVELS = {"Unit/Mock", "In-Process API", "Real Container", "UI/Electron", "Partial/No Live Proof"}
+UNBUILT_STATUSES = {"PLANNED", "IN_PROGRESS", "DEPRECATED"}
+TEST_FILE_RE = re.compile(r"`((?:tests/[\w./-]+/)?[A-Za-z0-9_]+Tests\.cs)`")
+
+
+def check_feature_matrix(text: str, label: str, errors: list[str], tests_root: pathlib.Path) -> None:
+    """Every feature row declares a valid Status and Verification level, and the test files it cites exist."""
+    header: list[str] | None = None
+    test_names = {p.name for p in tests_root.rglob("*Tests.cs")} if tests_root.exists() else set()
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.startswith("|"):
+            header = None if not line.strip() else header
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if "Feature" in cells and "Status" in cells:
+            header = cells
+            if "Verification" not in cells:
+                errors.append(f"{label}:{lineno}: feature table has no Verification column")
+            continue
+        if header is None or set("".join(cells)) <= set(":- "):
+            continue
+        row = dict(zip(header, cells))
+        status = row.get("Status", "").strip("`")
+        level = row.get("Verification", "").strip("`")
+        feature = row.get("Feature", "?")
+        if status not in FEATURE_STATUSES:
+            errors.append(f"{label}:{lineno}: {feature}: invalid Status '{status}'")
+        if level == "—":
+            if status not in UNBUILT_STATUSES:
+                errors.append(f"{label}:{lineno}: {feature}: {status} rows need a Verification level, not '—'")
+        elif level not in VERIFICATION_LEVELS:
+            errors.append(f"{label}:{lineno}: {feature}: invalid Verification '{level}'")
+        for ref in TEST_FILE_RE.findall(row.get("Code Evidence", "")):
+            exists = (tests_root.parent / ref).exists() if ref.startswith("tests/") else ref in test_names
+            if not exists:
+                errors.append(f"{label}:{lineno}: {feature}: referenced test file '{ref}' does not exist")
+
+
 def run_self_tests() -> int:
     failures: list[str] = []
 
@@ -507,6 +546,37 @@ def run_self_tests() -> int:
         except Exception:
             pass
 
+    # Feature matrix controls
+    with tempfile.TemporaryDirectory() as tmp:
+        troot = pathlib.Path(tmp) / "tests"
+        (troot / "Suite").mkdir(parents=True)
+        (troot / "Suite" / "RealTests.cs").write_text("// test", encoding="utf-8")
+        head = "| Feature | Status | Verification | Code Evidence | Notes |\n| :--- | :--- | :--- | :--- | :--- |\n"
+
+        def matrix(row: str) -> list[str]:
+            errs: list[str] = []
+            check_feature_matrix(head + row + "\n", "matrix", errs, troot)
+            return errs
+
+        if matrix("| **A** | `IMPLEMENTED` | `Unit/Mock` | `RealTests.cs` | ok |"):
+            failures.append("Expected a valid feature row to pass")
+        if not matrix("| **A** | `IMPLEMENTED` | `Mostly Works` | `RealTests.cs` | x |"):
+            failures.append("Expected an invalid Verification level to fail")
+        if not matrix("| **A** | `IMPLEMENTED` | — | `RealTests.cs` | x |"):
+            failures.append("Expected an IMPLEMENTED row without a Verification level to fail")
+        if matrix("| **A** | `PLANNED` | — | — | x |"):
+            failures.append("Expected a PLANNED row with '—' to pass")
+        if not matrix("| **A** | `DONE` | `Unit/Mock` | — | x |"):
+            failures.append("Expected an invalid Status to fail")
+        if not matrix("| **A** | `IMPLEMENTED` | `Unit/Mock` | `GhostTests.cs` | x |"):
+            failures.append("Expected a missing referenced test file to fail")
+        if matrix("| **A** | `IMPLEMENTED` | `Unit/Mock` | `tests/Suite/RealTests.cs` | ok |"):
+            failures.append("Expected a full tests/ path that exists to pass")
+        errs: list[str] = []
+        check_feature_matrix("| Feature | Status | Code Evidence |\n| :--- | :--- | :--- |\n", "nocol", errs, troot)
+        if not errs:
+            failures.append("Expected a feature table without a Verification column to fail")
+
     if failures:
         print("Self-tests failed:")
         for item in failures:
@@ -544,6 +614,10 @@ def main() -> int:
         check_links(path, outside, rel_label, errors)
 
     check_yaml_files(errors)
+
+    features = REPO_ROOT / "docs" / "FEATURES.md"
+    if features.exists():
+        check_feature_matrix(features.read_text(encoding="utf-8"), "docs/FEATURES.md", errors, REPO_ROOT / "tests")
 
     if errors:
         print("Documentation validation failed:")
