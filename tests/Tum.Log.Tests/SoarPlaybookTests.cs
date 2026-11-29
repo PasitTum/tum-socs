@@ -61,11 +61,12 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
     private sealed class Recorder : IAlertDispatcher
     {
         public List<AlertNotification> Sent { get; } = new();
+        public int Result { get; set; } = 1;
         public void RegisterChannel(AlertChannelConfig channel) { }
         public Task<int> DispatchAlertAsync(AlertNotification alert, CancellationToken cancellationToken = default)
         {
             Sent.Add(alert);
-            return Task.FromResult(1);
+            return Task.FromResult(Result);
         }
         public void Dispose() { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -92,7 +93,7 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         ClientIp = "203.0.113.9",
         StandardAction = "BLOCK",
         MatchedRules = [new SigmaMatchResult { RuleId = "web-sqli" }],
-        LogEntry = new TumLogEntry { UserId = "mallory", ApplicationName = "web-01" }
+        LogEntry = new TumLogEntry { UserId = "mallory", ApplicationName = "agent:web-01" }
     };
 
     public async Task InitializeAsync()
@@ -126,11 +127,35 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         try { Directory.Delete(_dir, true); } catch { }
     }
 
-    private (SoarPlaybookService Soar, SoarTriggerDispatcher Dispatcher, Recorder Channels, Webhook Hook, Clock Clock) Build(string? dir = null)
+    /// <summary>Wraps the real ledger; AppendEntryAsync throws while <see cref="FailAppends"/> is set.</summary>
+    public class FlakyLedger : System.Reflection.DispatchProxy
+    {
+        public ITamperProofLogStorage Inner { get; set; } = null!;
+        public bool FailAppends { get; set; }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            if (FailAppends && targetMethod!.Name == nameof(ITamperProofLogStorage.AppendEntryAsync))
+            {
+                throw new IOException("ledger unavailable");
+            }
+
+            try
+            {
+                return targetMethod!.Invoke(Inner, args);
+            }
+            catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException != null)
+            {
+                throw ex.InnerException;
+            }
+        }
+    }
+
+    private (SoarPlaybookService Soar, SoarTriggerDispatcher Dispatcher, Recorder Channels, Webhook Hook, Clock Clock) Build(string? dir = null, ITamperProofLogStorage? ledger = null)
     {
         var hook = new Webhook();
         var clock = new Clock(T0);
-        var soar = new SoarPlaybookService(_app!.Services.GetRequiredService<ITamperProofLogStorage>(), new Factory(hook),
+        var soar = new SoarPlaybookService(ledger ?? _app!.Services.GetRequiredService<ITamperProofLogStorage>(), new Factory(hook),
             Options.Create(new SiemServerOptions { StorageDirectory = dir ?? Path.Combine(_dir, Guid.NewGuid().ToString("N")) }), NullLogger<SoarPlaybookService>.Instance, clock);
         var channels = new Recorder();
         return (soar, new SoarTriggerDispatcher(channels, soar, NullLogger<SoarTriggerDispatcher>.Instance), channels, hook, clock);
@@ -207,7 +232,7 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         Assert.Equal(1, await soar.EscalateOverdueAsync());
         Assert.Equal(0, await soar.EscalateOverdueAsync());
 
-        Assert.Single(channels.Sent, a => a.StandardAction == "SOAR_SLA_ESCALATION" && a.SeverityBand == RiskSeverityBand.Critical);
+        Assert.Single(channels.Sent, a => a.StandardAction.StartsWith("SOAR_SLA_ESCALATION", StringComparison.Ordinal) && a.SeverityBand == RiskSeverityBand.Critical);
         Assert.True(soar.GetRuns()[0].Escalated);
         Assert.Equal(SoarRunStatuses.AwaitingApproval, soar.GetRuns()[0].Status);   // still approvable
     }
@@ -268,5 +293,94 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminLogin!.Token);
         Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/soar/playbooks/sqli-block", Containment)).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/soar/playbooks/bad", Containment with { WebhookUrl = null })).StatusCode);
+    }
+
+    [Fact]
+    public void A_Failed_Save_Leaves_The_Live_Configuration_Unchanged()
+    {
+        string dir = Path.Combine(_dir, "readonly");
+        var (soar, _, _, _, _) = Build(dir);
+        Directory.CreateDirectory(Path.Combine(dir, "soar_playbooks.json.tmp"));   // the temp file can't be written
+
+        Assert.ThrowsAny<Exception>(() => soar.UpsertPlaybook(Containment, "admin"));   // IOException or UnauthorizedAccessException by platform
+        Assert.Empty(soar.GetPlaybooks());
+    }
+
+    [Theory]
+    [InlineData("agent:web-01", "web-01")]
+    [InlineData("sshd", null)]
+    [InlineData("nginx", null)]
+    [InlineData("agent:", null)]
+    public void Only_Agent_Sourced_Alerts_Name_A_Host(string applicationName, string? host)
+        => Assert.Equal(host, SoarPlaybookService.HostOf(new TumLogEntry { ApplicationName = applicationName }));
+
+    [Fact]
+    public async Task Approval_Executes_The_Definition_The_Alert_Triggered_Not_A_Later_Edit()
+    {
+        var (soar, dispatcher, _, hook, _) = Build();
+        soar.UpsertPlaybook(Containment, "admin");
+        await dispatcher.DispatchAlertAsync(SqliAlert());
+        var run = soar.GetRuns()[0];
+
+        soar.UpsertPlaybook(Containment with { Steps = [new SoarStepDto { Action = SoarActionKinds.IsolateHost, Target = SoarTargets.Host }] }, "admin");
+        var done = await soar.ApproveAsync(run.Id, "analyst", "Confirmed SQLi in WAF logs");
+
+        Assert.Equal(2, hook.Bodies.Count);                                      // block-ip + revoke-sessions, as triggered
+        Assert.DoesNotContain(hook.Bodies, b => b.Contains("isolate-host", StringComparison.Ordinal));
+        Assert.Equal(64, done.DefinitionSha256.Length);
+        var ledger = await _app!.Services.GetRequiredService<ITamperProofLogStorage>().GetRecentEntriesAsync(100);
+        Assert.Contains(ledger, e => e.EventName == "SOAR.APPROVED" && e.PayloadSanitized.Contains(done.DefinitionSha256, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_Refused_Decision_Record_Puts_The_Run_Back_To_Awaiting_Approval()
+    {
+        var ledger = System.Reflection.DispatchProxy.Create<ITamperProofLogStorage, FlakyLedger>();
+        var control = (FlakyLedger)(object)ledger;
+        control.Inner = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        var (soar, dispatcher, _, hook, _) = Build(ledger: ledger);
+        soar.UpsertPlaybook(Containment, "admin");
+        await dispatcher.DispatchAlertAsync(SqliAlert());
+        string id = soar.GetRuns()[0].Id;
+
+        control.FailAppends = true;
+        await Assert.ThrowsAsync<IOException>(() => soar.ApproveAsync(id, "analyst", "Confirmed SQLi in WAF logs"));
+        Assert.Equal(SoarRunStatuses.AwaitingApproval, soar.GetRuns()[0].Status);
+        Assert.Empty(hook.Bodies);
+
+        control.FailAppends = false;
+        Assert.Equal(SoarRunStatuses.Completed, (await soar.ApproveAsync(id, "analyst", "Confirmed SQLi in WAF logs")).Status);
+    }
+
+    [Fact]
+    public async Task An_Undelivered_Escalation_Stays_Eligible()
+    {
+        var (soar, dispatcher, channels, _, clock) = Build();
+        soar.UpsertPlaybook(Containment, "admin");
+        await dispatcher.DispatchAlertAsync(SqliAlert());
+        clock.Now = T0.AddMinutes(16);
+
+        channels.Result = 0;                                                     // no channel took it
+        Assert.Equal(0, await soar.EscalateOverdueAsync());
+        Assert.False(soar.GetRuns()[0].Escalated);
+
+        channels.Result = 1;
+        Assert.Equal(1, await soar.EscalateOverdueAsync());
+        Assert.True(soar.GetRuns()[0].Escalated);
+    }
+
+    [Fact]
+    public async Task Live_Runs_Are_Bounded_And_Never_Evicted()
+    {
+        var (soar, dispatcher, _, _, _) = Build();
+        soar.UpsertPlaybook(Containment, "admin");
+        for (int i = 0; i < SoarPlaybookService.MaxRuns + 5; i++)
+        {
+            await dispatcher.DispatchAlertAsync(SqliAlert());
+        }
+
+        var runs = soar.GetRuns();
+        Assert.Equal(SoarPlaybookService.MaxRuns, runs.Count);                   // admission stops at the bound
+        Assert.All(runs, r => Assert.Equal(SoarRunStatuses.AwaitingApproval, r.Status));
     }
 }
