@@ -38,6 +38,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
 
     private Dictionary<string, SoarPlaybookDto> _playbooks = new(StringComparer.Ordinal);   // replaced only after a successful save
     private readonly HashSet<string> _escalating = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _escalationDelivered = new(StringComparer.Ordinal);   // survives run-state restores
     private readonly Dictionary<string, SoarRunDto> _runs = new(StringComparer.Ordinal);
     private readonly object _lock = new();
     private readonly string _storePath;
@@ -248,7 +249,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         {
             lock (_lock)
             {
-                _runs[runId] = previous;
+                _runs[runId] = previous with { Escalated = previous.Escalated || _escalationDelivered.Contains(runId) };
             }
 
             throw;
@@ -263,7 +264,8 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         var results = new List<SoarStepResultDto>();
         foreach (var step in playbook.Steps)
         {
-            string? target = step.Target switch
+            // isolate-host always acts on the agent host, whatever target the step names.
+            string? target = step.Action == SoarActionKinds.IsolateHost ? run.Host : step.Target switch
             {
                 SoarTargets.User => run.UserId,
                 SoarTargets.Host => run.Host,
@@ -292,7 +294,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
             }
 
             results.Add(result);
-            Audit("SOAR.STEP", run.DecidedBy, $"run={run.Id} action={result.Action} target={LogText.Sanitize(result.Target)} ok={result.Succeeded} detail=\"{LogText.Sanitize(result.Detail)}\"");
+            Audit("SOAR.STEP", run.DecidedBy, $"run={run.Id} definitionSha256={run.DefinitionSha256} action={result.Action} target={LogText.Sanitize(result.Target)} ok={result.Succeeded} detail=\"{LogText.Sanitize(result.Detail)}\"");
             if (!result.Succeeded)
             {
                 break;   // containment is ordered: a failed step stops the rest
@@ -343,7 +345,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         List<SoarRunDto> overdue;
         lock (_lock)
         {
-            overdue = _runs.Values.Where(r => r.Status == SoarRunStatuses.AwaitingApproval && !r.Escalated && now > r.SlaDueUtc && !_escalating.Contains(r.Id)).ToList();
+            overdue = _runs.Values.Where(r => r.Status == SoarRunStatuses.AwaitingApproval && !r.Escalated && now > r.SlaDueUtc && !_escalating.Contains(r.Id) && !_escalationDelivered.Contains(r.Id)).ToList();
             _escalating.UnionWith(overdue.Select(r => r.Id));   // in flight: a concurrent check won't send it twice
         }
 
@@ -375,9 +377,14 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
                 {
                     _escalating.Remove(r.Id);
                     // Marked only once a channel took it; otherwise the next check tries again.
-                    if (delivered > 0 && _runs.TryGetValue(r.Id, out var current) && current.Status == SoarRunStatuses.AwaitingApproval)
+                    if (delivered > 0)
                     {
-                        _runs[r.Id] = current with { Escalated = true };
+                        // Recorded whatever state the run is in now, so a restore after a failed decision keeps it.
+                        _escalationDelivered.Add(r.Id);
+                        if (_runs.TryGetValue(r.Id, out var current))
+                        {
+                            _runs[r.Id] = current with { Escalated = true };
+                        }
                     }
                 }
             }
@@ -428,6 +435,11 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         if (!string.IsNullOrWhiteSpace(p.Trigger.MinSeverity) && !Enum.TryParse<RiskSeverityBand>(p.Trigger.MinSeverity, true, out _))
         {
             throw new ArgumentException($"Unknown severity '{p.Trigger.MinSeverity}'.");
+        }
+
+        if (p.Steps.Any(s => s.Action == SoarActionKinds.IsolateHost && s.Target != SoarTargets.Host))
+        {
+            throw new ArgumentException("An isolate-host step must target the host.");
         }
 
         if (p.Steps.Count is 0 or > 10 || p.Steps.Any(s => !SoarActionKinds.All.Contains(s.Action) || !SoarTargets.All.Contains(s.Target)))
