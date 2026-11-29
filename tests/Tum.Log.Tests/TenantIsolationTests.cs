@@ -1,0 +1,142 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Server.Controllers;
+using Tum.Siem.Server.Extensions;
+using Tum.Trust.Security.Core.Models.Logging;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests;
+
+/// <summary>Store per tenant: each tenant's WORM ledger is its own chain, and tenant admins stay in their tenant.</summary>
+public sealed class TenantIsolationTests : IAsyncDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "tenancy_" + Guid.NewGuid().ToString("N"));
+    private WebApplication? _app;
+
+    private async Task<HttpClient> StartAsync(bool tenancyEnabled)
+    {
+        Directory.CreateDirectory(_dir);
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Siem:StorageDirectory"] = _dir,
+            ["Siem:RulesDirectory"] = "nonexistent_rules_tenancy",
+            ["Siem:Tenancy:Enabled"] = tenancyEnabled ? "true" : "false",
+            ["Auth:SigningKey"] = "tenancy-test-signing-key-32-bytes-minimum!!!!!!",
+            ["Auth:AdminPassword"] = "TenancyAdmin!2026"
+        });
+        builder.Services.AddSiemInfrastructure(builder.Configuration);
+        builder.Services.AddMvcCore().AddApplicationPart(typeof(UsersController).Assembly);
+        _app = builder.Build();
+        _app.UseSiemPipeline();
+        await _app.StartAsync();
+        return await LoginAsync("admin", "TenancyAdmin!2026");
+    }
+
+    private async Task<HttpClient> LoginAsync(string username, string password)
+    {
+        var client = new HttpClient { BaseAddress = new Uri(_app!.Urls.First()) };
+        var response = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest { Username = username, Password = password });
+        response.EnsureSuccessStatusCode();
+        var login = (await response.Content.ReadFromJsonAsync<LoginResponse>())!;
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", login.Token);
+        return client;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_app != null)
+        {
+            await _app.StopAsync();
+            await _app.DisposeAsync();
+        }
+
+        try { Directory.Delete(_dir, true); } catch { }
+    }
+
+    private static Task<HttpResponseMessage> CreateUser(HttpClient client, string username, string? tenantId, string role = AdminUserRoles.Administrator)
+        => client.PostAsJsonAsync("/api/users", new CreateUserRequest { Username = username, Password = "TenantUser!2026", Role = role, TenantId = tenantId });
+
+    private static async Task<List<TumLogEntry>> Live(HttpClient client)
+        => (await client.GetFromJsonAsync<List<TumLogEntry>>("/api/logs/live?limit=200"))!;
+
+    [Fact]
+    public async Task Each_Tenant_Reads_And_Writes_Only_Its_Own_Ledger()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+
+        (await acme.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "ACME.ONLY", PayloadSanitized = "acme secret" })).EnsureSuccessStatusCode();
+        (await platform.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "PLATFORM.ONLY", PayloadSanitized = "platform" })).EnsureSuccessStatusCode();
+
+        var acmeView = await Live(acme);
+        var platformView = await Live(platform);
+        Assert.Contains(acmeView, e => e.EventName == "ACME.ONLY");
+        Assert.DoesNotContain(acmeView, e => e.EventName == "PLATFORM.ONLY");
+        Assert.Contains(platformView, e => e.EventName == "PLATFORM.ONLY");
+        Assert.DoesNotContain(platformView, e => e.EventName == "ACME.ONLY");
+
+        // Separate stores on disk: the tenant's chain lives under tenants/acme/, never in the default ledger files.
+        string acmeDir = Path.Combine(_dir, "tenants", "acme");
+        Assert.Contains(Directory.GetFiles(acmeDir, "tumlog_*.jsonl"), f => File.ReadAllText(f).Contains("ACME.ONLY", StringComparison.Ordinal));
+        Assert.DoesNotContain(Directory.GetFiles(_dir, "tumlog_*.jsonl"), f => File.ReadAllText(f).Contains("ACME.ONLY", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_Tenant_Admin_Stays_Inside_Its_Tenant()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+
+        var created = await CreateUser(acme, "acme.analyst", tenantId: null, AdminUserRoles.SocAnalyst);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        Assert.Equal("acme", (await created.Content.ReadFromJsonAsync<ManagedUserDto>())!.TenantId);   // defaults to the actor's tenant
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await CreateUser(acme, "sneaky.admin", TenantIds.Default)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await acme.PutAsJsonAsync("/api/users/admin", new UpdateUserRequest { FullName = "pwned" })).StatusCode);
+
+        var visible = (await acme.GetFromJsonAsync<List<ManagedUserDto>>("/api/users"))!;
+        Assert.All(visible, u => Assert.Equal("acme", u.TenantId));
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await acme.PostAsJsonAsync("/api/users/groups", new { groupId = "acme-group", name = "x", permissions = new[] { "logs:read" } })).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("../escape")]
+    [InlineData("UPPER_case")]
+    public async Task Invalid_Tenant_Ids_Are_Rejected(string tenantId)
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.BadRequest, (await CreateUser(platform, "bad.tenant", tenantId)).StatusCode);
+    }
+
+    [Fact]
+    public async Task With_Tenancy_Off_Only_The_Default_Tenant_Exists()
+    {
+        var platform = await StartAsync(tenancyEnabled: false);
+        var response = await CreateUser(platform, "acme.admin", "acme");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("Siem:Tenancy:Enabled", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "plain.user", tenantId: null, AdminUserRoles.SocAnalyst)).StatusCode);
+    }
+}

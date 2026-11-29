@@ -4,6 +4,7 @@
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -154,6 +155,12 @@ public static class DependencyInjection
             opts.LedgerHmacKey = ledgerHmacKey;
             Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts);
         });
+
+        // Store per tenant: the default tenant keeps the ledger in StorageDirectory, others get tenants/{id}/.
+        services.AddSingleton(sp => new TamperProofLogChain(sp.GetRequiredService<TumLogOptions>()));
+        services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger(
+            sp.GetRequiredService<TamperProofLogChain>(), sp.GetRequiredService<TumLogOptions>(), sp.GetService<ITenantContext>()));
+        services.Replace(ServiceDescriptor.Singleton<ITamperProofLogStorage>(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger>()));
 
         // 2. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
