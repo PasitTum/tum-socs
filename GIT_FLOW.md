@@ -13,9 +13,9 @@ This repository follows the **Git Flow** branching model enforced by GitHub bran
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `main` | Permanent | — | — | Production-ready releases (`vX.Y.Z`). Receives merges from `develop`, `release/*`, or `hotfix/*` only. | **Strictly Prohibited** |
 | `develop` | Permanent | `main` | `main` | Primary integration branch. Protected by Ruleset `develop-pr-and-ci`. | **PR Only (No Direct Push)** |
-| `feature/*` | Ephemeral | `develop` | `develop` | New capabilities, connectors, parsers, or UI views (`feature/<short-desc>` or `feature/SCRUM-XX-<desc>`). | Allowed in branch |
+| `feature/*` | Ephemeral | `develop` | `develop` | New capabilities, connectors, parsers, or UI views (`feature/gh-<issue>-<desc>` or `feature/<short-desc>`; internal maintainers/bots may optionally use `feature/TS-<id>-<desc>`). | Allowed in branch |
 | `docs/*` | Ephemeral | `develop` | `develop` | Documentation updates (`docs/<category>`). | Allowed in branch |
-| `bugfix/*` / `fix/*` | Ephemeral | `develop` | `develop` | Defect and security fixes during active development. | Allowed in branch |
+| `bugfix/*` / `fix/*` | Ephemeral | `develop` | `develop` | Defect and security fixes during active development (`fix/gh-<issue>-<desc>`, `fix/<short-desc>`, or optional internal `fix/TS-<id>-<desc>`). | Allowed in branch |
 | `release/*` | Ephemeral | `develop` | `main` & `develop` | Release stabilization, version bumps, release notes (`release/v<version>`). | Stabilization fixes only |
 | `hotfix/*` | Ephemeral | `main` | `main` & `develop` | Urgent production security or operational patches. | Hotfix owner only |
 
@@ -40,8 +40,26 @@ Additional automated scans (`CodeQL`, `Trivy`, `Lint, Typecheck & Build (Tum.Sie
 # Always branch from up-to-date develop
 git checkout develop
 git pull origin develop
+
+# OSS contributors & maintainers (no Jira key required):
+git checkout -b feature/gh-<issue>-<short-description>
+# or:
 git checkout -b feature/<short-description>
+
+# Internal maintainers / bots (optional TS Jira key; replaces legacy SCRUM):
+git checkout -b feature/TS-<id>-<short-description>
 ```
+
+### Public GitHub vs. Internal Jira (`TS`) Dual-Tracking
+
+This repository enforces strict separation between public open-source collaboration on GitHub and internal engineering tracking in Jira (`TS` project, replacing legacy `SCRUM` for SOC):
+
+- **External / Open-Source Contributors (GitHub-Only):** Work strictly in **GitHub** (`Issues` + `Pull Requests` targeting `develop`). External contributors **never** need Jira access or a Jira account, and must **not** be required to put Jira keys in branch names, commit messages, or PR descriptions. Accepted branch names include `feature/gh-<issue>-<desc>`, `feature/<short-desc>`, `fix/gh-<issue>-<desc>`, `fix/<short-desc>`, and `docs/<short-desc>`.
+- **Issue Granularity:** GitHub Issues are opened for **epic-level or community-ready work** (`bug_report`, `feature_request`, `sigma_rule_submission`). Internal implementation subtasks remain in Jira unless explicitly broken out onto GitHub with `help wanted` or `good first issue`.
+- **Internal Maintainer / `Jira PM` Dual-Tracking:** Internal Jira (`TS-*`) tracks internal epics, subtasks, and EI-VS `DoA Level 2` review gates (`doa:level-2`). Maintainers and `Jira PM` link **public GitHub Issue/PR URLs inside `TS-*` Jira tickets** (one-way reference from internal Jira to public GitHub).
+- **Confidentiality & Sanitization:** Public GitHub Issues, PR descriptions, comments, and commits MUST NEVER leak private Jira URLs, internal security findings, credentials, PII, or internal-only governance chatter. Report vulnerabilities privately per [SECURITY.md](SECURITY.md).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for the full contributor and maintainer/agent tracking contract.
 
 ### Commit Message Convention (Conventional Commits)
 
