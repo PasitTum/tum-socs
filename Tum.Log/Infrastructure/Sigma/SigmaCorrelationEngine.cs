@@ -155,7 +155,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     .Count() != state.Correlation.Rules.Count;
             }
 
-            foreach (var state in _states.Values.Where(s => s.Rule.Enabled))
+            // An invalid correlation (duplicate references) never fires, so it must not suppress its base rules either.
+            foreach (var state in _states.Values.Where(s => s.Rule.Enabled && !s.HasDuplicateReferences))
             {
                 foreach (string reference in state.Correlation.Rules)
                 {

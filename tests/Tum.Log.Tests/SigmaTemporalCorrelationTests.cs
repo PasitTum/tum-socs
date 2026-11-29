@@ -172,6 +172,22 @@ public class SigmaTemporalCorrelationTests
     }
 
     [Fact]
+    public void Invalid_Non_Generating_Correlation_Does_Not_Suppress_Its_Base_Detection()
+    {
+        var engine = new SigmaRuleEngine();
+        var correlation = Temporal(SigmaCorrelationType.Temporal, "uuid-123", "port_scan");
+        correlation.Correlation!.Generate = false;
+        engine.RegisterRule(correlation);
+        var scan = Detection("uuid-123", "NET.PORTSCAN");
+        scan.Name = "port_scan";
+        engine.RegisterRule(scan);
+
+        var matches = engine.Evaluate(new TumLogEntry { LogId = "x", EventName = "NET.PORTSCAN", ClientIp = "198.51.100.7", TimestampUtc = T0 });
+
+        Assert.Contains(matches, m => m.RuleId == "uuid-123");   // the base alert still reaches the caller
+    }
+
+    [Fact]
     public void Temporal_Rejects_An_Id_And_A_Name_Of_The_Same_Detection()
     {
         var engine = new SigmaRuleEngine();
