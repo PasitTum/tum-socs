@@ -356,6 +356,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             EnsureStoreLoadedLocked();
             config = _currentConfig;
+
+            // Under the same lock as the capture: a key replaced right after it must not let a stale, key-less
+            // config through.
+            EnsureStoredKeyReadable();
         }
 
         if (!IsConfigured(config))
@@ -363,8 +367,6 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             throw new AiProviderUnconfiguredException(
                 "AI Threat Analyzer is not configured or disabled. Configure an enabled AI provider via PUT /api/ai/config before requesting analysis.");
         }
-
-        EnsureStoredKeyReadable();
 
         string mode = string.IsNullOrWhiteSpace(request.Mode)
             ? "batch"
