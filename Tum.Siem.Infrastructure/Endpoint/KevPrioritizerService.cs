@@ -91,7 +91,8 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
                 buffer.Write(chunk, 0, read);
             }
 
-            return Import(Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length));
+            // Drop a UTF-8 BOM like ReadAsStringAsync did: JsonDocument rejects a leading U+FEFF.
+            return Import(Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length).TrimStart('\uFEFF'));
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException or IOException)
         {
