@@ -59,7 +59,7 @@ internal static class AiShadowItDetector
                     Exposed = isExposed,
                     ListenAddress = isExposed ? $"{exposed!.LocalAddress}:{exposed.LocalPort}" : null,
                     Evidence = isExposed
-                        ? $"process '{processes[0].Name}' (pid {processes[0].Pid}) with port {exposed!.LocalPort} listening on {exposed.LocalAddress}"
+                        ? $"process '{processes[0].Name}' (pid {processes[0].Pid}) running and its default port {exposed!.LocalPort} listening on {exposed.LocalAddress} (candidate: the agent does not report which process owns a port)"
                         : $"process '{processes[0].Name}' (pid {processes[0].Pid}); no default port bound beyond loopback"
                 });
             }
