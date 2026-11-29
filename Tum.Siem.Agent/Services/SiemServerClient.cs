@@ -112,7 +112,9 @@ public sealed class SiemServerClient : IDisposable
                 };
                 request.Headers.Add(AgentTokenHeaderName, _agentToken);
 
-                using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                // Headers only: the redirect check below must not wait behind a (possibly stalled) redirect body.
+                using HttpResponseMessage response = await _httpClient
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 int statusCode = (int)response.StatusCode;
 
                 // Fail closed on any redirect: never chase it with the token. Also catch an injected HttpClient whose
@@ -124,7 +126,14 @@ public sealed class SiemServerClient : IDisposable
                     return new SiemPostResult(false, statusCode, redirectProblem);
                 }
 
-                string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                // HttpClient.Timeout no longer covers the body after ResponseHeadersRead: bound the read the same way.
+                using var bodyTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                if (_httpClient.Timeout != Timeout.InfiniteTimeSpan)
+                {
+                    bodyTimeout.CancelAfter(_httpClient.Timeout);
+                }
+
+                string responseBody = await response.Content.ReadAsStringAsync(bodyTimeout.Token).ConfigureAwait(false);
 
                 if (response.IsSuccessStatusCode)
                 {
