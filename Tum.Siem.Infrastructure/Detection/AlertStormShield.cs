@@ -110,14 +110,26 @@ public sealed class AlertStormShield : IAlertDispatcher
     /// </summary>
     private async Task SendSummariesAsync(List<(AlertNotification Summary, int Attempts)> summaries, CancellationToken cancellationToken)
     {
-        foreach (var (summary, attempts) in summaries)
+        for (int i = 0; i < summaries.Count; i++)
         {
+            var (summary, attempts) = summaries[i];
             int delivered = 0;
             try
             {
                 delivered = await _inner.DispatchAlertAsync(summary, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException)
+            {
+                // Put back what was never attempted (counts unchanged). The interrupted one may already have reached a
+                // channel, so it is not replayed.
+                lock (_lock)
+                {
+                    _retry.AddRange(summaries.Skip(i + 1));
+                }
+
+                throw;
+            }
+            catch (Exception)
             {
                 // treated as not delivered
             }
