@@ -70,17 +70,21 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             var detections = new List<PiiDetectionResult>();
             // Pass 1 on the original text (secret boundaries intact), pass 2 on its canonical form for
             // obfuscated values (fullwidth, zero-width). Pass 1 masks first, so nothing is reported twice.
-            string sanitized = SanitizeCore(input, detections);
+            string sanitized = SanitizeCore(input, detections, canonicalPass: false);
             string canonical = Canonicalize(sanitized);
             if (!ReferenceEquals(canonical, sanitized))
             {
-                sanitized = SanitizeCore(canonical, detections);
+                sanitized = SanitizeCore(canonical, detections, canonicalPass: true);
             }
 
             return (sanitized, detections);
         }
 
-        private string SanitizeCore(string input, List<PiiDetectionResult> detections)
+        /// <param name="canonicalPass">
+        /// True for the second pass, whose input already went through the first: only there are this call's own masks
+        /// recognized and skipped. In the first pass nothing the caller supplied is trusted as a mask.
+        /// </param>
+        private string SanitizeCore(string input, List<PiiDetectionResult> detections, bool canonicalPass)
         {
             string sanitized = input;
 
@@ -104,9 +108,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             if (IsCategoryEnabled(PiiType.SecretOrPassword))
             sanitized = SecretJsonRegex.Replace(sanitized, match =>
             {
-                if (match.Groups[2].Value.StartsWith("[REDACTED", StringComparison.Ordinal))
+                if (canonicalPass && match.Groups[2].Value == "[REDACTED_SECRET]")
                 {
-                    return match.Value;   // masked by the first pass: not a second secret
+                    return match.Value;   // the first pass's own mask: not a second secret
                 }
 
                 string masked = "[REDACTED_SECRET]";
@@ -212,7 +216,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             sanitized = EmailRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
-                if (match.Index > 0 && beforeEmails[match.Index - 1] == '*')
+                if (canonicalPass && match.Index > 0 && beforeEmails[match.Index - 1] == '*')
                 {
                     return raw;   // the tail of an address the first pass already masked (a***z@...)
                 }
