@@ -193,7 +193,8 @@ public static class DependencyInjection
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
         services.AddHttpClient();
         services.AddHttpClient(AiThreatAnalyzerService.HttpClientName)
-            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+            .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
+                AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed));
         services.AddHttpClient(OidcFederationService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();

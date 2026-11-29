@@ -157,6 +157,8 @@ services:
       TUM_AI_ENABLED: ${TUM_AI_ENABLED:-false}
       TUM_AI_PROVIDER: ${TUM_AI_PROVIDER:-ollama}
       TUM_AI_BASE_URL: ${TUM_AI_BASE_URL:-http://tum-local-ai:11434}
+      # Private-network AI endpoints must be allowlisted (CWE-918); the bundled local model is.
+      TUM_AI_ALLOWED_PRIVATE_HOSTS: ${TUM_AI_ALLOWED_PRIVATE_HOSTS:-tum-local-ai}
       TUM_AI_MODEL: ${TUM_AI_MODEL:-llama3.1:8b}
       TUM_AI_API_KEY: ${TUM_AI_API_KEY:-}
 

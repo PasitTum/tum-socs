@@ -1042,4 +1042,74 @@ public sealed class AiThreatAnalyzerTests
             CleanupDir(dir);
         }
     }
+
+    // =========================================================================
+    // Private-network AI endpoints (CWE-918) and upstream error leakage
+    // =========================================================================
+
+    [Theory]
+    [InlineData("127.0.0.1", "127.0.0.1", true)]           // loopback
+    [InlineData("api.example.com", "203.0.113.10", true)]  // public
+    [InlineData("10.0.0.5", "10.0.0.5", false)]            // RFC 1918, not listed
+    [InlineData("internal.corp", "172.16.4.2", false)]     // a name resolving to RFC 1918
+    [InlineData("cgnat.corp", "100.64.0.9", false)]
+    [InlineData("ula.corp", "fd12:3456::1", false)]
+    [InlineData("tum-local-ai", "172.18.0.4", true)]       // allowlisted by name
+    [InlineData("10.0.0.7", "10.0.0.7", true)]             // allowlisted by IP
+    public void Private_Network_Policy_Allows_Only_Listed_Private_Hosts(string host, string address, bool allowed)
+    {
+        var policy = new AiNetworkPolicy(new[] { "tum-local-ai", "10.0.0.7" });
+        Assert.Equal(allowed, policy.IsAllowed(host, System.Net.IPAddress.Parse(address)));
+    }
+
+    [Fact]
+    public async Task A_Private_BaseUrl_Is_Refused_Unless_Allowlisted_And_Then_Counts_As_Local()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var request = new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://10.20.30.40:11434", Model = "m" };
+
+            var ex = await Assert.ThrowsAsync<AiProviderValidationException>(() => CreateService(dir).UpdateConfigAsync(request));
+            Assert.Contains("AllowedPrivateHosts", ex.Message, StringComparison.Ordinal);
+
+            var allowed = CreateService(dir, configValues: new Dictionary<string, string?> { ["TUM_AI_ALLOWED_PRIVATE_HOSTS"] = "10.20.30.40" });
+            var saved = await allowed.UpdateConfigAsync(request);
+            Assert.True(saved.IsLocalEndpoint);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Upstream_Error_Bodies_Are_Not_Returned_To_The_Caller()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            const string leak = "Traceback internal-db.corp:5432 password=hunter2";
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent(leak)
+            }));
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var ex = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+
+            Assert.Equal(502, ex.StatusCode);
+            Assert.DoesNotContain("internal-db.corp", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("hunter2", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }
