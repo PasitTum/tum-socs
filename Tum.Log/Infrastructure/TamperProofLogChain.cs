@@ -434,6 +434,27 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
+        /// <inheritdoc />
+        /// <remarks>Reads the ledger files directly, so it is not limited by the recent-entry cache. Unparsable lines
+        /// are skipped (verification reports them). ponytail: a full-file scan per call; only start-up uses it.</remarks>
+        public IEnumerable<TumLogEntry> ReadSealedEntries()
+        {
+            foreach (string file in GetLedgerFilesInOrder())
+            {
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
+                using var reader = new StreamReader(fs, Encoding.UTF8);
+
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(line) && TryParse(line) is { } entry)
+                    {
+                        yield return entry;
+                    }
+                }
+            }
+        }
+
         private IEnumerable<string> GetLedgerFilesInOrder()
         {
             if (!Directory.Exists(_options.StorageDirectory))

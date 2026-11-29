@@ -128,6 +128,17 @@ public class SigmaTemporalCorrelationTests
     }
 
     [Fact]
+    public void Temporal_Ordered_Expires_Prefixes_Against_The_Groups_Newest_Event()
+    {
+        var engine = Engine(SigmaCorrelationType.TemporalOrdered);
+
+        Assert.False(Fires(engine, "NET.PORTSCAN", 0));
+        Assert.False(Fires(engine, "AUTH.FAILED", 1));
+        Assert.False(Fires(engine, "AUTH.FAILED", 20));   // newest is now 20: the window is [10, 20]
+        Assert.False(Fires(engine, "PROC.SHELL", 2));     // A@0 and C@2 are both outside it
+    }
+
+    [Fact]
     public void Temporal_Ordered_An_Event_Matching_First_And_Next_Step_Also_Starts_A_New_Sequence()
     {
         var engine = new SigmaRuleEngine();

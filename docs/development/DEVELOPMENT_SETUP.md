@@ -41,7 +41,16 @@ docker compose up -d
 ```
 
 - **Server HTTP Endpoint:** `http://localhost:5200` (Docker Compose / default appliance binding; Swagger UI available in Development)
-- **Swagger outside Development:** disabled by default (`/swagger` returns 404). Set `Siem:Api:EnableSwagger=true` (env `Siem__Api__EnableSwagger=true`, Helm `siemConfig.enableSwagger`) to serve it; it then requires an authenticated Administrator Bearer token.
+- **Swagger outside Development:** disabled by default (`/swagger` returns 404). Set `Siem:Api:EnableSwagger=true` (env `Siem__Api__EnableSwagger=true`, Helm `siemConfig.enableSwagger`) to serve it; it then requires an authenticated Administrator Bearer token. Browsers do not attach that token to a plain navigation, so opening `/swagger` in a browser tab returns 401. Fetch the spec with the token and browse it locally instead:
+
+  ```bash
+  TOKEN=$(curl -fsS -X POST https://siem.example/api/auth/login -H 'Content-Type: application/json' \
+    -d '{"username":"admin","password":"..."}' | jq -r .token)
+  curl -fsS -H "Authorization: Bearer $TOKEN" https://siem.example/swagger/v1/swagger.json -o openapi.json
+  docker run --rm -p 8081:8080 -e SWAGGER_JSON=/spec/openapi.json -v "$PWD:/spec" swaggerapi/swagger-ui
+  ```
+
+  Then open `http://localhost:8081`; use **Authorize** there with the same token for "Try it out" calls (the server's CORS policy must allow that origin).
 - **Syslog Listener (Container):** Host `514` (UDP/TCP) mapped to container non-root `5514` (`Siem__Syslog__UdpPort` / `Siem__Syslog__TcpPort`)
 
 ---

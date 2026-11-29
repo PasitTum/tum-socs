@@ -90,6 +90,20 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
     }
 
     [Fact]
+    public async Task Warmup_From_The_Ledger_Files_Is_Not_Limited_By_The_Recent_Entry_Cache()
+    {
+        var now = await SealTwoFailuresBeforeRestart(DateTimeOffset.UtcNow);
+
+        var restartedChain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir, RecentEntryCacheSize = 1 });
+        Assert.Single(await restartedChain.GetRecentEntriesAsync(int.MaxValue));
+        var restartedEngine = NewEngine();
+        int replayed = restartedEngine.WarmUpCorrelations(restartedChain.ReadSealedEntries(), now);
+
+        Assert.Equal(2, replayed);
+        Assert.True(Fires(restartedEngine, Fail(now)));
+    }
+
+    [Fact]
     public async Task Without_Warmup_The_Restart_Would_Lose_The_Burst()
     {
         var now = await SealTwoFailuresBeforeRestart(DateTimeOffset.UtcNow);
@@ -106,7 +120,7 @@ public sealed class SigmaCorrelationWarmupTests : IDisposable
         int replayed = engine.WarmUpCorrelations(
             new[] { Fail(now.AddMinutes(-30)), Fail(now.AddMinutes(-20)), Fail(now.AddMinutes(-1)), Fail(now.AddMinutes(1)) }, now);
 
-        Assert.Equal(3, replayed);
+        Assert.Equal(1, replayed);                // -30 and -20 are older than two timespans: not even replayed
         Assert.False(Fires(engine, Fail(now)));   // only one in-window failure survives, plus this one
     }
 

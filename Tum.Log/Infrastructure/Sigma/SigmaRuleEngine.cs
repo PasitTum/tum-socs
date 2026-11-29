@@ -262,7 +262,6 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         }
 
         /// <inheritdoc />
-        /// <inheritdoc />
         public int WarmUpCorrelations(IEnumerable<TumLogEntry> history, DateTimeOffset nowUtc)
         {
             ArgumentNullException.ThrowIfNull(history);
@@ -272,11 +271,18 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return 0;
             }
 
-            // Replay the whole retained history in append order (the order live processing saw), not just the last
-            // timespan sorted by time: threshold resets and out-of-order arrivals then leave the same pending state.
-            // ponytail: exact only as far back as the history given; persist correlation state if that ever matters.
+            // Replay in append order (the order live processing saw), not sorted by time: threshold resets and
+            // out-of-order arrivals then leave the same pending state. Start two timespans back: events pending now are
+            // inside the last timespan, and a burst that fired (and reset the group) over them started at most one
+            // timespan earlier, so a full-ledger history does not cost a full-ledger evaluation.
+            // ponytail: persist correlation state instead if start-up replay ever gets too slow or must be exact.
+            long horizonTicks = timespans.Max().Ticks;
+            horizonTicks = horizonTicks > TimeSpan.MaxValue.Ticks / 2 ? TimeSpan.MaxValue.Ticks : horizonTicks * 2;
+            DateTimeOffset cutoff = nowUtc.UtcTicks - DateTimeOffset.MinValue.UtcTicks > horizonTicks
+                ? nowUtc - TimeSpan.FromTicks(horizonTicks)
+                : DateTimeOffset.MinValue;
             int replayed = 0;
-            foreach (var entry in history.Where(e => e.TimestampUtc <= nowUtc))
+            foreach (var entry in history.SkipWhile(e => e.TimestampUtc < cutoff).Where(e => e.TimestampUtc <= nowUtc))
             {
                 _ = Evaluate(entry);
                 replayed++;
