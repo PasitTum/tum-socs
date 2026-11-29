@@ -119,6 +119,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private bool _storeLoaded;
     private readonly AiNetworkPolicy _networkPolicy;
 
+    /// <summary>Upstream calls in flight at once (<c>Ai:MaxConcurrentRequests</c>, default 4); extra calls get 503.</summary>
+    private readonly SemaphoreSlim _providerSlots;
+    private readonly int _maxConcurrentRequests;
+
+    /// <summary>Largest provider response read into memory (<c>Ai:MaxResponseBytes</c>, default 2 MiB); larger is a 502.</summary>
+    private readonly long _maxResponseBytes;
+
     /// <summary>Associated data for the stored API key: a ciphertext cannot be replayed into another field.</summary>
     private const string ApiKeyPurpose = "ai-provider-config:api-key";
     private readonly SecretProtector _secretProtector;
@@ -151,6 +158,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         _configFilePath = Path.Combine(baseDir, ConfigFileName);
         _bootstrapConfig = BuildBootstrapConfig(configuration);
         _networkPolicy = AiNetworkPolicy.FromConfiguration(configuration);
+        _maxConcurrentRequests = int.TryParse(configuration["Ai:MaxConcurrentRequests"], out int slots) && slots > 0 ? slots : 4;
+        _providerSlots = new SemaphoreSlim(_maxConcurrentRequests, _maxConcurrentRequests);
+        _maxResponseBytes = long.TryParse(configuration["Ai:MaxResponseBytes"], out long maxBytes) && maxBytes > 0 ? maxBytes : 2 * 1024 * 1024;
         _secretProtector = SecretProtector.Create(configuration, baseDir);
 
         if (_controlPlaneStore == null)
@@ -328,7 +338,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 TestedAtUtc = DateTimeOffset.UtcNow
             };
         }
-        catch (AiProviderUpstreamException ex)
+        catch (AiProviderUpstreamException ex) when (!ex.IsLimit)
         {
             sw.Stop();
             return new AiConnectionTestResponse
@@ -599,6 +609,33 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         ValidateBaseUrl(config.BaseUrl, !string.IsNullOrWhiteSpace(config.ApiKey));
         string endpoint = ResolveCompletionEndpoint(config.Provider, config.BaseUrl, config.Model);
 
+        // Bound concurrent upstream calls (token/billing exhaustion): fail fast instead of queueing.
+        if (!_providerSlots.Wait(0, CancellationToken.None))
+        {
+            throw new AiProviderUpstreamException(
+                503,
+                $"AI provider is busy ({_maxConcurrentRequests} requests in flight); retry shortly.",
+                isLimit: true);
+        }
+
+        try
+        {
+            return await InvokeProviderCoreAsync(config, endpoint, systemPrompt, userPrompt, maxTokens, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _providerSlots.Release();
+        }
+    }
+
+    private async Task<string> InvokeProviderCoreAsync(
+        PersistedAiConfig config,
+        string endpoint,
+        string systemPrompt,
+        string userPrompt,
+        int maxTokens,
+        CancellationToken cancellationToken)
+    {
         using var request = BuildProviderHttpRequest(config, endpoint, systemPrompt, userPrompt, maxTokens);
         var client = _httpClientFactory.CreateClient(HttpClientName);
 
@@ -608,7 +645,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeoutCts.Token).ConfigureAwait(false);
+            // Headers only: the body is read below with a size cap, never buffered whole by HttpClient.
+            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -627,7 +665,26 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         using (response)
         {
-            string responseBody = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            string responseBody;
+            try
+            {
+                responseBody = await ReadBoundedAsync(response.Content, _maxResponseBytes, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new AiProviderUpstreamException(
+                    503,
+                    $"AI provider '{config.Provider}' timed out after {config.TimeoutSeconds} seconds.",
+                    ex);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                // Headers-first reads surface a dropped connection here (HttpIOException), not inside SendAsync.
+                throw new AiProviderUpstreamException(
+                    503,
+                    $"AI provider '{config.Provider}' closed the connection while sending its response.",
+                    ex);
+            }
 
             if (!response.IsSuccessStatusCode)
             {
@@ -650,6 +707,48 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
             return ExtractModelText(config.Provider, responseBody);
         }
+    }
+
+    /// <summary>Reads at most <paramref name="maxBytes"/> of the body; a larger (or larger-announced) body is a 502.</summary>
+    private static async Task<string> ReadBoundedAsync(HttpContent content, long maxBytes, CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is long announced && announced > maxBytes)
+        {
+            throw new AiProviderUpstreamException(502, $"AI provider response of {announced} bytes exceeds the {maxBytes}-byte limit.", isLimit: true);
+        }
+
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[16 * 1024];
+        int read;
+        while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            if (buffer.Length + read > maxBytes)
+            {
+                throw new AiProviderUpstreamException(502, $"AI provider response exceeds the {maxBytes}-byte limit.", isLimit: true);
+            }
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        // Same decoding ReadAsStringAsync did: the declared charset (UTF-8 if absent or unknown), and a byte-order
+        // mark wins and is stripped.
+        Encoding encoding = Encoding.UTF8;
+        string? charset = content.Headers.ContentType?.CharSet?.Trim('"', ' ');
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try
+            {
+                encoding = Encoding.GetEncoding(charset);
+            }
+            catch (ArgumentException)
+            {
+            }
+        }
+
+        buffer.Position = 0;
+        using var reader = new StreamReader(buffer, encoding, detectEncodingFromByteOrderMarks: true);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static HttpRequestMessage BuildProviderHttpRequest(
