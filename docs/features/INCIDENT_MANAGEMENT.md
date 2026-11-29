@@ -37,6 +37,16 @@ Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormaliz
 
 ---
 
-## 3. Automated Containment Boundaries (`PLANNED`)
+## 3. SOAR Containment Playbooks (`IMPLEMENTED`; multi-tenant case isolation and a playbook editor UI `PLANNED`)
 
-Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine webhooks, SLA escalation timers, and multi-tenant case isolation) are **`PLANNED`** and not yet implemented in executable backend code (see [`FEATURES.md`](../FEATURES.md)).
+`SoarPlaybookService` runs containment playbooks against live alerts (every alert passes through `SoarTriggerDispatcher` after the alert-storm shield):
+
+| Part | Behavior |
+| :--- | :--- |
+| Trigger | Sigma rule ids (correlation rules included), alert standard actions (e.g. `IDENTITY_RBA`, `BEHAVIORAL_LOTL_INTENT_CHAIN`) and/or a minimum severity; all set criteria must match. SOAR's own notifications never trigger. |
+| Steps | ordered `block-ip`, `revoke-sessions`, `isolate-host` (performed by the automation behind the playbook's https webhook: firewall, IdP, EDR) and `notify` (alert channels); targets are the alert's client IP, user or host; a failed step stops the rest |
+| Approval | containment steps always wait for an `incidents:write` operator with a justification (a playbook with isolate/revoke/block steps cannot opt out); notify-only playbooks may run immediately |
+| SLA | a run still awaiting approval past `SlaMinutes` is escalated once as a Critical `SOAR_SLA_ESCALATION` alert (checked every 30 s) and stays approvable |
+| Audit | playbook changes, runs, decisions (written before any step runs), steps and escalations are WORM entries (`SOAR.*`) |
+
+API: `GET /api/soar/playbooks` (`alerts:read`), `PUT|DELETE /api/soar/playbooks/{id}` (`alerts:manage`), `GET /api/soar/runs`, `POST /api/soar/runs/{id}/approve|reject` (`incidents:write`, `{ "justification": "..." }`). Playbooks persist to `soar_playbooks.json`; runs are kept in memory (2,000) with the ledger as the durable record. Webhooks go through the SSRF-hardened client (https only, http on loopback).

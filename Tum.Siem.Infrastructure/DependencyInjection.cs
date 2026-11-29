@@ -196,6 +196,11 @@ public static class DependencyInjection
         services.AddHttpClient(AiThreatAnalyzerService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
                 AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed));
+        services.AddHttpClient(SoarPlaybookService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddSingleton<SoarPlaybookService>();
+        services.AddSingleton<ISoarPlaybookService>(sp => sp.GetRequiredService<SoarPlaybookService>());
+        services.AddHostedService<SoarSlaMonitor>();
         services.AddHttpClient(OidcFederationService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddHttpClient(KevPrioritizerService.HttpClientName)
@@ -315,12 +320,15 @@ public static class DependencyInjection
         if (services.LastOrDefault(d => d.ServiceType == typeof(IAlertDispatcher)) is { } dispatcher)
         {
             services.Remove(dispatcher);
-            services.AddSingleton<IAlertDispatcher>(sp => new AlertStormShield(
+            services.AddSingleton(sp => new AlertStormShield(
                 (IAlertDispatcher)(dispatcher.ImplementationInstance
                     ?? dispatcher.ImplementationFactory?.Invoke(sp)
                     ?? ActivatorUtilities.CreateInstance(sp, dispatcher.ImplementationType!))));
+            // SOAR playbooks react to every alert after it went out through the shield.
+            services.AddSingleton<IAlertDispatcher>(sp => new SoarTriggerDispatcher(
+                sp.GetRequiredService<AlertStormShield>(), sp.GetRequiredService<SoarPlaybookService>(), sp.GetRequiredService<ILogger<SoarTriggerDispatcher>>()));
             services.AddHostedService(sp => new AlertStormFlusher(
-                sp.GetRequiredService<IAlertDispatcher>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
+                sp.GetRequiredService<AlertStormShield>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
         }
 
         return services;
