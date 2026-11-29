@@ -9,6 +9,8 @@ using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Application.Ports.Detection;
+using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Domain.Configuration;
 
 using Tum.Trust.Security.Infrastructure.Logging;
@@ -27,6 +29,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly ISmartSamplingGovernor _governor;
     private readonly SiemServerOptions _options;
     private readonly ILogger<EventIngestionPipeline> _logger;
+    private readonly IBehavioralAnalyzer? _behavior;
 
     public EventIngestionPipeline(
         ITumLogEngine engine,
@@ -36,8 +39,10 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         IAlertDispatcher alertDispatcher,
         IOptions<SiemServerOptions> options,
         ILogger<EventIngestionPipeline> logger,
-        ISmartSamplingGovernor? governor = null)
+        ISmartSamplingGovernor? governor = null,
+        IBehavioralAnalyzer? behavior = null)
     {
+        _behavior = behavior;
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _sigma = sigma ?? throw new ArgumentNullException(nameof(sigma));
         _riskEngine = riskEngine ?? throw new ArgumentNullException(nameof(riskEngine));
@@ -55,7 +60,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
         // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
         var processed = await _engine.LogAsync(entry);
-        return EvaluateSealed(processed);
+        return WithBehavior(processed, EvaluateSealed(processed));
     }
 
     /// <inheritdoc />
@@ -79,7 +84,8 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         {
             try
             {
-                results.Add(new IngestBatchResult(EvaluateSealed(await seal.ConfigureAwait(false)), null));
+                var sealedEntry = await seal.ConfigureAwait(false);
+                results.Add(new IngestBatchResult(WithBehavior(sealedEntry, EvaluateSealed(sealedEntry)), null));
             }
             catch (Exception ex)
             {
@@ -88,6 +94,47 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// Behavioral scoring on every sealed event (before sampling could hide the cadence), attached to the response and
+    /// alerted with its features.
+    /// </summary>
+    private IngestLogResponse WithBehavior(TumLogEntry processed, IngestLogResponse response)
+    {
+        var findings = _behavior?.Observe(processed);
+        if (findings is not { Count: > 0 })
+        {
+            return response;
+        }
+
+        foreach (var finding in findings)
+        {
+            var alert = new AlertNotification
+            {
+                Title = $"Behavioral anomaly: {finding.Kind} from {finding.Source}",
+                Description = finding.Summary + " | " + string.Join(", ", finding.Features.Select(f => $"{f.Key}={f.Value}")),
+                RiskScore = finding.Score,
+                SeverityBand = finding.Score >= 70 ? RiskSeverityBand.High : RiskSeverityBand.Medium,
+                ClientIp = processed.ClientIp,
+                Environment = processed.Environment,
+                StandardAction = "BEHAVIORAL_" + finding.Kind.ToUpperInvariant().Replace('-', '_'),
+                LogEntry = processed
+            };
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _alertDispatcher.DispatchAlertAsync(alert);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch behavioral alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
+                }
+            }, CancellationToken.None);
+        }
+
+        return response with { BehavioralFindings = findings };
     }
 
     private IngestLogResponse EvaluateSealed(TumLogEntry processed)
