@@ -25,6 +25,7 @@ using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Identity;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Identity;
 
 /// <summary>
@@ -349,8 +350,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
         _logger.LogInformation(
             "Issued OAuth 2.0 PKCE S256 authorization code for user '{Username}' and client '{ClientId}'.",
-            userIdentity.Username,
-            clientId);
+            LogText.Sanitize(userIdentity.Username),
+            LogText.Sanitize(clientId));
 
         return OAuth2OperationResult<OAuth2AuthorizeResponse>.Ok(new OAuth2AuthorizeResponse
         {

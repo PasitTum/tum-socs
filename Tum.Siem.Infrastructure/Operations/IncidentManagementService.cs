@@ -12,6 +12,7 @@ using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Application.Contracts.Persistence;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Operations;
 
 /// <summary>
@@ -173,7 +174,7 @@ public sealed class IncidentManagementService : IIncidentManagementService
         }
 
         _logger.LogInformation("Created security incident '{IncidentId}' ({Severity}): {Title}",
-            incidentId, severity, title);
+            LogText.Sanitize(incidentId), LogText.Sanitize(severity), LogText.Sanitize(title));
 
         return ToDto(record);
     }
@@ -280,7 +281,7 @@ public sealed class IncidentManagementService : IIncidentManagementService
             }
 
             _logger.LogInformation("Updated security incident '{IncidentId}' (status={Status}, severity={Severity}, assignee={Assignee})",
-                record.IncidentId, record.Status, record.Severity, record.AssignedTo ?? "(unassigned)");
+                LogText.Sanitize(record.IncidentId), LogText.Sanitize(record.Status), LogText.Sanitize(record.Severity), LogText.Sanitize(record.AssignedTo ?? "(unassigned)"));
 
             return ToDto(record);
         }

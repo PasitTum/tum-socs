@@ -23,6 +23,7 @@ using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Application.Contracts.Persistence;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Operations;
 
 /// <summary>
@@ -193,7 +194,7 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
             }
         }
 
-        _logger.LogInformation("Created alert channel '{ChannelId}' ({ChannelType}) named '{ChannelName}'", entity.Id, entity.Type, entity.Name);
+        _logger.LogInformation("Created alert channel '{ChannelId}' ({ChannelType}) named '{ChannelName}'", LogText.Sanitize(entity.Id), LogText.Sanitize(entity.Type), LogText.Sanitize(entity.Name));
         return (ToDto(entity), null);
     }
 
@@ -279,7 +280,7 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
                 PersistChannelsAtomicallyLocked();
             }
 
-            _logger.LogInformation("Updated alert channel '{ChannelId}' ({ChannelType})", updated.Id, updated.Type);
+            _logger.LogInformation("Updated alert channel '{ChannelId}' ({ChannelType})", LogText.Sanitize(updated.Id), LogText.Sanitize(updated.Type));
             return (ToDto(updated), null);
         }
     }

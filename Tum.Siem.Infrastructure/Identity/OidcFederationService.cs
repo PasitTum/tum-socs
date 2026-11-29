@@ -27,6 +27,7 @@ using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Identity;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Identity;
 
 /// <summary>
@@ -180,8 +181,8 @@ public sealed class OidcFederationService : IOidcFederationService
             _logger.LogInformation(
                 "External OIDC federation config updated: enabled={Enabled}, provider={ProviderType}, authority={Authority}",
                 validated.Enabled,
-                validated.ProviderType,
-                validated.Authority);
+                LogText.Sanitize(validated.ProviderType),
+                LogText.Sanitize(validated.Authority));
 
             return Task.FromResult(ToDto(validated));
         }

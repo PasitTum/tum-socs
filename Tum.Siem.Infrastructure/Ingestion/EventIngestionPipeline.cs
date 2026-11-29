@@ -11,6 +11,7 @@ using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Configuration;
 
+using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Ingestion;
 
 /// <summary>
@@ -105,7 +106,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Failed to dispatch alert for EventId: {EventId}", processed.LogId);
+                    _logger.LogError(ex, "Failed to dispatch alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
                 }
             }, CancellationToken.None);
         }
