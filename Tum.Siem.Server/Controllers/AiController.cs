@@ -88,6 +88,8 @@ public sealed class AiController : ControllerBase
     [HttpPost("test")]
     [EnableRateLimiting(ServiceCollectionExtensions.AiRateLimitPolicyName)]
     [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status502BadGateway)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
     [ProducesResponseType(typeof(AiConnectionTestResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> TestConnection(
@@ -106,6 +108,16 @@ public sealed class AiController : ControllerBase
                 Title = "Invalid AI Configuration",
                 Detail = ex.Message,
                 Status = StatusCodes.Status400BadRequest
+            });
+        }
+        catch (AiProviderUpstreamException ex) when (ex.IsLimit)
+        {
+            // Limits keep their status (503 busy / 502 oversized); ordinary failed probes stay HTTP 200 with Success=false.
+            return StatusCode(ex.StatusCode, new ProblemDetails
+            {
+                Title = ex.StatusCode == StatusCodes.Status503ServiceUnavailable ? "AI Provider Busy" : "AI Provider Response Too Large",
+                Detail = ex.Message,
+                Status = ex.StatusCode
             });
         }
     }

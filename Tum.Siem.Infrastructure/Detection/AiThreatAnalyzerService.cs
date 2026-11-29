@@ -295,7 +295,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 TestedAtUtc = DateTimeOffset.UtcNow
             };
         }
-        catch (AiProviderUpstreamException ex)
+        catch (AiProviderUpstreamException ex) when (!ex.IsLimit)
         {
             sw.Stop();
             return new AiConnectionTestResponse
@@ -554,7 +554,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             throw new AiProviderUpstreamException(
                 503,
-                $"AI provider is busy ({_maxConcurrentRequests} requests in flight); retry shortly.");
+                $"AI provider is busy ({_maxConcurrentRequests} requests in flight); retry shortly.",
+                isLimit: true);
         }
 
         try
@@ -616,6 +617,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     $"AI provider '{config.Provider}' timed out after {config.TimeoutSeconds} seconds.",
                     ex);
             }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                // Headers-first reads surface a dropped connection here (HttpIOException), not inside SendAsync.
+                throw new AiProviderUpstreamException(
+                    503,
+                    $"AI provider '{config.Provider}' closed the connection while sending its response.",
+                    ex);
+            }
 
             if (!response.IsSuccessStatusCode)
             {
@@ -645,7 +654,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     {
         if (content.Headers.ContentLength is long announced && announced > maxBytes)
         {
-            throw new AiProviderUpstreamException(502, $"AI provider response of {announced} bytes exceeds the {maxBytes}-byte limit.");
+            throw new AiProviderUpstreamException(502, $"AI provider response of {announced} bytes exceeds the {maxBytes}-byte limit.", isLimit: true);
         }
 
         await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -656,7 +665,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             if (buffer.Length + read > maxBytes)
             {
-                throw new AiProviderUpstreamException(502, $"AI provider response exceeds the {maxBytes}-byte limit.");
+                throw new AiProviderUpstreamException(502, $"AI provider response exceeds the {maxBytes}-byte limit.", isLimit: true);
             }
 
             buffer.Write(chunk, 0, read);
