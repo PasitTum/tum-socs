@@ -22,9 +22,11 @@ public interface IAiThreatAnalyzerService
     /// <summary>
     /// Validates and atomically persists updated AI provider configuration.
     /// </summary>
+    /// <param name="actor">Authenticated operator recorded as the change author.</param>
     Task<AiProviderConfigResponse> UpdateConfigAsync(
         UpdateAiProviderConfigRequest request,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? actor = null);
 
     /// <summary>
     /// Performs a live connectivity check against the submitted draft configuration or saved configuration.
@@ -37,7 +39,9 @@ public interface IAiThreatAnalyzerService
     /// Analyzes a single event or recent batch of sanitized security events using the configured AI provider.
     /// Fails closed when no AI provider is enabled/configured.
     /// </summary>
+    /// <param name="actor">Authenticated operator recorded in the analysis history.</param>
     Task<AiThreatAnalysisResponse> AnalyzeAsync(
         AnalyzeAttackRequest request,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? actor = null);
 }
