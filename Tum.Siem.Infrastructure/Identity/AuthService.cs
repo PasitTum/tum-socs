@@ -814,14 +814,66 @@ public sealed class AuthService : IAuthService, IDisposable
                 continue;   // changed here: this write carries it
             }
 
+            // Adopted from disk: that is now the synced state, whether or not this process's own write then succeeds.
             if (onDisk.TryGetValue(name, out var theirs))
             {
                 _users[name] = theirs;
+                _syncedUsers[name] = Fingerprint(theirs);
             }
             else
             {
                 _users.Remove(name);
+                _syncedUsers.Remove(name);
             }
+        }
+    }
+
+    /// <summary>
+    /// For an authority-checked write: takes the cross-process registry lock for the rest of the operation, adopts
+    /// what other replicas wrote (users first, then groups, so memberships of users imported just now resolve), and
+    /// only then lets the caller check the actor. Dispose to release. A no-op without a file registry or when this
+    /// process already holds the lock.
+    /// </summary>
+    private RegistryWriteScope? EnterRegistryWriteLocked()
+    {
+        if (_registryLockHeld || _controlPlaneStore != null || string.IsNullOrWhiteSpace(_registryFilePath))
+        {
+            return null;
+        }
+
+        FileStream? fileLock = AcquireRegistryLock();
+        if (fileLock == null)
+        {
+            return null;
+        }
+
+        _registryLockHeld = true;
+        var scope = new RegistryWriteScope(this, fileLock);
+        try
+        {
+            if (!_registryLoadFailed)
+            {
+                MergeRegistryChangesLocked();
+            }
+
+            _lastGroupsFileSnapshotHash = null;
+            Interlocked.Exchange(ref _groupsSnapshotDirty, 1);
+            RefreshGroupsIfModifiedLocked();
+            return scope;
+        }
+        catch
+        {
+            scope.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class RegistryWriteScope(AuthService owner, FileStream fileLock) : IDisposable
+    {
+        public void Dispose()
+        {
+            owner._registryLockHeld = false;
+            fileLock.Dispose();
         }
     }
 
@@ -1232,6 +1284,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
@@ -1396,6 +1449,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
@@ -1692,6 +1746,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             if (!_users.TryGetValue(trimmedUsername, out var existing))
             {
                 return (false, $"User '{trimmedUsername}' not found.");
@@ -1893,6 +1948,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
@@ -1978,6 +2034,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
@@ -2089,6 +2146,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             if (!_groups.TryGetValue(groupId.Trim(), out var group))
             {
                 return (null, $"Permission group '{groupId}' not found.");
@@ -2152,6 +2210,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             if (!_groups.TryGetValue(groupId.Trim(), out var group))
             {
                 return (null, $"Permission group '{groupId}' not found.");
@@ -2226,6 +2285,7 @@ public sealed class AuthService : IAuthService, IDisposable
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            using var registryWrite = EnterRegistryWriteLocked();
             string key = groupId.Trim();
             if (!_groups.TryGetValue(key, out var existing))
             {

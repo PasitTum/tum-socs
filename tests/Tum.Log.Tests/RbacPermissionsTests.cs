@@ -1022,4 +1022,45 @@ public sealed class RbacPermissionsTests
             try { Directory.Delete(dir, true); } catch { }
         }
     }
+
+    [Fact]
+    public void A_Stale_Replica_Refuses_A_Request_From_An_Account_Replaced_On_Another_Replica()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "replica_actor_binding_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "replica-actor-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+            CreateUserRequest User(string name, string role) => new()
+            {
+                Username = name, Password = "ReplicaPass!2026", FullName = name, Role = role
+            };
+
+            var replicaA = new AuthService(NullLogger<AuthService>.Instance, config);
+            Assert.Null(replicaA.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+            string oldAid = replicaA.Authenticate(new LoginRequest { Username = "ops.lead", Password = "ReplicaPass!2026" })!.User.AccountId;
+
+            // Replica B replaces the account; replica A still holds the old record in memory.
+            var replicaB = new AuthService(NullLogger<AuthService>.Instance, config);
+            Assert.True(replicaB.DeleteUser("ops.lead", "admin").Deleted);
+            Assert.Null(replicaB.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+
+            var (created, error) = replicaA.CreateUser(User("via.stale.replica", AdminUserRoles.SocAnalyst), "ops.lead", oldAid);
+            Assert.Null(created);
+            Assert.Contains("replaced", error, StringComparison.Ordinal);
+            Assert.Null(new AuthService(NullLogger<AuthService>.Instance, config)
+                .Authenticate(new LoginRequest { Username = "via.stale.replica", Password = "ReplicaPass!2026" }));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

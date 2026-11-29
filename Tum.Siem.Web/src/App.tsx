@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ShieldAlert, ArrowLeft, LogOut } from 'lucide-react';
 import { Sidebar, type ActiveTab } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
@@ -106,9 +106,15 @@ export const App: React.FC = () => {
   };
 
   const [revocationIncomplete, setRevocationIncomplete] = useState(false);
+  const latestLogout = useRef(0);
   const handleLogout = useCallback(() => {
+    const logoutId = ++latestLogout.current;
     setRevocationIncomplete(false);
-    void siemApi.logout().then((complete) => setRevocationIncomplete(!complete));
+    void siemApi.logout().then((complete) => {
+      if (logoutId === latestLogout.current) {
+        setRevocationIncomplete(!complete); // an older logout finishing late must not overwrite the newest result
+      }
+    });
     setUser(null);
   }, []);
 

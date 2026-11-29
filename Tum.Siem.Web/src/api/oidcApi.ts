@@ -265,7 +265,7 @@ export async function refreshOAuth2Token(refreshToken?: string): Promise<OAuth2T
 
 /**
  * Revokes a token (RFC 7009). The server answers 503 when it could not store the revocation; that is retried with
- * backoff (1 s, 2 s, 4 s), as are network errors. Resolves false if the server never confirmed it.
+ * backoff (1 s, 2 s, 4 s), as are network errors. Resolves true only for a successful (2xx) response.
  */
 export async function revokeOAuth2Token(token?: string): Promise<boolean> {
   const target = token ?? localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -280,8 +280,11 @@ export async function revokeOAuth2Token(token?: string): Promise<boolean> {
         headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
         body: JSON.stringify({ token: target }),
       });
+      if (res.ok) {
+        return true;
+      }
       if (res.status !== 503) {
-        return true; // 200, or a client error that a retry would not change
+        return false; // not confirmed, and a retry would not change it
       }
     } catch {
       // network error: retry
