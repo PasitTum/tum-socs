@@ -246,6 +246,16 @@ public static class DependencyInjection
             services.AddHostedService(sp => sp.GetRequiredService<SyslogListenerService>());
         }
 
+        // Clock integrity for WORM timestamps: poll Siem:NtpServerHost (disable with Siem:NtpCheckEnabled=false).
+        if (!string.IsNullOrWhiteSpace(siemOptions.NtpServerHost) && configuration.GetValue("Siem:NtpCheckEnabled", true))
+        {
+            services.AddSingleton(sp => new NtpTimeSyncService(
+                siemOptions.NtpServerHost,
+                logger: sp.GetRequiredService<ILogger<NtpTimeSyncService>>()));
+            services.AddSingleton<ITimeSyncStatus>(sp => sp.GetRequiredService<NtpTimeSyncService>());
+            services.AddHostedService(sp => sp.GetRequiredService<NtpTimeSyncService>());
+        }
+
         return services;
     }
 }
