@@ -4,10 +4,12 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Identity;
@@ -73,8 +75,8 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        string? actorUsername = ResolveActorUsername();
-        var (user, error) = _authService.CreateUser(request, actorUsername);
+        AuthorizationActor actor = ResolveActor();
+        var (user, error) = _authService.CreateUser(request, actor);
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -118,8 +120,8 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        string? actorUsername = ResolveActorUsername();
-        var (user, error) = _authService.UpdateUser(username, request, actorUsername);
+        AuthorizationActor actor = ResolveActor();
+        var (user, error) = _authService.UpdateUser(username, request, actor);
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -153,8 +155,8 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
     public IActionResult DeleteUser(string username)
     {
-        string? actorUsername = ResolveActorUsername();
-        var (deleted, error) = _authService.DeleteUser(username, actorUsername);
+        AuthorizationActor actor = ResolveActor();
+        var (deleted, error) = _authService.DeleteUser(username, actor);
         if (!deleted)
         {
             if (error != null && error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -213,7 +215,7 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActorUsername());
+        var (group, error) = _authService.CreatePermissionGroup(request, ResolveActor());
         if (error != null)
         {
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
@@ -257,7 +259,7 @@ public sealed class UsersController : ControllerBase
             });
         }
 
-        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActorUsername());
+        var (group, error) = _authService.UpdatePermissionGroup(groupId, request, ResolveActor());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -290,7 +292,7 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
     public IActionResult AddUserToGroup(string groupId, string username)
     {
-        var (group, error) = _authService.AddUserToGroup(groupId, username, ResolveActorUsername());
+        var (group, error) = _authService.AddUserToGroup(groupId, username, ResolveActor());
         if (error != null)
         {
             return NotFound(new ProblemDetails
@@ -314,7 +316,7 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult RemoveUserFromGroup(string groupId, string username)
     {
-        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActorUsername());
+        var (group, error) = _authService.RemoveUserFromGroup(groupId, username, ResolveActor());
         if (error != null)
         {
             if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -348,7 +350,7 @@ public sealed class UsersController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     public IActionResult DeletePermissionGroup(string groupId)
     {
-        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActorUsername());
+        var (deleted, error) = _authService.DeletePermissionGroup(groupId, ResolveActor());
         if (!deleted)
         {
             if (error != null && !error.Contains("not found", StringComparison.OrdinalIgnoreCase))
@@ -376,6 +378,28 @@ public sealed class UsersController : ControllerBase
         });
     }
 
-    private string? ResolveActorUsername()
-        => User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? User?.Identity?.Name;
+    /// <summary>
+    /// Builds the caller from the validated session claims (local or federated OIDC), never from a username lookup.
+    /// Never returns null: a null actor means a trusted system call, which an HTTP caller must not get.
+    /// </summary>
+    private AuthorizationActor ResolveActor()
+    {
+        string username = User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? User?.Identity?.Name ?? string.Empty;
+        if (User?.Identity?.IsAuthenticated != true || string.IsNullOrWhiteSpace(username))
+        {
+            return new AuthorizationActor(string.Empty, IsAdministrator: false, Array.Empty<string>());
+        }
+
+        bool isAdministrator = User.IsInRole(AdminUserRoles.Administrator);
+        var permissions = User.FindAll(SiemPermissions.ClaimType).Select(c => c.Value).ToList();
+        if (permissions.Count == 0)
+        {
+            // Same fallback the bearer handler applies when a session carries no explicit permission claims.
+            string? role = User.FindAll(ClaimTypes.Role).Select(c => c.Value)
+                .FirstOrDefault(r => !string.Equals(r, "Admin", StringComparison.OrdinalIgnoreCase));
+            permissions = SiemPermissions.GetDefaultPermissionsForRole(role).ToList();
+        }
+
+        return new AuthorizationActor(username, isAdministrator, permissions);
+    }
 }

@@ -268,8 +268,9 @@ public sealed class AdminSettingsTests
         var selfDelProblem = Assert.IsType<ProblemDetails>(selfDelResult.Value);
         Assert.Contains("currently authenticated", selfDelProblem.Detail!, StringComparison.OrdinalIgnoreCase);
 
-        // 2. Cannot delete the last active Administrator (even if actor is different/system)
-        var (lastAdminDel, lastAdminDelErr) = auth.DeleteUser("admin", actorUsername: "other_actor");
+        // 2. Cannot delete the last active Administrator, even as a trusted system call.
+        // (An unresolved actor such as "other_actor" is now rejected earlier: it holds no rights at all; see TS-18 tests.)
+        var (lastAdminDel, lastAdminDelErr) = auth.DeleteUser("admin", actorUsername: null);
         Assert.False(lastAdminDel);
         Assert.Contains("last active Administrator", lastAdminDelErr!, StringComparison.OrdinalIgnoreCase);
 

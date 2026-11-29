@@ -1002,6 +1002,9 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null)
+        => CreateUser(request, ResolveLocalActor(actorUsername));
+
+    public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, AuthorizationActor? actor)
     {
         if (request == null)
         {
@@ -1064,17 +1067,16 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Username '{username}' already exists.");
             }
 
-            // Privilege escalation defense: non-admin callers cannot create Admin accounts or assign permissions they do not possess
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            // Privilege escalation defense: non-admin callers cannot create Admin accounts or assign permissions they do not possess.
+            // Authorization uses the caller's session role/permissions (federated callers have no local record).
+            if (IsRestrictedActor(actor))
             {
                 if (string.Equals(canonicalRole, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
                 {
                     return (null, "Privilege escalation blocked: Non-administrators cannot create Administrator accounts.");
                 }
 
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+                var actorEffective = ActorPermissionSet(actor!);
                 var unheld = resolvedPermissions.Where(p => !actorEffective.Contains(p)).ToList();
                 if (unheld.Count > 0)
                 {
@@ -1089,13 +1091,14 @@ public sealed class AuthService : IAuthService, IDisposable
                     return (null, $"Permission group '{missingGroup}' does not exist.");
                 }
 
-                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, request.GroupIds);
+                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actor, request.GroupIds);
                 if (groupEscalationError != null)
                 {
                     return (null, groupEscalationError);
                 }
             }
 
+            string? actorUsername = actor?.Username;
             var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive, resolvedPermissions);
             if (_controlPlaneStore != null)
             {
@@ -1164,7 +1167,11 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername)
+        => UpdateUser(username, request, ResolveLocalActor(actorUsername));
+
+    public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, AuthorizationActor? actor)
     {
+        string? actorUsername = actor?.Username;
         if (string.IsNullOrWhiteSpace(username))
         {
             return (null, "Username is required.");
@@ -1239,13 +1246,27 @@ public sealed class AuthService : IAuthService, IDisposable
                     : existing.Permissions);
 
             // Privilege escalation defense: non-admin callers cannot promote accounts to Admin or grant permissions they do not possess
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim(), out var actorUser) &&
-                !IsAdministrator(actorUser.Role))
+            if (IsRestrictedActor(actor))
             {
                 if (IsAdministrator(resolvedRole) && !IsAdministrator(existing.Role))
                 {
                     return (null, "Privilege escalation blocked: Non-administrators cannot promote accounts to Administrator.");
+                }
+
+                // A delegated password reset is an account takeover: only allow it for accounts entirely within the caller's authority.
+                if (passwordToReset != null)
+                {
+                    if (IsAdministrator(existing.Role))
+                    {
+                        return (null, "Privilege escalation blocked: Only an Administrator can reset an Administrator account's password.");
+                    }
+
+                    var callerSet = ActorPermissionSet(actor!);
+                    var beyondCaller = ResolveEffectivePermissionsForUserLocked(existing).Where(p => !callerSet.Contains(p)).ToList();
+                    if (beyondCaller.Count > 0)
+                    {
+                        return (null, $"Privilege escalation blocked: Caller cannot reset the password of an account holding permission(s) they do not hold: {string.Join(", ", beyondCaller)}.");
+                    }
                 }
 
                 if (explicitPermissions != null || nextRole != null)
@@ -1254,7 +1275,7 @@ public sealed class AuthService : IAuthService, IDisposable
                     var addedPermissions = resolvedPermissions.Where(p => !existingSet.Contains(p)).ToList();
                     if (addedPermissions.Count > 0)
                     {
-                        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+                        var actorEffective = ActorPermissionSet(actor!);
                         var unheld = addedPermissions.Where(p => !actorEffective.Contains(p)).ToList();
                         if (unheld.Count > 0)
                         {
@@ -1277,7 +1298,7 @@ public sealed class AuthService : IAuthService, IDisposable
                     .Where(gid => !_groups.TryGetValue(gid, out var grp) ||
                                   !grp.MemberUsernames.Contains(existing.Username, StringComparer.OrdinalIgnoreCase))
                     .ToList();
-                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, newlyAddedGroups);
+                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actor, newlyAddedGroups);
                 if (groupEscalationError != null)
                 {
                     return (null, groupEscalationError);
@@ -1422,7 +1443,11 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (bool Deleted, string? Error) DeleteUser(string username, string? actorUsername)
+        => DeleteUser(username, ResolveLocalActor(actorUsername));
+
+    public (bool Deleted, string? Error) DeleteUser(string username, AuthorizationActor? actor)
     {
+        string? actorUsername = actor?.Username;
         if (string.IsNullOrWhiteSpace(username))
         {
             return (false, "Username is required.");
@@ -1441,6 +1466,11 @@ public sealed class AuthService : IAuthService, IDisposable
             if (!_users.TryGetValue(trimmedUsername, out var existing))
             {
                 return (false, $"User '{trimmedUsername}' not found.");
+            }
+
+            if (IsRestrictedActor(actor) && IsAdministrator(existing.Role))
+            {
+                return (false, "Privilege escalation blocked: Only an Administrator can delete an Administrator account.");
             }
 
             if (existing.IsActive && IsAdministrator(existing.Role) && CountActiveAdministratorsLocked() <= 1)
@@ -1624,7 +1654,11 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername)
+        => CreatePermissionGroup(request, ResolveLocalActor(actorUsername));
+
+    public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, AuthorizationActor? actor)
     {
+        string? actorUsername = actor?.Username;
         if (request == null || string.IsNullOrWhiteSpace(request.Name))
         {
             return (null, "Group name is required.");
@@ -1669,11 +1703,9 @@ public sealed class AuthService : IAuthService, IDisposable
             }
 
             // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold (Sourcery CR-08)
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            if (IsRestrictedActor(actor))
             {
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+                var actorEffective = ActorPermissionSet(actor!);
                 var unheld = normalizedPerms.Where(p => !actorEffective.Contains(p)).ToList();
                 if (unheld.Count > 0)
                 {
@@ -1702,7 +1734,11 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername)
+        => UpdatePermissionGroup(groupId, request, ResolveLocalActor(actorUsername));
+
+    public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, AuthorizationActor? actor)
     {
+        string? actorUsername = actor?.Username;
         if (string.IsNullOrWhiteSpace(groupId) || request == null)
         {
             return (null, "GroupId and request payload are required.");
@@ -1748,11 +1784,9 @@ public sealed class AuthService : IAuthService, IDisposable
             }
 
             // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            if (IsRestrictedActor(actor))
             {
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+                var actorEffective = ActorPermissionSet(actor!);
                 var unheld = normalizedPerms.Where(p => !actorEffective.Contains(p)).ToList();
                 if (unheld.Count > 0)
                 {
@@ -1801,7 +1835,11 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (PermissionGroupDto? Group, string? Error) AddUserToGroup(string groupId, string username, string? actorUsername)
+        => AddUserToGroup(groupId, username, ResolveLocalActor(actorUsername));
+
+    public (PermissionGroupDto? Group, string? Error) AddUserToGroup(string groupId, string username, AuthorizationActor? actor)
     {
+        string? actorUsername = actor?.Username;
         if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(username))
         {
             return (null, "GroupId and username are required.");
@@ -1820,7 +1858,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"User '{username}' not found.");
             }
 
-            string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, new[] { group.GroupId });
+            string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actor, new[] { group.GroupId });
             if (groupEscalationError != null)
             {
                 return (null, groupEscalationError);
@@ -1853,7 +1891,11 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (PermissionGroupDto? Group, string? Error) RemoveUserFromGroup(string groupId, string username, string? actorUsername)
+        => RemoveUserFromGroup(groupId, username, ResolveLocalActor(actorUsername));
+
+    public (PermissionGroupDto? Group, string? Error) RemoveUserFromGroup(string groupId, string username, AuthorizationActor? actor)
     {
+        string? actorUsername = actor?.Username;
         if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(username))
         {
             return (null, "GroupId and username are required.");
@@ -1909,7 +1951,11 @@ public sealed class AuthService : IAuthService, IDisposable
     }
 
     public (bool Deleted, string? Error) DeletePermissionGroup(string groupId, string? actorUsername)
+        => DeletePermissionGroup(groupId, ResolveLocalActor(actorUsername));
+
+    public (bool Deleted, string? Error) DeletePermissionGroup(string groupId, AuthorizationActor? actor)
     {
+        string? actorUsername = actor?.Username;
         if (string.IsNullOrWhiteSpace(groupId))
         {
             return (false, "GroupId is required.");
@@ -1967,19 +2013,45 @@ public sealed class AuthService : IAuthService, IDisposable
         return true;
     }
 
-    private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
+    /// <summary>
+    /// Resolves a username to an actor from the local registry, for internal/system callers that only have a name.
+    /// Null means a trusted system call. A name that is not a local account, or an inactive account, resolves to an
+    /// actor with no rights, so an unresolved caller can never skip the delegation checks (TS-18 / CWE-863).
+    /// </summary>
+    private AuthorizationActor? ResolveLocalActor(string? actorUsername)
     {
         if (string.IsNullOrWhiteSpace(actorUsername))
         {
             return null;
         }
 
-        if (!_users.TryGetValue(actorUsername.Trim(), out var actorUser) || IsAdministrator(actorUser.Role))
+        string name = actorUsername.Trim();
+        lock (_usersLock)
+        {
+            EnsureStoreLoadedLocked();
+            if (!_users.TryGetValue(name, out var user) || !user.IsActive)
+            {
+                return new AuthorizationActor(name, IsAdministrator: false, Array.Empty<string>());
+            }
+
+            return new AuthorizationActor(user.Username, IsAdministrator(user.Role), ResolveEffectivePermissionsForUserLocked(user).ToList());
+        }
+    }
+
+    /// <summary>True when the caller is a real (non-system) caller without the Administrator role.</summary>
+    private static bool IsRestrictedActor(AuthorizationActor? actor) => actor != null && !actor.IsAdministrator;
+
+    private static HashSet<string> ActorPermissionSet(AuthorizationActor actor)
+        => new(actor.Permissions ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+
+    private string? ValidateNonAdminGroupDelegationLocked(AuthorizationActor? actor, IEnumerable<string> groupIds)
+    {
+        if (!IsRestrictedActor(actor))
         {
             return null;
         }
 
-        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+        var actorEffective = ActorPermissionSet(actor!);
         var unheld = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (string rawId in groupIds)
