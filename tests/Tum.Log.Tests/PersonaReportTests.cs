@@ -195,6 +195,9 @@ public sealed class PersonaReportTests : IAsyncLifetime
         var rules = _app.Services.GetRequiredService<ISigmaRuleEngine>();
 
         var full = await new PersonaReportService(storage, new StubKev(kev), fleet, rules).BuildAsync(30);
+        var coverage = full.Executive.Kpis.Single(k => k.Key == "monitoring-coverage");
+        Assert.Equal(ReportStatus.Amber, coverage.Status);                       // nothing enrolled is not "100% covered"
+        Assert.Equal("None enrolled", coverage.Display);
         Assert.Equal(1, full.Executive.Kpis.Single(k => k.Key == "data-leaks-caught").Value);
         Assert.True(full.Technical.SampleCoversBothPeriods);
 
