@@ -186,4 +186,19 @@ public sealed class KevPrioritizerTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
         Assert.Equal(1, (await _admin.GetFromJsonAsync<KevUrgentQueueResponse>("/api/vulnerabilities/kev"))!.CatalogEntryCount);
     }
+
+    [Fact]
+    public async Task A_Catalog_With_A_Malformed_Entry_Is_Rejected_And_The_Stored_One_Kept()
+    {
+        Assert.Equal(HttpStatusCode.OK, (await _admin!.PostAsync("/api/vulnerabilities/kev/import",
+            new StringContent(Kev(("CVE-2026-1111", 10, false)), Encoding.UTF8, "application/json"))).StatusCode);
+
+        var bad = await _admin.PostAsync("/api/vulnerabilities/kev/import", new StringContent(
+            "{\"catalogVersion\":\"x\",\"vulnerabilities\":[{\"cveID\":\"CVE-2026-1111\",\"dueDate\":\"invalid\"}]}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+
+        var queue = await _admin.GetFromJsonAsync<KevUrgentQueueResponse>("/api/vulnerabilities/kev");
+        Assert.Equal("2026.11.29", queue!.CatalogVersion);
+        Assert.Equal(1, queue.CatalogEntryCount);
+    }
 }

@@ -93,6 +93,7 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
   const [loadingFleet, setLoadingFleet] = useState<boolean>(false);
   const [scanningAgentId, setScanningAgentId] = useState<string | null>(null);
   const [fleetCveError, setFleetCveError] = useState<string | null>(null);
+  const [kevRefresh, setKevRefresh] = useState(0);
 
   const loadFleetCve = useCallback(async () => {
     setLoadingFleet(true);
@@ -104,6 +105,7 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
       ]);
       setFleetCve(vulnData);
       setFleetAgents(agentsData.agents ?? []);
+      setKevRefresh((k) => k + 1);   // new findings: the KEV queue reloads too
     } catch (err) {
       setFleetCveError(err instanceof Error ? err.message : 'Unable to load fleet vulnerabilities');
     } finally {
@@ -211,7 +213,7 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
 
   return (
     <div className="space-y-5">
-      <KevUrgentQueuePanel isTh={lang === 'th'} />
+      <KevUrgentQueuePanel isTh={lang === 'th'} refreshKey={kevRefresh} />
 
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-px bg-[var(--border-hairline)] border border-[var(--border-hairline)] rounded-[3px] overflow-hidden">

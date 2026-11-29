@@ -25,6 +25,7 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
     public const string DefaultFeedUrl = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
     private const string StoreFileName = "kev_catalog.json";
     private const long MaxFeedBytes = 32 * 1024 * 1024;
+    private static readonly TimeSpan BodyTimeout = TimeSpan.FromMinutes(2);
 
     private readonly IEndpointDepthService _depth;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -71,10 +72,13 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
                 return Failed($"KEV feed is larger than {MaxFeedBytes} bytes.");
             }
 
-            string json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            // HttpClient.Timeout stops at the headers with ResponseHeadersRead: the body needs its own deadline.
+            using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            bodyCts.CancelAfter(BodyTimeout);
+            string json = await response.Content.ReadAsStringAsync(bodyCts.Token).ConfigureAwait(false);
             return Import(json);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException or IOException)
         {
             _logger.LogWarning(ex, "CISA KEV sync from {Url} failed; keeping the stored catalog.", _feedUrl);
             return Failed($"KEV sync failed: {ex.Message}");
@@ -95,11 +99,24 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
 
         lock (_lock)
         {
-            _catalog = parsed;
+            // Written first, published after: a failed write keeps memory and disk on the previous catalog.
             var stored = new StoredCatalog(parsed.Version, parsed.SyncedAtUtc, parsed.Entries.Values.ToList());
             string temp = _storePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(stored));
-            File.Move(temp, _storePath, overwrite: true);
+            try
+            {
+                File.WriteAllText(temp, JsonSerializer.Serialize(stored));
+                File.Move(temp, _storePath, overwrite: true);
+            }
+            catch (IOException ex)
+            {
+                return Failed($"Could not store the KEV catalog: {ex.Message}");
+            }
+            finally
+            {
+                try { File.Delete(temp); } catch { }
+            }
+
+            _catalog = parsed;
         }
 
         return new KevSyncResult { Succeeded = true, CatalogVersion = parsed.Version, EntryCount = parsed.Entries.Count, SyncedAtUtc = parsed.SyncedAtUtc };
@@ -175,13 +192,18 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
 
         string version = root.TryGetProperty("catalogVersion", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "unknown";
         var entries = new Dictionary<string, KevEntry>(StringComparer.OrdinalIgnoreCase);
+        int index = 0;
         foreach (var item in vulns.EnumerateArray())
         {
+            // A malformed entry rejects the whole import: silently dropping it would replace a good catalog with a
+            // smaller one and hide an actively exploited CVE.
             string? cve = Str(item, "cveID");
             if (string.IsNullOrWhiteSpace(cve) || !DateOnly.TryParse(Str(item, "dueDate"), CultureInfo.InvariantCulture, out var due))
             {
-                continue;
+                throw new FormatException($"entry {index} has no cveID or no valid dueDate");
             }
+
+            index++;
 
             DateOnly.TryParse(Str(item, "dateAdded"), CultureInfo.InvariantCulture, out var added);
             entries[cve.Trim()] = new KevEntry
@@ -195,6 +217,11 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
                 RequiredAction = Str(item, "requiredAction") ?? string.Empty,
                 KnownRansomwareUse = string.Equals(Str(item, "knownRansomwareCampaignUse"), "Known", StringComparison.OrdinalIgnoreCase)
             };
+        }
+
+        if (entries.Count == 0)
+        {
+            throw new FormatException("the catalog has no entries");
         }
 
         return new Catalog(version, syncedAtUtc, entries);
@@ -238,9 +265,18 @@ public sealed class KevSyncBackgroundService(IKevPrioritizerService kev, IConfig
             await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
-                var result = await kev.SyncAsync(stoppingToken);
-                logger.LogInformation("CISA KEV sync: {Outcome} ({Count} entries, version {Version}).",
-                    result.Succeeded ? "ok" : result.Error, result.EntryCount, result.CatalogVersion);
+                // A failed attempt (network, storage) is logged and retried tomorrow; it never stops the worker.
+                try
+                {
+                    var result = await kev.SyncAsync(stoppingToken);
+                    logger.LogInformation("CISA KEV sync: {Outcome} ({Count} entries, version {Version}).",
+                        result.Succeeded ? "ok" : result.Error, result.EntryCount, result.CatalogVersion);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogWarning(ex, "CISA KEV sync attempt failed; retrying at the next interval.");
+                }
+
                 await Task.Delay(TimeSpan.FromHours(24), stoppingToken);
             }
         }
