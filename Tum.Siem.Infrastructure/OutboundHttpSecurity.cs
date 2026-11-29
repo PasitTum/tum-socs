@@ -23,7 +23,9 @@ internal static class OutboundHttpSecurity
         "fd00:ec2::254"
     };
 
-    public static bool IsBlockedMetadataOrLinkLocalHost(string host)
+    private static readonly IPAddress AwsIpv6ImdsAddress = IPAddress.Parse("fd00:ec2::254");
+
+    public static bool IsBlockedMetadataOrLinkLocalHost(string host, bool allowUniqueLocal = false)
     {
         if (string.IsNullOrWhiteSpace(host))
         {
@@ -36,10 +38,10 @@ internal static class OutboundHttpSecurity
             return true;
         }
 
-        return IPAddress.TryParse(normalized, out var ip) && IsBlockedMetadataOrLinkLocalAddress(ip);
+        return IPAddress.TryParse(normalized, out var ip) && IsBlockedMetadataOrLinkLocalAddress(ip, allowUniqueLocal);
     }
 
-    public static bool IsBlockedMetadataOrLinkLocalAddress(IPAddress ip)
+    public static bool IsBlockedMetadataOrLinkLocalAddress(IPAddress ip, bool allowUniqueLocal = false)
     {
         if (ip.IsIPv4MappedToIPv6)
         {
@@ -63,14 +65,16 @@ internal static class OutboundHttpSecurity
 
         if (ip.AddressFamily == AddressFamily.InterNetworkV6)
         {
-            if (ip.Equals(IPAddress.IPv6None) || ip.Equals(IPAddress.IPv6Any))
+            if (ip.Equals(IPAddress.IPv6None) || ip.Equals(IPAddress.IPv6Any) || ip.Equals(AwsIpv6ImdsAddress))
             {
                 return true;
             }
 
             byte[] b = ip.GetAddressBytes();
-            // fd00::/8 (Unique Local Address incl. fd00:ec2::254) or fe80::/10 (link-local)
-            return b[0] == 0xfd || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80);
+            // fe80::/10 (link-local) is always blocked; fd00::/8 (ULA) is blocked unless an addressFilter policy governs it
+            bool isLinkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
+            bool isUla = !allowUniqueLocal && b[0] == 0xfd;
+            return isUla || isLinkLocal;
         }
 
         return false;
@@ -84,6 +88,7 @@ internal static class OutboundHttpSecurity
     /// <param name="addressFilter">Optional extra policy on (host, resolved address); a refused address blocks the request.</param>
     public static SocketsHttpHandler CreateSsrfProtectedHandler(Func<string, IPAddress, bool>? addressFilter = null)
     {
+        bool allowUniqueLocalForFilter = addressFilter != null;
         return new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
@@ -92,7 +97,7 @@ internal static class OutboundHttpSecurity
             ConnectCallback = async (context, cancellationToken) =>
             {
                 string host = context.DnsEndPoint.Host;
-                if (IsBlockedMetadataOrLinkLocalHost(host))
+                if (IsBlockedMetadataOrLinkLocalHost(host, allowUniqueLocalForFilter))
                 {
                     throw new HttpRequestException($"Blocked outbound request to metadata/link-local host '{host}'.");
                 }
@@ -101,7 +106,7 @@ internal static class OutboundHttpSecurity
                     ? [literalIp]
                     : await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
 
-                if (addresses.Length == 0 || addresses.Any(IsBlockedMetadataOrLinkLocalAddress))
+                if (addresses.Length == 0 || addresses.Any(a => IsBlockedMetadataOrLinkLocalAddress(a, allowUniqueLocalForFilter)))
                 {
                     throw new HttpRequestException($"Blocked outbound request because DNS resolution for '{host}' returned an empty or restricted metadata/link-local IP address.");
                 }
