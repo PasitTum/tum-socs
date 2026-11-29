@@ -38,9 +38,8 @@ Every feature, module, or architecture claim across all documentation MUST decla
 All repository documentation is organized into six cohesive domains (retaining mandatory root entrypoints where GitHub, .NET tools, and AI agents discover them automatically):
 
 ### 01 — Project Overview
-- `README.md` — Concise project landing page, accurate status summary, Quick Start (`:5200` / `:5514`), and navigation index to `docs/`.
-- `docs/PROJECT_VISION.md` — Problem statement ("Zero Ingestion Tax"), target personas, and Thai CCA / PDPA / enterprise operational framing.
-- `docs/ROADMAP.md` — 7-phase commercial-first Open-Core product roadmap and engineering milestones calibrated with the 5 status tags.
+- `README.md` — Product showcase landing page, calibrated baseline capabilities, Quick Start (`:5200` / `:5514`), and documentation index.
+- `docs/PROJECT_VISION.md` — Problem statement ("Zero Ingestion Tax"), target operator personas, and core architectural pillars.
 - `docs/FEATURES.md` — Authoritative capability matrix mapped directly to source projects and test verification.
 
 ### 02 — Architecture & Design
@@ -93,7 +92,7 @@ All repository documentation is organized into six cohesive domains (retaining m
 | :--- | :--- | :--- |
 | **`AUD-DOC-01`** | `main` (`90afaf7`) is **43 commits behind** `develop` (`4d6ab87`); public GitHub visitors reading `main` miss Clean Architecture, ClickHouse query pushdown, Syslog, OIDC, PostgreSQL, and security workflows. | Complete docs rollout on `develop`, then raise a `develop -> main` Release PR for human approval. |
 | **`AUD-DOC-02`** | `GIT_FLOW.md` contains corrupted byte sequences (`\f`, `\r`, `\b`, mojibake Thai characters, broken code fences) and predates `TUMOhm` GitHub Rulesets. | Rewrite `GIT_FLOW.md` cleanly in UTF-8 matching `develop-pr-and-ci` and `main` rules. |
-| **`AUD-DOC-03`** | `README-PLATFORMS.md` line 33 still states `"รองรับ Ingestion สูงสุด 8.8M EPS"` without RAM-only calibration and lists ports `5000/5001`. | Recalibrate per `EI-VS` Rule 5 and align ports (`:5200` container / `docker compose`). |
+| **`AUD-DOC-03`** | `README-PLATFORMS.md` line 33 previously cited an uncalibrated `8.8M EPS` ingestion figure without RAM-only qualification and legacy ports `5000/5001`. | Recalibrate per `EI-VS` Rule 5, translate to English, and align ports (`:5200` container / `docker compose`). |
 | **`AUD-DOC-04`** | `CONTRIBUTING.md`, `Tum.Log/Tum.Log.csproj`, `docs/AI_CODE_REVIEW_STRATEGY.md`, `docs/audits/2026-11-28-baseline-audit.md` still reference `PasitTum/tum-socs`; `CONTRIBUTING.md` mentions `"50+ automated unit tests"` (actual count on `develop`: **412** tests) and port `5000`. | Update org references to `TUMOhm/tum-socs` (except immutable historical audit/tracking notes clearly contextualized) and match actual build/test/lint gates. |
 | **`AUD-DOC-05`** | Multi-tenancy (`TenantId` / tenant isolation) has **0 implementations in C# source** (`Tum.Siem.*` / `Tum.Log/`), while `PublishAot=true` is **not active** in any `.csproj`, eBPF monitors are **simulated user-space prototypes**, and `DuckDbSinkAdapter` is **opt-in / soak-uncertified**. | Document each honestly (`PLANNED` for Multi-tenant isolation, `PARTIAL` for Native AOT readiness & DuckDB, `IN_PROGRESS` for eBPF). |
 | **`AUD-DOC-06`** | `docs/INSTALL_AND_QUICKSTART_GUIDE.md` references unverified packaging paths (`setup-product/tum-socs/`, `stress-test-report.json`, `"50,000 - 100,000 EPS"`). | Mark unverified installer claims as `DEPRECATED` / `PLANNED` and point operators to verified `Dockerfile`, `docker-compose.yml`, and `deploy/helm/tum-opensiem/`. |
@@ -103,21 +102,18 @@ All repository documentation is organized into six cohesive domains (retaining m
 
 ## 5. Source-to-Doc Consistency & Licensing Governance
 
-### 5.1 Apache 2.0 History & Contributors Audit (Verified from `git shortlog -sn --all`)
+### 5.1 Licensing Boundaries & Contributors Audit (Verified from `git shortlog -sn --all`)
 Commit history across all branches contains **4 author identities belonging to 2 core contributors**:
 - `daywakler01 <daywakler01@gmail.com>` (133 commits)
 - `Pasit Boonpanase (Tum) <97074212+PasitTum@users.noreply.github.com>` (19 commits)
 - `Patchanon Wongtangton <patchanon.ohm@gmail.com>` (12 commits)
 - `Patchanon04 <60419702+Patchanon04@users.noreply.github.com>` (8 commits)
 
-No external third-party commits exist in the repository history. However:
-- Root `LICENSE` is **Apache License 2.0**, and existing `.cs` files carry `Apache-2.0` headers.
-- Per licensing integrity rules, **Apache 2.0 grants on already-published commits/releases are perpetual and irrevocable** — transitioning future Core releases to a Commercial-first Open-Core model (**BSL 1.1** Core + **Apache 2.0** SDK/Connectors + Commercial Enterprise/SOAR/Regional Packs) requires:
-  1. Explicit founder/contributor agreement (or **CLA**) covering `daywakler01`/`PasitTum` and `Patchanon04`/`Patchanon Wongtangton`.
-  2. Designated legal entity (`Licensor`), **Additional Use Grant**, **Change Date** (e.g., 4 years), and **Change License** (`Apache 2.0`) before replacing root `LICENSE` for a new release.
-  3. **CLA-free alternative for future external contributors:** keep Core (`BSL 1.1` / `Proprietary`) closed to external PRs or separate community **SDK / Sigma Rules / Connectors** into a dedicated `Apache 2.0` module/repository (**Boundary Separation**), eliminating the need for external CLA tooling on community integrations.
-
-*(Until the legal Licensor entity and switchover release are ratified by the Organization Owners, root `LICENSE` remains Apache 2.0 while `docs/ROADMAP.md` documents the target Open-Core licensing architecture.)*
+No external third-party commits exist in the repository history, enabling clean joint licensing under **Pasit Boonpanase** and **Patchanon Wongtangton** (`Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton`):
+- **Core SIEM Modules (`Tum.Siem.*`, `Tum.Siem.Agent`, `Tum.Siem.Web`, `rules/`, `tests/`):** Licensed under **[GNU Affero General Public License v3.0 (AGPL-3.0-or-later)](../LICENSE)**.
+- **`Tum.Log` Standalone SDK (`Tum.Log/`):** Retained under **[Apache License 2.0](../Tum.Log/LICENSE)** so external .NET applications can integrate `Tum.Log` without copyleft propagation.
+- **Historical Commit & Attribution Note:** Historical commits published prior to the `AGPL-3.0-or-later` Core switch retain their perpetual and irrevocable Apache 2.0 Section 2 copyright grants. Separately, Apache 2.0 Section 3 patent licenses granted for those commits terminate solely upon the specified patent litigation triggers in Section 3. Existing `TUM Trust Security` (unincorporated project label used by the two joint authors) copyright notices are preserved verbatim alongside `Pasit Boonpanase and Patchanon Wongtangton` attribution in source headers to satisfy Apache 2.0 Section 4(c), while no corporate legal entity has been incorporated.
+- Public documentation remains strictly scoped to current open-source engineering capabilities and technical potential rather than undisclosed future business or commercial plans.
 
 ---
 
@@ -133,10 +129,10 @@ No external third-party commits exist in the repository history. However:
 | `GEMINI.md` | **Keep untouched** | Constitutional standard (`EI-VS v2.0.0`); AI agents must never weaken or alter. |
 | `AGENTS.md` | **Update (preserve mandates)** | Retain CTA/RTA-03 & Clean Architecture mandates; align doc references to `RFC-DOCS-001`. |
 | `PRODUCT.md`, `DESIGN.md` | **Keep (cross-link)** | Retain as UI/Product design references; ensure claims match calibrated status. |
-| `docs/RFC_TUM_OPEN_SIEM.md` | **Update status header** | Mark Vision vs. `IMPLEMENTED`/`PLANNED` separation; link to `RFC-DOCS-001` & `docs/ROADMAP.md`. |
-| `docs/INSTALL.md`, `docs/INSTALL_AND_QUICKSTART_GUIDE.md` | **Deprecate / Redirect** | Add `DEPRECATED` / `PARTIAL` calibration headers pointing to verified Docker/Helm/Dev Setup docs. |
-| `docs/SDLC_V2_SIEM_PLATFORM_SPEC.md`, `docs/CENTRAL_DIRECTOR_CONSOLE_HANDOVER.md` | **Keep as Historical / V2 Spec** | Link from Category 02/05 with clear `v2.1 Baseline` context. |
-| `Tum.Log/docs/01..09_*.md` | **Keep (SDK Archive)** | Treat as standalone `Tum.Log` SDK archive; cross-link `09_CTO_...` into `docs/ROADMAP.md`. |
+| `docs/RFC_TUM_OPEN_SIEM.md` | **Update status header** | English translation; separate historical concept targets from verified implementation (`FEATURES.md`). |
+| `docs/INSTALL.md`, `docs/INSTALL_AND_QUICKSTART_GUIDE.md` | **Deprecate / Redirect** | Add `DEPRECATED` / `PARTIAL` English calibration headers pointing to verified Docker/Helm/Dev Setup docs. |
+| `docs/SDLC_V2_SIEM_PLATFORM_SPEC.md`, `docs/CENTRAL_DIRECTOR_CONSOLE_HANDOVER.md` | **Keep as Historical / V2 Spec** | English baseline context; avoid leaking unverified future product plans. |
+| `Tum.Log/docs/01..08_*.md` | **Keep (SDK Archive)** | Standalone early `Tum.Log` SDK design archive (strategic investor/commercial roadmap files excluded from public docs). |
 | `.agents/` | **Keep (Workflow Engine)** | Retain `.agents/policies/approval-matrix.md`, workflows, and skills; synchronize `docs/ai/AI_APPROVAL_POLICY.md` with it. |
 
 ---
@@ -146,10 +142,10 @@ No external third-party commits exist in the repository history. However:
 To prevent documentation drift after migration:
 1. **PR Scope:** Every PR touching architecture, controllers, RBAC permissions, options, or CI must update the corresponding doc category in the same PR.
 2. **CI Documentation Gate (`.github/workflows/ci.yml`):** Automated check on `pull_request` and `push` validating:
-   - Valid UTF-8 with zero replacement (`U+FFFD`) or stray control characters (`\f`, `\b`, `\r` escapes inside Markdown text).
-   - Relative Markdown file links resolve to existing files in the repository.
-   - Balanced `mermaid` code fences across Markdown documents.
-   - YAML validity for `.coderabbit.yaml` and `.github/workflows/*.yml`.
+   - **English-Only Governed Docs:** Valid UTF-8 with zero replacement (`U+FFFD`), zero stray control characters (`\f`, `\b`, `\r`), and zero untranslated Thai prose in governed Markdown files.
+   - Relative Markdown file links and HTML `<img src>` paths resolve to existing files in the repository.
+   - Balanced `mermaid` and fenced code blocks across Markdown documents.
+   - YAML 1.2 validity (with duplicate mapping key rejection) for `.coderabbit.yaml` and `.github/workflows/*.yml`.
 
 ---
 
@@ -158,7 +154,7 @@ To prevent documentation drift after migration:
 | PR | Branch | Scope |
 | :--- | :--- | :--- |
 | **PR #1** | `docs/rfc-docs-001` | This `RFC-DOCS-001` governance & audit specification. |
-| **PR #2** | `docs/01-overview` | `README.md`, `README-PLATFORMS.md`, `Tum.Log.csproj` URL, `docs/PROJECT_VISION.md`, `docs/ROADMAP.md`, `docs/FEATURES.md`, `docs/RFC_TUM_OPEN_SIEM.md`. |
+| **PR #2** | `docs/01-overview` | `README.md`, `README-PLATFORMS.md`, `Tum.Log.csproj` URL, `docs/PROJECT_VISION.md`, `docs/FEATURES.md`, `docs/RFC_TUM_OPEN_SIEM.md`. |
 | **PR #3** | `docs/02-architecture` | `docs/architecture/{README,SYSTEM_ARCHITECTURE,DATA_FLOW,TECH_STACK}.md` + `docs/architecture/ADRs/ADR-001..003.md`. |
 | **PR #4** | `docs/03-engineering` | `GIT_FLOW.md`, `CONTRIBUTING.md`, `docs/development/{DEVELOPMENT_SETUP,CODING_STANDARDS,TESTING}.md`. |
 | **PR #5** | `docs/04-security` | `SECURITY.md`, `docs/security/{SECURITY_ARCHITECTURE,AUTHENTICATION_AUTHORIZATION,RBAC,THREAT_MODEL,AUDIT_LOGGING}.md`. |

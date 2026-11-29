@@ -1,62 +1,63 @@
 # TUM-OpenSIEM Multi-Platform Operational Guide
 
-**TUM-OpenSIEM** คือ Sovereign Security Information & Event Management (SIEM) ที่ถูกออกแบบตามหลักสถาปัตยกรรม **"ใช้งานง่ายกับทุก Platform (Universal Multi-Platform Defense)"**
+**TUM-OpenSIEM** is a sovereign Security Information & Event Management (SIEM) platform engineered for cross-platform deployment across Linux containers, Windows, macOS, and responsive web/mobile browsers.
 
 ---
 
-## 🖥️ 1. Windows Application (Native Desktop Client)
-* **ไฟล์โปรแกรม:** `dist/desktop/win-unpacked/TUM-OpenSIEM.exe`
-* **ลักษณะการทำงาน:** เป็น Native Windows Application ที่รันผ่าน Electron Shell
-* **คุณสมบัติ:**
-  * รองรับ Native Windows Notification (แจ้งเตือนเด้งขึ้นหน้าจอเมื่อพบการโจมตีระดับ Critical เช่น SQLi หรือ Ransomware)
-  * System Tray ด้านล่างขวาของ Windows
-  * ไม่ต้องเปิดผ่านบราวเซอร์ สามารถดับเบิ้ลคลิกเข้าสู่ Cyber Command Console ได้ทันที
-* **คำสั่งเปิดโหมด Dev:** `npm --prefix Tum.Siem.Web run desktop:dev`
-
----
-
-## 🪟 2. Windows Standalone Server (.exe)
-* **ไฟล์โปรแกรม:** `dist/win-x64/Tum.Siem.Server.exe`
-* **ลักษณะการทำงาน:** Self-contained Single-file Executable ขนาดกะทัดรัด
-* **ความสะดวก:** **ไม่ต้องติดตั้ง .NET Runtime หรือ Database เพิ่มเติมใดๆ ทั้งสิ้น** (Zero-Dependency) ดับเบิ้ลคลิกแล้วสตาร์ท Web API + Ingestion Engine + WORM Ledger บนพอร์ต 5000/5001 ทันที
-
----
-
-## 🐧 3. Linux Application (Ubuntu / Debian / RHEL / CentOS)
-* **ไฟล์โปรแกรม:** `dist/linux-x64/Tum.Siem.Server`
-* **ลักษณะการทำงาน:** Self-contained ELF Binary ทำงานเป็น Standalone Daemon หรือ Systemd Service
-* **การติดตั้งและรัน:**
+## 1. Windows Desktop Client (Electron Shell)
+- **Packaged Output Path:** `dist/desktop/win-unpacked/TUM-OpenSIEM.exe`
+- **Architecture:** Native Windows desktop wrapper built via Electron Shell (`Tum.Siem.Web/electron/main.cjs`).
+- **Capabilities:**
+  - Desktop notification integration for critical security alerts.
+  - Windows System Tray resident mode for direct access to the web console.
+- **Development Launch Command:**
   ```bash
-  chmod +x Tum.Siem.Server
-  ./Tum.Siem.Server --urls "http://0.0.0.0:5000;https://0.0.0.0:5001"
-  ```
-* รองรับการรันเป็น Linux Background Daemon ตลอด 24x7 และรองรับ Ingestion สูงสุด 8.8M EPS
-
----
-
-## 🍎 4. macOS Application (Apple Silicon & Intel)
-* **ไฟล์โปรแกรม:** `dist/osx-arm64/Tum.Siem.Server`
-* **ลักษณะการทำงาน:** Native Mach-O Executable คอมไพล์ตรงสำหรับชิป Apple Silicon (M1/M2/M3/M4)
-* **การติดตั้งและรัน:**
-  ```bash
-  chmod +x Tum.Siem.Server
-  ./Tum.Siem.Server
+  npm --prefix Tum.Siem.Web run desktop:dev
   ```
 
 ---
 
-## 📱 5. Tablet & Mobile Application (iPadOS, iOS, Android, Galaxy Tab, Surface)
-* **การทำงาน:** **Enterprise Progressive Web App (PWA)**
-* **คุณสมบัติการใช้งานบนอุปกรณ์พกพา:**
-  1. **Add to Home Screen:** เข้าผ่าน Safari หรือ Chrome บนมือถือหรือแท็บเล็ต แล้วกด *"Add to Home Screen (เพิ่มไปยังหน้าจอหลัก)"* จะกลายเป็นแอปพลิเคชันแยกเดี่ยว (Standalone) เต็มหน้าจอโดยไม่มีแถบ URL ของบราวเซอร์
-  2. **Tactical Thumb Navigation Bar:** มีแถบเมนูด้านล่างหน้าจอสำหรับการใช้งานด้วยนิ้วโป้งมือเดียวบนมือถือ (`⚡ เรดาร์`, `🔍 ค้นหา`, `🎯 ทดสอบโจมตี`, `🕸️ กราฟ`, `⚖️ ตรวจสอบ ม.26`)
-  3. **Responsive Mobile Drawer:** เมนู Sidebar ย่อเก็บเข้าลิ้นชักด้านข้าง และเปิดผ่านปุ่ม Hamburger Menu ได้อย่างสะดวก
-  4. **Touch Ergonomics:** ปุ่มและองค์ประกอบทั้งหมดมีขนาดสัมผัสไม่ต่ำกว่า 44x44px ตามมาตรฐาน Apple HIG และ Google Material Design
-  5. **Offline Resilience:** มี Service Worker (`sw.js`) ทำการแคชหน้าจอ ช่วยให้เปิดแอปได้เร็วทันใจแม้สัญญาณเน็ตไม่เสถียร
+## 2. Windows Self-Contained Deployment (`win-x64`) — `PARTIAL`
+- **Recommended Deployment:** Run the Docker Compose Appliance (`docker compose up -d` on port `5200`, after exporting a strong `CLICKHOUSE_PASSWORD` per [README Quick Start](README.md#quick-start)) or run via .NET 8 SDK (`dotnet run --project Tum.Siem.Server --launch-profile Tum.Siem.Server`).
+- **Self-Contained Binary Build (without `PublishAot`):** `Tum.Siem.Server` compiles with `.NET 8.0`; `DuckDB.NET.Data.Full` and `Npgsql` do not currently support server-wide `PublishAot=true`:
+  ```powershell
+  dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
+  ```
 
 ---
 
-## 📦 สรุปคำสั่ง Build ทุก Platform ในคำสั่งเดียว:
+## 3. Linux Deployment (Ubuntu / Debian / RHEL) — `IMPLEMENTED`
+- **Production Container Image:** Built from `Dockerfile` (`mcr.microsoft.com/dotnet/aspnet:8.0-bookworm-slim` multi-stage build running as non-root user `tumsiem`), listening on HTTP `:5200` and Syslog UDP/TCP `:5514`.
+- **Self-Contained Linux Runtime:**
+  ```bash
+  ./Tum.Siem.Server --urls "http://0.0.0.0:5200"
+  ```
+- **Benchmark Verification Standard (`EI-VS Rule 5`):** Any micro-benchmark references in [`tests/Tum.Log.Tests/TumSiemThroughputBenchmarkTests.cs`](tests/Tum.Log.Tests/TumSiemThroughputBenchmarkTests.cs) reflect isolated in-memory channel burst tests (`no disk flush`). Sustained disk-flushed soak benchmarks in [`tests/Tum.Log.Tests/TumStressTest24hSoakBenchmark.cs`](tests/Tum.Log.Tests/TumStressTest24hSoakBenchmark.cs) remain uncertified until multi-hour live storage telemetry is recorded.
+
+---
+
+## 4. macOS Runtime (Apple Silicon & Intel) — `PARTIAL`
+- **Apple Silicon (`osx-arm64`) Artifact:** `dist/osx-arm64/Tum.Siem.Server` (`dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r osx-arm64 -o dist/osx-arm64`)
+- **Intel (`osx-x64`) Artifact:** `dist/osx-x64/Tum.Siem.Server` (`dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj -c Release -r osx-x64 -o dist/osx-x64`)
+- **Execution (from the matching publish directory, e.g., `dist/osx-arm64` or `dist/osx-x64`):**
+  ```bash
+  cd dist/osx-arm64   # or: cd dist/osx-x64
+  chmod +x Tum.Siem.Server
+  ./Tum.Siem.Server --urls "http://0.0.0.0:5200"
+  ```
+
+---
+
+## 5. Tablet & Mobile Progressive Web App (PWA)
+- **Architecture:** Responsive **Progressive Web App** delivered by `Tum.Siem.Web`.
+- **Mobile Capabilities:**
+  1. **Add to Home Screen:** Standalone full-screen viewport on iOS Safari and Android Chrome.
+  2. **Mobile Navigation Drawer & Thumb Bar:** Single-hand navigation controls and collapsible sidebar drawer with >=44px touch targets.
+  3. **Service Worker Caching:** Static asset caching (`sw.js`) for resilient mobile connectivity.
+
+---
+
+## 6. Multi-Target Build Script
 ```powershell
 .\build-all-platforms.ps1
 ```

@@ -1,104 +1,177 @@
-> [!WARNING]
-> ### 🚨 CTA-RI AUDIT NOTICE: PERFORMANCE & COMPLIANCE CLAIM CALIBRATION
-> **Issued By:** Office of the Chief Technical Auditor & Resident Technical Auditor for Log Mesh (RTA-03)  
-> **Classification:** **ENGINEERING PROTOTYPE & INGESTION BENCHMARK SPECIFICATION**  
-> **Governance Standard:** Conforming to [TUM Group EI-VS v2.0.0 (TUM-STD-ENG-001)](GEMINI.md)  
-> **Audit Finding (Ref: EI-VS Rule 1, Rule 3 & Rule 5):**
-> 1. **Benchmark Context Disclosure:** Any published "8.8M EPS" figure represents an in-memory Channel RingBuffer micro-benchmark over an ~11-millisecond burst without disk write-flush semantics. It does not reflect continuous multi-node ingestion throughput with persistent ClickHouse or WORM ledger storage.
-> 2. **Compliance Status:** The WORM ledger is designed to support the cryptographic chaining pattern for Thai Computer Crime Act Sec 26. Official third-party statutory certification or ISO 27001 lab audit has **NOT** been performed.
-> 3. **Readiness Rating:** Production readiness is **Tier 1 Engineering Prototype / In-Progress** pending verifiable multi-hour soak tests with disk write-flush semantics, 95% confidence intervals, and SHA-256 telemetry digests.
+<h1 align="center">
+  <img src="docs/assets/logo.svg" alt="TUM-OpenSIEM" width="48" valign="middle" /> TUM-OpenSIEM
+</h1>
 
-# TUM-SOC Platform — Sovereign Security Operations Suite (Phase 1: SIEM Core Foundation)
+<p align="center">
+  <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-8.0%20LTS-512BD4?style=flat-square" alt=".NET 8.0 LTS" /></a>
+  <a href="Tum.Siem.Web/package.json"><img src="https://img.shields.io/badge/Frontend-React%2019%20%2B%20TS-087EA4?style=flat-square" alt="React 19 + TypeScript" /></a>
+  <a href="docs/architecture/SYSTEM_ARCHITECTURE.md"><img src="https://img.shields.io/badge/Architecture-Clean%204--Layer-0F766E?style=flat-square" alt="Clean Architecture" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Core_License-AGPLv3-DC2626?style=flat-square" alt="Core GNU AGPLv3 License" /></a>
+  <a href="Tum.Log/LICENSE"><img src="https://img.shields.io/badge/Tum.Log_SDK-Apache%202.0-2563EB?style=flat-square" alt="Tum.Log Apache 2.0 License" /></a>
+  <a href="docs/development/TESTING.md"><img src="https://img.shields.io/badge/Tests-412%20Passing-16A34A?style=flat-square" alt="412 Passing Tests" /></a>
+</p>
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![.NET 8.0](https://img.shields.io/badge/.NET-8.0-512BD4.svg)](https://dotnet.microsoft.com/)
-[![Micro-Benchmark](https://img.shields.io/badge/In--Memory_Burst-RingBuffer_Microbenchmark_(No_Disk_Flush)-F59E0B.svg)](#2-performance--benchmark-methodology)
-[![Design Target](https://img.shields.io/badge/Design_Target-Thai_CCA_Sec_26_WORM-38BDF8.svg)](#1-key-architectural-capabilities)
+<h2 align="center">Sovereign SIEM telemetry, cryptographic integrity, and detection in one architecture.</h2>
 
----
+<p align="center">
+  Open source under <strong>GNU AGPLv3</strong> (Core SIEM) and <strong>Apache 2.0</strong> (<code>Tum.Log</code> SDK). Built on <strong>.NET 8 Clean Architecture</strong>, <strong>ClickHouse</strong>, <strong>PostgreSQL</strong>, and an append-only <strong>SHA-256 Merkle WORM ledger</strong>—engineered to give teams full ownership of security telemetry without per-GB ingest limits, while providing the modular headroom to grow from single-node Docker appliances into distributed SOC pipelines.
+</p>
 
-## 1. Key Architectural Capabilities
+<h3 align="center">
+  <a href="#quick-start"><ins>Quick Start</ins></a>
+  &nbsp;&middot;&nbsp;
+  <a href="docs/architecture/SYSTEM_ARCHITECTURE.md"><ins>Architecture</ins></a>
+  &nbsp;&middot;&nbsp;
+  <a href="docs/FEATURES.md"><ins>Capability Matrix</ins></a>
+</h3>
 
-```mermaid
-flowchart TD
-    subgraph Sources["1. Ingestion Sources"]
-        S1["eBPF Packet/File Monitors (SIMULATED / IN-PROGRESS - User-space Prototype)"]
-        S2["HTTP & REST Microservices (/api/logs/ingest)"]
-        S3["Syslog RFC 5424 / 3164 (Container Port 5514)"]
-    end
-
-    subgraph CoreEngine["2. TUM-OpenSIEM Engine (.NET 8)"]
-        RB["RingBuffer Ingestor (Channel-based)"]
-        PII["PII Sanitizer (Thai Citizen ID & Luhn PAN)"]
-        SIG["Sigma Rule Engine (20 Baseline Sigma Rules)"]
-        RSK["Dynamic Risk Pipeline (0 - 100 continuous score)"]
-    end
-
-    subgraph StorageSinks["3. Storage & Telemetry Sinks"]
-        WORM["SHA-256 Merkle Ledger (CCA Sec 26 Design Target)"]
-        CH["ClickHouse HTTP Sink (MergeTree)"]
-        DUCK["DuckDB Sink Adapter (DuckDB.NET.Data.Full 1.5.6.1)"]
-    end
-
-    subgraph Dispatch["4. Dispatch & Console"]
-        ALT["Alert Dispatcher (Discord, Slack, Webhooks)"]
-        HUD["Web Console (Tum.Siem.Web React HUD)"]
-    end
-
-    Sources --> RB
-    RB --> PII --> SIG --> RSK
-    RSK --> WORM
-    RSK --> CH
-    RSK --> DUCK
-    RSK --> ALT
-    RSK --> HUD
-```
-
-1. **Zero Ingestion Tax:** Core Engine โอเพนซอร์ส (Apache License 2.0) สำหรับการประมวลผลข้อมูล
-2. **.NET 8 Core Runtime:** พัฒนาบน .NET 8 LTS สำหรับ Ingestion Pipeline, Sigma Evaluation และ WORM Ledger
-3. **In-Memory Channel RingBuffer:** โครงสร้างประมวลผล Channel-based RingBuffer ในหน่วยความจำ
-4. **Sigma Detection Engine:** โหลดและประเมินกฎ Sigma จากไฟล์ YAML ในโฟลเดอร์ `rules/` (**20 Baseline Sigma Rules**)
-5. **Dynamic Risk Scoring (0–100):** คำนวณคะแนนความเสี่ยงต่อเนื่องตามบริบท (Sigma matches, PII Exposure, Asset weights)
-6. **Cryptographic WORM Ledger Architecture:** บันทึกหลักฐานพยานทางกฎหมายด้วย SHA-256 Hash Chaining และ Merkle Root ตามแนวทาง พ.ร.บ.คอมพิวเตอร์ฯ ม.26 (อยู่ระหว่างการทดสอบเสถียรภาพระยะยาว ยังไม่มีใบรับรองจากหน่วยงานภายนอก)
-7. **Storage Adapters:** รองรับ Local JSONL WORM Ledger, ClickHouse HTTP Sink และ **DuckDB Embedded Driver** (`DuckDB.NET.Data.Full` 1.5.6.1 ผ่าน `DuckDbSinkAdapter` — opt-in และยังอยู่ระหว่างการทดสอบ soak ระยะยาว)
-8. **Alert Dispatchers:** ฟอร์แมตแจ้งเตือนไปยัง Discord, Slack และ Generic Webhooks
-9. **Web Console (`Tum.Siem.Web`):** หน้าจอ React HUD แสดงผลข้อมูลจาก Backend API (ส่วนไฟล์ HTML เดี่ยวใน `hallmark-console/` และ `visualizers/` เป็น `[STATIC_PROTOTYPE / OFFLINE_PREVIEW]` fallback)
+<p align="center">
+  <img src="docs/assets/readme-hero.jpg" alt="TUM-OpenSIEM dark-mode security radar, attack graph, telemetry waveforms, and cryptographic ledger showcase" width="960" />
+</p>
 
 ---
 
-## 2. Performance & Benchmark Methodology
+## Core Capabilities
 
-ตามข้อกำหนดของ **EI-VS Section 1, Rule 5 (Reproducible Benchmarks)** ผลการทดสอบประสิทธิภาพต้องระบุบริบทการทดสอบและข้อจำกัดอย่างโปร่งใส:
+<table>
+<tr>
+<td width="50%" valign="middle">
 
-### 2.1 In-Memory RingBuffer Micro-Benchmark (`TumSiemThroughputBenchmarkTests` / `TumRingBufferBurstCycleTests`)
-การทดสอบ `TumRingBufferIngestor` ในหน่วยความจำ (RAM-only channel burst; **ไม่มี disk write-flush และไม่มี ClickHouse persistence**):
-- รันทดสอบได้ที่ `tests/Tum.Log.Tests/TumSiemThroughputBenchmarkTests.cs` และ `tests/Tum.Log.Tests/TumStressTest24hSoakBenchmark.cs`
-- ตัวเลขความเร็วในหน่วยความจำสูงกว่าอัตรานำเข้าจริงลงดิสก์อย่างมีนัยสำคัญ และใช้สำหรับทดสอบ RingBuffer channel overhead เท่านั้น
+### Immutable WORM Ledger & Boundary PII Shield
 
-### 2.2 End-to-End Persistent Ingestion Soak Test (In-Progress / Uncertified)
-การทดสอบอัตราการนำเข้าข้อมูลจริงผ่าน HTTP/Syslog ลงสู่ดิสก์ (ClickHouse MergeTree + WORM SHA-256 Ledger) ยังอยู่ระหว่างการจัดทำแพ็กเกจทดสอบที่สมบูรณ์ตามเกณฑ์ EI-VS Rule 5:
-1. การบันทึกสเปก Storage (NVMe IOPS, Write-Flush semantics)
-2. สถิติความแปรปรวน (Latency p50, p90, p99) จากการส่งจริงต่อ Event (ไม่ใช้ค่า fallback)
-3. การตรวจวัด Memory ของฝั่ง Server จริง (ยังไม่รองรับผ่าน `/api/status` ในปัจจุบัน จึงยังไม่รับรอง Zero Memory Leak)
+Every accepted log stream passes through deterministic boundary redaction before persistence into an append-only JSONL ledger (`TamperProofLogChain`). Versioned SHA-256 chaining (`HashVersion` v1/v2) and binary Merkle root proofs allow independent offline tamper verification (`ledger scrub-raw-pii`), while `TumPiiSanitizer` redacts Thai National IDs (Modulo-11), Credit Cards (Luhn), phones, emails, Bearer JWTs, and JSON secrets before disk writes.
+
+[Audit & Merkle Spec](docs/security/AUDIT_LOGGING.md) &middot; [Data Retention](docs/features/DATA_RETENTION.md) &middot; [Log Parsing](docs/features/LOG_PARSING.md)
+
+</td>
+<td width="50%">
+  <a href="docs/security/AUDIT_LOGGING.md">
+    <img src="docs/assets/feature-worm-ledger.jpg" alt="Cryptographic WORM ledger chain and boundary PII redaction shield" width="100%" />
+  </a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Multi-Source Ingestion & Columnar Pushdown
+
+Bounded `Channel<T>` ring-buffer ingestion pairs with a non-blocking UDP/TCP Syslog receiver (`RFC 5426` / `RFC 6587`) and five built-in parsers (`Syslog`, `Nginx`, `OpenSSH`, `Firewall`, `WindowsEventXml`). Repetitive benign surges are throttled safely by `SmartSamplingGovernor` *after* WORM ledger persistence, while `ColumnarLedgerReplicator` and parameterized `ClickHouseQueryTranslator` project queryable records into ClickHouse (`ReplacingMergeTree FINAL`).
+
+[Log Ingestion](docs/features/LOG_INGESTION.md) &middot; [Data Flow](docs/architecture/DATA_FLOW.md) &middot; [Platform Guide](README-PLATFORMS.md)
+
+</td>
+<td width="50%">
+  <a href="docs/features/LOG_INGESTION.md">
+    <img src="docs/assets/feature-ingestion-storage.jpg" alt="Multi-source telemetry streams flowing through parallel decoders into columnar storage" width="100%" />
+  </a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Sigma Rules, Risk Scoring & MITRE Hunting
+
+Run real-time rule matching across 20 baseline Sigma YAML signatures—with custom rule persistence and an ephemeral dry-run sandbox (`POST /api/sigma/rules/test`)—combined with a 0–100 `DynamicRiskEngine`. Analysts gain a 14-tactic MITRE ATT&CK threat-hunting workspace, passive host FIM and OSV CVE posture inspection (`Tum.Siem.Agent`), multi-framework compliance posture evaluators, and integrated incident case workflows.
+
+[Detection Engine](docs/features/DETECTION_ENGINE.md) &middot; [Sigma Integration](docs/features/SIGMA_INTEGRATION.md) &middot; [Incidents](docs/features/INCIDENT_MANAGEMENT.md)
+
+</td>
+<td width="50%">
+  <a href="docs/features/DETECTION_ENGINE.md">
+    <img src="docs/assets/feature-detection-hunting.jpg" alt="Threat radar, risk scoring bars, and MITRE ATT&CK correlation node graph" width="100%" />
+  </a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Zero-Trust Identity, 35-Permission RBAC & Sovereign AI
+
+Protect console and API boundaries with PBKDF2-SHA256 credentials, OAuth 2.0 PKCE (`S256`) + RS256 OIDC issuance, external SSO federation, 35 granular CRUD+Action permissions with permission groups, and an OWASP ASVS V7 web audit trail. Built-in BYOM threat analysis (`AiThreatAnalyzerService`) connects to local air-gapped **Ollama** or external **OpenAI-compatible / Gemini / Anthropic** endpoints behind PII re-redaction, delimiter isolation, and SSRF metadata guards.
+
+[Auth & OIDC](docs/security/AUTHENTICATION_AUTHORIZATION.md) &middot; [RBAC Matrix](docs/security/RBAC.md) &middot; [AI Architecture](docs/ai/AI_ARCHITECTURE.md)
+
+</td>
+<td width="50%">
+  <a href="docs/ai/AI_ARCHITECTURE.md">
+    <img src="docs/assets/feature-identity-ai.jpg" alt="Zero-trust OIDC identity vault routing sanitized vectors to local and cloud AI models" width="100%" />
+  </a>
+</td>
+</tr>
+</table>
 
 ---
 
-## 3. Product Architecture & Implementation Status (Calibrated per EI-VS Rule 1)
+## Verified Baseline (`develop`)
 
-| Component / Tier | Current Engineering Status | Verified Scope & Known Gaps |
+TUM-OpenSIEM strictly distinguishes verified runtime behavior from opt-in or in-progress components under [`EI-VS v2.0.0`](GEMINI.md) and [`RFC-DOCS-001`](docs/RFC-DOCS-001.md):
+
+| Component / Area | Status | Verified Reality & Engineering Scope |
 | :--- | :--- | :--- |
-| **Tier 1: SIEM Core Foundation** | **Engineering Prototype / In-Progress** | RingBuffer ingestor, PII sanitizer, SHA-256 WORM JSONL ledger, ClickHouse HTTP sink, **20 Baseline Sigma Rules** (`rules/*.yml`). Sustained multi-hour disk-flushed soak & external statutory audit not yet completed. |
-| **Tier 1: eBPF Network & File Monitors** | **[SIMULATED / IN-PROGRESS]** | User-space prototypes and synthetic event hooks (`EbpfPacketSniffer` / `EbpfFileHookMonitor`). Live Linux/Windows kernel eBPF probes are not active. |
-| **Tier 1: DuckDB Embedded OLAP** | **Implemented / Uncertified Soak** | เชื่อม `DuckDB.NET.Data.Full` (`1.5.6.1`) ใน `Tum.Log` และ `DuckDbSinkAdapter` แล้ว; ยังไม่เปิดเป็น default sink ของ Server และยังไม่ผ่านการทดสอบ soak ระยะยาว |
-| **Tier 2: Infra Orchestration & Deployment Generator** | **Prototype / Partially Implemented** | Generates Docker Compose / Helm templates; `LoadTestHarness` is labeled `[SYNTHETIC_HARNESS]` (RAM-only). **AWS EC2 provisioning is fail-closed (`[OFFLINE_UNCONFIGURED_CREDENTIALS]`, not implemented for live EC2 API)**. |
-| **Tier 3: Incident Response & Cyber Range** | **[PLANNED / SIMULATED]** | Stubbed / planned containment playbooks and attack simulation hooks. |
-| **Tier 4: Autonomous Fleet SOC** | **[ROADMAP]** | Planned multi-tenant war room & BYOK AI copilot. |
+| **4-Layer Clean Architecture & SDK** | `IMPLEMENTED` | Strict `Server -> Infrastructure -> Application -> Domain` layering verified by `CleanArchitectureTests`, standalone `Tum.Log` SDK, `Tum.Siem.Agent`, and `Tum.Siem.Web` (React 19). |
+| **WORM Ledger, Syslog & Decoders** | `IMPLEMENTED` | Append-only SHA-256 Merkle chain, PII boundary redaction, UDP/TCP Syslog listener, 5 structured parsers, and offline `ledger scrub-raw-pii` CLI. *(Third-party legal certification not yet performed.)* |
+| **Sigma, Hunting, RBAC & OIDC** | `IMPLEMENTED` | 20 baseline Sigma rules + sandbox, 14-tactic MITRE hunting, OAuth 2.0 PKCE/RS256 OIDC + IdP SSO, and 35 granular RBAC permissions in single-instance scope. |
+| **ClickHouse Storage & Pushdown** | `PARTIAL` | Parameterized `ReplacingMergeTree FINAL` query pushdown & background replicator unit/integration-tested; sustained multi-hour live ClickHouse disk soak remains uncertified. |
+| **DuckDB, Native AOT & BYOM AI** | `PARTIAL` | `DuckDbSinkAdapter` is opt-in only; `PublishAot` is not enabled on `Tum.Siem.Server`; BYOM AI triage works locally or via cloud APIs without automated fine-tuning loops. |
+| **Kernel eBPF Monitors** | `IN_PROGRESS` | `EbpfPacketSniffer` and `EbpfFileHookMonitor` operate as user-space prototype monitors rather than attached OS kernel probes. |
+| **Multi-Tenant `TenantId` Isolation** | `PLANNED` | Current server & persistence layers operate at single-instance RBAC scope; row/partition-level `tenant_id` isolation is specified in [`RBAC.md`](docs/security/RBAC.md). |
 
-### คำสั่งเริ่มต้นใช้งาน (Quick Start)
+> **Benchmark Calibration (`EI-VS Rule 5`):** Any micro-benchmark reference to `"8.8M EPS"` / `"737k EPS/core"` originates solely from isolated in-memory `Channel<T>` ring-buffer burst tests (~11ms RAM burst, **no disk write-flush**). Multi-hour disk-flushed soak performance is documented transparently under [`TESTING.md`](docs/development/TESTING.md).
 
-กำหนดค่า `CLICKHOUSE_PASSWORD` ใน environment หรือไฟล์ `.env` ก่อนรัน:
+Full capability matrix: **[`docs/FEATURES.md`](docs/FEATURES.md)**
+
+---
+
+## Quick Start
+
+### Option 1 — Docker Compose Appliance
+
 ```bash
+git clone https://github.com/TUMOhm/tum-socs.git
+cd tum-socs
 export CLICKHOUSE_PASSWORD="your-strong-clickhouse-password"
 docker compose up -d
 ```
-เข้าใช้งาน Web Console ได้ที่: `http://localhost:5200` (Syslog UDP/TCP map จาก host port `514` ไปยัง container port `5514` แบบ non-root)
+
+- **Web Console & API:** `http://localhost:5200`
+- **Syslog Receiver:** Host port `514` (UDP/TCP) forwarded to container port `5514`
+- **Offline Ledger Maintenance** *(stop the server first and mount a persistent backup volume)*:
+  ```bash
+  mkdir -p ./tum_logs_backup && chmod 700 ./tum_logs_backup && \
+    docker compose stop tum-siem-appliance && \
+    docker compose run --rm -v "$(pwd)/tum_logs_backup:/backup" --entrypoint dotnet tum-siem-appliance \
+      Tum.Siem.Server.dll ledger scrub-raw-pii --storage /app/tum_logs --backup /backup && \
+    docker compose start tum-siem-appliance
+  ```
+
+### Option 2 — Local Build & Verification (.NET 8 SDK)
+
+```bash
+dotnet build Tum.Socs.sln
+dotnet test Tum.Socs.sln --configuration Release
+```
+
+For full Windows/Linux/macOS build options, frontend dev server setup (`Tum.Siem.Web/`), and PostgreSQL/ClickHouse configuration, see [`DEVELOPMENT_SETUP.md`](docs/development/DEVELOPMENT_SETUP.md), [`TESTING.md`](docs/development/TESTING.md), and [`README-PLATFORMS.md`](README-PLATFORMS.md).
+
+---
+
+## Documentation Index
+
+| Domain | Key Documents |
+| :--- | :--- |
+| **Overview** | [`PROJECT_VISION.md`](docs/PROJECT_VISION.md) &middot; [`FEATURES.md`](docs/FEATURES.md) &middot; [`README-PLATFORMS.md`](README-PLATFORMS.md) &middot; [`RFC-DOCS-001.md`](docs/RFC-DOCS-001.md) |
+| **Architecture** | [`docs/architecture/`](docs/architecture/README.md) &middot; [`SYSTEM_ARCHITECTURE.md`](docs/architecture/SYSTEM_ARCHITECTURE.md) &middot; [`DATA_FLOW.md`](docs/architecture/DATA_FLOW.md) &middot; [`TECH_STACK.md`](docs/architecture/TECH_STACK.md) |
+| **Engineering** | [`CONTRIBUTING.md`](CONTRIBUTING.md) &middot; [`GIT_FLOW.md`](GIT_FLOW.md) &middot; [`DEVELOPMENT_SETUP.md`](docs/development/DEVELOPMENT_SETUP.md) &middot; [`CODING_STANDARDS.md`](docs/development/CODING_STANDARDS.md) &middot; [`TESTING.md`](docs/development/TESTING.md) |
+| **Security** | [`SECURITY.md`](SECURITY.md) &middot; [`SECURITY_ARCHITECTURE.md`](docs/security/SECURITY_ARCHITECTURE.md) &middot; [`AUTHENTICATION_AUTHORIZATION.md`](docs/security/AUTHENTICATION_AUTHORIZATION.md) &middot; [`RBAC.md`](docs/security/RBAC.md) &middot; [`THREAT_MODEL.md`](docs/security/THREAT_MODEL.md) &middot; [`AUDIT_LOGGING.md`](docs/security/AUDIT_LOGGING.md) |
+| **SIEM Capabilities** | [`LOG_INGESTION.md`](docs/features/LOG_INGESTION.md) &middot; [`LOG_PARSING.md`](docs/features/LOG_PARSING.md) &middot; [`DETECTION_ENGINE.md`](docs/features/DETECTION_ENGINE.md) &middot; [`SIGMA_INTEGRATION.md`](docs/features/SIGMA_INTEGRATION.md) &middot; [`INCIDENT_MANAGEMENT.md`](docs/features/INCIDENT_MANAGEMENT.md) &middot; [`DATA_RETENTION.md`](docs/features/DATA_RETENTION.md) |
+| **AI & Governance** | [`AGENTS.md`](AGENTS.md) &middot; [`GEMINI.md`](GEMINI.md) &middot; [`.github/copilot-instructions.md`](.github/copilot-instructions.md) &middot; [`AI_ARCHITECTURE.md`](docs/ai/AI_ARCHITECTURE.md) &middot; [`AI_SECURITY.md`](docs/ai/AI_SECURITY.md) &middot; [`AI_DEVELOPMENT_WORKFLOW.md`](docs/ai/AI_DEVELOPMENT_WORKFLOW.md) &middot; [`AI_APPROVAL_POLICY.md`](docs/ai/AI_APPROVAL_POLICY.md) |
+
+---
+
+## License
+
+TUM-OpenSIEM uses a clear module-level open-source licensing boundary:
+- **TUM-OpenSIEM Core (`Tum.Siem.*`, `Tum.Siem.Agent`, `Tum.Siem.Web`, `rules/`, `tests/`):** Licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0-or-later)](LICENSE)**.
+- **`Tum.Log` Application SDK (`Tum.Log/`):** Licensed permissively under the **[Apache License 2.0](Tum.Log/LICENSE)** so applications can embed logging & PII boundary guards without copyleft propagation.
+
+Copyright &copy; 2026 **Pasit Boonpanase** and **Patchanon Wongtangton**.
