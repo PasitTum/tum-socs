@@ -60,6 +60,7 @@ public sealed class GlobalExceptionMiddleware
             KeyNotFoundException => (HttpStatusCode.NotFound, "Not Found", "The requested resource was not found."),
             UnauthorizedAccessException => (HttpStatusCode.Unauthorized, "Unauthorized", "Authentication or authorization failed."),
             LogStoreUnavailableException => (HttpStatusCode.ServiceUnavailable, "Service Unavailable", "The log store is temporarily unavailable."),
+            Tum.Siem.Domain.Configuration.ControlPlanePersistenceException => (HttpStatusCode.ServiceUnavailable, "Service Unavailable", "Control-plane persistence storage is temporarily unavailable."),
             _ => (HttpStatusCode.InternalServerError, "Internal Server Error", "An unexpected internal error occurred. Reference traceId for support.")
         };
 

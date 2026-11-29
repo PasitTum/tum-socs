@@ -1003,82 +1003,84 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null)
     {
-        if (request == null)
-        {
-            return (null, "User creation payload is required.");
-        }
-
-        string username = (request.Username ?? string.Empty).Trim();
-        if (!ValidUsernameRegex.IsMatch(username))
-        {
-            return (null, "Username must be 3 to 64 characters and contain only letters, digits, '.', '_', or '-'.");
-        }
-
-        if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < MinPasswordLength)
-        {
-            return (null, $"Password must be at least {MinPasswordLength} characters long.");
-        }
-
-        if (!AdminUserRoles.TryNormalize(request.Role, out string canonicalRole))
-        {
-            return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
-        }
-
-        string fullName = string.IsNullOrWhiteSpace(request.FullName) ? username : request.FullName.Trim();
-        if (fullName.Length > 128)
-        {
-            return (null, "FullName cannot exceed 128 characters.");
-        }
-
-        string department = (request.Department ?? string.Empty).Trim();
-        if (department.Length > 128)
-        {
-            return (null, "Department cannot exceed 128 characters.");
-        }
-
-        IReadOnlyList<string> resolvedPermissions;
-        if (request.Permissions == null)
-        {
-            resolvedPermissions = SiemPermissions.GetDefaultPermissionsForRole(canonicalRole);
-        }
-        else
-        {
-            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-            {
-                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-            }
-
-            if (normalizedPerms.Count == 0)
-            {
-                return (null, "At least one valid permission must be assigned, or omit permissions to inherit the role template.");
-            }
-
-            resolvedPermissions = normalizedPerms;
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
+            if (request == null)
+            {
+                return (null, "User creation payload is required.");
+            }
+
+            string username = (request.Username ?? string.Empty).Trim();
+            if (!ValidUsernameRegex.IsMatch(username))
+            {
+                return (null, "Username must be 3 to 64 characters and contain only letters, digits, '.', '_', or '-'.");
+            }
+
+            if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < MinPasswordLength)
+            {
+                return (null, $"Password must be at least {MinPasswordLength} characters long.");
+            }
+
+            if (!AdminUserRoles.TryNormalize(request.Role, out string canonicalRole))
+            {
+                return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
+            }
+
+            string fullName = string.IsNullOrWhiteSpace(request.FullName) ? username : request.FullName.Trim();
+            if (fullName.Length > 128)
+            {
+                return (null, "FullName cannot exceed 128 characters.");
+            }
+
+            string department = (request.Department ?? string.Empty).Trim();
+            if (department.Length > 128)
+            {
+                return (null, "Department cannot exceed 128 characters.");
+            }
+
+            IReadOnlyList<string> resolvedPermissions;
+            if (request.Permissions == null)
+            {
+                resolvedPermissions = SiemPermissions.GetDefaultPermissionsForRole(canonicalRole);
+            }
+            else
+            {
+                if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+                {
+                    return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+                }
+
+                if (normalizedPerms.Count == 0)
+                {
+                    return (null, "At least one valid permission must be assigned, or omit permissions to inherit the role template.");
+                }
+
+                resolvedPermissions = normalizedPerms;
+            }
+
             if (_users.ContainsKey(username))
             {
                 return (null, $"Username '{username}' already exists.");
             }
 
             // Privilege escalation defense: non-admin callers cannot create Admin accounts or assign permissions they do not possess
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
                 if (string.Equals(canonicalRole, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
                 {
                     return (null, "Privilege escalation blocked: Non-administrators cannot create Administrator accounts.");
                 }
 
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                var unheld = resolvedPermissions.Where(p => !actorEffective.Contains(p)).ToList();
-                if (unheld.Count > 0)
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, resolvedPermissions, "assign");
+                if (permEscalationError != null)
                 {
-                    return (null, $"Privilege escalation blocked: Caller cannot assign permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                    return (null, permEscalationError);
                 }
             }
 
@@ -1165,67 +1167,72 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername)
     {
-        if (string.IsNullOrWhiteSpace(username))
-        {
-            return (null, "Username is required.");
-        }
-
-        if (request == null)
-        {
-            return (null, "User update payload is required.");
-        }
-
-        string trimmedUsername = username.Trim();
-
-        string? nextRole = null;
-        if (request.Role != null)
-        {
-            if (!AdminUserRoles.TryNormalize(request.Role, out string normalizedRole))
-            {
-                return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
-            }
-
-            nextRole = normalizedRole;
-        }
-
-        IReadOnlyList<string>? explicitPermissions = null;
-        if (request.Permissions != null)
-        {
-            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-            {
-                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-            }
-
-            if (normalizedPerms.Count == 0)
-            {
-                return (null, "At least one valid permission must be assigned to a user account.");
-            }
-
-            explicitPermissions = normalizedPerms;
-        }
-
-        string? passwordToReset = !string.IsNullOrEmpty(request.NewPassword)
-            ? request.NewPassword
-            : (!string.IsNullOrEmpty(request.Password) ? request.Password : null);
-
-        if (passwordToReset != null && (string.IsNullOrWhiteSpace(passwordToReset) || passwordToReset.Length < MinPasswordLength))
-        {
-            return (null, $"Password must be at least {MinPasswordLength} characters long.");
-        }
-
-        if (request.FullName != null && request.FullName.Trim().Length > 128)
-        {
-            return (null, "FullName cannot exceed 128 characters.");
-        }
-
-        if (request.Department != null && request.Department.Trim().Length > 128)
-        {
-            return (null, "Department cannot exceed 128 characters.");
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                return (null, "Username is required.");
+            }
+
+            if (request == null)
+            {
+                return (null, "User update payload is required.");
+            }
+
+            string trimmedUsername = username.Trim();
+
+            string? nextRole = null;
+            if (request.Role != null)
+            {
+                if (!AdminUserRoles.TryNormalize(request.Role, out string normalizedRole))
+                {
+                    return (null, "Invalid role. Allowed roles: Administrator, SOCAnalyst, ComplianceAuditor.");
+                }
+
+                nextRole = normalizedRole;
+            }
+
+            IReadOnlyList<string>? explicitPermissions = null;
+            if (request.Permissions != null)
+            {
+                if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+                {
+                    return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+                }
+
+                if (normalizedPerms.Count == 0)
+                {
+                    return (null, "At least one valid permission must be assigned to a user account.");
+                }
+
+                explicitPermissions = normalizedPerms;
+            }
+
+            string? passwordToReset = !string.IsNullOrEmpty(request.NewPassword)
+                ? request.NewPassword
+                : (!string.IsNullOrEmpty(request.Password) ? request.Password : null);
+
+            if (passwordToReset != null && (string.IsNullOrWhiteSpace(passwordToReset) || passwordToReset.Length < MinPasswordLength))
+            {
+                return (null, $"Password must be at least {MinPasswordLength} characters long.");
+            }
+
+            if (request.FullName != null && request.FullName.Trim().Length > 128)
+            {
+                return (null, "FullName cannot exceed 128 characters.");
+            }
+
+            if (request.Department != null && request.Department.Trim().Length > 128)
+            {
+                return (null, "Department cannot exceed 128 characters.");
+            }
+
             if (!_users.TryGetValue(trimmedUsername, out var existing))
             {
                 return (null, $"User '{trimmedUsername}' not found.");
@@ -1238,12 +1245,15 @@ public sealed class AuthService : IAuthService, IDisposable
                     ? SiemPermissions.GetDefaultPermissionsForRole(resolvedRole)
                     : existing.Permissions);
 
-            // Privilege escalation defense: non-admin callers cannot promote accounts to Admin or grant permissions they do not possess
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim(), out var actorUser) &&
-                !IsAdministrator(actorUser.Role))
+            // Privilege escalation defense: non-admin callers cannot modify Admin accounts, promote to Admin, or grant unheld permissions
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
-                if (IsAdministrator(resolvedRole) && !IsAdministrator(existing.Role))
+                if (IsAdministrator(existing.Role))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator accounts.");
+                }
+
+                if (IsAdministrator(resolvedRole))
                 {
                     return (null, "Privilege escalation blocked: Non-administrators cannot promote accounts to Administrator.");
                 }
@@ -1254,11 +1264,10 @@ public sealed class AuthService : IAuthService, IDisposable
                     var addedPermissions = resolvedPermissions.Where(p => !existingSet.Contains(p)).ToList();
                     if (addedPermissions.Count > 0)
                     {
-                        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                        var unheld = addedPermissions.Where(p => !actorEffective.Contains(p)).ToList();
-                        if (unheld.Count > 0)
+                        string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, addedPermissions, "assign");
+                        if (permEscalationError != null)
                         {
-                            return (null, $"Privilege escalation blocked: Caller cannot assign permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                            return (null, permEscalationError);
                         }
                     }
                 }
@@ -1271,13 +1280,20 @@ public sealed class AuthService : IAuthService, IDisposable
                     return (null, $"Permission group '{missingGroup}' does not exist.");
                 }
 
-                var newlyAddedGroups = request.GroupIds
-                    .Where(g => !string.IsNullOrWhiteSpace(g))
-                    .Select(g => g.Trim())
-                    .Where(gid => !_groups.TryGetValue(gid, out var grp) ||
-                                  !grp.MemberUsernames.Contains(existing.Username, StringComparer.OrdinalIgnoreCase))
+                var currentGroups = new HashSet<string>(
+                    _groups.Values
+                        .Where(g => g.MemberUsernames.Contains(existing.Username, StringComparer.OrdinalIgnoreCase))
+                        .Select(g => g.GroupId),
+                    StringComparer.OrdinalIgnoreCase);
+                var targetGroups = new HashSet<string>(
+                    request.GroupIds.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()),
+                    StringComparer.OrdinalIgnoreCase);
+                var changedGroups = currentGroups
+                    .Union(targetGroups)
+                    .Where(gid => currentGroups.Contains(gid) != targetGroups.Contains(gid))
                     .ToList();
-                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, newlyAddedGroups);
+
+                string? groupEscalationError = ValidateNonAdminGroupDelegationLocked(actorUsername, changedGroups);
                 if (groupEscalationError != null)
                 {
                     return (null, groupEscalationError);
@@ -1455,6 +1471,16 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, "Cannot delete the last active account with 'users:manage' permission.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (false, actorError);
+            }
+
+            if (actorUser != null && !IsAdministrator(actorUser.Role) && IsAdministrator(existing.Role))
+            {
+                return (false, "Privilege escalation blocked: Non-administrators cannot delete Administrator accounts.");
+            }
+
             if (_controlPlaneStore != null)
             {
                 var groupBackups = StageUserRemovalFromAllGroupsInMemoryLocked(existing.Username);
@@ -1625,39 +1651,44 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername)
     {
-        if (request == null || string.IsNullOrWhiteSpace(request.Name))
-        {
-            return (null, "Group name is required.");
-        }
-
-        string name = request.Name.Trim();
-        if (name.Length < 2 || name.Length > 80)
-        {
-            return (null, "Group name must be 2 to 80 characters.");
-        }
-
-        string description = (request.Description ?? string.Empty).Trim();
-        if (description.Length > 256)
-        {
-            return (null, "Description cannot exceed 256 characters.");
-        }
-
-        string groupId = string.IsNullOrWhiteSpace(request.GroupId)
-            ? GenerateGroupId(name)
-            : request.GroupId.Trim().ToLowerInvariant();
-        if (!ValidGroupIdRegex.IsMatch(groupId))
-        {
-            return (null, "GroupId must start with a-z/0-9 and use 2 to 48 lowercase alphanumeric, '-' or '_' characters.");
-        }
-
-        if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-        {
-            return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
+            if (request == null || string.IsNullOrWhiteSpace(request.Name))
+            {
+                return (null, "Group name is required.");
+            }
+
+            string name = request.Name.Trim();
+            if (name.Length < 2 || name.Length > 80)
+            {
+                return (null, "Group name must be 2 to 80 characters.");
+            }
+
+            string description = (request.Description ?? string.Empty).Trim();
+            if (description.Length > 256)
+            {
+                return (null, "Description cannot exceed 256 characters.");
+            }
+
+            string groupId = string.IsNullOrWhiteSpace(request.GroupId)
+                ? GenerateGroupId(name)
+                : request.GroupId.Trim().ToLowerInvariant();
+            if (!ValidGroupIdRegex.IsMatch(groupId))
+            {
+                return (null, "GroupId must start with a-z/0-9 and use 2 to 48 lowercase alphanumeric, '-' or '_' characters.");
+            }
+
+            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+            {
+                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+            }
+
             if (_groups.ContainsKey(groupId) || _groups.Values.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
                 return (null, $"Permission group '{name}' ({groupId}) already exists.");
@@ -1669,15 +1700,17 @@ public sealed class AuthService : IAuthService, IDisposable
             }
 
             // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold (Sourcery CR-08)
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                var unheld = normalizedPerms.Where(p => !actorEffective.Contains(p)).ToList();
-                if (unheld.Count > 0)
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, normalizedPerms, "delegate");
+                if (permEscalationError != null)
                 {
-                    return (null, $"Privilege escalation blocked: Caller cannot delegate permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                    return (null, permEscalationError);
+                }
+
+                if (ContainsAdministratorLocked(members))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot add Administrator accounts to permission groups.");
                 }
             }
 
@@ -1703,32 +1736,37 @@ public sealed class AuthService : IAuthService, IDisposable
 
     public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername)
     {
-        if (string.IsNullOrWhiteSpace(groupId) || request == null)
-        {
-            return (null, "GroupId and request payload are required.");
-        }
-
-        string key = groupId.Trim().ToLowerInvariant();
-        string name = (request.Name ?? string.Empty).Trim();
-        if (name.Length < 2 || name.Length > 80)
-        {
-            return (null, "Group name must be 2 to 80 characters.");
-        }
-
-        string description = (request.Description ?? string.Empty).Trim();
-        if (description.Length > 256)
-        {
-            return (null, "Description cannot exceed 256 characters.");
-        }
-
-        if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
-        {
-            return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
-        }
-
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
+            if (string.IsNullOrWhiteSpace(groupId) || request == null)
+            {
+                return (null, "GroupId and request payload are required.");
+            }
+
+            string key = groupId.Trim().ToLowerInvariant();
+            string name = (request.Name ?? string.Empty).Trim();
+            if (name.Length < 2 || name.Length > 80)
+            {
+                return (null, "Group name must be 2 to 80 characters.");
+            }
+
+            string description = (request.Description ?? string.Empty).Trim();
+            if (description.Length > 256)
+            {
+                return (null, "Description cannot exceed 256 characters.");
+            }
+
+            if (!SiemPermissions.TryNormalizePermissions(request.Permissions, out var normalizedPerms, out var invalidCodes))
+            {
+                return (null, $"Invalid permission code(s): {string.Join(", ", invalidCodes)}.");
+            }
+
             if (!_groups.TryGetValue(key, out var existing))
             {
                 return (null, $"Permission group '{key}' not found.");
@@ -1747,16 +1785,18 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Member user '{missingUser}' not found.");
             }
 
-            // Privilege escalation defense: non-admin callers cannot delegate permissions they do not hold
-            if (!string.IsNullOrWhiteSpace(actorUsername) &&
-                _users.TryGetValue(actorUsername.Trim().ToLowerInvariant(), out var actorUser) &&
-                !string.Equals(actorUser.Role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase))
+            // Privilege escalation defense: non-admin callers cannot delegate or mutate permissions they do not hold
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
             {
-                var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
-                var unheld = normalizedPerms.Where(p => !actorEffective.Contains(p)).ToList();
-                if (unheld.Count > 0)
+                string? targetPermError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, existing.Permissions.Concat(normalizedPerms), "delegate");
+                if (targetPermError != null)
                 {
-                    return (null, $"Privilege escalation blocked: Caller cannot delegate permission(s) they do not hold: {string.Join(", ", unheld)}.");
+                    return (null, targetPermError);
+                }
+
+                if (ContainsAdministratorLocked(existing.MemberUsernames) || ContainsAdministratorLocked(members))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot modify groups containing Administrator accounts.");
                 }
             }
 
@@ -1826,6 +1866,13 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, groupEscalationError);
             }
 
+            if (TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out _) &&
+                actorUser != null && !IsAdministrator(actorUser.Role) &&
+                IsAdministrator(user.Role))
+            {
+                return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator group memberships.");
+            }
+
             if (!group.MemberUsernames.Contains(user.Username, StringComparer.OrdinalIgnoreCase))
             {
                 var nextMembers = new List<string>(group.MemberUsernames) { user.Username };
@@ -1867,7 +1914,25 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Permission group '{groupId}' not found.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (null, actorError);
+            }
+
             string targetUser = username.Trim();
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
+            {
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, group.Permissions, "modify membership of");
+                if (permEscalationError != null)
+                {
+                    return (null, permEscalationError);
+                }
+
+                if (_users.TryGetValue(targetUser, out var memberUser) && IsAdministrator(memberUser.Role))
+                {
+                    return (null, "Privilege escalation blocked: Non-administrators cannot modify Administrator group memberships.");
+                }
+            }
             var nextMembers = group.MemberUsernames
                 .Where(m => !string.Equals(m, targetUser, StringComparison.OrdinalIgnoreCase))
                 .ToList();
@@ -1924,6 +1989,25 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, $"Permission group '{key}' not found.");
             }
 
+            if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+            {
+                return (false, actorError);
+            }
+
+            if (actorUser != null && !IsAdministrator(actorUser.Role))
+            {
+                string? permEscalationError = GetUnheldDelegatedPermissionsErrorLocked(actorUser, existing.Permissions, "delete");
+                if (permEscalationError != null)
+                {
+                    return (false, permEscalationError);
+                }
+
+                if (ContainsAdministratorLocked(existing.MemberUsernames))
+                {
+                    return (false, "Privilege escalation blocked: Non-administrators cannot delete groups containing Administrator accounts.");
+                }
+            }
+
             if (existing.Permissions.Contains(SiemPermissions.UsersManage))
             {
                 _groups.Remove(key);
@@ -1967,14 +2051,66 @@ public sealed class AuthService : IAuthService, IDisposable
         return true;
     }
 
-    private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
+    private bool ContainsAdministratorLocked(IEnumerable<string> usernames)
     {
-        if (string.IsNullOrWhiteSpace(actorUsername))
+        foreach (string rawUsername in usernames)
         {
-            return null;
+            if (!string.IsNullOrWhiteSpace(rawUsername) &&
+                _users.TryGetValue(rawUsername.Trim(), out var memberUser) &&
+                IsAdministrator(memberUser.Role))
+            {
+                return true;
+            }
         }
 
-        if (!_users.TryGetValue(actorUsername.Trim(), out var actorUser) || IsAdministrator(actorUser.Role))
+        return false;
+    }
+
+    private bool TryResolveActorAuthorityLocked(string? actorUsername, out UserRecord? actorUser, out string? error)
+    {
+        actorUser = null;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(actorUsername))
+        {
+            return true;
+        }
+
+        if (!_users.TryGetValue(actorUsername.Trim(), out var resolved) || !resolved.IsActive)
+        {
+            error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' is not an active local user.";
+            return false;
+        }
+
+        actorUser = resolved;
+        return true;
+    }
+
+    private string? GetUnheldDelegatedPermissionsErrorLocked(
+        UserRecord actorUser,
+        IEnumerable<string> permissions,
+        string actionVerb)
+    {
+        var actorEffective = new HashSet<string>(ResolveEffectivePermissionsForUserLocked(actorUser), StringComparer.OrdinalIgnoreCase);
+        var unheld = permissions
+            .Where(p => !string.IsNullOrWhiteSpace(p) && !actorEffective.Contains(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+
+        return unheld.Count > 0
+            ? $"Privilege escalation blocked: Caller cannot {actionVerb} permission(s) they do not hold: {string.Join(", ", unheld)}."
+            : null;
+    }
+
+    private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
+    {
+        if (!TryResolveActorAuthorityLocked(actorUsername, out var actorUser, out string? actorError))
+        {
+            return actorError;
+        }
+
+        if (actorUser == null || IsAdministrator(actorUser.Role))
         {
             return null;
         }

@@ -72,6 +72,16 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         var oidcPrincipal = _oidcProvider?.ValidateAccessToken(token);
         if (oidcPrincipal != null)
         {
+            if (oidcPrincipal.IsLocalAccount)
+            {
+                var currentAccount = _authService.GetUsers().FirstOrDefault(u =>
+                    string.Equals(u.Username, oidcPrincipal.Username, StringComparison.OrdinalIgnoreCase));
+                if (currentAccount == null || !currentAccount.IsActive)
+                {
+                    return Task.FromResult(AuthenticateResult.Fail("Local user account is disabled or no longer exists."));
+                }
+            }
+
             username = oidcPrincipal.Username;
             role = oidcPrincipal.Role;
             fullName = oidcPrincipal.FullName;

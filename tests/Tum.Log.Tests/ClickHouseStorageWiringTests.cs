@@ -163,6 +163,7 @@ namespace Tum.Trust.Security.Tests
             Assert.NotEqual(baseline, Name("http://clickhouse-2:8123"));       // new endpoint -> full replay
             Assert.NotEqual(baseline, Name("http://clickhouse:8123", db: "other"));
             Assert.NotEqual(baseline, Name("http://clickhouse:8123", table: "events_v2"));
+            Assert.NotEqual(Name("https://clickhouse:8443/TenantA"), Name("https://clickhouse:8443/tenanta")); // path case preserved
         }
 
         [Theory]
