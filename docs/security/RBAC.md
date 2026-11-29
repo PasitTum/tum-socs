@@ -65,8 +65,9 @@ Built (`TenantIsolationTests.cs`):
 4. **Agent binding:** an agent belongs to the tenant that enrolled it (`endpoint_agents.tenant_id`). Its anonymous `X-Agent-Token` requests run in that tenant (`TenantScope`), so its events go to that tenant's ledger; a tenant sees and revokes only its own agents.
 5. **Incidents and alert channels:** `TenantRouter` gives each tenant its own service instance with its own store: files under `tenants/{tenant_id}/`, or the Postgres schema `tenant_{tenant_id}` (created on first use, `search_path` pinned to it). Alerts from a tenant's events go to that tenant's channels.
 6. **Detection state:** one shared Sigma rule catalog (rule changes apply to every tenant), but correlation windows and risk-engine state are per tenant, so one tenant's events never complete another tenant's correlation. A new tenant engine starts without correlation warm-up.
+8. **Syslog by sender range:** `Siem:Syslog:TenantSources` (a list of `{ Cidr, TenantId }`) assigns senders to tenants, most specific range first; unmatched senders go to `default`. Invalid ranges or tenant ids stop startup.
 7. **AI provider configuration:** each tenant has its own provider settings and analysis history (`TenantRouter<IAiThreatAnalyzerService>`).
 
 `PLANNED` (do not enable tenancy for untrusted tenants until these land):
 1. **ClickHouse:** a table per tenant. Today ClickHouse holds only the default tenant's projection; other tenants' `/api/logs/query` is answered from their own recent ledger window (never from ClickHouse), so their full history isn't queryable yet.
-2. **Other background ingestion:** syslog and other listeners without a tenant credential still write to `default`.
+2. **Other background ingestion:** listeners other than syslog and agents (no tenant credential) write to `default`.

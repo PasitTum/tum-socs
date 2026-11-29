@@ -35,6 +35,12 @@ public sealed class SyslogListenerOptions
     public int QueueCapacity { get; set; } = 10_000;
 
     /// <summary>
+    /// Multi-tenancy: messages from a sender inside <see cref="SyslogTenantSource.Cidr"/> belong to that tenant (most
+    /// specific range wins); everything else goes to the default tenant. A list, because IPv6 ranges contain ':'.
+    /// </summary>
+    public List<SyslogTenantSource> TenantSources { get; set; } = new();
+
+    /// <summary>
     /// TLS port (RFC 5425, conventionally 6514): syslog over TCP inside TLS 1.2/1.3, same framing as <see cref="TcpPort"/>.
     /// Requires <see cref="TlsCertificatePath"/>.
     /// </summary>
@@ -56,4 +62,11 @@ public sealed class SyslogListenerOptions
     public string? TlsClientCaPath { get; set; }
 
     public bool IsEnabled => UdpPort.HasValue || TcpPort.HasValue || TlsPort.HasValue;
+}
+
+/// <summary>A sender range (e.g. 10.20.0.0/16 or fd00:20::/32) and the tenant its syslog belongs to.</summary>
+public sealed class SyslogTenantSource
+{
+    public string Cidr { get; set; } = string.Empty;
+    public string TenantId { get; set; } = string.Empty;
 }
