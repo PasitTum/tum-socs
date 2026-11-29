@@ -117,6 +117,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private bool _storeLoaded;
     private readonly AiNetworkPolicy _networkPolicy;
 
+    /// <summary>Hosts whose resolved address was validated as an allowlisted private address (locality uses this,
+    /// so response formatting never has to resolve DNS itself).</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _validatedPrivateHosts = new(StringComparer.OrdinalIgnoreCase);
+
     public AiThreatAnalyzerService(
         IHttpClientFactory httpClientFactory,
         ITamperProofLogStorage storage,
@@ -146,6 +150,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             Directory.CreateDirectory(baseDir);
             _currentConfig = LoadInitialConfigFromDisk(_bootstrapConfig);
+            ClassifySavedDestination(_currentConfig.BaseUrl);
         }
         else
         {
@@ -1109,6 +1114,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             _currentConfig = _bootstrapConfig;
         }
 
+        ClassifySavedDestination(_currentConfig.BaseUrl);
         _storeLoaded = true;
     }
 
@@ -1358,7 +1364,21 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// <summary>Local for display and key requirements: loopback/RFC 1918 literals, localhost, or an allowlisted private host.</summary>
     private bool IsLocal(string? baseUrl)
         => IsLocalEndpoint(baseUrl) ||
-           (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) && _networkPolicy.IsAllowlistedHost(uri.DnsSafeHost));
+           (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
+            (_networkPolicy.IsAllowlistedHost(uri.DnsSafeHost) || _validatedPrivateHosts.ContainsKey(uri.DnsSafeHost.Trim().TrimEnd('.'))));
+
+    /// <summary>Best-effort locality for a config loaded at start-up (the connection-time policy still decides).</summary>
+    private void ClassifySavedDestination(string baseUrl)
+    {
+        try
+        {
+            EnsureNetworkAllowed(baseUrl);
+        }
+        catch (AiProviderValidationException)
+        {
+            // Not allowed any more: every call will be refused at connection time anyway.
+        }
+    }
 
     /// <summary>
     /// Save/test-time check of the private-network policy (the SSRF handler enforces it again on every connection).
@@ -1394,6 +1414,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             throw new AiProviderValidationException(
                 $"BaseUrl host '{host}' is on a private network. Add it to Ai:AllowedPrivateHosts (TUM_AI_ALLOWED_PRIVATE_HOSTS) to allow it.");
+        }
+
+        // Accepted through an allowlisted private address (e.g. ai.corp -> listed 10.0.0.7): local, same as a listed name.
+        if (addresses.Length > 0 && addresses.All(AiNetworkPolicy.IsPrivate))
+        {
+            _validatedPrivateHosts[host] = 0;
         }
     }
 
