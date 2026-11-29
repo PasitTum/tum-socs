@@ -81,7 +81,18 @@ public sealed class AdversarialEvasionHarnessTests
 
     // ---- Targets --------------------------------------------------------------------------------------------------
 
-    private sealed record CorpusAttack(string Id, string Channel, string? EventName, string ClientIp, string Payload, string ExpectRuleId);
+    private sealed record CorpusAttack(string Id, string Kind, string Channel, string? EventName, string ClientIp, string Payload, string ExpectRuleId);
+
+    /// <summary>Attack rows of the golden corpus, filtered on the parsed kind (any JSON spacing).</summary>
+    private static List<CorpusAttack> CorpusAttacks()
+    {
+        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        return File.ReadLines(RepoPath("tests", "Tum.Log.Tests", "Fixtures", "golden-corpus.jsonl"))
+            .Where(l => !string.IsNullOrWhiteSpace(l) && !l.Contains("\"_comment\"", StringComparison.Ordinal))
+            .Select(l => JsonSerializer.Deserialize<CorpusAttack>(l, options)!)
+            .Where(r => r.Kind == "attack")
+            .ToList();
+    }
 
     private static string RepoPath(params string[] parts)
     {
@@ -105,11 +116,7 @@ public sealed class AdversarialEvasionHarnessTests
             engine.RegisterRules(SigmaRuleParser.ParseYamlDocuments(File.ReadAllText(file)));
         }
 
-        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-        var attacks = File.ReadLines(RepoPath("tests", "Tum.Log.Tests", "Fixtures", "golden-corpus.jsonl"))
-            .Where(l => l.Contains("\"kind\": \"attack\"", StringComparison.Ordinal))
-            .Select(l => JsonSerializer.Deserialize<CorpusAttack>(l, options)!)
-            .ToList();
+        var attacks = CorpusAttacks();
         Assert.NotEmpty(attacks);
         var decoder = LogDecoderPipeline.CreateDefault();
 
@@ -205,7 +212,7 @@ public sealed class AdversarialEvasionHarnessTests
     {
         var results = new Dictionary<string, (int Cases, List<string> Bypasses)>
         {
-            ["sigma"] = (File.ReadLines(RepoPath("tests", "Tum.Log.Tests", "Fixtures", "golden-corpus.jsonl")).Count(l => l.Contains("\"kind\": \"attack\"", StringComparison.Ordinal)) * TextMutators.Length, SigmaBypasses().ToList()),
+            ["sigma"] = (CorpusAttacks().Count * TextMutators.Length, SigmaBypasses().ToList()),
             ["pii"] = (4 * PiiMutators.Length, PiiEscapes().ToList()),
             ["log-forging"] = (11, LogForgingEscapes().ToList()),
             ["ssrf"] = (17, SsrfEscapes().ToList()),
@@ -247,4 +254,55 @@ public sealed class AdversarialEvasionHarnessTests
         Assert.Empty(results["ssrf"].Bypasses);
         Assert.Empty(results["pii"].Bypasses);
     }
+
+    // ---- Regressions for the hardening itself ---------------------------------------------------------------------
+
+    [Fact]
+    public void A_Normalized_Not_Filter_Cannot_Suppress_A_Raw_Match()
+    {
+        var engine = new SigmaRuleEngine();
+        engine.RegisterRule(SigmaRuleParser.ParseYaml("""
+            title: Evil unless trusted
+            id: not-filter-test
+            detection:
+                selection:
+                    PayloadSanitized|contains: 'evil'
+                filter:
+                    PayloadSanitized|contains: 'trusted'
+                condition: selection and not filter
+            """));
+
+        Assert.NotEmpty(engine.Evaluate(new TumLogEntry { EventName = "X", PayloadSanitized = "evil trus\u200Bted" }));   // matched before hardening: still does
+        Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "X", PayloadSanitized = "evil trusted" }));
+    }
+
+    [Fact]
+    public void A_Value_That_Normalizes_To_Nothing_Does_Not_Match_Everything()
+    {
+        var engine = new SigmaRuleEngine();
+        engine.RegisterRule(SigmaRuleParser.ParseYaml("""
+            title: Zero-width only
+            id: zw-only-test
+            detection:
+                selection:
+                    PayloadSanitized|contains: "\u200B"
+                condition: selection
+            """));
+
+        Assert.Empty(engine.Evaluate(new TumLogEntry { EventName = "X", PayloadSanitized = "plain text" }));
+    }
+
+    [Fact]
+    public void A_Fullwidth_Quote_Inside_A_Secret_Does_Not_Leave_Part_Of_It_Unmasked()
+    {
+        var (text, _) = new TumPiiSanitizer().SanitizeText("{\"password\":\"prefix\uFF02s3cr3t\"}");
+        Assert.DoesNotContain("s3cr3t", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("08-1234-5678")]
+    [InlineData("081-234-5678")]
+    [InlineData("+66 81 234 5678")]
+    public void Thai_Phone_Groupings_Are_Detected(string phone)
+        => Assert.Contains(new TumPiiSanitizer().SanitizeText($"call {phone} now").Detections, d => d.Type == PiiType.PhoneNumber);
 }
