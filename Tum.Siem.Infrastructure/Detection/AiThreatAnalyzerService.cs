@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Security.Cryptography;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -127,6 +128,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private volatile string? _unresolvedSavedDestination;
     private readonly object _unresolvedDestinationLock = new();
 
+    /// <summary>Upstream calls in flight at once (<c>Ai:MaxConcurrentRequests</c>, default 4); extra calls get 503.</summary>
+    private readonly SemaphoreSlim _providerSlots;
+    private readonly int _maxConcurrentRequests;
+
+    /// <summary>Largest provider response read into memory (<c>Ai:MaxResponseBytes</c>, default 2 MiB); larger is a 502.</summary>
+    private readonly long _maxResponseBytes;
+
     /// <summary>Associated data for the stored API key: a ciphertext cannot be replayed into another field.</summary>
     private const string ApiKeyPurpose = "ai-provider-config:api-key";
     private readonly SecretProtector _secretProtector;
@@ -159,6 +167,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         _configFilePath = Path.Combine(baseDir, ConfigFileName);
         _bootstrapConfig = BuildBootstrapConfig(configuration);
         _networkPolicy = AiNetworkPolicy.FromConfiguration(configuration);
+        _maxConcurrentRequests = int.TryParse(configuration["Ai:MaxConcurrentRequests"], out int slots) && slots > 0 ? slots : 4;
+        _providerSlots = new SemaphoreSlim(_maxConcurrentRequests, _maxConcurrentRequests);
+        _maxResponseBytes = long.TryParse(configuration["Ai:MaxResponseBytes"], out long maxBytes) && maxBytes > 0 ? maxBytes : 2 * 1024 * 1024;
         _secretProtector = SecretProtector.Create(configuration, baseDir);
 
         if (_controlPlaneStore == null)
@@ -190,7 +201,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     public Task<AiProviderConfigResponse> UpdateConfigAsync(
         UpdateAiProviderConfigRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? actor = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
@@ -229,7 +241,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     TimeoutSeconds = next.TimeoutSeconds,
                     Temperature = next.Temperature,
                     MaxTokens = next.MaxTokens,
-                    UpdatedBy = "admin",
+                    UpdatedBy = string.IsNullOrWhiteSpace(actor) ? "unknown" : actor,
                     UpdatedAtUtc = now
                 });
             }
@@ -343,7 +355,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 TestedAtUtc = DateTimeOffset.UtcNow
             };
         }
-        catch (AiProviderUpstreamException ex)
+        catch (AiProviderUpstreamException ex) when (!ex.IsLimit)
         {
             sw.Stop();
             return new AiConnectionTestResponse
@@ -362,7 +374,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     public async Task<AiThreatAnalysisResponse> AnalyzeAsync(
         AnalyzeAttackRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? actor = null)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -413,6 +426,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string systemPrompt = BuildSystemPrompt(language);
         string userPrompt = BuildUserPrompt(sanitizedEvents, sanitizedQuestion, language);
 
+        // Every untrusted field went through SanitizeUntrustedText; verify the assembled prompt anyway and never send
+        // one that still carries a credential pattern.
+        bool piiSanitizedBeforeSend = !AiEgressRedactor.ContainsSecret(userPrompt);
+        if (!piiSanitizedBeforeSend)
+        {
+            throw new AiProviderValidationException("Analysis aborted: the prompt still contained a credential pattern after redaction.");
+        }
+
         var sw = Stopwatch.StartNew();
         string rawModelOutput = await InvokeProviderAsync(
             config,
@@ -422,18 +443,23 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             cancellationToken).ConfigureAwait(false);
         sw.Stop();
 
-        var analysis = ParseModelAnalysisOutput(
+        var parsed = ParseModelAnalysisOutput(
             rawModelOutput,
             config,
             sanitizedEvents.Count,
-            sw.ElapsedMilliseconds);
+            sw.ElapsedMilliseconds,
+            piiSanitizedBeforeSend);
+        var analysis = parsed with
+        {
+            PromptSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(systemPrompt + "\n" + userPrompt))).ToLowerInvariant()
+        };
 
         if (_controlPlaneStore != null)
         {
             _controlPlaneStore.AppendAiHistory(new ControlPlaneAiHistoryRecord
             {
                 AnalysisId = Guid.NewGuid(),
-                RequestedBy = "system",
+                RequestedBy = string.IsNullOrWhiteSpace(actor) ? "system" : actor,
                 Mode = mode,
                 TargetLogId = string.IsNullOrWhiteSpace(request.LogId) ? null : request.LogId.Trim(),
                 Provider = analysis.Provider,
@@ -536,7 +562,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return string.Empty;
         }
 
-        var (sanitized, _) = _piiSanitizer.SanitizeText(input);
+        // The mandatory egress profile runs on the raw input first: the site sanitizer's JSON secret rule stops at an
+        // escaped quote and would leave the tail of a value behind. Then site policy (it may add masking rules), then
+        // the egress profile again over whatever site policy produced. Runtime masking toggles cannot switch it off.
+        var (sanitized, _) = _piiSanitizer.SanitizeText(AiEgressRedactor.Redact(input));
+        sanitized = AiEgressRedactor.Redact(sanitized);
         return UntrustedDelimiterRegex.Replace(sanitized, "[REDACTED_DELIMITER]");
     }
 
@@ -601,6 +631,33 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         ValidateBaseUrl(config.BaseUrl, !string.IsNullOrWhiteSpace(config.ApiKey));
         string endpoint = ResolveCompletionEndpoint(config.Provider, config.BaseUrl, config.Model);
 
+        // Bound concurrent upstream calls (token/billing exhaustion): fail fast instead of queueing.
+        if (!_providerSlots.Wait(0, CancellationToken.None))
+        {
+            throw new AiProviderUpstreamException(
+                503,
+                $"AI provider is busy ({_maxConcurrentRequests} requests in flight); retry shortly.",
+                isLimit: true);
+        }
+
+        try
+        {
+            return await InvokeProviderCoreAsync(config, endpoint, systemPrompt, userPrompt, maxTokens, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _providerSlots.Release();
+        }
+    }
+
+    private async Task<string> InvokeProviderCoreAsync(
+        PersistedAiConfig config,
+        string endpoint,
+        string systemPrompt,
+        string userPrompt,
+        int maxTokens,
+        CancellationToken cancellationToken)
+    {
         using var request = BuildProviderHttpRequest(config, endpoint, systemPrompt, userPrompt, maxTokens);
         var client = _httpClientFactory.CreateClient(HttpClientName);
 
@@ -610,7 +667,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeoutCts.Token).ConfigureAwait(false);
+            // Headers only: the body is read below with a size cap, never buffered whole by HttpClient.
+            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -629,7 +687,26 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         using (response)
         {
-            string responseBody = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            string responseBody;
+            try
+            {
+                responseBody = await ReadBoundedAsync(response.Content, _maxResponseBytes, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new AiProviderUpstreamException(
+                    503,
+                    $"AI provider '{config.Provider}' timed out after {config.TimeoutSeconds} seconds.",
+                    ex);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                // Headers-first reads surface a dropped connection here (HttpIOException), not inside SendAsync.
+                throw new AiProviderUpstreamException(
+                    503,
+                    $"AI provider '{config.Provider}' closed the connection while sending its response.",
+                    ex);
+            }
 
             if (!response.IsSuccessStatusCode)
             {
@@ -644,7 +721,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     "AI provider {Provider} returned HTTP {Status}: {Snippet}",
                     LogText.Sanitize(config.Provider),
                     (int)response.StatusCode,
-                    LogText.Sanitize(SanitizeErrorSnippet(redactedBody)));
+                    LogText.Sanitize(SanitizeErrorSnippet(AiEgressRedactor.Redact(redactedBody)))); // credentials too (CWE-532)
                 throw new AiProviderUpstreamException(
                     statusCode,
                     $"AI provider '{config.Provider}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}). Details are in the server log.");
@@ -652,6 +729,48 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
             return ExtractModelText(config.Provider, responseBody);
         }
+    }
+
+    /// <summary>Reads at most <paramref name="maxBytes"/> of the body; a larger (or larger-announced) body is a 502.</summary>
+    private static async Task<string> ReadBoundedAsync(HttpContent content, long maxBytes, CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is long announced && announced > maxBytes)
+        {
+            throw new AiProviderUpstreamException(502, $"AI provider response of {announced} bytes exceeds the {maxBytes}-byte limit.", isLimit: true);
+        }
+
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[16 * 1024];
+        int read;
+        while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            if (buffer.Length + read > maxBytes)
+            {
+                throw new AiProviderUpstreamException(502, $"AI provider response exceeds the {maxBytes}-byte limit.", isLimit: true);
+            }
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        // Same decoding ReadAsStringAsync did: the declared charset (UTF-8 if absent or unknown), and a byte-order
+        // mark wins and is stripped.
+        Encoding encoding = Encoding.UTF8;
+        string? charset = content.Headers.ContentType?.CharSet?.Trim('"', ' ');
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try
+            {
+                encoding = Encoding.GetEncoding(charset);
+            }
+            catch (ArgumentException)
+            {
+            }
+        }
+
+        buffer.Position = 0;
+        using var reader = new StreamReader(buffer, encoding, detectEncodingFromByteOrderMarks: true);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static HttpRequestMessage BuildProviderHttpRequest(
@@ -923,7 +1042,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string model,
         bool isLocalEndpoint,
         int eventsAnalyzedCount,
-        long latencyMs)
+        long latencyMs,
+        bool piiSanitizedBeforeSend)
     {
         string cleaned = StripMarkdownCodeFences(rawModelOutput);
 
@@ -937,7 +1057,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     Provider = provider,
                     Model = model,
                     IsLocalEndpoint = isLocalEndpoint,
-                    PiiSanitizedBeforeSend = true,
+                    PiiSanitizedBeforeSend = piiSanitizedBeforeSend,
                     EventsAnalyzedCount = eventsAnalyzedCount,
                     LatencyMs = latencyMs,
                     AnalyzedAtUtc = DateTimeOffset.UtcNow,
@@ -960,7 +1080,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             Provider = provider,
             Model = model,
             IsLocalEndpoint = isLocalEndpoint,
-            PiiSanitizedBeforeSend = true,
+            PiiSanitizedBeforeSend = piiSanitizedBeforeSend,
             EventsAnalyzedCount = eventsAnalyzedCount,
             LatencyMs = latencyMs,
             AnalyzedAtUtc = DateTimeOffset.UtcNow,
@@ -980,14 +1100,16 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string rawModelOutput,
         PersistedAiConfig config,
         int eventsAnalyzedCount,
-        long latencyMs) =>
+        long latencyMs,
+        bool piiSanitizedBeforeSend) =>
         ParseModelAnalysisOutput(
             rawModelOutput,
             config.Provider,
             config.Model,
             IsLocal(config.BaseUrl),
             eventsAnalyzedCount,
-            latencyMs);
+            latencyMs,
+            piiSanitizedBeforeSend);
 
     private static readonly string[] AllowedSeverities = ["Critical", "High", "Medium", "Low", "Informational"];
     private static readonly string[] AllowedConfidences = ["High", "Medium", "Low"];
