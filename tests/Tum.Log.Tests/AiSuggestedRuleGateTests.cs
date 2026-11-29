@@ -24,10 +24,41 @@ namespace Tum.Trust.Security.Tests
         public AiSuggestedRuleGateTests()
         {
             Directory.CreateDirectory(_dir);
+            // The shipped corpus, copied into this test's rules directory.
+            string rulesDir = Path.Combine(_dir, "rules");
+            Directory.CreateDirectory(Path.Combine(rulesDir, "baseline"));
+            File.Copy(FindRepoFile(Path.Combine("rules", "baseline", "benign_events.json")), Path.Combine(rulesDir, "baseline", "benign_events.json"));
             _loader = new SigmaRuleLoaderService(
                 _engine,
-                Options.Create(new SiemServerOptions { StorageDirectory = _dir, RulesDirectory = Path.Combine(_dir, "none") }),
+                Options.Create(new SiemServerOptions { StorageDirectory = _dir, RulesDirectory = rulesDir }),
                 NullLogger<SigmaRuleLoaderService>.Instance);
+        }
+
+        private static string FindRepoFile(string relative)
+        {
+            for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+            {
+                string candidate = Path.Combine(dir.FullName, relative);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            throw new FileNotFoundException(relative);
+        }
+
+        [Fact]
+        public void Without_The_Baseline_Corpus_AI_Rules_Are_Refused()
+        {
+            var loader = new SigmaRuleLoaderService(
+                new SigmaRuleEngine(),
+                Options.Create(new SiemServerOptions { StorageDirectory = _dir, RulesDirectory = Path.Combine(_dir, "empty-rules") }),
+                NullLogger<SigmaRuleLoaderService>.Instance);
+            Directory.CreateDirectory(Path.Combine(_dir, "empty-rules"));
+
+            var ex = Assert.Throws<InvalidOperationException>(() => loader.RegisterAiSuggestedFromYaml(Rule("ai-nocorpus", "  selection:\n    PayloadSanitized|contains: 'UNION SELECT'")));
+            Assert.Contains("baseline corpus", ex.Message, StringComparison.Ordinal);
         }
 
         public void Dispose()

@@ -183,7 +183,7 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             throw new InvalidOperationException("AI-suggested rule rejected: it does not compile (unmapped field names or an invalid condition).");
         }
 
-        foreach (var benign in BenignBaselineEvents())
+        foreach (var benign in LoadBenignBaseline())
         {
             if (sandbox.Evaluate(benign).Count > 0)
             {
@@ -199,12 +199,27 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         return RegisterParsed(rule);
     }
 
-    private static IEnumerable<TumLogEntry> BenignBaselineEvents()
+    /// <summary>Approved benign corpus for the AI-rule dry-run, shipped with the rules: <c>{RulesDirectory}/baseline/benign_events.json</c>.</summary>
+    public const string BenignBaselineRelativePath = "baseline/benign_events.json";
+
+    /// <summary>Loads the approved benign corpus; without it the AI gate cannot dry-run, so AI rules are refused (fail closed).</summary>
+    private IReadOnlyList<TumLogEntry> LoadBenignBaseline()
     {
-        yield return new TumLogEntry();
-        yield return new TumLogEntry { EventName = "SYSTEM.HEARTBEAT", Severity = "Information", ClientIp = "10.0.0.10", PayloadSanitized = "ok" };
-        yield return new TumLogEntry { EventName = "HTTP.REQUEST", Severity = "Information", ClientIp = "10.0.0.11", HttpMethod = "GET", RequestPath = "/", StatusCode = 200, PayloadSanitized = "GET / HTTP/1.1 200" };
-        yield return new TumLogEntry { EventName = "AUTH.SUCCESS", Severity = "Information", ClientIp = "10.0.0.12", UserId = "alice", PayloadSanitized = "Accepted publickey for alice" };
+        string? rulesDir = ResolveRulesDirectory();
+        string? path = rulesDir == null ? null : Path.Combine(rulesDir, BenignBaselineRelativePath);
+        if (path == null || !File.Exists(path))
+        {
+            throw new InvalidOperationException(
+                $"AI-suggested rule rejected: the benign baseline corpus ({BenignBaselineRelativePath} under the rules directory) is missing, so the dry-run cannot run.");
+        }
+
+        var events = JsonSerializer.Deserialize<List<TumLogEntry>>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        if (events is not { Count: > 0 })
+        {
+            throw new InvalidOperationException($"AI-suggested rule rejected: the benign baseline corpus at {path} is empty.");
+        }
+
+        return events;
     }
 
     private SigmaRule RegisterParsed(SigmaRule rule)

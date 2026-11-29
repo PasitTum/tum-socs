@@ -1,0 +1,6 @@
+[
+  {},
+  { "EventName": "SYSTEM.HEARTBEAT", "Severity": "Information", "ClientIp": "10.0.0.10", "PayloadSanitized": "ok" },
+  { "EventName": "HTTP.REQUEST", "Severity": "Information", "ClientIp": "10.0.0.11", "HttpMethod": "GET", "RequestPath": "/", "StatusCode": 200, "PayloadSanitized": "GET / HTTP/1.1 200" },
+  { "EventName": "AUTH.SUCCESS", "Severity": "Information", "ClientIp": "10.0.0.12", "UserId": "alice", "PayloadSanitized": "Accepted publickey for alice" }
+]
