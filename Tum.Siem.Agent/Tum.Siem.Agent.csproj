@@ -10,7 +10,10 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>false</InvariantGlobalization>
-    <Company>TUM Trust Security</Company>
+    <Authors>Pasit Boonpanase, Patchanon Wongtangton</Authors>
+    <Company>Pasit Boonpanase &amp; Patchanon Wongtangton</Company>
+    <Copyright>Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton</Copyright>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
     <Product>TUM-OpenSIEM Standalone Endpoint Agent</Product>
     <Description>Cross-platform Native-AOT-compatible endpoint agent providing authenticated heartbeats, authentic OS telemetry, real SHA-256 File Integrity Monitoring (FIM), and rotation-safe log tailing.</Description>
   </PropertyGroup>
