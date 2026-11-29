@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield,
   AlertCircle,
@@ -71,6 +71,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const t = translations[lang];
   const isTh = lang === 'th';
   const pkceSupported = isWebCryptoPkceAvailable();
+  const isThRef = useRef(isTh);
+  const onLoginSuccessRef = useRef(onLoginSuccess);
+  isThRef.current = isTh;
+  onLoginSuccessRef.current = onLoginSuccess;
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -101,7 +105,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               throw new Error(
                 callbackError
                   ? `SSO Error (${callbackError}): ${callbackErrorDesc ?? callbackError}`
-                  : isTh
+                  : isThRef.current
                   ? 'การตรวจสอบ OAuth PKCE state ไม่ตรงกัน'
                   : 'OAuth 2.0 PKCE state verification failed.'
               );
@@ -113,7 +117,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             sessionStorage.removeItem(PKCE_STATE_SESSION_KEY);
             window.history.replaceState({}, '', '/radar');
             if (active) {
-              onLoginSuccess(tokenRes.user);
+              onLoginSuccessRef.current(tokenRes.user);
               return;
             }
           } catch (err: unknown) {
@@ -127,7 +131,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     : `SSO Authentication failed: ${callbackError}`
                   : err instanceof Error
                   ? err.message
-                  : isTh
+                  : isThRef.current
                   ? 'แลกเปลี่ยนรหัส OAuth 2.0 PKCE ไม่สำเร็จ'
                   : 'OAuth 2.0 PKCE authorization code exchange failed.'
               );
@@ -149,7 +153,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             const profile = await siemApi.getCurrentUser();
             window.history.replaceState({}, '', '/radar');
             if (active) {
-              onLoginSuccess(profile);
+              onLoginSuccessRef.current(profile);
               return;
             }
           } catch (err: unknown) {
@@ -164,7 +168,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     : `SSO Authentication failed: ${callbackError}`
                   : err instanceof Error
                   ? err.message
-                  : isTh
+                  : isThRef.current
                   ? 'ไม่สามารถยืนยันตัวตนจากเซสชัน OIDC SSO ได้'
                   : 'Unable to validate OIDC SSO session token.'
               );
@@ -200,7 +204,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       active = false;
       clearTimeout(initTimer);
     };
-  }, [isTh, onLoginSuccess]);
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
