@@ -14,7 +14,13 @@ namespace Tum.Trust.Security.Core.Models.Sigma
         EventCount,
 
         /// <summary>Number of distinct values of <see cref="SigmaCorrelation.Field"/> in the timespan (per group).</summary>
-        ValueCount
+        ValueCount,
+
+        /// <summary>Every referenced rule matched within the timespan, in any order (per group).</summary>
+        Temporal,
+
+        /// <summary>Every referenced rule matched within the timespan, in the referenced order (per group).</summary>
+        TemporalOrdered
     }
 
     /// <summary>

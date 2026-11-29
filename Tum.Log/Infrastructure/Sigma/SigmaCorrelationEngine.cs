@@ -110,7 +110,9 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     continue;
                 }
 
-                var match = state.Observe(entry);
+                var match = state.IsTemporal
+                    ? state.ObserveTemporal(entry, matchedRuleIdentifiers)
+                    : state.Observe(entry);
                 if (match != null)
                 {
                     results.Add(match);
@@ -185,6 +187,135 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             public SigmaRule Rule { get; }
             public SigmaCorrelation Correlation { get; }
+
+            public bool IsTemporal => Correlation.Type is SigmaCorrelationType.Temporal or SigmaCorrelationType.TemporalOrdered;
+
+            // Per group: when each referenced rule (by index in Correlation.Rules) was last seen. For temporal_ordered,
+            // only a prefix of the sequence is tracked (stage = number of rules matched in order so far).
+            private readonly Dictionary<string, TemporalProgress> _temporal = new(StringComparer.Ordinal);
+
+            private sealed class TemporalProgress
+            {
+                public TemporalProgress(int ruleCount) => SeenAt = new DateTimeOffset?[ruleCount];
+
+                public DateTimeOffset?[] SeenAt { get; }
+                public int Stage { get; set; }
+                public DateTimeOffset LastTouched { get; set; }
+            }
+
+            /// <summary>
+            /// temporal: fires once every referenced rule has matched within the timespan (any order).
+            /// temporal_ordered: fires once they matched in the referenced order, all within the timespan of the first.
+            /// The group restarts after firing, like the count correlations.
+            /// </summary>
+            public SigmaMatchResult? ObserveTemporal(TumLogEntry entry, ICollection<string> matchedRuleIdentifiers)
+            {
+                var (key, display) = BuildGroupKey(entry);
+                DateTimeOffset ts = entry.TimestampUtc;
+                var matchedIndexes = Enumerable.Range(0, Correlation.Rules.Count)
+                    .Where(i => matchedRuleIdentifiers.Contains(Correlation.Rules[i]))
+                    .ToList();
+
+                lock (_gate)
+                {
+                    if (!_temporal.TryGetValue(key, out var progress))
+                    {
+                        EnsureTemporalCapacity(ts);
+                        progress = new TemporalProgress(Correlation.Rules.Count);
+                        _temporal[key] = progress;
+                    }
+
+                    progress.LastTouched = ts;
+                    bool complete = Correlation.Type == SigmaCorrelationType.TemporalOrdered
+                        ? AdvanceOrdered(progress, matchedIndexes, ts)
+                        : AdvanceUnordered(progress, matchedIndexes, ts);
+                    if (!complete)
+                    {
+                        return null;
+                    }
+
+                    _temporal.Remove(key);
+                    return new SigmaMatchResult
+                    {
+                        RuleId = Rule.Id,
+                        RuleTitle = Rule.Title,
+                        Level = Rule.Level,
+                        MitreTechniques = Rule.GetMitreTechniques(),
+                        LogId = entry.LogId,
+                        MatchedAtUtc = DateTimeOffset.UtcNow,
+                        IsCorrelation = true,
+                        GroupKey = display,
+                        CorrelatedValue = Correlation.Rules.Count
+                    };
+                }
+            }
+
+            private bool AdvanceUnordered(TemporalProgress progress, List<int> matchedIndexes, DateTimeOffset ts)
+            {
+                foreach (int i in matchedIndexes)
+                {
+                    if (progress.SeenAt[i] is not { } seen || ts > seen)
+                    {
+                        progress.SeenAt[i] = ts;
+                    }
+                }
+
+                DateTimeOffset windowStart = SafeSubtractWindow(progress.SeenAt.Max() ?? ts, Correlation.Timespan);
+                for (int i = 0; i < progress.SeenAt.Length; i++)
+                {
+                    if (progress.SeenAt[i] is { } seen && seen < windowStart)
+                    {
+                        progress.SeenAt[i] = null; // expired out of the window
+                    }
+                }
+
+                return progress.SeenAt.All(s => s.HasValue);
+            }
+
+            private bool AdvanceOrdered(TemporalProgress progress, List<int> matchedIndexes, DateTimeOffset ts)
+            {
+                // The sequence must complete within Timespan of its first step; a stale prefix is dropped.
+                if (progress.Stage > 0 && ts - progress.SeenAt[0]!.Value > Correlation.Timespan)
+                {
+                    Array.Clear(progress.SeenAt);
+                    progress.Stage = 0;
+                }
+
+                if (progress.Stage > 0 && matchedIndexes.Contains(progress.Stage))
+                {
+                    progress.SeenAt[progress.Stage] = ts;
+                    progress.Stage++;
+                }
+                else if (matchedIndexes.Contains(0))
+                {
+                    // A (new) first step: restart from the latest start, which leaves the most room in the window.
+                    Array.Clear(progress.SeenAt);
+                    progress.SeenAt[0] = ts;
+                    progress.Stage = 1;
+                }
+
+                return progress.Stage == progress.SeenAt.Length;
+            }
+
+            private void EnsureTemporalCapacity(DateTimeOffset now)
+            {
+                if (_temporal.Count < MaxGroupsPerCorrelation)
+                {
+                    return;
+                }
+
+                // ponytail: O(groups) sweep only when the cap is hit; an expiry heap like the count path's if it ever matters.
+                DateTimeOffset horizon = SafeSubtractWindow(now, Correlation.Timespan);
+                foreach (var stale in _temporal.Where(kv => kv.Value.LastTouched < horizon).Select(kv => kv.Key).ToList())
+                {
+                    _temporal.Remove(stale);
+                }
+
+                if (_temporal.Count >= MaxGroupsPerCorrelation)
+                {
+                    _temporal.Remove(_temporal.MinBy(kv => kv.Value.LastTouched).Key);
+                }
+            }
 
             public SigmaMatchResult? Observe(TumLogEntry entry)
             {
