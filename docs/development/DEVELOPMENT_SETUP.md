@@ -46,8 +46,9 @@ docker compose up -d
   ```bash
   # Keep the password and token out of process arguments and shell history: hidden prompt, the password reaches jq
   # and curl on stdin (printf is a shell builtin), and the bearer header lives in a private directory.
-  read -rs -p 'Admin password: ' SIEM_PW; echo
   SWAGGER_DIR=$(mktemp -d)          # mode 700: other local users cannot read anything inside
+  if [ -z "$SWAGGER_DIR" ] || [ ! -d "$SWAGGER_DIR" ]; then echo "mktemp -d failed; stopping before login" >&2; else
+  read -rs -p 'Admin password: ' SIEM_PW; echo
   printf '%s' "$SIEM_PW" | jq -Rs '{username: "admin", password: .}' \
     | curl -fsS -X POST https://siem.example/api/auth/login -H 'Content-Type: application/json' -d @- \
     | jq -r '"Authorization: Bearer " + .token' > "$SWAGGER_DIR/auth-header"
@@ -57,11 +58,13 @@ docker compose up -d
   chmod 644 "$SWAGGER_DIR/openapi.json"   # the container's nginx user must read it; the 700 directory still hides it
   # Loopback only, and mount just the spec file: the spec is Admin-gated on the server.
   # CORS=false: the image otherwise sends Access-Control-Allow-Origin: *, letting any page read the local spec.
-  docker run --rm -p 127.0.0.1:8081:8080 -e CORS=false -e SWAGGER_JSON=/spec/openapi.json \
+  # Detached, so this shell stays free for the token step below.
+  docker run -d --rm --name siem-swagger-ui -p 127.0.0.1:8081:8080 -e CORS=false -e SWAGGER_JSON=/spec/openapi.json \
     -v "$SWAGGER_DIR/openapi.json:/spec/openapi.json:ro" swaggerapi/swagger-ui
+  fi
   ```
 
-  Then open `http://localhost:8081`. For "Try it out", click **Authorize** and paste the value printed by `cut -d' ' -f2- "$SWAGGER_DIR/auth-header"` (it includes the `Bearer ` prefix, which this API-key header scheme needs); the server's CORS policy must allow that origin. When you are done, remove the token and spec with `rm -rf "$SWAGGER_DIR"`.
+  Then open `http://localhost:8081`. For "Try it out", click **Authorize** and paste the value printed by `cut -d' ' -f2- "$SWAGGER_DIR/auth-header"` (it includes the `Bearer ` prefix, which this API-key header scheme needs); the server's CORS policy must allow that origin. Run these in the same shell (`SWAGGER_DIR` is not exported). When you are done: `docker stop siem-swagger-ui; rm -rf "$SWAGGER_DIR"`.
 - **Syslog Listener (Container):** Host `514` (UDP/TCP) mapped to container non-root `5514` (`Siem__Syslog__UdpPort` / `Siem__Syslog__TcpPort`)
 
 ---
