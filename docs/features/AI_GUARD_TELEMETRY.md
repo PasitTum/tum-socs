@@ -1,9 +1,25 @@
-# AI Guard SDK Telemetry (`PARTIAL`: server endpoint built, client SDK pending)
+# AI Guard SDK & Telemetry (`IMPLEMENTED`: .NET client + server endpoint)
 
-- **Code References:** `Tum.Siem.Server/Controllers/AiGuardController.cs`, `Tum.Siem.Application/Contracts/Ingestion/AiGuardEventDto.cs`
+- **Code References:** `Tum.Log/Infrastructure/TumAiGuard.cs` (client), `Tum.Siem.Server/Controllers/AiGuardController.cs`, `Tum.Siem.Application/Contracts/Ingestion/AiGuardEventDto.cs`
 - **Tests:** `tests/Tum.Log.Tests/AiGuardTelemetryTests.cs`
 
 An app-level AI guard SDK checks each prompt, response or tool call locally (PII, prompt-injection signals), applies its mode, then sends one async event here. The server never trusts the SDK's redaction: the preview is sanitized again by `TumPiiSanitizer` before it is sealed in the WORM ledger, and central Sigma rules (`rules/ai_security/`) evaluate it like any other telemetry.
+
+## .NET client (`Tum.Log`)
+
+```csharp
+var http = new HttpClient { BaseAddress = new Uri("https://siem.example/"), Timeout = TimeSpan.FromSeconds(2) };
+http.DefaultRequestHeaders.Authorization = new("Bearer", logsIngestToken);
+var guard = new TumAiGuard(http, "billing-assistant", AiGuardMode.Redact);
+
+var check = await guard.CheckAsync(userPrompt, "prompt", model: "gpt-x");
+if (check.Blocked) return Refuse();
+await llm.SendAsync(check.Text);   // masked in Redact/Block mode
+```
+
+- `Monitor` reports only; `Redact` masks PII; `Block` also refuses text with prompt-injection signals.
+- Only the masked preview (at most 2,000 characters) and a SHA-256 of the original are sent; raw text stays in the app.
+- If the SIEM is unreachable the local decision still stands and `Reported` is `false`.
 
 ## Endpoint
 
@@ -34,4 +50,4 @@ An app-level AI guard SDK checks each prompt, response or tool call locally (PII
 
 ## Not built yet
 
-The client SDK (language to be decided by the project owner), local redaction rules shared with the server, and batching/retry on the client side.
+SDKs for other languages (any client can post the schema above), and client-side batching/retry: one request per check.
