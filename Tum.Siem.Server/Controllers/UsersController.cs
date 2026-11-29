@@ -287,17 +287,50 @@ public sealed class UsersController : ControllerBase
     [Authorize(Policy = SiemPermissions.GroupsManage)]
     [HttpPost("groups/{groupId}/members/{username}")]
     [ProducesResponseType(typeof(PermissionGroupDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
     public IActionResult AddUserToGroup(string groupId, string username)
     {
-        var (group, error) = _authService.AddUserToGroup(groupId, username, ResolveActorUsername());
+        string? actorUsername = ResolveActorUsername();
+        if (string.IsNullOrWhiteSpace(actorUsername))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new ProblemDetails
+            {
+                Title = "Actor Identity Required",
+                Detail = "Authenticated actor identity could not be resolved.",
+                Status = StatusCodes.Status403Forbidden
+            });
+        }
+
+        var (group, error) = _authService.AddUserToGroup(groupId, username, actorUsername);
         if (error != null)
         {
-            return NotFound(new ProblemDetails
+            if (error.Contains("Privilege escalation blocked", StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new ProblemDetails
+                {
+                    Title = "Privilege Escalation Blocked",
+                    Detail = error,
+                    Status = StatusCodes.Status403Forbidden
+                });
+            }
+
+            if (error.Contains("not found", StringComparison.OrdinalIgnoreCase))
+            {
+                return NotFound(new ProblemDetails
+                {
+                    Title = "Group Membership Update Failed",
+                    Detail = error,
+                    Status = StatusCodes.Status404NotFound
+                });
+            }
+
+            return BadRequest(new ProblemDetails
             {
                 Title = "Group Membership Update Failed",
                 Detail = error,
-                Status = StatusCodes.Status404NotFound
+                Status = StatusCodes.Status400BadRequest
             });
         }
 

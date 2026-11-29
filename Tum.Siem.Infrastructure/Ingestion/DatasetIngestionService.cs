@@ -136,9 +136,8 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
 
             if (Directory.Exists(storageDir))
             {
-                var files = Directory.GetFiles(storageDir, "*.tumlog*")
-                    .Concat(Directory.GetFiles(storageDir, "*.json*"))
-                    .Concat(Directory.GetFiles(storageDir, "*.bin*"));
+                var files = Directory.GetFiles(storageDir, "tumlog_*.jsonl")
+                    .Concat(Directory.GetFiles(storageDir, "*.tumlog*"));
 
                 var failedFiles = new List<string>();
                 foreach (var file in files)

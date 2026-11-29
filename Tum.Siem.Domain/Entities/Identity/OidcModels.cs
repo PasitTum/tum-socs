@@ -273,6 +273,7 @@ public sealed record OidcTokenPrincipal
     public string Jti { get; init; } = string.Empty;
     public string Scope { get; init; } = string.Empty;
     public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
+    public bool IsLocalAccount { get; init; }
     public DateTimeOffset IssuedAtUtc { get; init; }
     public DateTimeOffset ExpiresAtUtc { get; init; }
 }

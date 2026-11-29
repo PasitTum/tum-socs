@@ -37,6 +37,7 @@ public sealed class AgentOptions
     public int LogTailMaxLinesPerPoll { get; set; } = DefaultLogTailMaxLinesPerPoll;
     public int HttpTimeoutSeconds { get; set; } = DefaultHttpTimeoutSeconds;
     public int MaxRetryAttempts { get; set; } = DefaultMaxRetryAttempts;
+    public bool AllowInsecureTransport { get; set; }
 
     /// <summary>
     /// Loads configuration from an optional JSON file and overlays standard TUM_* environment variables.
@@ -117,6 +118,12 @@ public sealed class AgentOptions
         {
             options.HeartbeatIntervalSeconds = parsedInterval;
         }
+
+        string? allowInsecure = Environment.GetEnvironmentVariable("TUM_ALLOW_INSECURE_TRANSPORT");
+        if (!string.IsNullOrWhiteSpace(allowInsecure) && bool.TryParse(allowInsecure.Trim(), out bool parsedInsecure))
+        {
+            options.AllowInsecureTransport = parsedInsecure;
+        }
     }
 
     public static List<string> SplitPathList(string raw)
@@ -144,6 +151,10 @@ public sealed class AgentOptions
                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
             {
                 errors.Add("ServerUrl must be a valid absolute http:// or https:// URL (set TUM_SERVER_URL or config serverUrl).");
+            }
+            else if (uri.Scheme == Uri.UriSchemeHttp && !uri.IsLoopback && !AllowInsecureTransport)
+            {
+                errors.Add("Non-loopback ServerUrl must use https:// to protect X-Agent-Token in transit (set AllowInsecureTransport=true or TUM_ALLOW_INSECURE_TRANSPORT=true only on explicitly trusted private networks).");
             }
 
             if (string.IsNullOrWhiteSpace(AgentId))
