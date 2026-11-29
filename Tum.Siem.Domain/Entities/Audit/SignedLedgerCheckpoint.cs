@@ -23,7 +23,7 @@ public sealed record SignedLedgerCheckpoint
 
     /// <summary>The exact bytes that are signed: one field per line, invariant formats.</summary>
     public string CanonicalPayload() => string.Join('\n',
-        "tum-ledger-checkpoint/v1",
+        "tum-ledger-checkpoint/v2",
         TotalEntryCount?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "-",
         LatestEntryHash,
         LatestMerkleRoot,
@@ -31,5 +31,6 @@ public sealed record SignedLedgerCheckpoint
         ChainIntact ? "intact" : "broken",
         SignedAtUtc.UtcDateTime.ToString("O"),
         KeyId,
-        Algorithm);
+        Algorithm,
+        KeyBackend);   // the custody claim is signed too, so it cannot be edited
 }
