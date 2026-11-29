@@ -1311,4 +1311,42 @@ public sealed class AiThreatAnalyzerTests
             CleanupDir(dir);
         }
     }
+
+    [Theory]
+    [InlineData("utf-16")]
+    [InlineData("utf-8-bom")]
+    public async Task A_Bounded_Provider_Response_Is_Decoded_With_Its_Charset_And_Bom(string encodingCase)
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string json = JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"décodé ok\"}" } });
+            var handler = new StubHttpMessageHandler((_, _, _) =>
+            {
+                HttpContent content = encodingCase == "utf-16"
+                    ? new StringContent(json, Encoding.Unicode, "application/json")             // charset=utf-16, no BOM
+                    : new ByteArrayContent(Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(json)).ToArray());
+                if (encodingCase != "utf-16")
+                {
+                    content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            });
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            });
+
+            Assert.Equal("décodé ok", result.Summary);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }
