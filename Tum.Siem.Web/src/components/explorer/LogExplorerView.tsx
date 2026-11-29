@@ -7,6 +7,7 @@ import { Search, Copy, Check, ChevronDown, ChevronRight, Cpu, Briefcase } from '
 import { siemApi } from '../../api/siemApi';
 import type { EventQueryResult, TumLogEntry } from '../../types/siem';
 import type { Language } from '../../i18n/translations';
+import { TIME_RANGES, TIME_RANGE_STORAGE_KEY, fromUtcFor, loadTimeRange, type TimeRangeKey } from './timeRange';
 
 interface LogExplorerViewProps {
   lang?: Language;
@@ -21,29 +22,40 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
 }) => {
   const isTh = lang === 'th';
   const [query, setQuery] = useState<string>('*');
+  const [timeRange, setTimeRange] = useState<TimeRangeKey>(loadTimeRange);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventQueryResult | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
-  const executeSearch = useCallback(async (searchTerm: string) => {
+  const executeSearch = useCallback(async (searchTerm: string, range: TimeRangeKey = timeRange) => {
     setLoading(true);
     setError(null);
     try {
-      const data = await siemApi.queryLogs(searchTerm, 100, 0);
+      const data = await siemApi.queryLogs(searchTerm, 100, 0, fromUtcFor(range));
       setResult(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to execute log query');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [timeRange]);
+
+  const changeTimeRange = (range: TimeRangeKey) => {
+    setTimeRange(range);
+    try {
+      localStorage.setItem(TIME_RANGE_STORAGE_KEY, range);
+    } catch {
+      // storage unavailable (private mode): the choice just isn't remembered
+    }
+    void executeSearch(query, range);
+  };
 
   useEffect(() => {
     let active = true;
     siemApi
-      .queryLogs('*', 100, 0)
+      .queryLogs('*', 100, 0, fromUtcFor(loadTimeRange()))
       .then((data) => {
         if (active) setResult(data);
       })
@@ -157,6 +169,18 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
               className="w-full pl-9 pr-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none placeholder:text-[var(--ink-muted)]"
             />
           </div>
+          <select
+            aria-label={lang === 'th' ? 'ช่วงเวลา' : 'Time range'}
+            value={timeRange}
+            onChange={(e) => changeTimeRange(e.target.value as TimeRangeKey)}
+            className="px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none cursor-pointer"
+          >
+            {TIME_RANGES.map((r) => (
+              <option key={r.key} value={r.key}>
+                {lang === 'th' ? `ย้อนหลัง ${r.th}` : `Last ${r.en}`}
+              </option>
+            ))}
+          </select>
           <button
             type="submit"
             disabled={loading}

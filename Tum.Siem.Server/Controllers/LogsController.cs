@@ -24,6 +24,9 @@ public sealed class LogsController : ControllerBase
     private readonly ITamperProofLogStorage _storage;
     private readonly ILogQueryStore _queryStore;
 
+    /// <summary>Time window searched when a log query gives no <c>fromUtc</c>.</summary>
+    public static readonly TimeSpan DefaultQueryWindow = TimeSpan.FromHours(24);
+
     public LogsController(
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
@@ -69,11 +72,25 @@ public sealed class LogsController : ControllerBase
     {
         request ??= new QueryLogsRequest();
 
+        if (request.FromUtc is { } from && request.ToUtc is { } to && from > to)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Time Range",
+                Detail = "fromUtc must be earlier than or equal to toUtc.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        // Always bounded: without an explicit start, search the default window (columnar stores prune by time).
+        DateTimeOffset now = DateTimeOffset.UtcNow;
         var queryRequest = new EventQueryRequest
         {
             Query = string.IsNullOrWhiteSpace(request.Query) ? "*" : request.Query,
             Limit = request.Limit > 0 ? request.Limit : 100,
-            Offset = Math.Max(0, request.Offset)
+            Offset = Math.Max(0, request.Offset),
+            FromUtc = request.FromUtc ?? (request.ToUtc ?? now) - DefaultQueryWindow,
+            ToUtc = request.ToUtc
         };
 
         var result = await _queryStore.QueryAsync(queryRequest, cancellationToken);
