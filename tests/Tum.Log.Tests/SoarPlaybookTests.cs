@@ -383,4 +383,31 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         Assert.Equal(SoarPlaybookService.MaxRuns, runs.Count);                   // admission stops at the bound
         Assert.All(runs, r => Assert.Equal(SoarRunStatuses.AwaitingApproval, r.Status));
     }
+
+    [Fact]
+    public void An_Isolate_Host_Step_Must_Target_The_Host()
+    {
+        var (soar, _, _, _, _) = Build();
+        var ex = Assert.Throws<ArgumentException>(() => soar.UpsertPlaybook(Containment with
+        {
+            Steps = [new SoarStepDto { Action = SoarActionKinds.IsolateHost, Target = SoarTargets.ClientIp }]
+        }, "admin"));
+        Assert.Contains("must target the host", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Isolation_Fails_Without_An_Agent_Host_Instead_Of_Using_The_Client_Ip()
+    {
+        var (soar, dispatcher, _, hook, _) = Build();
+        soar.UpsertPlaybook(Containment with { Steps = [new SoarStepDto { Action = SoarActionKinds.IsolateHost, Target = SoarTargets.Host }] }, "admin");
+        var alert = SqliAlert();
+        alert.LogEntry = new TumLogEntry { UserId = "mallory", ApplicationName = "nginx" };   // not agent-sourced
+        await dispatcher.DispatchAlertAsync(alert);
+
+        var run = await soar.ApproveAsync(soar.GetRuns()[0].Id, "analyst", "Confirmed SQLi in WAF logs");
+
+        Assert.Equal(SoarRunStatuses.Failed, run.Status);
+        Assert.Empty(hook.Bodies);
+        Assert.Contains("no host", run.Results[0].Detail, StringComparison.Ordinal);
+    }
 }
