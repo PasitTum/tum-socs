@@ -137,10 +137,60 @@ public sealed class CanaryTokenTests : IAsyncLifetime
         var key = await Mint(CanaryTokenKinds.EnvSecret, "staging .env");
         Assert.Equal(HttpStatusCode.NoContent, (await _admin!.DeleteAsync($"/api/canaries/{key.Id}")).StatusCode);
 
-        await _admin.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "HTTP.REQUEST", ClientIp = "203.0.113.51", PayloadSanitized = $"secret={key.Value}" });
+        var ingest = await _admin.PostAsJsonAsync("/api/logs/ingest", new TumLogEntry { EventName = "HTTP.REQUEST", ClientIp = "203.0.113.51", PayloadSanitized = $"secret={key.Value}" });
+        Assert.Equal(HttpStatusCode.OK, ingest.StatusCode);   // detection actually ran on this event
         Assert.Empty(CanaryAlerts());
 
         Assert.Equal(HttpStatusCode.BadRequest, (await _admin.PostAsJsonAsync("/api/canaries", new MintCanaryTokenRequest { Kind = "not-a-kind" })).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await _anon!.GetAsync("/api/canaries")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Batch_Ingestion_Detects_Canaries_And_Repeated_Decoy_Probes_Alert_Once()
+    {
+        var key = await Mint(CanaryTokenKinds.ApiKey, "batch key");
+        var decoy = await Mint(CanaryTokenKinds.DecoyRoute, "throttled decoy");
+
+        // The batch path (used by the Syslog listener's group commit).
+        using (var scope = _app!.Services.CreateScope())
+        {
+            var pipeline = scope.ServiceProvider.GetRequiredService<Tum.Siem.Application.Ports.Ingestion.IEventIngestionPipeline>();
+            var results = await pipeline.IngestBatchAsync(new[]
+            {
+                new TumLogEntry { EventName = "SYSLOG", ClientIp = "10.0.0.1", PayloadSanitized = "sshd: session opened" },
+                new TumLogEntry { EventName = "SYSLOG", ClientIp = "203.0.113.60", PayloadSanitized = $"curl -H 'Authorization: Bearer {key.Value}'" },
+            });
+            Assert.All(results, r => Assert.Null(r.Error));
+        }
+
+        Assert.Single(CanaryAlerts(), a => a.Description.Contains(key.Id, StringComparison.Ordinal));
+
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.Equal(HttpStatusCode.NotFound, (await _anon!.GetAsync(decoy.Value)).StatusCode);
+        }
+
+        Assert.Single(CanaryAlerts(), a => a.Description.Contains(decoy.Id, StringComparison.Ordinal));   // one sighting per source per window
+    }
+
+    [Fact]
+    public void An_Unreadable_Store_Blocks_Minting_Instead_Of_Being_Overwritten()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "canary_corrupt_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "canary_tokens.json"), "{ not json");
+            var service = new Tum.Siem.Infrastructure.Detection.CanaryTokenService(
+                Microsoft.Extensions.Options.Options.Create(new Tum.Siem.Domain.Configuration.SiemServerOptions { StorageDirectory = dir }),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<Tum.Siem.Infrastructure.Detection.CanaryTokenService>.Instance);
+
+            Assert.Throws<InvalidOperationException>(() => service.Mint(new MintCanaryTokenRequest { Kind = CanaryTokenKinds.ApiKey }, "admin"));
+            Assert.Equal("{ not json", File.ReadAllText(Path.Combine(dir, "canary_tokens.json")));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
     }
 }

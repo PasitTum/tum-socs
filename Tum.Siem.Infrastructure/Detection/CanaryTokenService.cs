@@ -32,8 +32,11 @@ public sealed class CanaryTokenService : ICanaryTokenService
     private readonly IAlertDispatcher? _alerts;
     private readonly ILogger<CanaryTokenService> _logger;
     private readonly TimeProvider _time;
+    private static readonly TimeSpan TriggerThrottle = TimeSpan.FromSeconds(10);
     private readonly object _lock = new();
-    private readonly List<CanaryTokenDto> _tokens;
+    private List<CanaryTokenDto> _tokens;
+    private readonly bool _storeUnreadable;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _lastReported = new(StringComparer.Ordinal);
 
     public CanaryTokenService(
         IOptions<SiemServerOptions> options,
@@ -48,7 +51,7 @@ public sealed class CanaryTokenService : ICanaryTokenService
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _alerts = alerts;
         _time = timeProvider ?? TimeProvider.System;
-        _tokens = Load();
+        (_tokens, _storeUnreadable) = Load();
     }
 
     public CanaryTokenDto Mint(MintCanaryTokenRequest request, string? actor)
@@ -80,8 +83,8 @@ public sealed class CanaryTokenService : ICanaryTokenService
 
         lock (_lock)
         {
-            _tokens.Add(token);
-            Persist();
+            EnsureWritable();
+            Commit(new List<CanaryTokenDto>(_tokens) { token });
         }
 
         return token;
@@ -99,14 +102,16 @@ public sealed class CanaryTokenService : ICanaryTokenService
     {
         lock (_lock)
         {
+            EnsureWritable();
             int i = _tokens.FindIndex(t => string.Equals(t.Id, id, StringComparison.Ordinal) && !t.Revoked);
             if (i < 0)
             {
                 return false;
             }
 
-            _tokens[i] = _tokens[i] with { Revoked = true, RevokedAtUtc = _time.GetUtcNow() };
-            Persist();
+            var next = new List<CanaryTokenDto>(_tokens);
+            next[i] = next[i] with { Revoked = true, RevokedAtUtc = _time.GetUtcNow() };
+            Commit(next);   // memory changes only once the file has it: a failed write leaves the token active everywhere
             return true;
         }
     }
@@ -143,14 +148,41 @@ public sealed class CanaryTokenService : ICanaryTokenService
     public async Task ReportTriggerAsync(CanaryTokenDto token, string channel, string sourceIp, string context, CancellationToken cancellationToken = default)
     {
         DateTimeOffset now = _time.GetUtcNow();
-        lock (_lock)
+
+        // Admission control: the same canary from the same source within the throttle window is one sighting, so a
+        // client hammering a decoy cannot turn each request into a store rewrite and an alert.
+        string throttleKey = token.Id + "|" + sourceIp;
+        if (_lastReported.TryGetValue(throttleKey, out var last) && now - last < TriggerThrottle)
         {
-            int i = _tokens.FindIndex(t => t.Id == token.Id);
-            if (i >= 0)
+            return;
+        }
+
+        _lastReported[throttleKey] = now;
+        if (_lastReported.Count > 10_000)
+        {
+            foreach (var stale in _lastReported.Where(kv => now - kv.Value >= TriggerThrottle).Select(kv => kv.Key).ToList())
             {
-                _tokens[i] = _tokens[i] with { TriggerCount = _tokens[i].TriggerCount + 1, LastTriggeredAtUtc = now, LastTriggerSource = $"{channel} from {sourceIp}" };
-                Persist();
+                _lastReported.TryRemove(stale, out _);
             }
+        }
+
+        // The counter is bookkeeping: a failed write must never cost the critical log or the alert.
+        try
+        {
+            lock (_lock)
+            {
+                int i = _tokens.FindIndex(t => t.Id == token.Id);
+                if (i >= 0 && !_storeUnreadable)
+                {
+                    var next = new List<CanaryTokenDto>(_tokens);
+                    next[i] = next[i] with { TriggerCount = next[i].TriggerCount + 1, LastTriggeredAtUtc = now, LastTriggerSource = $"{channel} from {sourceIp}" };
+                    Commit(next);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not record the trigger count for canary {CanaryId}; alerting anyway.", token.Id);
         }
 
         _logger.LogCritical(
@@ -164,6 +196,7 @@ public sealed class CanaryTokenService : ICanaryTokenService
 
         try
         {
+            // CancellationToken.None, not the caller's: a client disconnecting from a decoy must not cancel the alert.
             await _alerts.DispatchAlertAsync(new AlertNotification
             {
                 Title = $"Canary triggered: {token.Kind} '{token.Label}'",
@@ -173,9 +206,9 @@ public sealed class CanaryTokenService : ICanaryTokenService
                 ClientIp = string.IsNullOrWhiteSpace(sourceIp) ? "0.0.0.0" : sourceIp,
                 StandardAction = "CANARY_TRIGGERED",
                 MitreTechniques = ["T1552 - Unsecured Credentials"]
-            }, cancellationToken).ConfigureAwait(false);
+            }, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to dispatch the canary alert for {CanaryId}.", token.Id);
         }
@@ -183,25 +216,47 @@ public sealed class CanaryTokenService : ICanaryTokenService
 
     private static string Random(int length) => RandomNumberGenerator.GetString(Base62, length);
 
-    private List<CanaryTokenDto> Load()
+    /// <summary>The stored tokens, and whether an existing store could not be read (absent is simply empty).</summary>
+    private (List<CanaryTokenDto> Tokens, bool Unreadable) Load()
     {
+        if (!File.Exists(_storePath))
+        {
+            return (new List<CanaryTokenDto>(), false);
+        }
+
         try
         {
-            return File.Exists(_storePath)
-                ? JsonSerializer.Deserialize<List<CanaryTokenDto>>(File.ReadAllText(_storePath)) ?? new List<CanaryTokenDto>()
-                : new List<CanaryTokenDto>();
+            return (JsonSerializer.Deserialize<List<CanaryTokenDto>>(File.ReadAllText(_storePath)) ?? new List<CanaryTokenDto>(), false);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Canary token store at {Path} is unreadable; starting empty (existing canaries will not alert until it is fixed).", _storePath);
-            return new List<CanaryTokenDto>();
+            _logger.LogError(ex, "Canary token store at {Path} is unreadable: minting and revoking are blocked so it is never overwritten; fix the file and restart.", _storePath);
+            return (new List<CanaryTokenDto>(), true);
         }
     }
 
-    private void Persist()
+    private void EnsureWritable()
+    {
+        if (_storeUnreadable)
+        {
+            throw new InvalidOperationException($"The canary token store at {_storePath} could not be read at start-up; refusing to overwrite it. Fix or restore the file and restart.");
+        }
+    }
+
+    /// <summary>Writes the candidate list, then publishes it (callers hold <see cref="_lock"/>).</summary>
+    private void Commit(List<CanaryTokenDto> next)
     {
         string temp = _storePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(_tokens, JsonOptions));
-        File.Move(temp, _storePath, overwrite: true);
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(next, JsonOptions));
+            File.Move(temp, _storePath, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temp); } catch { }
+        }
+
+        _tokens = next;
     }
 }

@@ -34,6 +34,7 @@ public sealed class CanaryTokensController : ControllerBase
     [HttpPost]
     [ProducesResponseType(typeof(CanaryTokenDto), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
     public IActionResult Mint([FromBody] MintCanaryTokenRequest? request)
     {
         if (request == null)
@@ -50,11 +51,26 @@ public sealed class CanaryTokensController : ControllerBase
         {
             return BadRequest(new ProblemDetails { Title = "Invalid canary request", Detail = ex.Message, Status = StatusCodes.Status400BadRequest });
         }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails { Title = "Canary store unavailable", Detail = ex.Message, Status = StatusCodes.Status503ServiceUnavailable });
+        }
     }
 
     [Authorize(Policy = SiemPermissions.AlertsManage)]
     [HttpDelete("{id}")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public IActionResult Revoke(string id) => _canaries.Revoke(id) ? NoContent() : NotFound();
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
+    public IActionResult Revoke(string id)
+    {
+        try
+        {
+            return _canaries.Revoke(id) ? NoContent() : NotFound();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails { Title = "Canary store unavailable", Detail = ex.Message, Status = StatusCodes.Status503ServiceUnavailable });
+        }
+    }
 }

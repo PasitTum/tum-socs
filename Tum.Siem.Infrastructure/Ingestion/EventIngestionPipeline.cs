@@ -57,7 +57,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         ArgumentNullException.ThrowIfNull(entry);
 
         // 0. Canary check on the raw event: masking below may redact a canary secret, and sampling must never hide one.
-        var canary = _canaries?.FindIn(string.Join("\n", entry.PayloadSanitized, entry.RequestPath, entry.UserId, entry.EventName));
+        var canary = FindCanary(entry);
 
         // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
         // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
@@ -78,6 +78,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         // Start every seal before awaiting any: the ledger then commits the whole batch with one fsync (group commit).
         // LogAsync reaches the ledger's append queue synchronously, so the chain order is the list order.
         var sealing = new List<Task<TumLogEntry>>(entries.Count);
+        var canaries = entries.Select(e => e == null ? null : FindCanary(e)).ToList();   // raw, before masking
         foreach (var entry in entries)
         {
             sealing.Add(entry == null
@@ -87,11 +88,17 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // Detection and analytics stay sequential and in list order (correlations depend on it).
         var results = new List<IngestBatchResult>(entries.Count);
-        foreach (var seal in sealing)
+        for (int i = 0; i < sealing.Count; i++)
         {
             try
             {
-                results.Add(new IngestBatchResult(EvaluateSealed(await seal.ConfigureAwait(false)), null));
+                var sealedEntry = await sealing[i].ConfigureAwait(false);
+                if (canaries[i] is { } canary)
+                {
+                    await _canaries!.ReportTriggerAsync(canary, "telemetry", sealedEntry.ClientIp, $"event {sealedEntry.LogId} {sealedEntry.EventName}", cancellationToken).ConfigureAwait(false);
+                }
+
+                results.Add(new IngestBatchResult(EvaluateSealed(sealedEntry), null));
             }
             catch (Exception ex)
             {
@@ -101,6 +108,9 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         return results;
     }
+
+    private Tum.Siem.Domain.Entities.Detection.CanaryTokenDto? FindCanary(TumLogEntry entry)
+        => _canaries?.FindIn(string.Join("\n", entry.PayloadSanitized, entry.RequestPath, entry.UserId, entry.EventName));
 
     private IngestLogResponse EvaluateSealed(TumLogEntry processed)
     {
