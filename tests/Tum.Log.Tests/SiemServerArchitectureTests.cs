@@ -436,9 +436,14 @@ detection:
                 string registry = Path.Combine(dir, "users_registry.json");
                 File.WriteAllText(registry, "[{ not json");
 
-                _ = new AuthService(NullLogger<AuthService>.Instance, ReplicaConfig(dir));
-
+                var auth = new AuthService(NullLogger<AuthService>.Instance, ReplicaConfig(dir));
                 Assert.Equal("[{ not json", File.ReadAllText(registry));
+
+                // Later writes are refused too: they would replace accounts this process never loaded.
+                var ex = Record.Exception(() => auth.CreateUser(new Tum.Siem.Domain.Entities.Identity.CreateUserRequest { Username = "newbie", Password = "NewbiePassword!2026", Role = "SOCAnalyst" }, "admin"));
+                Assert.IsType<InvalidOperationException>(ex);
+                Assert.Equal("[{ not json", File.ReadAllText(registry));
+                Assert.DoesNotContain(auth.GetUsers(), u => u.Username == "newbie");
             }
             finally
             {
