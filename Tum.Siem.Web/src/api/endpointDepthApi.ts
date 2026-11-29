@@ -30,6 +30,16 @@ export interface KevUrgentQueue {
   items: KevUrgentItem[];
 }
 
+export interface AiShadowItFinding {
+  agentId: string;
+  hostname: string;
+  runtime: string;
+  severity: 'High' | 'Medium' | 'Low' | string;
+  exposed: boolean;
+  listenAddress?: string | null;
+  evidence: string;
+}
+
 export interface InventoryPackageItem {
   ecosystem: string;
   name: string;
@@ -259,6 +269,9 @@ export const endpointDepthApi = {
 
   getKevUrgentQueue: () =>
     fetchJson<KevUrgentQueue>('/api/vulnerabilities/kev'),
+
+  getAiRuntimeFindings: () =>
+    fetchJson<AiShadowItFinding[]>('/api/agents/ai-runtimes'),
 
   getFleetVulnerabilities: () =>
     fetchJson<FleetVulnerabilitySummaryResponse>('/api/vulnerabilities/fleet'),

@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Tum.Trust.Security.Core.Interfaces.Logging;
@@ -13,6 +14,7 @@ using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Application.Ports.Persistence;
+using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Audit;
 using Tum.Siem.Domain.Entities.Endpoint;
 using Tum.Siem.Domain.Entities.Operations;
@@ -54,6 +56,24 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         _timeProvider = timeProvider ?? TimeProvider.System;
         _controlPlaneStore = controlPlaneStore;
     }
+
+    /// <summary>
+    /// A tag whose dot/dash/underscore-separated segments include "ai" or "llm" (attack.reconnaissance does not).
+    /// Provenance tags (tum.provenance.ai-suggested) say who wrote the rule, not what it detects, so they never count.
+    /// </summary>
+    public static bool IsAiTag(string tag)
+        => !tag.StartsWith("tum.provenance.", StringComparison.OrdinalIgnoreCase) &&
+           tag.Split(['.', '-', '_', ':', '/'], StringSplitOptions.RemoveEmptyEntries)
+              .Any(segment => segment.Equals("ai", StringComparison.OrdinalIgnoreCase) || segment.Equals("llm", StringComparison.OrdinalIgnoreCase));
+
+    private static readonly Regex AiTitleToken = new(@"(?<![A-Za-z])(?:AI|LLM)(?![A-Za-z])", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+
+    /// <summary>
+    /// True when the title has "AI" or "LLM" as a whole token: upper case, with no letter directly before or after it.
+    /// "AI Agent Tool Abuse", "LLM Prompt Injection" and "AI/ML" match, and so do OWASP ids such as "LLM01" (a digit is
+    /// not a letter). "DUBAI network scan", "Mail relay" and "AIRFLOW" do not.
+    /// </summary>
+    public static bool IsAiTitle(string title) => AiTitleToken.IsMatch(title);
 
     public async Task<MultiFrameworkComplianceResponse> EvaluateAllAsync(CancellationToken cancellationToken = default)
     {
@@ -368,7 +388,146 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ],
             mappedEvents);
 
-        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc];
+        // ===== AI Regulatory & Security Readiness Pack =====
+        // Technical control readiness & evidence mapping from live state; never a legal or external certification.
+        const string AiReadinessNote = " Technical Control Readiness & Evidence Mapping only: not a legal assessment or certification.";
+        var aiRules = _sigmaEngine.GetRules()
+            .Where(r => r.Correlation == null && r.Enabled &&
+                        (r.Tags.Any(IsAiTag) ||
+                         IsAiTitle(r.Title)))
+            .ToList();
+        var aiEvents = recentEntries.Where(e => e.EventName.StartsWith("AI.", StringComparison.OrdinalIgnoreCase)).ToList();
+        // From the AI entries themselves (not the shared top-20 list, which newer non-AI events could crowd out).
+        var aiMappedEvents = aiEvents
+            .OrderByDescending(e => e.TimestampUtc)
+            .Select(e => new ComplianceFrameworkEventDto
+            {
+                LogId = e.LogId,
+                TimestampUtc = e.TimestampUtc,
+                EventName = e.EventName,
+                Severity = e.Severity,
+                ClientIp = e.ClientIp,
+                Summary = e.PayloadSanitized
+            })
+            .ToList();
+
+        ComplianceControlCheckDto AiPiiBeforeEgress(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Personal data scrubbed before third-party AI calls",
+            Status = piiMaskingOn ? "Pass" : "Fail",
+            Evidence = piiMaskingOn
+                ? "Auto-PII masking is on; AI prompts are built from PII-sanitized telemetry."
+                : "EnableAutoPiiMasking is disabled: AI prompts may carry personal data."
+        };
+
+        ComplianceControlCheckDto AiActivityLogged(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "AI activity recorded in a tamper-evident log",
+            Status = merkleOn && aiEvents.Count > 0 ? "Pass" : merkleOn ? "Warning" : "Fail",
+            Evidence = merkleOn
+                ? $"WORM chain intact; {aiEvents.Count} AI.* event(s) in the latest {recentEntries.Count} sealed entries" + (aiEvents.Count == 0 ? " (no AI activity evidenced yet)." : ".")
+                : $"WORM chain not verifiable (intact={chainIntact}, Merkle={_tumLogOptions.EnableMerkleChaining})."
+        };
+
+        ComplianceControlCheckDto AiHumanOversight(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Human oversight: AI use and AI configuration are separately authorized and audited",
+            Status = auditChainOk ? "Pass" : "Warning",
+            Evidence = $"Permissions '{SiemPermissions.AiAnalyze}' / '{SiemPermissions.AiConfigure}' gate AI analysis and provider changes; web audit hash chain valid={auditChainOk}. AI output is advisory and never auto-executes."
+        };
+
+        ComplianceControlCheckDto AiThreatMonitoring(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Detection coverage for AI/LLM attack techniques",
+            Status = aiRules.Count >= 3 ? "Pass" : aiRules.Count > 0 ? "Warning" : "Fail",
+            Evidence = $"{aiRules.Count} active AI/LLM Sigma rule(s)" + (aiRules.Count > 0 ? $": {string.Join(", ", aiRules.Take(5).Select(r => r.Title))}." : ".")
+        };
+
+        ComplianceControlCheckDto AiRecordRetention(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Logs retained long enough for post-incident review",
+            Status = retentionDays >= 180 ? "Pass" : retentionDays >= 90 ? "Warning" : "Fail",
+            Evidence = $"WORM retention {retentionDays} days (target >= 180)."
+        };
+
+        var thPdpcAi = BuildReport(
+            "th-pdpc-ai",
+            "Thailand PDPC AI Guidelines & PDPA",
+            "2026",
+            "Personal data in prompts, logs and model outputs; fail-closed scrubbing before third-party AI; breach-response evidence." + AiReadinessNote,
+            [
+                AiPiiBeforeEgress("PDPC-AI-1", "Data minimization"),
+                AiActivityLogged("PDPC-AI-2", "Accountability"),
+                new()
+                {
+                    ControlId = "PDPC-AI-3",
+                    Requirement = "Breach notification (72 h)",
+                    Title = "Evidence trail for a 72-hour breach notification",
+                    Status = merkleOn && auditChainOk ? "Pass" : "Warning",
+                    Evidence = $"Sealed WORM timeline (intact={chainIntact}) and web audit trail (valid={auditChainOk}) back the incident timeline; the notification itself is an organizational process."
+                }
+            ],
+            aiMappedEvents);
+
+        var euAiAct = BuildReport(
+            "eu-ai-act",
+            "EU AI Act",
+            "2024/1689",
+            "Transparency logging, record-keeping and human oversight for AI-assisted security analysis." + AiReadinessNote,
+            [
+                AiActivityLogged("EUAI-12", "Art. 12 Record-keeping"),
+                AiHumanOversight("EUAI-14", "Art. 14 Human oversight"),
+                AiRecordRetention("EUAI-19", "Art. 19 Log retention")
+            ],
+            aiMappedEvents);
+
+        var iso42001 = BuildReport(
+            "iso-42001",
+            "ISO/IEC 42001 (AIMS) & 27090",
+            "2023 / 2026",
+            "AI management system controls: data provenance, human oversight and AI-specific threat defense." + AiReadinessNote,
+            [
+                AiPiiBeforeEgress("A.7.4", "Data quality & provenance"),
+                AiHumanOversight("A.9.3", "Human oversight of AI"),
+                AiThreatMonitoring("27090-T", "AI threat defense")
+            ],
+            aiMappedEvents);
+
+        var nistAi = BuildReport(
+            "nist-ai-600-1",
+            "NIST AI 600-1 (GenAI Profile)",
+            "2024",
+            "Generative-AI risk controls: information security, data privacy and governance evidence." + AiReadinessNote,
+            [
+                AiPiiBeforeEgress("GAI-DP", "Data privacy"),
+                AiThreatMonitoring("GAI-IS", "Information security"),
+                AiActivityLogged("GAI-GV", "Governance & accountability")
+            ],
+            aiMappedEvents);
+
+        var owaspLlm = BuildReport(
+            "owasp-llm-top10",
+            "OWASP Top 10 for LLM & Agentic Applications",
+            "2025",
+            "Runtime controls for prompt injection, sensitive information disclosure and excessive agency." + AiReadinessNote,
+            [
+                AiThreatMonitoring("LLM01", "Prompt injection"),
+                AiPiiBeforeEgress("LLM02", "Sensitive information disclosure"),
+                AiHumanOversight("LLM06", "Excessive agency")
+            ],
+            aiMappedEvents);
+
+        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm];
         return new MultiFrameworkComplianceResponse
         {
             EvaluatedAtUtc = now,

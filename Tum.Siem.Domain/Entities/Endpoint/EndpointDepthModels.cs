@@ -67,6 +67,21 @@ public sealed record AgentInventorySnapshotDto
     public IReadOnlyList<InventoryProcessDto> Processes { get; init; } = Array.Empty<InventoryProcessDto>();
     public IReadOnlyList<InventoryNetworkInterfaceDto> NetworkInterfaces { get; init; } = Array.Empty<InventoryNetworkInterfaceDto>();
     public IReadOnlyList<string> CollectionWarnings { get; init; } = Array.Empty<string>();
+
+    /// <summary>Local AI runtimes (LLM daemons, agent builders, MCP servers) found in this report.</summary>
+    public IReadOnlyList<AiShadowItFindingDto> AiRuntimeFindings { get; init; } = Array.Empty<AiShadowItFindingDto>();
+}
+
+/// <summary>An AI runtime found on an endpoint: discovered (process seen) or exposed (its port bound beyond loopback).</summary>
+public sealed record AiShadowItFindingDto
+{
+    public string AgentId { get; init; } = string.Empty;
+    public string Hostname { get; init; } = string.Empty;
+    public string Runtime { get; init; } = string.Empty;
+    public string Severity { get; init; } = "Low";
+    public bool Exposed { get; init; }
+    public string? ListenAddress { get; init; }
+    public string Evidence { get; init; } = string.Empty;
 }
 
 public sealed record AgentFimBaselineFileDto
