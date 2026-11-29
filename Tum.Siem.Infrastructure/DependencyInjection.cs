@@ -156,6 +156,11 @@ public static class DependencyInjection
             Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts);
         });
 
+        // Tenant routers only when multi-tenancy is on: with it off every service is registered exactly as before.
+        bool tenancyEnabled = bool.TryParse(configuration["Siem:Tenancy:Enabled"], out bool tenancyFlag) && tenancyFlag;
+        T Tenanted<T>(IServiceProvider sp, T platformInstance, Func<string, T> tenantFactory) where T : class
+            => tenancyEnabled ? Tum.Siem.Infrastructure.Tenancy.TenantRouter<T>.Create(platformInstance, tenantFactory, sp.GetService<ITenantContext>()) : platformInstance;
+
         // Store per tenant: the default tenant keeps the ledger in StorageDirectory, others get tenants/{id}/.
         services.AddSingleton(sp => new TamperProofLogChain(sp.GetRequiredService<TumLogOptions>()));
         services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger(
@@ -167,16 +172,19 @@ public static class DependencyInjection
             new Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine(sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine>>()),
             () => new Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine(sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine>>()),
             sp.GetService<ITenantContext>())));
-        services.Replace(ServiceDescriptor.Singleton<IDynamicRiskEngine>(sp => Tum.Siem.Infrastructure.Tenancy.TenantRouter<IDynamicRiskEngine>.Create(
+        services.Replace(ServiceDescriptor.Singleton<IDynamicRiskEngine>(sp => Tenanted<IDynamicRiskEngine>(sp,
             new Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine(sp.GetService<Tum.Trust.Security.Core.Models.Risk.DynamicRiskOptions>(), sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine>>()),
-            _ => new Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine(sp.GetService<Tum.Trust.Security.Core.Models.Risk.DynamicRiskOptions>(), sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine>>()),
-            sp.GetService<ITenantContext>())));
+            _ => new Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine(sp.GetService<Tum.Trust.Security.Core.Models.Risk.DynamicRiskOptions>(), sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine>>()))));
 
         // 2. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
         if (clickHouseOptions.IsConfigured)
         {
-            services.AddSingleton<ILogQueryStore>(sp => sp.GetRequiredService<ClickHouseSinkAdapter>());
+            // ClickHouse holds the default tenant's projection only: other tenants query their own ledger window.
+            // ponytail: no per-tenant ClickHouse tables yet; a tenant's history beyond the recent window isn't queryable.
+            services.AddSingleton<ILogQueryStore>(sp => Tenanted<ILogQueryStore>(sp,
+                sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                _ => new InMemoryRecentLogQueryStore(sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetRequiredService<IEventQueryEngine>())));
         }
         else
         {
@@ -221,14 +229,6 @@ public static class DependencyInjection
         services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
-        services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
-            sp.GetRequiredService<IHttpClientFactory>(),
-            sp.GetRequiredService<ITamperProofLogStorage>(),
-            sp.GetRequiredService<ITumPiiSanitizer>(),
-            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
-            sp.GetRequiredService<IConfiguration>(),
-            sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-            sp.GetService<IControlPlaneStore>()));
         // Store per tenant: alert channels and incidents get one instance (and one store) per tenant.
         IControlPlaneStore? TenantStore(IServiceProvider sp, string tenant)
             => sp.GetService<IControlPlaneStore>() == null
@@ -237,7 +237,7 @@ public static class DependencyInjection
                     schema: Tum.Siem.Infrastructure.Tenancy.TenantStores.SchemaName(tenant));
         string TenantDir(string tenant) => Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger.TenantDirectory(storageDirectory, tenant);
 
-        services.AddSingleton<IAlertChannelManagerService>(sp => Tum.Siem.Infrastructure.Tenancy.TenantRouter<IAlertChannelManagerService>.Create(
+        services.AddSingleton<IAlertChannelManagerService>(sp => Tenanted<IAlertChannelManagerService>(sp,
             new AlertChannelManagerService(
                 sp.GetRequiredService<TumLogOptions>(),
                 sp.GetRequiredService<IHttpClientFactory>(),
@@ -247,15 +247,14 @@ public static class DependencyInjection
                 sp.GetRequiredService<TumLogOptions>().WithStorageDirectory(TenantDir(tenant)),
                 sp.GetRequiredService<IHttpClientFactory>(),
                 sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
-                TenantStore(sp, tenant)),
-            sp.GetService<ITenantContext>()));
+                TenantStore(sp, tenant))));
         services.AddSingleton<IAgentFleetService>(sp => new AgentFleetService(
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<ILogger<AgentFleetService>>(),
             sp.GetService<TimeProvider>(),
             sp.GetService<IControlPlaneStore>(),
             sp.GetService<ITenantContext>()));
-        services.AddSingleton<IIncidentManagementService>(sp => Tum.Siem.Infrastructure.Tenancy.TenantRouter<IIncidentManagementService>.Create(
+        services.AddSingleton<IIncidentManagementService>(sp => Tenanted<IIncidentManagementService>(sp,
             new IncidentManagementService(
                 sp.GetRequiredService<IOptions<SiemServerOptions>>(),
                 sp.GetRequiredService<ILogger<IncidentManagementService>>(),
@@ -265,8 +264,25 @@ public static class DependencyInjection
                 Options.Create(new SiemServerOptions { StorageDirectory = TenantDir(tenant) }),
                 sp.GetRequiredService<ILogger<IncidentManagementService>>(),
                 sp.GetService<TimeProvider>(),
-                TenantStore(sp, tenant)),
-            sp.GetService<ITenantContext>()));
+                TenantStore(sp, tenant))));
+        // AI provider configuration and analysis history per tenant (a tenant brings its own model/endpoint).
+        services.AddSingleton<IAiThreatAnalyzerService>(sp => Tenanted<IAiThreatAnalyzerService>(sp,
+            new AiThreatAnalyzerService(
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ITamperProofLogStorage>(),
+                sp.GetRequiredService<ITumPiiSanitizer>(),
+                sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+                sp.GetRequiredService<IConfiguration>(),
+                sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
+                sp.GetService<IControlPlaneStore>()),
+            tenant => new AiThreatAnalyzerService(
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ITamperProofLogStorage>(),
+                sp.GetRequiredService<ITumPiiSanitizer>(),
+                Options.Create(new SiemServerOptions { StorageDirectory = TenantDir(tenant) }),
+                sp.GetRequiredService<IConfiguration>(),
+                sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
+                TenantStore(sp, tenant))));
         services.AddSingleton<ILogDecoderPipeline>(_ => LogDecoderPipeline.CreateDefault());
         services.AddSingleton<IPostureAndCveService>(sp => new PostureAndCveService(
             sp.GetRequiredService<TumLogOptions>(),
