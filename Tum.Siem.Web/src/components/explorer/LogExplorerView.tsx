@@ -62,8 +62,11 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
   useEffect(() => {
     const generations = searchGeneration;
     const generation = ++generations.current; // the initial search is a generation too: a newer search supersedes it
+    // A citation link (?at=<event time>) searches from just before that event, so an older event is still in range.
+    const at = Date.parse(getQueryParam('at') ?? '');
+    const initialFrom = Number.isNaN(at) ? fromUtcFor(loadTimeRange()) : new Date(at - 5 * 60_000).toISOString();
     siemApi
-      .queryLogs(getQueryParam('q') || '*', 100, 0, fromUtcFor(loadTimeRange()))
+      .queryLogs(getQueryParam('q') || '*', 100, 0, initialFrom)
       .then((data) => {
         if (generation === generations.current) setResult(data);
       })

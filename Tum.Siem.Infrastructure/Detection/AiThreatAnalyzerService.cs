@@ -895,7 +895,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     IndicatorsOfCompromise = ReadStringListProperty(root, "indicatorsOfCompromise"),
                     RecommendedActions = ReadStringListProperty(root, "recommendedActions"),
                     SuggestedRuleYaml = ReadOptionalStringProperty(root, "suggestedRuleYaml"),
-                    EvidenceRefs = ReadEvidenceRefs(root),
+                    EvidenceRefs = ReadEvidenceRefs(root, out bool refsTruncated),
+                    EvidenceRefsTruncated = refsTruncated,
                     RawModelOutput = rawModelOutput
                 };
             }
@@ -937,15 +938,20 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             latencyMs);
 
     /// <summary>The model's citations as given (unverified; <see cref="AiEvidenceGrounding"/> decides what holds).</summary>
-    private static IReadOnlyList<AiEvidenceReference> ReadEvidenceRefs(JsonElement root)
+    private const int MaxEvidenceRefs = 100;
+
+    private static IReadOnlyList<AiEvidenceReference> ReadEvidenceRefs(JsonElement root, out bool truncated)
     {
+        truncated = false;
         if (!root.TryGetProperty("evidenceRefs", out var refs) || refs.ValueKind != JsonValueKind.Array)
         {
             return Array.Empty<AiEvidenceReference>();
         }
 
+        // Only the first MaxEvidenceRefs are verified; more is reported, never silently dropped.
+        truncated = refs.GetArrayLength() > MaxEvidenceRefs;
         var list = new List<AiEvidenceReference>();
-        foreach (var item in refs.EnumerateArray().Take(100))
+        foreach (var item in refs.EnumerateArray().Take(MaxEvidenceRefs))
         {
             if (item.ValueKind != JsonValueKind.Object)
             {
@@ -953,12 +959,22 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
 
             string logId = item.TryGetProperty("logId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString()!.Trim() : string.Empty;
-            DateTimeOffset? ts = item.TryGetProperty("timestampUtc", out var t) && t.ValueKind == JsonValueKind.String &&
-                                 DateTimeOffset.TryParse(t.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed)
-                ? parsed
-                : null;
+            DateTimeOffset? ts = null;
+            bool tsInvalid = false;
+            if (item.TryGetProperty("timestampUtc", out var t) && t.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                if (t.ValueKind == JsonValueKind.String &&
+                    DateTimeOffset.TryParse(t.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed))
+                {
+                    ts = parsed;
+                }
+                else
+                {
+                    tsInvalid = true;   // supplied but not a date: unverifiable, unlike an omitted timestamp
+                }
+            }
             string claim = item.TryGetProperty("claim", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()!.Trim() : string.Empty;
-            list.Add(new AiEvidenceReference { LogId = logId, TimestampUtc = ts, Claim = claim });
+            list.Add(new AiEvidenceReference { LogId = logId, TimestampUtc = ts, TimestampInvalid = tsInvalid, Claim = claim });
         }
 
         return list;

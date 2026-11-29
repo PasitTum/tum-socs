@@ -160,6 +160,8 @@ namespace Tum.Trust.Security.Infrastructure.Query
                         return node.Value.Length == 0 ? wildcard : $"({column} != '' AND {wildcard})";
                     case MatchKind.Contains:
                         return $"ilike({column}, {Bind("String", "%" + EscapeLike(node.Value) + "%")})";
+                    case MatchKind.Exact:
+                        return $"{column} = {Bind("String", node.Value)}";
                     default:
                         return $"ilike({column}, {Bind("String", EscapeLike(node.Value))})";
                 }

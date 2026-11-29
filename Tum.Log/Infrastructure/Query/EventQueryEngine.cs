@@ -155,6 +155,8 @@ namespace Tum.Trust.Security.Infrastructure.Query
                     return e => MatchWildcard(getter(e) ?? string.Empty, value);
                 case MatchKind.Contains:
                     return e => Contains(getter(e), value);
+                case MatchKind.Exact:
+                    return e => string.Equals(getter(e), value, StringComparison.Ordinal);
                 default:
                     return e => (getter(e) ?? string.Empty).Equals(value, StringComparison.OrdinalIgnoreCase);
             }

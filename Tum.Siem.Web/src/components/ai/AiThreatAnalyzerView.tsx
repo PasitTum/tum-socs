@@ -1145,7 +1145,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                             <li key={`${ref.logId}-${idx}`} className="text-xs flex items-start gap-2">
                               {ref.grounded ? (
                                 <a
-                                  href={`/explorer?q=${encodeURIComponent(`logid:${ref.logId}`)}`}
+                                  href={`/explorer?q=${encodeURIComponent(`logid:${ref.logId}`)}${ref.timestampUtc ? `&at=${encodeURIComponent(ref.timestampUtc)}` : ''}`}
                                   className="stamp stamp-verified font-tabular shrink-0"
                                   title={isTh ? 'เปิดเหตุการณ์นี้ใน Log Explorer' : 'Open this event in Log Explorer'}
                                 >

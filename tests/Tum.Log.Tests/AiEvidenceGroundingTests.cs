@@ -115,4 +115,41 @@ public sealed partial class AiThreatAnalyzerTests
         Assert.False(Assert.Single(result.EvidenceRefs).Grounded);
         Assert.True(result.HasUngroundedClaims);
     }
+
+    [Fact]
+    public async Task Indicator_Matching_Is_Case_Sensitive()
+    {
+        var result = await AnalyzeWithModelOutput(new
+        {
+            summary = "s",
+            indicatorsOfCompromise = new[] { "union select", "UNION SELECT" },
+            evidenceRefs = new object[] { new { logId = "evt-1", claim = "c" } }
+        });
+
+        Assert.Equal(new[] { "UNION SELECT" }, result.IndicatorsOfCompromise);
+        Assert.Equal(new[] { "union select" }, result.UngroundedIndicators);
+    }
+
+    [Fact]
+    public async Task An_Unparseable_Cited_Timestamp_Is_Not_Grounded()
+    {
+        var result = await AnalyzeWithModelOutput(new
+        {
+            summary = "s",
+            evidenceRefs = new object[] { new { logId = "evt-1", timestampUtc = "not-a-time", claim = "c" } }
+        });
+
+        Assert.False(Assert.Single(result.EvidenceRefs).Grounded);
+        Assert.True(result.HasUngroundedClaims);
+    }
+
+    [Fact]
+    public async Task More_Citations_Than_Are_Verified_Is_Flagged()
+    {
+        var refs = Enumerable.Range(0, 101).Select(i => (object)new { logId = i < 100 ? "evt-1" : "evt-forged", claim = "c" }).ToArray();
+        var result = await AnalyzeWithModelOutput(new { summary = "s", evidenceRefs = refs });
+
+        Assert.True(result.EvidenceRefsTruncated);
+        Assert.True(result.HasUngroundedClaims);
+    }
 }
