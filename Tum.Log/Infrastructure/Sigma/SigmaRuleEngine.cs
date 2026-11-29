@@ -253,6 +253,29 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         }
 
         /// <inheritdoc />
+        /// <inheritdoc />
+        public int WarmUpCorrelations(IEnumerable<TumLogEntry> history, DateTimeOffset nowUtc)
+        {
+            ArgumentNullException.ThrowIfNull(history);
+            var timespans = _correlations.Rules.Where(r => r.Enabled && r.Correlation != null).Select(r => r.Correlation!.Timespan).ToList();
+            if (timespans.Count == 0)
+            {
+                return 0;
+            }
+
+            DateTimeOffset cutoff = SigmaCorrelationEngine.SafeSubtractWindow(nowUtc, timespans.Max());
+            int replayed = 0;
+            foreach (var entry in history.Where(e => e.TimestampUtc >= cutoff).OrderBy(e => e.TimestampUtc))
+            {
+                _ = Evaluate(entry);
+                replayed++;
+            }
+
+            _logger.LogInformation("Replayed {Count} ledger entries to restore Sigma correlation windows.", replayed);
+            return replayed;
+        }
+
+        /// <inheritdoc />
         public IReadOnlyList<SigmaMatchResult> Evaluate(TumLogEntry entry)
         {
             if (entry == null) return Array.Empty<SigmaMatchResult>();
