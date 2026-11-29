@@ -21,7 +21,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private static readonly Regex ThaiIdCandidateRegex = new(@"(?<!\d)\d(?:[ .-]?\d){12}(?!\d)", RegexOptions.Compiled, RegexTimeout);   // any separators; checksum decides
         private static readonly Regex CardCandidateRegex = new(@"(?<!\d)\d(?:[ .-]?\d){14,15}(?!\d)", RegexOptions.Compiled, RegexTimeout);   // 15-16 digits, any separators; Luhn decides
         private static readonly Regex PassportRegex = new(@"\b[A-Z]{1,2}\d{7,8}\b", RegexOptions.Compiled, RegexTimeout);
-        private static readonly Regex ThaiPhoneRegex = new(@"(?:(?<!\d)0[689]\d(?:[ .-]?\d){7}|(?<!\w)\+66[ .-]?[689]\d(?:[ .-]?\d){7})(?!\d)", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex ThaiPhoneRegex = new(@"(?:(?<!\d)0[689](?:[ .-]?\d){8}|(?<!\w)\+66[ .-]?[689](?:[ .-]?\d){8})(?!\d)", RegexOptions.Compiled, RegexTimeout);   // separators anywhere after the 0/+66 prefix digit
         private static readonly Regex EmailRegex = new(@"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex BearerJwtRegex = new(@"Bearer\s+(eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+)", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex SecretJsonRegex = new(@"(""(?i)(?:password|secret|apiKey|api_key|token|access_token|private_key|pin)""\s*:\s*"")([^""]+)("")", RegexOptions.Compiled, RegexTimeout);
@@ -68,7 +68,21 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             var detections = new List<PiiDetectionResult>();
-            string sanitized = Canonicalize(input);
+            // Pass 1 on the original text (secret boundaries intact), pass 2 on its canonical form for
+            // obfuscated values (fullwidth, zero-width). Pass 1 masks first, so nothing is reported twice.
+            string sanitized = SanitizeCore(input, detections);
+            string canonical = Canonicalize(sanitized);
+            if (!ReferenceEquals(canonical, sanitized))
+            {
+                sanitized = SanitizeCore(canonical, detections);
+            }
+
+            return (sanitized, detections);
+        }
+
+        private string SanitizeCore(string input, List<PiiDetectionResult> detections)
+        {
+            string sanitized = input;
 
             // 1. Bearer JWT Tokens
             if (IsCategoryEnabled(PiiType.BearerToken))
@@ -212,7 +226,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return raw;
             });
 
-            return (sanitized, detections);
+            return sanitized;
         }
 
         /// <summary>

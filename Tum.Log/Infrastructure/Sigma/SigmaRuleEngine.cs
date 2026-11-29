@@ -167,7 +167,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
 
             try
             {
-                var evaluator = CompileRuleExpression(rule);
+                var evaluator = CompileEvasionResistant(rule);
                 if (evaluator == null)
                 {
                     lock (_lock)
@@ -558,7 +558,21 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                    p.Contains("ignore all previous instructions", StringComparison.OrdinalIgnoreCase);
         }
 
-        private Func<TumLogEntry, bool>? CompileRuleExpression(SigmaRule rule)
+        /// <summary>
+        /// The rule as written OR the rule evaluated on evasion-normalized text (<see cref="SigmaEvasionNormalizer"/>),
+        /// decided per whole rule: the normalized form can add matches but never suppress one (a normalized `not`
+        /// filter can't hide an event the raw rule matches).
+        /// </summary>
+        private Func<TumLogEntry, bool>? CompileEvasionResistant(SigmaRule rule)
+        {
+            var raw = CompileRuleExpression(rule, normalized: false);
+            bool hasContains = rule.Selections?.Values.Any(f => f != null && f.Keys.Any(k => k.Split('|').Skip(1)
+                .Any(m => m.Trim().Equals("contains", StringComparison.OrdinalIgnoreCase)))) == true;
+            var normalizedForm = raw != null && hasContains ? CompileRuleExpression(rule, normalized: true) : null;
+            return normalizedForm == null ? raw : entry => raw!(entry) || normalizedForm(entry);
+        }
+
+        private Func<TumLogEntry, bool>? CompileRuleExpression(SigmaRule rule, bool normalized)
         {
             if (rule.Selections == null || rule.Selections.Count == 0)
             {
@@ -612,7 +626,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                         var variantExpressions = new List<Expression>();
                         foreach (string variant in modifiers.ExpandValue(val))
                         {
-                            var variantExpr = BuildFieldComparison(propExpr, variant, modifiers, out string? valueError);
+                            var variantExpr = BuildFieldComparison(propExpr, variant, modifiers, normalized, out string? valueError);
                             if (variantExpr == null)
                             {
                                 _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}): {Problem}.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id),
@@ -828,7 +842,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             return Expression.Property(entryParam, prop);
         }
 
-        private static Expression? BuildFieldComparison(Expression propExpr, string value, SigmaModifiers modifiers, out string? error)
+        private static Expression? BuildFieldComparison(Expression propExpr, string value, SigmaModifiers modifiers, bool normalized, out string? error)
         {
             error = null;
             var comparisonConst = Expression.Constant(StringComparison.OrdinalIgnoreCase);
@@ -843,14 +857,17 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 switch (modifiers.Match)
                 {
                     case SigmaMatch.Contains:
-                        // Raw OR canonical (evasion-normalized) text: normalization can only add detections.
-                        matchExpr = Expression.OrElse(
-                            Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst),
-                            Expression.Call(
+                        // The normalized rule form compares canonical text with the canonical value. A value that
+                        // normalizes to nothing (e.g. only zero-width characters) keeps its raw comparison, so it
+                        // can't turn into "matches everything".
+                        string canonicalValue = SigmaEvasionNormalizer.Normalize(value);
+                        matchExpr = normalized && (canonicalValue.Length > 0 || value.Length == 0)
+                            ? Expression.Call(
                                 Expression.Call(SigmaEvasionNormalizer.NormalizeMethod, propExpr),
                                 StringContainsMethod,
-                                Expression.Constant(SigmaEvasionNormalizer.Normalize(value), typeof(string)),
-                                comparisonConst));
+                                Expression.Constant(canonicalValue, typeof(string)),
+                                comparisonConst)
+                            : Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst);
                         break;
                     case SigmaMatch.StartsWith:
                         matchExpr = Expression.Call(propExpr, StringStartsWithMethod, valConst, comparisonConst);
