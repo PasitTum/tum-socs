@@ -1187,4 +1187,121 @@ public sealed class AiThreatAnalyzerTests
             CleanupDir(dir);
         }
     }
+
+    // =========================================================================
+    // Egress redaction: only an exact marker counts as already redacted
+    // =========================================================================
+
+    [Theory]
+    [InlineData("Authorization: [REDACTED_CREDENTIAL] Digest username=\"alice\", response=\"d1g3stRespSecret\"", "d1g3stRespSecret")]
+    [InlineData("{\"Authorization\":\"[REDACTED_CREDENTIAL] Basic dTpwYXNzU2VjcmV0\"}", "dTpwYXNzU2VjcmV0")]
+    [InlineData("{\"access-key\":\"[REDACTED]opaqueCredentialValue\"}", "opaqueCredentialValue")]
+    [InlineData("{\"api_key\":\"[REDACTED_SECRET]tailSecretValue\"}", "tailSecretValue")]
+    [InlineData("{\"api_key\":\"abc\\\"escapedTailSecretValue\"}", "escapedTailSecretValue")]   // site masking on
+    public async Task A_Value_That_Only_Starts_With_A_Redaction_Marker_Is_Still_Redacted(string payload, string secret)
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", ClientIp = "203.0.113.9", PayloadSanitized = payload }
+            });
+
+            Assert.DoesNotContain(secret, Assert.Single(handler.Requests).Body, StringComparison.Ordinal);
+            Assert.True(result.PiiSanitizedBeforeSend);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    private sealed class WarningLogCapture<T> : Microsoft.Extensions.Logging.ILogger<T>
+    {
+        public List<string> Lines { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Lines.Add(formatter(state, exception));
+    }
+
+    [Fact]
+    public async Task Credentials_In_An_Upstream_Error_Body_Are_Redacted_From_The_Server_Log()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("upstream rejected: password=hunter2LeakedValue Authorization: Bearer opaqueUpstreamToken99")
+            }));
+            var logger = new WarningLogCapture<AiThreatAnalyzerService>();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                logger);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+
+            string log = string.Join("\n", logger.Lines);
+            Assert.Contains("upstream rejected", log, StringComparison.Ordinal);
+            Assert.DoesNotContain("hunter2LeakedValue", log, StringComparison.Ordinal);
+            Assert.DoesNotContain("opaqueUpstreamToken99", log, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task A_Forged_Marker_Followed_By_A_Quote_Never_Reaches_The_Provider_With_Its_Credential()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            try
+            {
+                await service.AnalyzeAsync(new AnalyzeAttackRequest
+                {
+                    Mode = "event",
+                    Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", ClientIp = "203.0.113.9", PayloadSanitized = "Authorization: [REDACTED_CREDENTIAL]\"Digest response=\"forgedDigestSecret\"" }
+                });
+            }
+            catch (AiProviderValidationException)
+            {
+                // refused by the pre-send guard: fail closed
+            }
+
+            Assert.All(handler.Requests, r => Assert.DoesNotContain("forgedDigestSecret", r.Body, StringComparison.Ordinal));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
 }
