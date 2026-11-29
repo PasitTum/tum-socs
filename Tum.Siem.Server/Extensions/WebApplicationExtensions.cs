@@ -50,8 +50,9 @@ public static class WebApplicationExtensions
         app.UseAuthentication();
         if (swaggerEnabled && !isDevelopment)
         {
-            // Swagger is middleware, not an endpoint, so [Authorize] can't protect it: gate the path explicitly.
-            app.UseWhen(ctx => ctx.Request.Path.StartsWithSegments("/swagger"), branch => branch.Use(async (ctx, next) =>
+            // Swagger is middleware, not an endpoint, so [Authorize] can't protect it: gate the path explicitly. A plain
+            // prefix (not StartsWithSegments): Swashbuckle's UI also answers /swaggerindex.html (optional slash).
+            app.UseWhen(ctx => ctx.Request.Path.Value?.StartsWith("/swagger", StringComparison.OrdinalIgnoreCase) == true, branch => branch.Use(async (ctx, next) =>
             {
                 if (ctx.User.Identity?.IsAuthenticated != true)
                 {
