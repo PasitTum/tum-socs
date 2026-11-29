@@ -79,6 +79,8 @@ services:
       - Siem__CorsOrigins__0=${SIEM_CORS_ORIGIN:-http://localhost:5200}
       - TUM_RISK_THRESHOLD=70.0
       - TUM_DEFENSE_MODE=ActiveMitigation
+      # Optional bootstrap admin (empty = no local account; login fails closed). CI's compose smoke sets it.
+      - TUM_ADMIN_PASSWORD=${TUM_ADMIN_PASSWORD:-}
       - TZ=Asia/Bangkok
     volumes:
       - tum_worm_storage:/app/tum_logs
