@@ -1,0 +1,159 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+using Tum.Siem.Agent.Configuration;
+using Tum.Siem.Agent.Models;
+using Tum.Siem.Agent.Services;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests;
+
+/// <summary>TS-19 / CWE-441: the agent must never re-send X-Agent-Token to a redirect target.</summary>
+public sealed class AgentRedirectGuardTests : IDisposable
+{
+    private const string Token = "agent-secret-token-ts19";
+
+    /// <summary>Minimal local HTTP server that records the agent-token header of every request.</summary>
+    private sealed class RecordingServer : IDisposable
+    {
+        private readonly HttpListener _listener = new();
+        private readonly Func<HttpListenerContext, Task> _respond;
+        private readonly CancellationTokenSource _stop = new();
+
+        public RecordingServer(Func<HttpListenerContext, Task> respond)
+        {
+            _respond = respond;
+            int port = FreePort();
+            BaseUrl = $"http://localhost:{port}";
+            _listener.Prefixes.Add(BaseUrl + "/");
+            _listener.Start();
+            _ = Task.Run(LoopAsync);
+        }
+
+        public string BaseUrl { get; }
+        public ConcurrentQueue<string?> TokensSeen { get; } = new();
+
+        private async Task LoopAsync()
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                HttpListenerContext context;
+                try
+                {
+                    context = await _listener.GetContextAsync();
+                }
+                catch
+                {
+                    return; // listener stopped
+                }
+
+                TokensSeen.Enqueue(context.Request.Headers[SiemServerClient.AgentTokenHeaderName]);
+                await _respond(context);
+                context.Response.Close();
+            }
+        }
+
+        private static int FreePort()
+        {
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            return port;
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _listener.Close();
+        }
+    }
+
+    private readonly RecordingServer _attacker = new(ctx =>
+    {
+        ctx.Response.StatusCode = 200;
+        return Task.CompletedTask;
+    });
+
+    private static AgentOptions Options(string serverUrl) => new()
+    {
+        ServerUrl = serverUrl,
+        AgentId = "agent-ts19",
+        AgentToken = Token,
+        MaxRetryAttempts = 2,
+        HttpTimeoutSeconds = 5
+    };
+
+    private static AgentHeartbeatPayload Heartbeat() => new();
+
+    [Theory]
+    [InlineData(301)]
+    [InlineData(302)]
+    [InlineData(307)]
+    [InlineData(308)]
+    public async Task Redirect_To_Another_Authority_Is_Refused_And_The_Token_Is_Never_Forwarded(int status)
+    {
+        using var configured = new RecordingServer(ctx =>
+        {
+            ctx.Response.StatusCode = status;
+            ctx.Response.RedirectLocation = _attacker.BaseUrl + ctx.Request.Url!.PathAndQuery;
+            return Task.CompletedTask;
+        });
+
+        using var client = new SiemServerClient(Options(configured.BaseUrl), initialBackoff: TimeSpan.FromMilliseconds(1));
+        var result = await client.SendHeartbeatAsync(Heartbeat());
+
+        Assert.False(result.Success);
+        Assert.Equal(status, result.StatusCode);
+        Assert.Contains("redirect", result.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(_attacker.TokensSeen);                       // the redirect target never got a request
+        Assert.Single(configured.TokensSeen);                     // and a redirect is not retried
+        Assert.True(configured.TokensSeen.TryPeek(out var sent) && sent == Token);
+    }
+
+    [Fact]
+    public async Task Injected_Client_That_Follows_Redirects_Is_Detected_And_The_Response_Refused()
+    {
+        using var configured = new RecordingServer(ctx =>
+        {
+            ctx.Response.StatusCode = 307;
+            ctx.Response.RedirectLocation = _attacker.BaseUrl + ctx.Request.Url!.PathAndQuery;
+            return Task.CompletedTask;
+        });
+
+        // A caller-supplied client with default (following) redirects: the guard can't un-send the header, but it
+        // must not treat the foreign authority's answer as the server's.
+        using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = true });
+        using var client = new SiemServerClient(Options(configured.BaseUrl), http, initialBackoff: TimeSpan.FromMilliseconds(1));
+        var result = await client.SendHeartbeatAsync(Heartbeat());
+
+        Assert.False(result.Success);
+        Assert.Contains("redirected", result.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Normal_Response_From_The_Configured_Server_Still_Succeeds()
+    {
+        using var configured = new RecordingServer(ctx =>
+        {
+            ctx.Response.StatusCode = 200;
+            return Task.CompletedTask;
+        });
+
+        using var client = new SiemServerClient(Options(configured.BaseUrl));
+        var result = await client.SendHeartbeatAsync(Heartbeat());
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(configured.TokensSeen.TryPeek(out var sent) && sent == Token);
+    }
+
+    public void Dispose() => _attacker.Dispose();
+}
