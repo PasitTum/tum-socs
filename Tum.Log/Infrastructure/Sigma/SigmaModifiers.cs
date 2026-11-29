@@ -111,11 +111,34 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             return values.Distinct(StringComparer.Ordinal).ToList();
         }
 
-        /// <summary>Each command-line flag dash at a word start in every Windows dash form (<c>-</c>, <c>/</c>, en/em dash, bar).</summary>
+        /// <summary>Dash positions expanded per value: 5^n variants. ponytail: cap; switch to a regex matcher if rules need more.</summary>
+        internal const int MaxWindowsDashPositions = 4;
+
+        /// <summary>
+        /// Every permutation of Windows dash forms (<c>-</c>, <c>/</c>, en/em dash, bar) over the command-line flag dashes
+        /// at word starts: each position varies independently, as the Sigma spec requires. Empty when the value has more
+        /// than <see cref="MaxWindowsDashPositions"/> positions (the rule is then rejected rather than half-matched).
+        /// </summary>
         internal static IEnumerable<string> ExpandWindowsDash(string value)
-            => WindowsDashRegex.IsMatch(value)
-                ? DashVariants.Select(dash => WindowsDashRegex.Replace(value, dash))
-                : new[] { value };
+        {
+            var positions = WindowsDashRegex.Matches(value);
+            if (positions.Count > MaxWindowsDashPositions)
+            {
+                return Array.Empty<string>();
+            }
+
+            IEnumerable<string> results = new[] { string.Empty };
+            int copied = 0;
+            foreach (Match position in positions)
+            {
+                string literal = value[copied..position.Index];
+                results = results.SelectMany(prefix => DashVariants.Select(dash => prefix + literal + dash)).ToList();
+                copied = position.Index + position.Length;
+            }
+
+            string tail = value[copied..];
+            return results.Select(prefix => prefix + tail).ToList();
+        }
 
         /// <summary>
         /// The three base64 encodings of <paramref name="value"/> as it would appear at byte offsets 0, 1 and 2 inside a larger

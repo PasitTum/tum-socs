@@ -612,6 +612,13 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                             variantExpressions.Add(variantExpr);
                         }
 
+                        if (variantExpressions.Count == 0)
+                        {
+                            _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}): value '{Value}' of '{Field}' expands to no comparable form (empty base64offset value, or too many windash positions).",
+                                SanitizeForLog(rule.Title), SanitizeForLog(rule.Id), SanitizeForLog(val), SanitizeForLog(fieldWithModifier));
+                            return null;
+                        }
+
                         valueExpressions.Add(variantExpressions.Aggregate(Expression.OrElse));
                     }
 
