@@ -114,6 +114,7 @@ public sealed class EndpointDepthService : IEndpointDepthService
             NetworkInterfaces = (request.NetworkInterfaces ?? Array.Empty<InventoryNetworkInterfaceDto>()).Take(64).ToList(),
             CollectionWarnings = (request.CollectionWarnings ?? Array.Empty<string>()).Take(32).ToList()
         };
+        snapshot = snapshot with { AiRuntimeFindings = AiShadowItDetector.Detect(snapshot) };
 
         lock (_lock)
         {
@@ -122,6 +123,20 @@ public sealed class EndpointDepthService : IEndpointDepthService
         }
 
         return snapshot;
+    }
+
+    public IReadOnlyList<AiShadowItFindingDto> GetAiShadowItFindings()
+    {
+        static int Rank(string severity) => severity switch { "High" => 0, "Medium" => 1, _ => 2 };
+        lock (_lock)
+        {
+            return _inventories.Values
+                .SelectMany(i => i.AiRuntimeFindings ?? Array.Empty<AiShadowItFindingDto>())
+                .OrderBy(f => Rank(f.Severity))
+                .ThenBy(f => f.Hostname, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(f => f.Runtime, StringComparer.Ordinal)
+                .ToList();
+        }
     }
 
     public AgentInventorySnapshotDto? GetInventory(string agentId)

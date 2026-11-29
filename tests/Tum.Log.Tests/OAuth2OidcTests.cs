@@ -44,12 +44,63 @@ public sealed class OAuth2OidcTests
     private sealed class FakeTimeProvider : TimeProvider
     {
         private DateTimeOffset _utcNow;
+        private readonly List<ManualTimer> _timers = new();
 
         public FakeTimeProvider(DateTimeOffset initialUtc) => _utcNow = initialUtc;
 
-        public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
+        /// <summary>Moves the clock and fires every timer that came due (on the calling thread).</summary>
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow = _utcNow.Add(delta);
+            foreach (var timer in _timers.ToArray())
+            {
+                timer.FireIfDue(_utcNow);
+            }
+        }
 
         public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state);
+            timer.Change(dueTime, period);
+            _timers.Add(timer);
+            return timer;
+        }
+
+        private sealed class ManualTimer(FakeTimeProvider owner, TimerCallback callback, object? state) : ITimer
+        {
+            private DateTimeOffset? _due;
+            private TimeSpan _period;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                _due = dueTime == Timeout.InfiniteTimeSpan ? null : owner._utcNow + dueTime;
+                _period = period;
+                return true;
+            }
+
+            public void FireIfDue(DateTimeOffset now)
+            {
+                if (_due is { } due && due <= now)
+                {
+                    _due = _period > TimeSpan.Zero && _period != Timeout.InfiniteTimeSpan ? now + _period : null;
+                    callback(state);
+                }
+            }
+
+            public void Dispose()
+            {
+                _due = null;
+                owner._timers.Remove(this);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private sealed class StubUpstreamIdpHandler : HttpMessageHandler
@@ -1737,6 +1788,8 @@ public sealed class OAuth2OidcTests
                 }, TestIssuer);
                 Assert.True(tokenRes.Succeeded);
                 validToken = tokenRes.Value!.AccessToken;
+                // The fixtures below differ from the valid token only in the field under test (issuer or audience).
+                string validAid = new JwtSecurityTokenHandler().ReadJwtToken(validToken).Claims.First(c => c.Type == "aid").Value;
 
                 var pemPath = Path.Combine(dir, "oidc_signing_key.pem");
                 using var rsa = RSA.Create();
@@ -1756,6 +1809,7 @@ public sealed class OAuth2OidcTests
                         new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
                         new Claim("token_use", "access"),
                         new Claim("auth_source", "local"),
+                        new Claim("aid", validAid),
                         new Claim("preferred_username", "admin")
                     }),
                     SigningCredentials = creds
@@ -1773,10 +1827,32 @@ public sealed class OAuth2OidcTests
                         new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
                         new Claim("token_use", "access"),
                         new Claim("auth_source", "local"),
+                        new Claim("aid", validAid),
                         new Claim("preferred_username", "admin")
                     }),
                     SigningCredentials = creds
                 }));
+
+                // Control: the same claims with the right issuer and audience are accepted, so the two rejections
+                // above come from issuer and audience validation alone.
+                string controlJwt = jwtHandler.WriteToken(jwtHandler.CreateToken(new SecurityTokenDescriptor
+                {
+                    Issuer = TestIssuer,
+                    Audience = OidcProviderService.DefaultClientId,
+                    NotBefore = clock.GetUtcNow().UtcDateTime,
+                    Expires = clock.GetUtcNow().AddMinutes(10).UtcDateTime,
+                    Subject = new ClaimsIdentity(new[]
+                    {
+                        new Claim(JwtRegisteredClaimNames.Sub, "admin"),
+                        new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+                        new Claim("token_use", "access"),
+                        new Claim("auth_source", "local"),
+                        new Claim("aid", validAid),
+                        new Claim("preferred_username", "admin")
+                    }),
+                    SigningCredentials = creds
+                }));
+                Assert.NotNull(provider1.ValidateAccessToken(controlJwt));
 
                 string missingAuthSourceJwt = jwtHandler.WriteToken(jwtHandler.CreateToken(new SecurityTokenDescriptor
                 {
@@ -1886,6 +1962,7 @@ public sealed class OAuth2OidcTests
         {
             var clock = new FakeTimeProvider(new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero));
             OAuth2TokenResponse tokens;
+            OAuth2TokenResponse family;
             var (_, provider) = CreateProvider(dir, clock);
             using (provider)
             {
@@ -1902,18 +1979,25 @@ public sealed class OAuth2OidcTests
                 var res = Assert.IsType<ObjectResult>(await ctrl.Revoke(CancellationToken.None));
                 Assert.Equal(StatusCodes.Status503ServiceUnavailable, res.StatusCode);
 
-                // A refresh-token (family) revocation is retryable the same way.
-                Assert.Throws<OidcRevocationStorageException>(() => provider.RevokeToken(tokens.RefreshToken));
-
                 Directory.Delete(revokedPath);
                 Assert.True(provider.RevokeToken(tokens.AccessToken));
-                Assert.True(provider.RevokeToken(tokens.RefreshToken));
+
+                // A refresh-token (family) revocation, started with no other revocation pending, so its own failed
+                // write is what the retry persists. The stored list is set aside while storage is broken.
+                family = IssueTokens(provider, TestIssuer);
+                File.Move(revokedPath, revokedPath + ".bak");
+                Directory.CreateDirectory(revokedPath);
+                Assert.Throws<OidcRevocationStorageException>(() => provider.RevokeToken(family.RefreshToken));
+                Directory.Delete(revokedPath);
+                File.Move(revokedPath + ".bak", revokedPath);
+                Assert.True(provider.RevokeToken(family.RefreshToken));
             }
 
             var (_, restarted) = CreateProvider(dir, clock);
             using (restarted)
             {
                 Assert.Null(restarted.ValidateAccessToken(tokens.AccessToken));
+                Assert.Null(restarted.ValidateAccessToken(family.AccessToken));   // the family's access token too
             }
         }
         finally
@@ -2160,8 +2244,10 @@ public sealed class OAuth2OidcTests
                 Assert.Throws<OidcRevocationStorageException>(() => provider.RevokeToken(viaBackground.AccessToken));
                 Directory.Delete(revokedPath);
 
-                // No client retry at all: token validation retries the write (throttled).
+                // No client retry and no request at all: the background timer writes it.
+                Assert.False(File.Exists(revokedPath));
                 clock.Advance(TimeSpan.FromSeconds(6));
+                Assert.True(File.Exists(revokedPath));
                 Assert.Null(provider.ValidateAccessToken(viaBackground.AccessToken));
             }
 
@@ -2195,7 +2281,7 @@ public sealed class OAuth2OidcTests
                 Directory.CreateDirectory(revokedPath);                 // a directory appears while running
                 Assert.Null(provider.ValidateAccessToken(token));
                 Directory.Delete(revokedPath);
-                Assert.NotNull(provider.ValidateAccessToken(token));   // directory gone, file missing: first-run state again
+                Assert.Null(provider.ValidateAccessToken(token));       // gone is not recovered: still quarantined
 
 
                 File.WriteAllText(revokedPath, "{corrupt-json");
@@ -2204,6 +2290,45 @@ public sealed class OAuth2OidcTests
 
                 File.WriteAllText(revokedPath, "{}");                   // a clean list lifts the quarantine
                 Assert.NotNull(provider.ValidateAccessToken(token));
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Theory]
+    [InlineData("siem.example.com")]
+    [InlineData("ftp://siem.example.com")]
+    [InlineData("https://user:pw@siem.example.com")]
+    public void A_Malformed_Configured_Issuer_Fails_At_Startup(string issuer)
+    {
+        string dir = CreateTempDir("oidc_bad_issuer");
+        try
+        {
+            var ex = Assert.Throws<InvalidOperationException>(() => CreateProvider(dir, extraConfig: new() { ["Oidc:Issuer"] = issuer }));
+            Assert.Contains("Oidc:Issuer", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public void The_Oidc_Token_Profile_Carries_The_Local_Account_Id_Of_The_Access_Token()
+    {
+        string dir = CreateTempDir("oidc_profile_aid");
+        try
+        {
+            var (_, provider) = CreateProvider(dir);
+            using (provider)
+            {
+                var tokens = IssueTokens(provider, TestIssuer);
+                string aid = new JwtSecurityTokenHandler().ReadJwtToken(tokens.AccessToken).Claims.First(c => c.Type == "aid").Value;
+                Assert.False(string.IsNullOrEmpty(aid));
+                Assert.Equal(aid, tokens.User!.AccountId);
             }
         }
         finally
