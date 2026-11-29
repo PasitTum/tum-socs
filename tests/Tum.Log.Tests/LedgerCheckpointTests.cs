@@ -95,6 +95,7 @@ public sealed class LedgerCheckpointTests : IAsyncLifetime
         Assert.True(await Verify(checkpoint));
         Assert.False(await Verify(checkpoint with { TotalEntryCount = checkpoint.TotalEntryCount + 1 }));   // an edited count no longer verifies
         Assert.False(await Verify(checkpoint with { LatestEntryHash = new string('0', 64) }));
+        Assert.False(await Verify(checkpoint with { KeyBackend = "hsm-pkcs11" }));                     // the custody claim is signed
     }
 
     private async Task<bool> Verify(SignedLedgerCheckpoint checkpoint)
@@ -116,6 +117,18 @@ public sealed class LedgerCheckpointTests : IAsyncLifetime
         using var reopened = new SoftwareKeyCustody(path);
         Assert.Equal(first, reopened.KeyId);
         Assert.True(reopened.Verify(Encoding.UTF8.GetBytes("x"), reopened.Sign(Encoding.UTF8.GetBytes("x"))));
+    }
+
+    [Fact]
+    public void A_Fresh_Key_Is_Published_Whole_With_No_Temp_Files_Left()
+    {
+        string dir = Path.Combine(_dir, "fresh");
+        using (new SoftwareKeyCustody(Path.Combine(dir, "k.p8")))
+        {
+        }
+
+        Assert.Equal(["k.p8"], Directory.GetFiles(dir).Select(f => Path.GetFileName(f)!).ToArray());
+        Assert.True(new FileInfo(Path.Combine(dir, "k.p8")).Length > 0);
     }
 
     [Fact]

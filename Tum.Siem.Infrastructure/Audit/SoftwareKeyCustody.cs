@@ -26,23 +26,17 @@ public sealed class SoftwareKeyCustody : IKeyCustody, IDisposable
         if (File.Exists(keyPath))
         {
             _key.ImportPkcs8PrivateKey(File.ReadAllBytes(keyPath), out _);
-            if (_key.KeySize != 256)
+            if (!IsNistP256(_key))
             {
-                throw new CryptographicException($"{keyPath} is not a P-256 key.");
+                throw new CryptographicException($"{keyPath} is not a NIST P-256 key.");
             }
         }
         else
         {
             _key.GenerateKey(ECCurve.NamedCurves.nistP256);
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(keyPath))!);
-            // CreateNew: never overwrite a key another process just wrote.
-            using var file = new FileStream(keyPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(keyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-
-            file.Write(_key.ExportPkcs8PrivateKey());
+            PublishNewKey(keyPath, _key.ExportPkcs8PrivateKey());
+            // Another process may have published first: use whatever key is now at the path.
+            _key.ImportPkcs8PrivateKey(File.ReadAllBytes(keyPath), out _);
         }
 
         PublicKeySpki = _key.ExportSubjectPublicKeyInfo();
@@ -59,6 +53,49 @@ public sealed class SoftwareKeyCustody : IKeyCustody, IDisposable
     public bool Verify(byte[] data, byte[] signature) => _key.VerifyData(data, signature, HashAlgorithmName.SHA256);
 
     public void Dispose() => _key.Dispose();
+
+    /// <summary>The named curve itself, not just its size (brainpoolP256r1 is 256-bit too).</summary>
+    private static bool IsNistP256(ECDsa key)
+    {
+        var curve = key.ExportParameters(false).Curve;
+        return curve.IsNamed && (curve.Oid.Value == "1.2.840.10045.3.1.7" || curve.Oid.FriendlyName is "nistP256" or "ECDSA_P256");
+    }
+
+    /// <summary>
+    /// Writes the key to an owner-only temp file, flushes it, then moves it into place without replacing an existing
+    /// key: a crash never leaves an empty or partial key at the path.
+    /// </summary>
+    private static void PublishNewKey(string keyPath, byte[] pkcs8)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(keyPath))!);
+        string temp = keyPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+
+                file.Write(pkcs8);
+                file.Flush(true);
+            }
+
+            try
+            {
+                File.Move(temp, keyPath, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(keyPath))
+            {
+                // Lost the race to another process: keep its key.
+            }
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
+    }
 }
 
 /// <summary>Reads the ledger head (verifying the chain) and signs it with the custody key.</summary>
