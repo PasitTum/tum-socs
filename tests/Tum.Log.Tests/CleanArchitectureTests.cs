@@ -148,6 +148,18 @@ public sealed class CleanArchitectureTests
                         $"{type.FullName} constructor parameter '{param.Name}' directly depends on Infrastructure type '{param.ParameterType.FullName}'. Inject an Application port interface instead.");
                 }
             }
+
+            // Action-method injection ([FromServices]) is held to the same rule as constructors.
+            foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                foreach (var param in method.GetParameters().Where(p => p.IsDefined(typeof(Microsoft.AspNetCore.Mvc.FromServicesAttribute), inherit: false)))
+                {
+                    string? paramNs = param.ParameterType.Namespace;
+                    Assert.False(
+                        paramNs != null && paramNs.StartsWith(infraNamespacePrefix, StringComparison.Ordinal),
+                        $"{type.FullName}.{method.Name} [FromServices] parameter '{param.Name}' directly depends on Infrastructure type '{param.ParameterType.FullName}'. Inject an Application port interface instead.");
+                }
+            }
         }
     }
 
