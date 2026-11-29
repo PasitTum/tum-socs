@@ -21,10 +21,11 @@ RUN npm run build
 
 # STAGE 2: .NET 8.0 SDK Publish (Debian glibc for native DuckDB + Npgsql compatibility)
 FROM mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim AS dotnet-builder
+ARG SIEM_RELEASE_VERSION=2.0.0
 WORKDIR /src
 
 # Copy solution and project files for layer caching
-COPY global.json Tum.Socs.sln ./
+COPY global.json Directory.Build.props Tum.Socs.sln ./
 COPY Tum.Log/Tum.Log.csproj ./Tum.Log/
 COPY Tum.Siem.Domain/Tum.Siem.Domain.csproj ./Tum.Siem.Domain/
 COPY Tum.Siem.Application/Tum.Siem.Application.csproj ./Tum.Siem.Application/
@@ -50,6 +51,7 @@ COPY --from=web-builder /Tum.Siem.Server/wwwroot ./Tum.Siem.Server/wwwroot
 RUN dotnet publish Tum.Siem.Server/Tum.Siem.Server.csproj \
     -c Release \
     -o /app/publish \
+    "/p:SiemReleaseVersion=${SIEM_RELEASE_VERSION}" \
     /p:UseAppHost=false
 
 # STAGE 3: Minimal Hardened Runtime (glibc Debian bookworm-slim for native DuckDB bindings)

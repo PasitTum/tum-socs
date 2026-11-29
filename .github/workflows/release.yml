@@ -152,10 +152,10 @@ jobs:
           IMAGE="ghcr.io/${OWNER}/tum-opensiem"
           printf '%s' "$CR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           if [ "$IS_PRE" = "true" ]; then
-            docker build -t "${IMAGE}:${SEMVER}" .
+            docker build --build-arg "SIEM_RELEASE_VERSION=${SEMVER}" -t "${IMAGE}:${SEMVER}" .
             docker push "${IMAGE}:${SEMVER}"
           else
-            docker build -t "${IMAGE}:${SEMVER}" -t "${IMAGE}:latest" .
+            docker build --build-arg "SIEM_RELEASE_VERSION=${SEMVER}" -t "${IMAGE}:${SEMVER}" -t "${IMAGE}:latest" .
             docker push "${IMAGE}:${SEMVER}"
             docker push "${IMAGE}:latest"
           fi
