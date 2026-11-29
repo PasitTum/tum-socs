@@ -66,7 +66,7 @@ public sealed class PersonaReportService : IPersonaReportService
         int serious = current.Count(IsSerious), seriousBefore = previous.Count(IsSerious);
         int leaks = current.Sum(PiiLeaks), leaksBefore = previous.Sum(PiiLeaks);
         int reporting = fleet.Agents.Count(a => a.Status == AgentStatusValues.Active);
-        double coverage = fleet.Agents.Count == 0 ? 100 : Math.Round(100.0 * reporting / fleet.Agents.Count, 1);
+        double coverage = fleet.Agents.Count == 0 ? 0 : Math.Round(100.0 * reporting / fleet.Agents.Count, 1);
 
         var kpis = new List<ReportKpiDto>
         {
@@ -78,8 +78,12 @@ public sealed class PersonaReportService : IPersonaReportService
                 kev.AffectedHostCount == 0 ? "No system runs software that attackers are known to exploit." : $"{kev.AffectedHostCount} systems run software attackers are known to exploit."),
             Kpi("data-leaks-caught", "Personal-data leaks caught and redacted", leaks, coversBothPeriods ? leaksBefore : null, Rag(leaks, 0, 3),
                 leaks == 0 ? "No personal data was seen in outgoing responses." : "Personal data showed up in outgoing responses and was redacted from the record; the source should be fixed."),
-            Kpi("monitoring-coverage", "Systems under active monitoring (%)", coverage, null, coverage >= 95 ? ReportStatus.Green : coverage >= 80 ? ReportStatus.Amber : ReportStatus.Red,
-                $"{reporting} of {fleet.Agents.Count} enrolled systems are reporting; silent systems are blind spots.", display: $"{coverage.ToString("0.#", CultureInfo.InvariantCulture)}%"),
+            fleet.Agents.Count == 0
+                // No enrolled systems is not "fully covered": it means nothing is being watched on the endpoints yet.
+                ? Kpi("monitoring-coverage", "Systems under active monitoring (%)", 0, null, ReportStatus.Amber,
+                    "No systems are enrolled for monitoring yet, so endpoint activity is not visible.", display: "None enrolled")
+                : Kpi("monitoring-coverage", "Systems under active monitoring (%)", coverage, null, coverage >= 95 ? ReportStatus.Green : coverage >= 80 ? ReportStatus.Amber : ReportStatus.Red,
+                    $"{reporting} of {fleet.Agents.Count} enrolled systems are reporting; silent systems are blind spots.", display: $"{coverage.ToString("0.#", CultureInfo.InvariantCulture)}%"),
             Kpi("audit-trail", "Tamper-proof audit trail intact", snapshot.ChainIntact ? 1 : 0, null, snapshot.ChainIntact ? ReportStatus.Green : ReportStatus.Red,
                 snapshot.ChainIntact ? "The evidence record is complete and unaltered (legal retention holds)." : "The evidence record failed verification and must be investigated before it is relied on.",
                 display: snapshot.ChainIntact ? "Yes" : "No"),

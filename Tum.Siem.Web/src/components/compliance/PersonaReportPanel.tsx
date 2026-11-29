@@ -180,7 +180,7 @@ export const PersonaReportPanel: React.FC<{ isTh: boolean }> = ({ isTh }) => {
         <div role="tabpanel" id="persona-panel-technical" aria-labelledby="persona-tab-technical" className="space-y-2 text-xs">
           <p>
             {isTh ? '\u0E2A\u0E32\u0E22\u0E42\u0E0B\u0E48 WORM: ' : 'WORM chain: '}
-            {current.technical.ledgerChainIntact ? 'INTACT' : 'FAILED'} \u00B7 {current.technical.eventsInWindow} {isTh ? '\u0E40\u0E2B\u0E15\u0E38\u0E01\u0E32\u0E23\u0E13\u0E4C\u0E43\u0E19\u0E0A\u0E48\u0E27\u0E07' : 'events in window'}
+            {current.technical.ledgerChainIntact ? 'INTACT' : 'FAILED'}{' \u00B7 '}{current.technical.eventsInWindow} {isTh ? '\u0E40\u0E2B\u0E15\u0E38\u0E01\u0E32\u0E23\u0E13\u0E4C\u0E43\u0E19\u0E0A\u0E48\u0E27\u0E07' : 'events in window'}
           </p>
           <div className="overflow-x-auto">
             <table className="w-full font-tabular">
