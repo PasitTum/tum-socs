@@ -187,6 +187,7 @@ public static class DependencyInjection
             sp.GetRequiredService<IConfiguration>(),
             sp.GetService<IControlPlaneStore>()));
         services.AddSingleton<ISigmaRuleLoaderService, SigmaRuleLoaderService>();
+        services.AddSingleton<SigmaBacktestService>();
         services.AddSingleton<IDigitalReceiptService, DigitalReceiptService>();
         services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
