@@ -465,6 +465,12 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             }
 
             await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            if (_schema != null)
+            {
+                await using var createSchema = new NpgsqlCommand($"CREATE SCHEMA IF NOT EXISTS \"{_schema}\";", conn) { CommandTimeout = _commandTimeoutSeconds };
+                await createSchema.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             foreach (string statement in SchemaStatements)
             {
                 await using var cmd = new NpgsqlCommand(statement, conn)
