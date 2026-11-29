@@ -1227,12 +1227,12 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null)
+    public (ManagedUserDto? User, string? Error) CreateUser(CreateUserRequest request, string? actorUsername = null, string? actorAccountId = null)
     {
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1391,12 +1391,12 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername)
+    public (ManagedUserDto? User, string? Error) UpdateUser(string username, UpdateUserRequest request, string? actorUsername, string? actorAccountId = null)
     {
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.UsersManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1675,7 +1675,7 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (bool Deleted, string? Error) DeleteUser(string username, string? actorUsername)
+    public (bool Deleted, string? Error) DeleteUser(string username, string? actorUsername, string? actorAccountId = null)
     {
         if (string.IsNullOrWhiteSpace(username))
         {
@@ -1709,7 +1709,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, "Cannot delete the last active account with 'users:manage' permission.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.UsersDelete, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.UsersDelete, out var actorUser, out string? actorError))
             {
                 return (false, actorError);
             }
@@ -1888,12 +1888,12 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername)
+    public (PermissionGroupDto? Group, string? Error) CreatePermissionGroup(UpsertPermissionGroupRequest request, string? actorUsername, string? actorAccountId = null)
     {
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -1973,12 +1973,12 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername)
+    public (PermissionGroupDto? Group, string? Error) UpdatePermissionGroup(string groupId, UpsertPermissionGroupRequest request, string? actorUsername, string? actorAccountId = null)
     {
         lock (_usersLock)
         {
             EnsureStoreLoadedLocked();
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -2079,7 +2079,7 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (PermissionGroupDto? Group, string? Error) AddUserToGroup(string groupId, string username, string? actorUsername)
+    public (PermissionGroupDto? Group, string? Error) AddUserToGroup(string groupId, string username, string? actorUsername, string? actorAccountId = null)
     {
         if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(username))
         {
@@ -2099,7 +2099,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"User '{username}' not found.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -2142,7 +2142,7 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (PermissionGroupDto? Group, string? Error) RemoveUserFromGroup(string groupId, string username, string? actorUsername)
+    public (PermissionGroupDto? Group, string? Error) RemoveUserFromGroup(string groupId, string username, string? actorUsername, string? actorAccountId = null)
     {
         if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(username))
         {
@@ -2157,7 +2157,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, $"Permission group '{groupId}' not found.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (null, actorError);
             }
@@ -2216,7 +2216,7 @@ public sealed class AuthService : IAuthService, IDisposable
         }
     }
 
-    public (bool Deleted, string? Error) DeletePermissionGroup(string groupId, string? actorUsername)
+    public (bool Deleted, string? Error) DeletePermissionGroup(string groupId, string? actorUsername, string? actorAccountId = null)
     {
         if (string.IsNullOrWhiteSpace(groupId))
         {
@@ -2232,7 +2232,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, $"Permission group '{key}' not found.");
             }
 
-            if (!TryResolveActorAuthorityLocked(actorUsername, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
+            if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId, SiemPermissions.GroupsManage, out var actorUser, out string? actorError))
             {
                 return (false, actorError);
             }
@@ -2314,7 +2314,7 @@ public sealed class AuthService : IAuthService, IDisposable
     /// holds it <em>now</em> (current grants, Administrators included), under the same lock as the write. A bearer token's permission
     /// claims are a snapshot from issue time; a delegate who lost the permission since must not keep using it.
     /// </summary>
-    private bool TryResolveActorAuthorityLocked(string? actorUsername, string? requiredPermission, out UserRecord? actorUser, out string? error)
+    private bool TryResolveActorAuthorityLocked(string? actorUsername, string? actorAccountId, string? requiredPermission, out UserRecord? actorUser, out string? error)
     {
         actorUser = null;
         error = null;
@@ -2330,6 +2330,14 @@ public sealed class AuthService : IAuthService, IDisposable
             !_users.TryGetValue(actorUsername.Trim(), out var resolved) || !resolved.IsActive)
         {
             error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' is not an active local user.";
+            return false;
+        }
+
+        // Same lock as the permission check: an account deleted and recreated under this name after the request
+        // authenticated must not lend the request its replacement's role and grants.
+        if (actorAccountId != null && !string.Equals(AccountIdOf(resolved), actorAccountId, StringComparison.Ordinal))
+        {
+            error = $"Privilege escalation blocked: Calling actor '{actorUsername.Trim()}' was replaced by a different account after this request authenticated.";
             return false;
         }
 
@@ -2363,7 +2371,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private string? ValidateNonAdminGroupDelegationLocked(string? actorUsername, IEnumerable<string> groupIds)
     {
-        if (!TryResolveActorAuthorityLocked(actorUsername, null, out var actorUser, out string? actorError))
+        if (!TryResolveActorAuthorityLocked(actorUsername, actorAccountId: null, null, out var actorUser, out string? actorError))
         {
             return actorError;
         }

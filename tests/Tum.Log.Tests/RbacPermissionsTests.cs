@@ -979,4 +979,47 @@ public sealed class RbacPermissionsTests
             try { Directory.Delete(dir, true); } catch { }
         }
     }
+
+    [Fact]
+    public void A_Write_Is_Refused_When_The_Actor_Account_Was_Replaced_After_The_Request_Authenticated()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "actor_account_binding_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Siem:StorageDirectory"] = dir,
+                    ["Auth:SigningKey"] = "actor-binding-signing-key-32-bytes-minimum!!!!",
+                    ["Auth:AdminPassword"] = "AdminPass!2026"
+                })
+                .Build();
+            var auth = new AuthService(NullLogger<AuthService>.Instance, config);
+            CreateUserRequest User(string name, string role) => new()
+            {
+                Username = name, Password = "BindingPass!2026", FullName = name, Role = role
+            };
+
+            Assert.Null(auth.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+            string authenticatedAid = auth.Authenticate(new LoginRequest { Username = "ops.lead", Password = "BindingPass!2026" })!.User.AccountId;
+            Assert.False(string.IsNullOrEmpty(authenticatedAid));
+
+            // While that request is in flight, the account is deleted and recreated under the same name.
+            Assert.True(auth.DeleteUser("ops.lead", "admin").Deleted);
+            Assert.Null(auth.CreateUser(User("ops.lead", AdminUserRoles.Administrator), "admin").Error);
+
+            var (stale, error) = auth.CreateUser(User("via.stale.request", AdminUserRoles.SocAnalyst), "ops.lead", authenticatedAid);
+            Assert.Null(stale);
+            Assert.Contains("replaced", error, StringComparison.Ordinal);
+
+            string currentAid = auth.Authenticate(new LoginRequest { Username = "ops.lead", Password = "BindingPass!2026" })!.User.AccountId;
+            Assert.NotEqual(authenticatedAid, currentAid);
+            Assert.Null(auth.CreateUser(User("via.current.request", AdminUserRoles.SocAnalyst), "ops.lead", currentAid).Error);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

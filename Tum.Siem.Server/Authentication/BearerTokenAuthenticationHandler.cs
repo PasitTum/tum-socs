@@ -28,6 +28,9 @@ public static class BearerAuthenticationDefaults
     public const string AuthSourceClaimType = "tum_auth_source";
     public const string LocalAuthSource = "local";
     public const string FederatedAuthSource = "federated";
+
+    /// <summary>The local account incarnation (aid) the request authenticated as; absent for federated sessions.</summary>
+    public const string AccountIdClaimType = "tum_account_id";
 }
 
 /// <summary>
@@ -77,6 +80,7 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         string department;
         IReadOnlyList<string> effectivePermissions;
         string authSource;
+        string? accountId;
 
         // 1. Validate standards-compliant RS256 OAuth 2.0 / OIDC JWT access token first
         var oidcPrincipal = _oidcProvider?.ValidateAccessToken(token);
@@ -103,6 +107,7 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
             authSource = oidcPrincipal.IsLocalAccount
                 ? BearerAuthenticationDefaults.LocalAuthSource
                 : BearerAuthenticationDefaults.FederatedAuthSource;
+            accountId = oidcPrincipal.IsLocalAccount ? oidcPrincipal.AccountId : null;
             username = oidcPrincipal.Username;
             role = oidcPrincipal.Role;
             fullName = oidcPrincipal.FullName;
@@ -121,6 +126,7 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
             }
 
             authSource = BearerAuthenticationDefaults.LocalAuthSource;
+            accountId = profile.AccountId;
             username = profile.Username;
             role = profile.Role;
             fullName = profile.FullName;
@@ -142,6 +148,11 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
         if (string.Equals(role, "Administrator", StringComparison.OrdinalIgnoreCase))
         {
             claims.Add(new Claim(ClaimTypes.Role, "Admin"));
+        }
+
+        if (!string.IsNullOrWhiteSpace(accountId))
+        {
+            claims.Add(new Claim(BearerAuthenticationDefaults.AccountIdClaimType, accountId));
         }
 
         if (!string.IsNullOrWhiteSpace(fullName))
