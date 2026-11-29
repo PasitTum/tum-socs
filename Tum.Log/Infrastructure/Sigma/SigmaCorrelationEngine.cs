@@ -127,20 +127,10 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return true;
             }
 
-            if (suppressedSnapshot.Aliases.Count > 0)
-            {
-                if (suppressedSnapshot.Aliases.Contains(rule.Id))
-                {
-                    return true;
-                }
-
-                if (!string.IsNullOrWhiteSpace(rule.Name) && suppressedSnapshot.Aliases.Contains(rule.Name!))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            // Unresolved references are not matched by name: a usable name always resolves to an id, so an
+            // unresolved one is either a rule not loaded yet or a shadowed/ambiguous name that must not
+            // suppress whichever rule happens to carry it.
+            return suppressedSnapshot.Aliases.Count > 0 && suppressedSnapshot.Aliases.Contains(rule.Id);
         }
 
         private void RefreshSuppressionUnderLock(IReadOnlyDictionary<string, string>? aliasToCanonicalId)
