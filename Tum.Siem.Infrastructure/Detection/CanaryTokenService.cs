@@ -34,6 +34,7 @@ public sealed class CanaryTokenService : ICanaryTokenService
     private readonly TimeProvider _time;
     private static readonly TimeSpan TriggerThrottle = TimeSpan.FromSeconds(10);
     private readonly object _lock = new();
+    private readonly object _throttleLock = new();
     private List<CanaryTokenDto> _tokens;
     private readonly bool _storeUnreadable;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _lastReported = new(StringComparer.Ordinal);
@@ -152,17 +153,20 @@ public sealed class CanaryTokenService : ICanaryTokenService
         // Admission control: the same canary from the same source within the throttle window is one sighting, so a
         // client hammering a decoy cannot turn each request into a store rewrite and an alert.
         string throttleKey = token.Id + "|" + sourceIp;
-        if (_lastReported.TryGetValue(throttleKey, out var last) && now - last < TriggerThrottle)
+        lock (_throttleLock)   // check and reservation together: two concurrent sightings admit exactly one
         {
-            return;
-        }
-
-        _lastReported[throttleKey] = now;
-        if (_lastReported.Count > 10_000)
-        {
-            foreach (var stale in _lastReported.Where(kv => now - kv.Value >= TriggerThrottle).Select(kv => kv.Key).ToList())
+            if (_lastReported.TryGetValue(throttleKey, out var last) && now - last < TriggerThrottle)
             {
-                _lastReported.TryRemove(stale, out _);
+                return;
+            }
+
+            _lastReported[throttleKey] = now;
+            if (_lastReported.Count > 10_000)
+            {
+                foreach (var stale in _lastReported.Where(kv => now - kv.Value >= TriggerThrottle).Select(kv => kv.Key).ToList())
+                {
+                    _lastReported.TryRemove(stale, out _);
+                }
             }
         }
 
