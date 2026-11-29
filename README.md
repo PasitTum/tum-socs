@@ -6,14 +6,15 @@
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-8.0%20LTS-512BD4?style=flat-square" alt=".NET 8.0 LTS" /></a>
   <a href="Tum.Siem.Web/package.json"><img src="https://img.shields.io/badge/Frontend-React%2019%20%2B%20TS-087EA4?style=flat-square" alt="React 19 + TypeScript" /></a>
   <a href="docs/architecture/SYSTEM_ARCHITECTURE.md"><img src="https://img.shields.io/badge/Architecture-Clean%204--Layer-0F766E?style=flat-square" alt="Clean Architecture" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-2563EB?style=flat-square" alt="Apache 2.0 License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Core_License-AGPLv3-DC2626?style=flat-square" alt="Core GNU AGPLv3 License" /></a>
+  <a href="Tum.Log/LICENSE"><img src="https://img.shields.io/badge/Tum.Log_SDK-Apache%202.0-2563EB?style=flat-square" alt="Tum.Log Apache 2.0 License" /></a>
   <a href="docs/development/TESTING.md"><img src="https://img.shields.io/badge/Tests-412%20Passing-16A34A?style=flat-square" alt="412 Passing Tests" /></a>
 </p>
 
 <h2 align="center">Sovereign SIEM telemetry, cryptographic integrity, and detection in one architecture.</h2>
 
 <p align="center">
-  Open source under Apache 2.0. Built on <strong>.NET 8 Clean Architecture</strong>, <strong>ClickHouse</strong>, <strong>PostgreSQL</strong>, and an append-only <strong>SHA-256 Merkle WORM ledger</strong>—engineered to give teams full ownership of security telemetry without per-GB ingest limits, while providing the modular headroom to grow from single-node Docker appliances into distributed SOC pipelines.
+  Open source under <strong>GNU AGPLv3</strong> (Core SIEM) and <strong>Apache 2.0</strong> (<code>Tum.Log</code> SDK). Built on <strong>.NET 8 Clean Architecture</strong>, <strong>ClickHouse</strong>, <strong>PostgreSQL</strong>, and an append-only <strong>SHA-256 Merkle WORM ledger</strong>—engineered to give teams full ownership of security telemetry without per-GB ingest limits, while providing the modular headroom to grow from single-node Docker appliances into distributed SOC pipelines.
 </p>
 
 <h3 align="center">
@@ -169,5 +170,8 @@ For full Windows/Linux/macOS build options, frontend dev server setup (`Tum.Siem
 
 ## License
 
-TUM-OpenSIEM is open-source software licensed under the **[Apache License 2.0](LICENSE)**.  
+TUM-OpenSIEM uses a clear module-level open-source licensing boundary:
+- **TUM-OpenSIEM Core (`Tum.Siem.*`, `Tum.Siem.Agent`, `Tum.Siem.Web`, `rules/`, `tests/`):** Licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0-or-later)](LICENSE)**.
+- **`Tum.Log` Application SDK (`Tum.Log/`):** Licensed permissively under the **[Apache License 2.0](Tum.Log/LICENSE)** so applications can embed logging & PII boundary guards without copyleft propagation.
+
 Copyright &copy; 2026 **Pasit Boonpanase** and **Patchanon Wongtangton**.
