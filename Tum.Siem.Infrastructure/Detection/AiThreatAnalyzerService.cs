@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Security.Cryptography;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -164,7 +165,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     public Task<AiProviderConfigResponse> UpdateConfigAsync(
         UpdateAiProviderConfigRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? actor = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
@@ -188,7 +190,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     TimeoutSeconds = next.TimeoutSeconds,
                     Temperature = next.Temperature,
                     MaxTokens = next.MaxTokens,
-                    UpdatedBy = "admin",
+                    UpdatedBy = string.IsNullOrWhiteSpace(actor) ? "unknown" : actor,
                     UpdatedAtUtc = now
                 });
             }
@@ -304,7 +306,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     public async Task<AiThreatAnalysisResponse> AnalyzeAsync(
         AnalyzeAttackRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? actor = null)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -360,18 +363,22 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             cancellationToken).ConfigureAwait(false);
         sw.Stop();
 
-        var analysis = ParseModelAnalysisOutput(
+        var parsed = ParseModelAnalysisOutput(
             rawModelOutput,
             config,
             sanitizedEvents.Count,
             sw.ElapsedMilliseconds);
+        var analysis = parsed with
+        {
+            PromptSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(systemPrompt + "\n" + userPrompt))).ToLowerInvariant()
+        };
 
         if (_controlPlaneStore != null)
         {
             _controlPlaneStore.AppendAiHistory(new ControlPlaneAiHistoryRecord
             {
                 AnalysisId = Guid.NewGuid(),
-                RequestedBy = "system",
+                RequestedBy = string.IsNullOrWhiteSpace(actor) ? "system" : actor,
                 Mode = mode,
                 TargetLogId = string.IsNullOrWhiteSpace(request.LogId) ? null : request.LogId.Trim(),
                 Provider = analysis.Provider,
