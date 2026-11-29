@@ -34,6 +34,23 @@ Include `title`, unique `id`, `status`, `level`, `tags` (`attack.*`), `detection
 
 ---
 
+## Issue Tracking & Branch Naming (OSS Contributors vs. Maintainers)
+
+### Open-Source Contributor Flow (GitHub-Only — No Jira Required)
+
+- **No Jira Account Needed:** External contributors work strictly in **GitHub** (`Issues` + `Pull Requests` targeting `develop`). You **never** need Jira access or a Jira account, and you will **never** be asked to put Jira keys in branch names, commit messages, or PR descriptions.
+- **Branch Naming:** Branch from `develop` using `feature/gh-<issue>-<desc>`, `feature/<short-desc>`, `fix/gh-<issue>-<desc>`, `fix/<short-desc>`, or `docs/<short-desc>` (for example, `feature/gh-42-syslog-parser` or `fix/worm-checkpoint-flush`).
+- **GitHub Issue Scope:** GitHub Issues track **epic-level or community-ready work** (`Bug Report`, `Feature Request`, `Sigma Rule Submission`). Look for `good first issue` or `help wanted` labels for self-contained tasks ready for external contribution.
+- **Public Confidentiality:** Never post private Jira URLs, internal security findings, credentials, tokens, PII, or internal-only governance chatter in public GitHub issues, PRs, or commits. Report security vulnerabilities privately per [SECURITY.md](SECURITY.md).
+
+### Maintainer & Bot Dual-Tracking Flow (`TS` Jira <-> GitHub)
+
+- **Internal Jira (`TS` Project):** Internal epics, granular implementation subtasks, and EI-VS `DoA Level 2` review gates (`doa:level-2`) are tracked internally in the `TS` Jira project (replacing legacy `SCRUM` for SOC) unless explicitly broken out onto GitHub as `help wanted` or `good first issue`.
+- **One-Way Linking Rule:** Maintainers and `Jira PM` link **public GitHub Issue/PR URLs inside internal `TS-*` Jira tickets** — never paste private Jira URLs into public GitHub Issues or PRs.
+- **Optional Internal Branch Naming:** Internal maintainers and automation bots may use `feature/gh-<issue>-<desc>` / `feature/<short-desc>` or optionally `feature/TS-<id>-<desc>` (and `fix/TS-<id>-<desc>`).
+
+---
+
 ## Quick Development Workflow
 
 ```bash
@@ -41,10 +58,12 @@ Include `title`, unique `id`, `status`, `level`, `tags` (`attack.*`), `detection
 git clone https://github.com/TUMOhm/tum-socs.git
 cd tum-socs
 
-# 2. Checkout and branch from develop
+# 2. Checkout and branch from develop (use gh-<issue> or <short-description>; no Jira key required)
 git checkout develop
 git pull origin develop
-git checkout -b feature/<short-description>
+git checkout -b feature/gh-<issue>-<short-description>
+# or: git checkout -b feature/<short-description>
+# (internal maintainers/bots may optionally use: git checkout -b feature/TS-<id>-<short-description>)
 
 # 3. Build and run full .NET verification suite (412+ tests)
 dotnet build Tum.Socs.sln -c Release
