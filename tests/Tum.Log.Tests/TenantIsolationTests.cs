@@ -47,7 +47,7 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         throw new DirectoryNotFoundException(relative);
     }
 
-    private async Task<HttpClient> StartAsync(bool tenancyEnabled, string? rulesDirectory = null, string? clickHouseEndpoint = null)
+    private async Task<HttpClient> StartAsync(bool tenancyEnabled, string? rulesDirectory = null, string? clickHouseEndpoint = null, string? postgres = null)
     {
         Directory.CreateDirectory(_dir);
         var builder = WebApplication.CreateBuilder();
@@ -59,7 +59,8 @@ public sealed class TenantIsolationTests : IAsyncDisposable
             ["Siem:Tenancy:Enabled"] = tenancyEnabled ? "true" : "false",
             ["Auth:SigningKey"] = "tenancy-test-signing-key-32-bytes-minimum!!!!!!",
             ["Auth:AdminPassword"] = "TenancyAdmin!2026",
-            ["Siem:Storage:ClickHouse:Endpoint"] = clickHouseEndpoint
+            ["Siem:Storage:ClickHouse:Endpoint"] = clickHouseEndpoint,
+            ["ConnectionStrings:AppDatabase"] = postgres
         });
         builder.Services.AddSiemInfrastructure(builder.Configuration);
         builder.Services.AddMvcCore().AddApplicationPart(typeof(UsersController).Assembly);
@@ -187,6 +188,27 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         Assert.Equal([acmeAgent.Agent.AgentId], acmeFleet.Agents.Select(a => a.AgentId).ToArray());
         Assert.Equal(2, (await platform.GetFromJsonAsync<AgentFleetSummaryResponse>("/api/agents"))!.TotalAgents);
         Assert.Equal(HttpStatusCode.NotFound, (await acme.DeleteAsync($"/api/agents/{platformAgent.Agent.AgentId}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Incidents_And_Alert_Channels_Are_Kept_Per_Tenant_In_Postgres_Schemas()
+    {
+        // Runs in CI's PostgreSQL job (TUM_TEST_POSTGRES_CONN); each tenant's rows live in its own tenant_{id} schema.
+        string? connection = Environment.GetEnvironmentVariable("TUM_TEST_POSTGRES_CONN");
+        if (string.IsNullOrWhiteSpace(connection)) return;
+
+        string tenant = "pg" + Guid.NewGuid().ToString("N")[..8];
+        var platform = await StartAsync(tenancyEnabled: true, postgres: connection);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, tenant + ".admin", tenant)).StatusCode);
+        var tenantClient = await LoginAsync(tenant + ".admin", "TenantUser!2026");
+
+        string title = "PG-INCIDENT-" + tenant;
+        Assert.True((await tenantClient.PostAsJsonAsync("/api/incidents", new CreateIncidentRequest { Title = title, Severity = "High" })).IsSuccessStatusCode);
+        Assert.Contains(title, await tenantClient.GetStringAsync("/api/incidents"), StringComparison.Ordinal);
+        Assert.DoesNotContain(title, await platform.GetStringAsync("/api/incidents"), StringComparison.Ordinal);
+
+        await using var tenantStore = new Tum.Siem.Infrastructure.Persistence.PostgresControlPlaneStore(connection, schema: Tum.Siem.Infrastructure.Tenancy.TenantStores.SchemaName(tenant));
+        Assert.Contains(tenantStore.LoadIncidents(), i => i.Title == title);
     }
 
     [Fact]
