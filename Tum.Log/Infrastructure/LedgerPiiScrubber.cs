@@ -43,11 +43,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         private readonly string _storageDirectory;
         private readonly Func<string, CancellationToken, Task<bool>> _verifyChain;
+        private readonly byte[]? _hmacKey;
 
         /// <param name="storageDirectory">Ledger directory (contains <c>tumlog_*.jsonl</c>).</param>
         /// <param name="verifyChain">Chain verification; defaults to <see cref="TamperProofLogChain.VerifyChainIntegrityAsync"/>.</param>
-        public LedgerPiiScrubber(string storageDirectory, Func<string, CancellationToken, Task<bool>>? verifyChain = null)
+        /// <param name="hmacKey">Ledger HMAC key for the default verifier (required when the ledger has v3 entries).</param>
+        public LedgerPiiScrubber(string storageDirectory, Func<string, CancellationToken, Task<bool>>? verifyChain = null, byte[]? hmacKey = null)
         {
+            _hmacKey = hmacKey;
             _storageDirectory = Path.GetFullPath(storageDirectory ?? throw new ArgumentNullException(nameof(storageDirectory)));
             _verifyChain = verifyChain ?? DefaultVerifyAsync;
         }
@@ -263,8 +266,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             return c.StartsWith(d, comparison);
         }
 
-        private static Task<bool> DefaultVerifyAsync(string directory, CancellationToken cancellationToken)
-            => new TamperProofLogChain(new TumLogOptions { StorageDirectory = directory }).VerifyChainIntegrityAsync(cancellationToken);
+        private Task<bool> DefaultVerifyAsync(string directory, CancellationToken cancellationToken)
+            => new TamperProofLogChain(new TumLogOptions { StorageDirectory = directory, LedgerHmacKey = _hmacKey })
+                .VerifyChainIntegrityAsync(cancellationToken);
 
         private static LedgerScrubResult Fail(bool dryRun, string message, int filesScanned = 0)
             => new(false, dryRun, filesScanned, 0, 0, Array.Empty<string>(), message);

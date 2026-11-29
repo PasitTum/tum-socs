@@ -56,6 +56,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private string _lastBlockHash = GenesisHash;
         private string _currentMerkleRoot = GenesisHash;
         private bool _startupCorruptionDetected;
+        private string? _appendBlockedReason;
 
         /// <inheritdoc />
         public long TotalEntryCount => Volatile.Read(ref _totalEntryCount);
@@ -86,6 +87,32 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             EnsureStorageDirectoryExists();
             LoadPersistedLedgerFromDisk();
+            EnsureKeyMatchesKeyedTail();
+        }
+
+        /// <summary>
+        /// Fail closed before any append (verification still runs and reports the chain as broken): once the ledger
+        /// tail is keyed (v3), appending without the key would stamp an unkeyed v2 entry (a downgrade verification
+        /// rejects forever), and a different key would extend a chain whose existing digests it cannot reproduce.
+        /// </summary>
+        private void EnsureKeyMatchesKeyedTail()
+        {
+            var tail = _recentEntries.Count > 0 ? _recentEntries[^1] : null;
+            if (tail?.HashVersion != KeyedHashVersion)
+            {
+                return;
+            }
+
+            if (_hmacKey == null)
+            {
+                _appendBlockedReason =
+                    "The ledger contains HMAC-keyed (v3) entries but no LedgerHmacKey is configured; refusing to append unkeyed entries.";
+            }
+            else if (!string.Equals(ComputeEntryHash(tail), tail.TamperProofHash, StringComparison.Ordinal))
+            {
+                _appendBlockedReason =
+                    "The ledger's latest keyed entry does not verify under the configured LedgerHmacKey (wrong key, or the tail was altered); refusing to append.";
+            }
         }
 
         /// <inheritdoc />
@@ -94,6 +121,11 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             if (entry == null)
             {
                 throw new ArgumentNullException(nameof(entry));
+            }
+
+            if (_appendBlockedReason != null)
+            {
+                throw new InvalidOperationException(_appendBlockedReason);
             }
 
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);

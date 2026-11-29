@@ -147,6 +147,30 @@ public sealed class LedgerHmacTests : IDisposable
     }
 
     [Fact]
+    public async Task Appending_Over_A_Keyed_Tail_Without_The_Same_Key_Is_Refused_Before_Anything_Is_Written()
+    {
+        await Chain(Key).AppendEntryAsync(Entry("e1"));
+        int lines = File.ReadAllLines(LedgerFile).Length;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Chain(null).AppendEntryAsync(Entry("unkeyed")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Chain(RandomNumberGenerator.GetBytes(32)).AppendEntryAsync(Entry("other")));
+
+        Assert.Equal(lines, File.ReadAllLines(LedgerFile).Length);
+        var chain = Chain(Key);
+        await chain.AppendEntryAsync(Entry("e2"));       // the right key still appends
+        Assert.True(await chain.VerifyChainIntegrityAsync());
+    }
+
+    [Fact]
+    public async Task Pii_Scrubber_Verifies_A_Keyed_Ledger_With_The_Key()
+    {
+        await Chain(Key).AppendEntryAsync(Entry("e1"));
+
+        Assert.False((await new LedgerPiiScrubber(_dir).ScrubAsync(null, dryRun: true)).Succeeded);
+        Assert.True((await new LedgerPiiScrubber(_dir, hmacKey: Key).ScrubAsync(null, dryRun: true)).Succeeded);
+    }
+
+    [Fact]
     public void Short_Keys_Are_Rejected()
         => Assert.Throws<ArgumentException>(() => Chain(new byte[16]));
 }
