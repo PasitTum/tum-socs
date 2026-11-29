@@ -23,4 +23,13 @@ public sealed class QueryLogsRequest
     /// Offset for pagination.
     /// </summary>
     public int Offset { get; set; } = 0;
+
+    /// <summary>
+    /// Start of the time window (UTC). When omitted the server searches the last 24 hours, so a query is never an
+    /// unbounded scan of the whole store.
+    /// </summary>
+    public DateTimeOffset? FromUtc { get; set; }
+
+    /// <summary>End of the time window (UTC). Omitted means "now".</summary>
+    public DateTimeOffset? ToUtc { get; set; }
 }
