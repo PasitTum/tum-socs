@@ -1,6 +1,6 @@
 // Copyright (c) 2026 TUM Trust Security. All rights reserved.
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
-// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System;
 using System.Collections.Generic;
@@ -14,7 +14,7 @@ using Xunit;
 
 namespace Tum.Trust.Security.Tests;
 
-/// <summary>TS-28: Sigma value modifiers re, cidr, all, base64, base64offset, windash; unknown modifiers are rejected.</summary>
+/// <summary>Sigma value modifiers re, cidr, all, base64, base64offset, windash; unknown modifiers are rejected.</summary>
 public class SigmaModifierTests
 {
     private static SigmaRule Rule(string fieldWithModifiers, params string[] values) => new()
@@ -131,6 +131,33 @@ public class SigmaModifierTests
         }
 
         Assert.False(Matches(engine, "powershell.exe enc ZQBjAGgAbwA="));
+    }
+
+    [Fact]
+    public void Windash_Varies_Each_Dash_Independently()
+    {
+        var engine = Engine(Rule("CommandLine|windash|contains", " -enc /nop "));
+
+        Assert.True(Matches(engine, "powershell.exe -enc /nop x"));     // the rule's own text
+        Assert.True(Matches(engine, "powershell.exe /enc -nop x"));     // swapped forms
+        Assert.True(Matches(engine, "powershell.exe –enc /nop x"));
+        Assert.False(Matches(engine, "powershell.exe -enc nop x"));
+        Assert.True(SigmaModifiers.TryParse(new[] { "windash" }, out var windash, out _));
+        Assert.Equal(25, windash.ExpandValue(" -enc /nop ").Count());
+    }
+
+    [Fact]
+    public void Values_With_No_Comparable_Form_Reject_Only_That_Rule()
+    {
+        var emptyOffset = Rule("CommandLine|base64offset|contains", "");          // no base64offset variants
+        emptyOffset.Id = "empty-offset";
+        var tooManyDashes = Rule("CommandLine|windash|contains", "-a -b -c -d -e"); // beyond the permutation cap
+        tooManyDashes.Id = "too-many-dashes";
+        var engine = new SigmaRuleEngine();
+        engine.RegisterRules(new[] { emptyOffset, tooManyDashes, Rule("CommandLine|contains", "vssadmin") });
+
+        Assert.Equal(1, engine.ActiveRuleCount);
+        Assert.True(Matches(engine, "vssadmin delete shadows"));
     }
 
     [Fact]
