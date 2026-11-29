@@ -83,6 +83,16 @@ siemConfig:
   corsOrigins:
     - "https://siem.tum-enterprise.internal"
 
+# Optional pre-created Kubernetes Secrets for Control-Plane PostgreSQL/Redis & Auth Signing Key
+auth:
+  existingSecret: ""
+  signingKeyKey: "signing-key"
+
+controlPlane:
+  existingSecret: ""
+  postgresKey: "app-database-connection-string"
+  redisKey: "redis-connection-string"
+
 # Embedded ClickHouse Sub-Deployment (Can be disabled if external ClickHouse cluster is used)
 clickhouse:
   enabled: true

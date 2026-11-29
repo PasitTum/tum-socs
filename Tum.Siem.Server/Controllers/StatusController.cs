@@ -78,7 +78,7 @@ public sealed class StatusController : ControllerBase
         var response = new SystemStatusResponse
         {
             Engine = "TUM-OpenSIEM Sovereign Edition",
-            Version = "2.0.0-PROD",
+            Version = typeof(StatusController).Assembly.GetName().Version?.ToString(3) ?? "2.0.0",
             Status = (intact && controlPlaneHealthy) ? "Operational" : "Degraded",
             ChainIntact = intact,
             ControlPlaneBackend = controlPlaneBackend,
