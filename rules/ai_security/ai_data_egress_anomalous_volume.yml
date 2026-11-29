@@ -15,7 +15,7 @@ logsource:
     product: tumlog
 detection:
     selection:
-        EventName: 'AI.EGRESS'
+        EventName|startswith: 'AI.'   # any AI operation: a tool call can also move the data
         PayloadSanitized|contains: 'egress_volume=high'
     condition: selection
 falsepositives:

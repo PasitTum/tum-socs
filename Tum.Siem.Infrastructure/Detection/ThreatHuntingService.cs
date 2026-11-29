@@ -20,7 +20,7 @@ namespace Tum.Siem.Infrastructure.Detection;
 
 /// <summary>
 /// Wave B security intelligence service powering Threat Hunting timeline/alerts,
-/// 14-tactic MITRE ATT&amp;CK Matrix coverage, and Malware/Process Anomaly correlation
+/// 15-tactic MITRE ATT&amp;CK Matrix coverage, and Malware/Process Anomaly correlation
 /// from authentic WORM storage, compiled Sigma rules, eBPF tamper alerts, and agent inventories.
 /// </summary>
 public sealed class ThreatHuntingService : IThreatHuntingService
@@ -34,6 +34,7 @@ public sealed class ThreatHuntingService : IThreatHuntingService
         ("TA0003", "persistence", "Persistence"),
         ("TA0004", "privilege_escalation", "Privilege Escalation"),
         ("TA0005", "defense_evasion", "Defense Evasion"),
+        ("TA0112", "defense_impairment", "Defense Impairment"),   // ATT&CK v20
         ("TA0006", "credential_access", "Credential Access"),
         ("TA0007", "discovery", "Discovery"),
         ("TA0008", "lateral_movement", "Lateral Movement"),
@@ -77,8 +78,8 @@ public sealed class ThreatHuntingService : IThreatHuntingService
             ["T1700"] = ("AI-Enabled Exfiltration", "exfiltration"),
             ["T1608"] = ("Stage Capabilities", "resource_development"),
             ["T1608.007"] = ("AI Result Poisoning", "resource_development"),
-            ["T1685"] = ("Disable or Modify Tools", "defense_evasion"),
-            ["T1685.007"] = ("Impair Autonomous Defenses", "defense_evasion"),
+            ["T1685"] = ("Disable or Modify Tools", "defense_impairment"),
+            ["T1685.007"] = ("Impair Autonomous Defenses", "defense_impairment"),
         };
 
     private static readonly HashSet<string> SuspiciousProcessNames = new(StringComparer.OrdinalIgnoreCase)
@@ -317,7 +318,13 @@ public sealed class ThreatHuntingService : IThreatHuntingService
             foreach (string tech in techs)
             {
                 distinctTechs.Add(tech);
-                string resolvedTactic = tacticKeys.FirstOrDefault() ?? InferTacticKey(tech);
+                // Each technique sits under its own tactic: the catalog's when the rule also tags it, otherwise
+                // the rule's own tactic (an author's choice for multi-tactic techniques such as T1078), otherwise
+                // the catalog/default.
+                string catalogTactic = InferTacticKey(tech);
+                string resolvedTactic = tacticKeys.Contains(catalogTactic, StringComparer.OrdinalIgnoreCase)
+                    ? catalogTactic
+                    : tacticKeys.FirstOrDefault() ?? catalogTactic;
                 var key = (resolvedTactic, tech.ToUpperInvariant());
                 if (!cellMap.TryGetValue(key, out var list))
                 {

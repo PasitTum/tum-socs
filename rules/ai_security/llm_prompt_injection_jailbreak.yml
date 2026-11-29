@@ -5,6 +5,7 @@ description: Detects adversarial prompt injection, DAN personas, and instruction
 level: critical
 tags:
     - attack.initial_access
+    - attack.execution
     - attack.t1699
     - attack.t1190
     - owasp.llm01

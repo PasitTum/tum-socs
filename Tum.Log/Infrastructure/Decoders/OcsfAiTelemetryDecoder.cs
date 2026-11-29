@@ -17,7 +17,9 @@ namespace Tum.Log.Infrastructure.Decoders
     /// Decoder for OCSF-shaped JSON from LLM gateways and AI agent runtimes (direct or inside a syslog envelope).
     /// Normalizes to <c>AI.TOOL_CALL</c>, <c>AI.EGRESS</c>, <c>AI.PROMPT</c> or <c>AI.ACTIVITY</c> with a stable
     /// <c>key=value</c> message that the AI Sigma rules match on:
-    /// <c>ai_event=tool_call product=.. model=.. tool=.. authorized=true|false|unknown dst=.. bytes_out=.. egress_volume=high|normal prompt=..</c>.
+    /// <c>ai_event=tool_call product=.. model=.. tool=.. authorized=true|false|unknown dst=.. bytes_out=.. egress_volume=high|normal prompt: ..</c>.
+    /// The prompt comes last and in full (rules such as prompt injection evaluate it), with any '=' shown as '\u2261' so
+    /// prompt text can never forge one of the key=value fields above.
     /// Reads the common OCSF objects (<c>actor.user</c>, <c>src_endpoint</c>, <c>dst_endpoint</c>, <c>traffic</c>,
     /// <c>metadata.product</c>) plus AI fields under <c>ai.*</c> or at the top level (<c>model</c>, <c>tool</c>, <c>prompt</c>).
     /// </summary>
@@ -29,7 +31,6 @@ namespace Tum.Log.Infrastructure.Decoders
         /// <summary>Outbound bytes at or above which an AI egress is tagged <c>egress_volume=high</c> (10 MiB).</summary>
         public const long HighEgressBytes = 10L * 1024 * 1024;
 
-        private const int MaxPromptChars = 512;
         private static readonly string[] Formats = ["OCSF-AI-JSON"];
         private static readonly string[] AiMarkers = ["\"model\"", "\"tool\"", "\"prompt\"", "\"ai\""];
 
@@ -109,6 +110,11 @@ namespace Tum.Log.Infrastructure.Decoders
                 string? dst = Str(root, "dst_endpoint", "hostname") ?? Str(root, "dst_endpoint", "ip");
                 string product = Str(root, "metadata", "product", "name") ?? "unknown";
 
+                if (tool == null && model == null && prompt == null)
+                {
+                    return false;   // an AI marker only in some nested key (e.g. device.model): not AI telemetry
+                }
+
                 string kind = tool != null ? "tool_call" : bytesOut != null ? "egress" : prompt != null ? "prompt" : "activity";
                 bool highEgress = bytesOut >= HighEgressBytes;
 
@@ -129,7 +135,7 @@ namespace Tum.Log.Infrastructure.Decoders
 
                 if (prompt != null)
                 {
-                    message.Append(" prompt=").Append(prompt.Length > MaxPromptChars ? prompt[..MaxPromptChars] : prompt);
+                    message.Append(" prompt: ").Append(prompt.Replace('=', '\u2261'));
                 }
 
                 if (trailing.Length > 0)
