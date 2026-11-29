@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Server.DTOs.Responses;
@@ -27,19 +28,22 @@ public sealed class StatusController : ControllerBase
     private readonly TumLogOptions _tumLogOptions;
     private readonly SiemServerOptions _options;
     private readonly IControlPlaneStore? _controlPlaneStore;
+    private readonly ITimeSyncStatus? _timeSync;
 
     public StatusController(
         ITamperProofLogStorage storage,
         ISigmaRuleEngine sigmaEngine,
         TumLogOptions tumLogOptions,
         IOptions<SiemServerOptions> options,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        ITimeSyncStatus? timeSync = null)
     {
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _sigmaEngine = sigmaEngine ?? throw new ArgumentNullException(nameof(sigmaEngine));
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _options = options?.Value ?? new SiemServerOptions();
         _controlPlaneStore = controlPlaneStore;
+        _timeSync = timeSync;
     }
 
     /// <summary>
@@ -75,6 +79,7 @@ public sealed class StatusController : ControllerBase
             controlPlaneHealthy = await _controlPlaneStore.CheckHealthAsync(cancellationToken);
         }
 
+        var time = _timeSync?.Current;
         var response = new SystemStatusResponse
         {
             Engine = "TUM-OpenSIEM Sovereign Edition",
@@ -86,8 +91,14 @@ public sealed class StatusController : ControllerBase
             LastTamperProofHash = lastHash,
             GlobalMerkleRoot = merkleRoot,
             ActiveSigmaRules = _sigmaEngine.ActiveRuleCount,
-            // No live NTP sync client is implemented in this server build; return null rather than echoing static config.
-            NtpSynchronizedWith = null,
+            // Only claim synchronization from a recent, in-tolerance measurement; otherwise null plus the reason.
+            NtpSynchronizedWith = time is { Synchronized: true } && DateTimeOffset.UtcNow - time.CheckedAtUtc is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(15)
+                ? time.Server
+                : null,
+            NtpOffsetMs = time?.Offset?.TotalMilliseconds,
+            NtpStratum = time?.Stratum,
+            NtpCheckedAtUtc = time?.CheckedAtUtc,
+            NtpError = time?.Error,
             WormRetentionDays = _tumLogOptions.WormRetentionDays,
             TimestampUtc = DateTimeOffset.UtcNow
         };
