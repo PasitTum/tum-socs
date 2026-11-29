@@ -9,6 +9,8 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Application.Contracts.Operations;
+using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Server.DTOs.Responses;
 
 namespace Tum.Siem.Server.Controllers;
@@ -23,19 +25,23 @@ public sealed class StatusController : ControllerBase
     private readonly TumLogOptions _tumLogOptions;
     private readonly SiemServerOptions _options;
     private readonly IControlPlaneStore? _controlPlaneStore;
+    private readonly IWormIntegrityStatus? _integrity;
 
     public StatusController(
         ITamperProofLogStorage storage,
         ISigmaRuleEngine sigmaEngine,
         TumLogOptions tumLogOptions,
         IOptions<SiemServerOptions> options,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        IWormIntegrityStatus? integrityMonitor = null)
     {
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _sigmaEngine = sigmaEngine ?? throw new ArgumentNullException(nameof(sigmaEngine));
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _options = options?.Value ?? new SiemServerOptions();
         _controlPlaneStore = controlPlaneStore;
+        // DI always supplies the shared cached monitor; it is only absent when the controller is built by hand.
+        _integrity = integrityMonitor;
     }
 
     /// <summary>
@@ -46,8 +52,14 @@ public sealed class StatusController : ControllerBase
     [ProducesResponseType(typeof(SystemStatusResponse), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetStatus(CancellationToken cancellationToken)
     {
-        bool intact = await _storage.VerifyChainIntegrityAsync();
-        var recent = await _storage.GetRecentEntriesAsync(1);
+        // Anonymous route: never a full ledger scan per request (CWE-400). Serve the cached verdict; the monitor
+        // re-verifies in the background at most once per MaxAge, single-flight. Full on-demand verification
+        // stays behind authentication (POST /api/compliance/worm/verify).
+        var verdict = _integrity != null
+            ? await _integrity.GetAsync()
+            : new WormIntegritySnapshot(await _storage.VerifyChainIntegrityAsync(cancellationToken), DateTimeOffset.UtcNow); // hand-built controller (tests) only
+        bool intact = verdict?.ChainIntact ?? false;
+        var recent = await _storage.GetRecentEntriesAsync(1, cancellationToken);
         string lastHash = recent.Count > 0 ? recent[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = recent.Count > 0 ? recent[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
 
@@ -65,6 +77,7 @@ public sealed class StatusController : ControllerBase
             Version = "2.0.0-PROD",
             Status = (intact && controlPlaneHealthy) ? "Operational" : "Degraded",
             ChainIntact = intact,
+            ChainVerifiedAtUtc = verdict?.VerifiedAtUtc,
             ControlPlaneBackend = controlPlaneBackend,
             ControlPlaneHealthy = controlPlaneHealthy,
             LastTamperProofHash = lastHash,

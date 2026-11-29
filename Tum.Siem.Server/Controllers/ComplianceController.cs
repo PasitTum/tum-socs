@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Application.Ports.Operations;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -103,15 +104,18 @@ public sealed class ComplianceController : ControllerBase
     private readonly TumLogOptions _options;
     private readonly ITumPiiSanitizer _piiSanitizer;
     private readonly ITamperProofLogStorage _storage;
+    private readonly IWormIntegrityStatus? _integrityMonitor;
 
     public ComplianceController(
         TumLogOptions options,
         ITumPiiSanitizer piiSanitizer,
-        ITamperProofLogStorage storage)
+        ITamperProofLogStorage storage,
+        IWormIntegrityStatus? integrityMonitor = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _piiSanitizer = piiSanitizer ?? throw new ArgumentNullException(nameof(piiSanitizer));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
+        _integrityMonitor = integrityMonitor;
     }
 
     [Authorize(Policy = SiemPermissions.ComplianceRead)]
@@ -223,6 +227,7 @@ public sealed class ComplianceController : ControllerBase
     public async Task<IActionResult> VerifyWormChain(CancellationToken cancellationToken)
     {
         bool intact = await _storage.VerifyChainIntegrityAsync(cancellationToken);
+        _integrityMonitor?.Record(intact); // an authenticated full verification refreshes the cached status verdict
         var entries = await _storage.GetRecentEntriesAsync(500, cancellationToken);
         string headHash = entries.Count > 0 ? entries[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = entries.Count > 0 ? entries[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
@@ -274,6 +279,7 @@ public sealed class ComplianceController : ControllerBase
     private async Task<CompliancePolicyResponse> BuildPolicyResponseAsync(CancellationToken cancellationToken)
     {
         bool intact = await _storage.VerifyChainIntegrityAsync(cancellationToken);
+        _integrityMonitor?.Record(intact); // an authenticated full verification refreshes the cached status verdict
         var entries = await _storage.GetRecentEntriesAsync(500, cancellationToken);
         int redactedEvents = entries.Count(e => e.PiiRedactedCount > 0);
         int redactedElements = entries.Sum(e => e.PiiRedactedCount);

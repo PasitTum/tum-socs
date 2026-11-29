@@ -110,6 +110,12 @@ public static class DependencyInjection
             opts.RecentEntryCacheSize = siemOptions.RecentEntryCacheSize;
         });
 
+        // Cached WORM integrity verdict for the anonymous status route (no full ledger scan per request).
+        services.AddSingleton(sp => new WormIntegrityMonitor(
+            sp.GetRequiredService<ITamperProofLogStorage>(),
+            logger: sp.GetRequiredService<ILogger<WormIntegrityMonitor>>()));
+        services.AddSingleton<IWormIntegrityStatus>(sp => sp.GetRequiredService<WormIntegrityMonitor>());
+
         // 2. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
         if (clickHouseOptions.IsConfigured)
