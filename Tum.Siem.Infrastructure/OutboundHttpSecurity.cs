@@ -81,7 +81,8 @@ internal static class OutboundHttpSecurity
     /// proxies disabled (<see cref="SocketsHttpHandler.UseProxy"/> = <c>false</c>) so DNS resolution and
     /// metadata/link-local IP blocking apply directly to the target host rather than a proxy server.
     /// </summary>
-    public static SocketsHttpHandler CreateSsrfProtectedHandler()
+    /// <param name="addressFilter">Optional extra policy on (host, resolved address); a refused address blocks the request.</param>
+    public static SocketsHttpHandler CreateSsrfProtectedHandler(Func<string, IPAddress, bool>? addressFilter = null)
     {
         return new SocketsHttpHandler
         {
@@ -103,6 +104,11 @@ internal static class OutboundHttpSecurity
                 if (addresses.Length == 0 || addresses.Any(IsBlockedMetadataOrLinkLocalAddress))
                 {
                     throw new HttpRequestException($"Blocked outbound request because DNS resolution for '{host}' returned an empty or restricted metadata/link-local IP address.");
+                }
+
+                if (addressFilter != null && addresses.Any(a => !addressFilter(host, a)))
+                {
+                    throw new HttpRequestException($"Blocked outbound request: '{host}' resolves to a private-network address that is not allowlisted.");
                 }
 
                 Exception? lastError = null;
