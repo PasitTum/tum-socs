@@ -18,8 +18,22 @@ spec:
         {{- include "tum-opensiem.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: clickhouse
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: clickhouse
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 101
+            capabilities:
+              drop:
+                - ALL
           image: "{{ .Values.clickhouse.image.repository }}:{{ .Values.clickhouse.image.tag }}"
           imagePullPolicy: {{ .Values.clickhouse.image.pullPolicy }}
           ports:
@@ -58,10 +72,18 @@ spec:
           volumeMounts:
             - name: clickhouse-data
               mountPath: /var/lib/clickhouse
+            - name: clickhouse-logs
+              mountPath: /var/log/clickhouse-server
+            - name: clickhouse-tmp
+              mountPath: /tmp
       volumes:
         - name: clickhouse-data
           persistentVolumeClaim:
             claimName: {{ include "tum-opensiem.fullname" . }}-clickhouse-pvc
+        - name: clickhouse-logs
+          emptyDir: {}
+        - name: clickhouse-tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

@@ -216,14 +216,16 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         OAuth2AuthorizeRequest request,
         string issuerBaseUrl)
     {
-        if (request == null)
+        OAuth2AuthorizeRequest effectiveRequest = request ?? new OAuth2AuthorizeRequest();
+
+        string responseType = (effectiveRequest.ResponseType ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(responseType))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
                 "invalid_request",
                 "Authorization request payload is required.");
         }
 
-        string responseType = (request.ResponseType ?? string.Empty).Trim();
         if (!string.Equals(responseType, "code", StringComparison.Ordinal))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
@@ -231,7 +233,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 "Only response_type 'code' is supported.");
         }
 
-        string clientId = (request.ClientId ?? string.Empty).Trim();
+        string clientId = (effectiveRequest.ClientId ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(clientId) || !_allowedClientIds.Contains(clientId))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
@@ -239,7 +241,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 $"Client '{clientId}' is not authorized.");
         }
 
-        string redirectUri = (request.RedirectUri ?? string.Empty).Trim();
+        string redirectUri = (effectiveRequest.RedirectUri ?? string.Empty).Trim();
         if (!IsRedirectUriAllowed(redirectUri, issuerBaseUrl))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
@@ -247,7 +249,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 "The provided redirect_uri is not in the registered exact allowlist.");
         }
 
-        string challengeMethod = (request.CodeChallengeMethod ?? string.Empty).Trim();
+        string challengeMethod = (effectiveRequest.CodeChallengeMethod ?? string.Empty).Trim();
         if (!string.Equals(challengeMethod, "S256", StringComparison.Ordinal))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
@@ -255,7 +257,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 "PKCE code_challenge_method must be 'S256'. Plain or missing PKCE is rejected.");
         }
 
-        string codeChallenge = (request.CodeChallenge ?? string.Empty).Trim();
+        string codeChallenge = (effectiveRequest.CodeChallenge ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(codeChallenge) || !PkceChallengeRegex.IsMatch(codeChallenge))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
@@ -263,14 +265,14 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
                 "A valid Base64Url-encoded PKCE S256 code_challenge is required.");
         }
 
-        if (!TryNormalizeScope(request.Scope, out string normalizedScope, out string? scopeError))
+        if (!TryNormalizeScope(effectiveRequest.Scope, out string normalizedScope, out string? scopeError))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
                 "invalid_scope",
                 scopeError!);
         }
 
-        if (string.IsNullOrWhiteSpace(request.Username) || string.IsNullOrWhiteSpace(request.Password))
+        if (string.IsNullOrWhiteSpace(effectiveRequest.Username) || string.IsNullOrWhiteSpace(effectiveRequest.Password))
         {
             return OAuth2OperationResult<OAuth2AuthorizeResponse>.Fail(
                 "access_denied",
@@ -280,8 +282,8 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
 
         var loginResult = _authService.Authenticate(new LoginRequest
         {
-            Username = request.Username,
-            Password = request.Password
+            Username = effectiveRequest.Username,
+            Password = effectiveRequest.Password
         });
 
         if (loginResult == null)
@@ -316,7 +318,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             RedirectUri: redirectUri,
             CodeChallenge: codeChallenge,
             Scope: normalizedScope,
-            Nonce: string.IsNullOrWhiteSpace(request.Nonce) ? null : request.Nonce.Trim(),
+            Nonce: string.IsNullOrWhiteSpace(effectiveRequest.Nonce) ? null : effectiveRequest.Nonce.Trim(),
             AuthTimeUtc: now,
             ExpiresAtUtc: now.AddSeconds(AuthorizationCodeLifetimeSeconds));
 
@@ -330,7 +332,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         return OAuth2OperationResult<OAuth2AuthorizeResponse>.Ok(new OAuth2AuthorizeResponse
         {
             Code = rawCode,
-            State = request.State,
+            State = effectiveRequest.State,
             RedirectUri = redirectUri,
             ExpiresIn = AuthorizationCodeLifetimeSeconds
         });

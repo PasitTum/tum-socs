@@ -75,17 +75,9 @@ public sealed class OAuth2OidcController : ControllerBase
     [ProducesResponseType(typeof(OAuth2ErrorResponse), StatusCodes.Status401Unauthorized)]
     public IActionResult Authorize([FromBody] OAuth2AuthorizeRequest? request)
     {
-        if (request == null)
-        {
-            return BadRequest(new OAuth2ErrorResponse
-            {
-                Error = "invalid_request",
-                ErrorDescription = "Authorization request payload is required."
-            });
-        }
-
         SetNoStoreHeaders();
-        var result = _oidcProvider.AuthorizeWithCredentials(request, ResolveIssuerBaseUrl());
+        var effectiveRequest = request ?? new OAuth2AuthorizeRequest();
+        var result = _oidcProvider.AuthorizeWithCredentials(effectiveRequest, ResolveIssuerBaseUrl());
         if (!result.Succeeded)
         {
             return StatusCode(result.StatusCode, new OAuth2ErrorResponse
@@ -208,10 +200,11 @@ public sealed class OAuth2OidcController : ControllerBase
 
     private async Task<OAuth2TokenRequest?> ReadTokenRequestAsync(CancellationToken cancellationToken)
     {
+        (string? basicClientId, string? basicClientSecret) = TryParseBasicAuthHeader();
+
         if (Request.HasFormContentType)
         {
             IFormCollection form = await Request.ReadFormAsync(cancellationToken).ConfigureAwait(false);
-            (string? basicClientId, string? basicClientSecret) = TryParseBasicAuthHeader();
 
             return new OAuth2TokenRequest
             {
@@ -228,10 +221,25 @@ public sealed class OAuth2OidcController : ControllerBase
 
         try
         {
-            return await JsonSerializer.DeserializeAsync<OAuth2TokenRequest>(
+            var jsonRequest = await JsonSerializer.DeserializeAsync<OAuth2TokenRequest>(
                 Request.Body,
                 RequestJsonOptions,
                 cancellationToken).ConfigureAwait(false);
+            if (jsonRequest != null && string.IsNullOrWhiteSpace(jsonRequest.ClientId) && basicClientId != null)
+            {
+                return new OAuth2TokenRequest
+                {
+                    GrantType = jsonRequest.GrantType,
+                    Code = jsonRequest.Code,
+                    RedirectUri = jsonRequest.RedirectUri,
+                    ClientId = basicClientId,
+                    ClientSecret = jsonRequest.ClientSecret ?? basicClientSecret,
+                    CodeVerifier = jsonRequest.CodeVerifier,
+                    RefreshToken = jsonRequest.RefreshToken,
+                    Scope = jsonRequest.Scope
+                };
+            }
+            return jsonRequest;
         }
         catch (JsonException)
         {
