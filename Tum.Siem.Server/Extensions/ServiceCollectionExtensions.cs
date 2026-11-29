@@ -63,7 +63,7 @@ public static class ServiceCollectionExtensions
             {
                 Title = "TUM-SOC Platform API (Phase 1: SIEM Core)",
                 Version = "v2.0",
-                Description = "Sovereign Enterprise SOC Platform - Phase 1: Real-time SIEM & Security Mesh (Thai CCA Sec 26 & ISO 27001 compliant)",
+                Description = "Sovereign Enterprise SOC Platform - Phase 1: Real-time SIEM & Security Mesh with tamper-evident WORM ledger, PII redaction, and RBAC controls aligned with Thai CCA Sec 26, PDPA, and ISO/IEC 27001 technical workflows",
                 Contact = new OpenApiContact
                 {
                     Name = "TUM Trust Security Engineering",

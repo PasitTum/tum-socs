@@ -96,6 +96,10 @@ export const App: React.FC = () => {
     return saved === 'en' ? 'en' : 'th';
   });
 
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
   const handleLanguageChange = (newLang: Language) => {
     setLang(newLang);
     localStorage.setItem('tum_siem_lang', newLang);
@@ -654,6 +658,7 @@ export const App: React.FC = () => {
           isOpen={isSimulatorOpen}
           onClose={() => setIsSimulatorOpen(false)}
           onAttackInjected={handleAttackInjected}
+          lang={lang}
         />
       )}
 

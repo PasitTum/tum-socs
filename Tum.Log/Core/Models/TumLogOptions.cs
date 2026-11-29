@@ -63,7 +63,7 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public int WormRetentionDays { get; set; } = 90;
 
         /// <summary>
-        /// Gets or sets the primary Stratum 1 NTP server host for time synchronization (default: 'time.navy.mi.th' / 'time.nist.gov').
+        /// Gets or sets the configured NTP server host reference recorded in audit metadata (default: 'time.navy.mi.th'; does not execute an in-process NTP client sync).
         /// </summary>
         public string NtpServerHost { get; set; } = "time.navy.mi.th";
 

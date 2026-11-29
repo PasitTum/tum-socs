@@ -3,14 +3,14 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![.NET 5.0 | 8.0 | 10.0](https://img.shields.io/badge/.NET-5.0%20%7C%208.0%20%7C%2010.0-blueviolet.svg)](https://dotnet.microsoft.com/)
-[![Compliance](https://img.shields.io/badge/Compliance-Thai%20CCA%20Sec%2026%20%7C%20PDPA%20%7C%20ISO%2027001-emerald.svg)](#)
+[![Controls](https://img.shields.io/badge/Controls-WORM%20Ledger%20%7C%20PII%20Redaction%20%7C%20RBAC-emerald.svg)](#)
 
-TUMLog is an enterprise-grade sovereign application-layer logging, compliance audit, and real-time threat defense mesh engineered for modern web applications, microservices, and financial systems.
+TUMLog is a sovereign application-layer logging, PII redaction, and threat defense SDK engineered for modern web applications, microservices, and financial systems.
 
 ## Key Capabilities
 
-- **Thai Computer Crime Act B.E. 2560 Section 26 Compliance:** Mandatory 90-day WORM immutable storage, Stratum 1 NTP reference time-stamping (`time.navy.mi.th`), and SHA-256 Merkle chain linking.
-- **ISO/IEC 27001:2022 (Annex A.12.4):** Standardized event action taxonomy (`AUTH.LOGIN`, `DATA.READ`, `DATA.EXPORT`, `SEC.PRIVILEGE_CHANGE`).
+- **Tamper-Evident WORM Ledger (Thai CCA Sec 26 Alignment):** Supports 90-day append-only WORM storage, configurable NTP reference host metadata (default `time.navy.mi.th`; host-level OS time synchronization required separately), and SHA-256 Merkle chain linking. Technical controls only; formal statutory compliance requires operational and legal verification.
+- **Event Action Taxonomy (ISO/IEC 27001 A.12.4 Alignment):** Standardized event action names (`AUTH.LOGIN`, `DATA.READ`, `DATA.EXPORT`, `SEC.PRIVILEGE_CHANGE`) supporting audit workflows.
 - **AI-Powered PII Sanitizer:** Modulo-11 Thai National ID verification & masking (`1-XXXX-XXXXX-XX-1`), Luhn PAN card masking (`4111-XXXX-XXXX-1111`), JWT token and secret token sanitization.
 - **Bidirectional Scanning:** Inbound OWASP Top 10 threat detection (SQLi, XSS, Path Traversal) + Outbound leak shield (database syntax errors, stack trace dumps, private key blocks).
 - **Automated Endpoint Discovery & PII Data Flow Matrix:** Visual catalog of all active routes, mapping sensitive data movement.
