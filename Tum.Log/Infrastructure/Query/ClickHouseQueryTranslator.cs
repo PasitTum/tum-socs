@@ -111,6 +111,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
             QueryField.ApplicationName => "application_name",
             QueryField.Environment => "environment",
             QueryField.StatusCode => "status_code",
+            QueryField.LogId => "log_id",
             QueryField.Payload => "payload_sanitized",
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, null)
         };

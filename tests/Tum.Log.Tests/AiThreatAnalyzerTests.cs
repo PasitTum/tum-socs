@@ -1003,6 +1003,172 @@ public sealed partial class AiThreatAnalyzerTests
         }
     }
 
+    // =========================================================================
+    // API key encryption at rest
+    // =========================================================================
+
+    private const string SecretKey = "sk-proj-secretkey99991234";
+
+    private static string ConfigPath(string dir) => Path.Combine(dir, "ai_provider_config.json");
+
+    private static string StoredApiKey(string dir)
+        => JsonDocument.Parse(File.ReadAllText(ConfigPath(dir))).RootElement.GetProperty("apiKey").GetString() ?? string.Empty;
+
+    private static void SetStoredApiKey(string dir, string value)
+    {
+        var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(ConfigPath(dir)))!;
+        node["apiKey"] = value;
+        File.WriteAllText(ConfigPath(dir), node.ToJsonString());
+    }
+
+    private static Task SaveKeyedConfig(AiThreatAnalyzerService service, string? apiKey = SecretKey, string model = "m")
+        => service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+        {
+            Enabled = true,
+            Provider = "openai-compatible",
+            BaseUrl = "https://llm.example.com",
+            Model = model,
+            ApiKey = apiKey
+        });
+
+    [Fact]
+    public async Task Api_Key_Is_Encrypted_At_Rest_And_Survives_A_Restart()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            await SaveKeyedConfig(CreateService(dir));
+
+            string json = File.ReadAllText(ConfigPath(dir));
+            Assert.DoesNotContain(SecretKey, json);
+            Assert.StartsWith("v1:", StoredApiKey(dir));
+            Assert.True(File.Exists(Path.Combine(dir, "ai_key_encryption.key")));
+
+            var restarted = CreateService(dir).GetConfig();
+            Assert.True(restarted.HasApiKey);
+            Assert.EndsWith("1234", restarted.ApiKeyMasked);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Legacy_Plaintext_Key_Is_Loaded_And_Rewritten_Encrypted()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            await SaveKeyedConfig(CreateService(dir));
+            SetStoredApiKey(dir, SecretKey);                       // what an older version wrote
+
+            var config = CreateService(dir).GetConfig();
+
+            Assert.True(config.HasApiKey);
+            Assert.StartsWith("v1:", StoredApiKey(dir));
+            Assert.DoesNotContain(SecretKey, File.ReadAllText(ConfigPath(dir)));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task An_Undecryptable_Key_Fails_Closed_And_Is_Kept_Until_Replaced_Or_Cleared()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            await SaveKeyedConfig(CreateService(dir));
+            string stored = StoredApiKey(dir);
+
+            // A different encryption key (rotated or lost): the stored key is unusable, not silently replaced.
+            var wrongKey = new Dictionary<string, string?> { ["TUM_AI_KEY_ENCRYPTION_KEY"] = Convert.ToBase64String(new byte[32]) };
+            var service = CreateService(dir, configValues: wrongKey);
+            Assert.False(service.GetConfig().HasApiKey);
+
+            await SaveKeyedConfig(service, apiKey: null, model: "other-model");   // unrelated change keeps the stored value
+            Assert.Equal(stored, StoredApiKey(dir));
+
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = false,
+                Provider = "openai-compatible",
+                BaseUrl = "https://llm.example.com",
+                Model = "other-model",
+                ClearApiKey = true
+            });
+            Assert.Equal(string.Empty, StoredApiKey(dir));
+
+            // An altered ciphertext is rejected the same way.
+            await SaveKeyedConfig(CreateService(dir));
+            string tampered = StoredApiKey(dir);
+            SetStoredApiKey(dir, tampered[..^4] + (tampered[^4] == 'A' ? "B" : "A") + tampered[^3..]);
+            Assert.False(CreateService(dir).GetConfig().HasApiKey);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task An_Unreadable_Key_Blocks_Calls_And_Stays_Bound_To_Its_Destination()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            await SaveKeyedConfig(CreateService(dir));
+            var wrongKey = new Dictionary<string, string?> { ["TUM_AI_KEY_ENCRYPTION_KEY"] = Convert.ToBase64String(new byte[32]) };
+            var service = CreateService(dir, configValues: wrongKey);
+
+            await Assert.ThrowsAsync<AiProviderUnconfiguredException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+            await Assert.ThrowsAsync<AiProviderUnconfiguredException>(() => service.TestConnectionAsync());
+            var testResult = Assert.IsType<ObjectResult>(await new AiController(service).TestConnection(null, CancellationToken.None));
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, testResult.StatusCode);   // handled, not a 500
+
+            // Re-pointing the endpoint without a new key would hand the old ciphertext to the new host later.
+            var moved = await Assert.ThrowsAsync<AiProviderValidationException>(() => service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "openai-compatible",
+                BaseUrl = "https://attacker.example.net",
+                Model = "m"
+            }));
+            Assert.Contains("bound to the provider and endpoint", moved.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task An_Empty_Environment_Key_Falls_Back_To_The_Configured_Key()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string configured = Convert.ToBase64String(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
+            var emptyEnv = new Dictionary<string, string?> { ["TUM_AI_KEY_ENCRYPTION_KEY"] = "", ["Siem:Ai:KeyEncryptionKey"] = configured };
+            await SaveKeyedConfig(CreateService(dir, configValues: emptyEnv));
+
+            Assert.False(File.Exists(Path.Combine(dir, "ai_key_encryption.key")));
+            var reloaded = CreateService(dir, configValues: new Dictionary<string, string?> { ["Siem:Ai:KeyEncryptionKey"] = configured });
+            Assert.True(reloaded.GetConfig().HasApiKey);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
     [Theory]
     [InlineData("critical", "medium", "Critical", "Medium")]
     [InlineData("CATASTROPHIC", "very sure", "Unknown", "Low")]

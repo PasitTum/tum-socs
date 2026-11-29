@@ -11,6 +11,11 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Alerts;
+using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Endpoint;
 using Tum.Siem.Domain.Entities.Operations;
@@ -28,18 +33,24 @@ public sealed class EndpointDepthController : ControllerBase
 {
     private readonly IAgentFleetService _agentFleet;
     private readonly IEndpointDepthService _depthService;
+    private readonly IEventIngestionPipeline? _pipeline;
+    private readonly IAlertDispatcher? _alerts;
 
     public EndpointDepthController(
         IAgentFleetService agentFleet,
-        IEndpointDepthService depthService)
+        IEndpointDepthService depthService,
+        IEventIngestionPipeline? pipeline = null,
+        IAlertDispatcher? alerts = null)
     {
         _agentFleet = agentFleet ?? throw new ArgumentNullException(nameof(agentFleet));
         _depthService = depthService ?? throw new ArgumentNullException(nameof(depthService));
+        _pipeline = pipeline;
+        _alerts = alerts;
     }
 
     [AllowAnonymous]
     [HttpPost("/api/agents/{agentId}/inventory")]
-    public IActionResult IngestInventory(string agentId, [FromBody] AgentInventoryReportRequest? request)
+    public async Task<IActionResult> IngestInventory(string agentId, [FromBody] AgentInventoryReportRequest? request, CancellationToken cancellationToken = default)
     {
         var agent = AuthenticateAgent(agentId, out IActionResult? errorResult);
         if (errorResult != null || agent == null)
@@ -57,8 +68,70 @@ public sealed class EndpointDepthController : ControllerBase
             });
         }
 
-        return Ok(_depthService.SaveInventory(agent.AgentId, agent.Hostname, request));
+        var previous = _depthService.GetInventory(agent.AgentId);
+        var snapshot = _depthService.SaveInventory(agent.AgentId, agent.Hostname, request);
+        await ReportNewAiRuntimesAsync(previous, snapshot, cancellationToken);
+        return Ok(snapshot);
     }
+
+    /// <summary>
+    /// Seals each AI runtime finding that is new since this agent's previous report as SIEM telemetry, and raises an
+    /// alert for an exposed one. Unchanged findings are not re-reported on every inventory cycle. Best effort: a
+    /// failure here never rejects the agent's inventory.
+    /// </summary>
+    private async Task ReportNewAiRuntimesAsync(AgentInventorySnapshotDto? previous, AgentInventorySnapshotDto current, CancellationToken cancellationToken)
+    {
+        var known = new HashSet<string>((previous?.AiRuntimeFindings ?? Array.Empty<AiShadowItFindingDto>()).Select(Key), StringComparer.Ordinal);
+        foreach (var finding in current.AiRuntimeFindings.Where(f => !known.Contains(Key(f))))
+        {
+            // Separate best-effort boundaries: a telemetry failure must not cost the alert, nor the other way round.
+            try
+            {
+                if (_pipeline != null)
+                {
+                    await _pipeline.IngestAsync(new TumLogEntry
+                    {
+                        EventName = finding.Exposed ? "AI.SHADOW_IT.EXPOSED" : "AI.SHADOW_IT.DISCOVERED",
+                        Severity = finding.Severity == "High" ? "Critical" : finding.Severity == "Medium" ? "Warning" : "Information",
+                        Category = LogCategory.SecurityThreat,
+                        ApplicationName = "TUM-Agent",
+                        PayloadSanitized = $"agent={current.AgentId} host={current.Hostname} runtime={finding.Runtime} {finding.Evidence}"
+                    }, cancellationToken);
+                }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The finding stays visible in the inventory and the fleet view.
+            }
+
+            try
+            {
+                if (finding.Exposed && _alerts != null)
+                {
+                    await _alerts.DispatchAlertAsync(new AlertNotification
+                    {
+                        Title = $"Exposed AI runtime: {finding.Runtime} on {current.Hostname}",
+                        Description = $"{finding.Evidence}. Local inference and MCP endpoints are usually unauthenticated; bind to loopback or put an authenticating proxy in front.",
+                        RiskScore = finding.Severity == "High" ? 80 : 60,
+                        SeverityBand = finding.Severity == "High" ? RiskSeverityBand.High : RiskSeverityBand.Medium,
+                        ApplicationName = "TUM-Agent",
+                        StandardAction = "AI_SHADOW_IT_EXPOSED"
+                    }, cancellationToken);
+                }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Best effort, as above.
+            }
+        }
+
+        // Severity is part of identity: a Medium port-only finding that becomes High (process seen) is reported again.
+        static string Key(AiShadowItFindingDto f) => $"{f.Runtime}|{f.Severity}|{f.Exposed}|{f.ListenAddress}";
+    }
+
+    [Authorize(Policy = SiemPermissions.AgentsRead)]
+    [HttpGet("/api/agents/ai-runtimes")]
+    public IActionResult GetAiRuntimeFindings() => Ok(_depthService.GetAiShadowItFindings());
 
     [AllowAnonymous]
     [HttpPost("/api/agents/{agentId}/fim-snapshot")]
