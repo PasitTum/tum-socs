@@ -388,8 +388,24 @@ export interface AiThreatAnalysisResult {
   mitreTechniques: string[];
   indicatorsOfCompromise: string[];
   recommendedActions: string[];
+  /** AI-recommended containment, pending analyst approval (never executed from model output). */
+  containmentProposals?: ContainmentProposal[];
   suggestedRuleYaml?: string | null;
   rawModelOutput: string;
 }
 
 
+
+export interface ContainmentProposal {
+  id: string;
+  action: 'isolate-host' | 'revoke-session' | 'block-indicator' | string;
+  target: string;
+  reason: string;
+  status: string;
+  recommendationDigest: string;
+  blastRadius: string;
+  blastRadiusEventCount: number;
+  decidedBy?: string | null;
+  justification?: string | null;
+  outcome?: string | null;
+}

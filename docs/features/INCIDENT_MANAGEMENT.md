@@ -40,3 +40,19 @@ Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormaliz
 ## 3. Automated Containment Boundaries (`PLANNED`)
 
 Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine webhooks, SLA escalation timers, and multi-tenant case isolation) are **`PLANNED`** and not yet implemented in executable backend code (see [`FEATURES.md`](../FEATURES.md)).
+
+---
+
+## AI Containment Copilot & Approval Gate
+
+`POST /api/ai/analyze` may return `containmentProposals`: structured actions the model recommends (`block-indicator`, `revoke-session`, `isolate-host`). Anything else the model says is dropped, at most 10 survive, and **none is executed from model output**.
+
+| Step | Who | What is recorded |
+| :--- | :--- | :--- |
+| Proposal | the AI analysis | `pending` proposal with id, recommendation digest (SHA-256 over action, target, reason and the analysis prompt hash) and a blast-radius preview measured on recent telemetry |
+| Approve | `incidents:write` operator + justification (10-1000 chars) | runs the configured `IContainmentExecutor` (SOAR playbook) → `executed` / `execution-failed`; without an executor → `approved-awaiting-executor` (recorded, not executed) |
+| Reject | `incidents:write` operator + justification | `rejected`, no action |
+
+Every decision appends a `CONTAINMENT.APPROVED` / `CONTAINMENT.REJECTED` entry to the WORM ledger with the operator, proposal, digest, analysis prompt hash, justification and outcome. A proposal can be decided once (a second decision gets 409). Endpoints: `GET /api/containment/proposals?status=`, `POST /api/containment/proposals/{id}/approve|reject` with `{ "justification": "..." }`. The AI Analyzer view renders the proposals as Approve & Execute / Reject cards for operators with `incidents:write`.
+
+Proposals are kept in memory (2,000, decided ones evicted first); the WORM entries are the durable record. Execution backends arrive with the SOAR playbooks (TS-8).
