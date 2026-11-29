@@ -32,6 +32,20 @@ namespace Tum.Trust.Security.Tests;
 /// <summary>CISA KEV catalog sync/import and the fleet KEV urgent queue (matching, due dates, overdue ordering).</summary>
 public sealed class KevPrioritizerTests : IAsyncLifetime
 {
+    /// <summary>An IEndpointDepthService that only answers GetFleetVulnerabilitySummary.</summary>
+    public class FleetOnlyDepth : System.Reflection.DispatchProxy
+    {
+        public FleetVulnerabilitySummaryResponse Summary { get; set; } = new();
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+            => targetMethod?.Name == nameof(IEndpointDepthService.GetFleetVulnerabilitySummary) ? Summary : throw new NotSupportedException(targetMethod?.Name);
+    }
+
+    private sealed class NoHttp : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => throw new NotSupportedException();
+    }
+
     /// <summary>OSV stub: openssl has a GHSA id whose alias is a KEV CVE; curl has a CVE that is not in KEV.</summary>
     private sealed class StubCveService : IPostureAndCveService
     {
@@ -238,5 +252,30 @@ public sealed class KevPrioritizerTests : IAsyncLifetime
         Assert.NotEqual(HttpStatusCode.OK, sync.StatusCode);
         Assert.InRange(_feed.Endless.Served, 32L * 1024 * 1024, 33L * 1024 * 1024);   // stopped at the cap, not at the deadline
         Assert.Equal(1, (await _admin.GetFromJsonAsync<KevUrgentQueueResponse>("/api/vulnerabilities/kev"))!.CatalogEntryCount);
+    }
+
+    [Fact]
+    public void Findings_From_Scans_Stored_Before_Aliases_Flag_Their_Host_For_Rescan()
+    {
+        // A legacy stored finding has no "aliases" property: it deserializes to null, not to an empty list.
+        var legacy = JsonSerializer.Deserialize<AgentVulnerabilityFindingDto>(
+            "{\"AgentId\":\"a1\",\"Hostname\":\"old-01\",\"VulnerabilityId\":\"GHSA-aaaa-bbbb-cccc\"}")!;
+        Assert.Null(legacy.Aliases);
+
+        var depth = System.Reflection.DispatchProxy.Create<IEndpointDepthService, FleetOnlyDepth>();
+        ((FleetOnlyDepth)(object)depth).Summary = new FleetVulnerabilitySummaryResponse
+        {
+            Findings =
+            [
+                legacy,
+                new AgentVulnerabilityFindingDto { AgentId = "a2", Hostname = "new-01", VulnerabilityId = "GHSA-dddd-eeee-ffff", Aliases = [] },  // fresh scan, no CVE
+                new AgentVulnerabilityFindingDto { AgentId = "a3", Hostname = "cve-01", VulnerabilityId = "CVE-2026-2222" },                   // a CVE id matches directly
+            ]
+        };
+        var kev = new KevPrioritizerService(depth, new NoHttp(),
+            Microsoft.Extensions.Options.Options.Create(new Tum.Siem.Domain.Configuration.SiemServerOptions { StorageDirectory = _dir }),
+            new ConfigurationBuilder().Build(), Microsoft.Extensions.Logging.Abstractions.NullLogger<KevPrioritizerService>.Instance);
+
+        Assert.Equal(new[] { "old-01" }, kev.GetUrgentQueue().RescanRecommendedHosts);
     }
 }

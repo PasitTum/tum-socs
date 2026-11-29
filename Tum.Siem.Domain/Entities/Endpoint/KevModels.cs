@@ -60,4 +60,10 @@ public sealed record KevUrgentQueueResponse
     public int AffectedHostCount { get; init; }
     public int OverdueCount { get; init; }
     public IReadOnlyList<KevUrgentItem> Items { get; init; } = Array.Empty<KevUrgentItem>();
+
+    /// <summary>
+    /// Hosts with a non-CVE finding from a scan stored before aliases were captured: their CVE can't be matched
+    /// against KEV until the agent is rescanned.
+    /// </summary>
+    public IReadOnlyList<string> RescanRecommendedHosts { get; init; } = Array.Empty<string>();
 }
