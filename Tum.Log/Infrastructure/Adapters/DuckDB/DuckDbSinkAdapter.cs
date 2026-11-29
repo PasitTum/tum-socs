@@ -204,7 +204,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
             ValidateTableName();
 
             var sb = new StringBuilder(batch.Count * 256);
-            sb.Append($"INSERT INTO {_options.TableName} VALUES ");
+            sb.Append($"INSERT OR IGNORE INTO {_options.TableName} VALUES ");
 
             for (int i = 0; i < batch.Count; i++)
             {
@@ -313,7 +313,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.DuckDB
             {
                 using var command = _connection.CreateCommand();
                 command.Transaction = transaction;
-                command.CommandText = $@"INSERT INTO {_options.TableName} (
+                command.CommandText = $@"INSERT OR IGNORE INTO {_options.TableName} (
     log_id, timestamp, event_name, category, severity, application_name, environment,
     user_id, client_ip, request_path, http_method, status_code, execution_duration_ms,
     payload_sanitized, pii_redacted_count, tamper_proof_hash, previous_entry_hash,
