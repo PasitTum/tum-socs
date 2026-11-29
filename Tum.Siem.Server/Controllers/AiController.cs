@@ -98,6 +98,15 @@ public sealed class AiController : ControllerBase
                 $"AI connectivity test: provider={result.Provider} model={result.Model} local={result.IsLocalEndpoint} success={result.Success}");
             return Ok(result);
         }
+        catch (AiProviderUnconfiguredException ex)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+            {
+                Title = "AI Provider Unconfigured",
+                Detail = ex.Message,
+                Status = StatusCodes.Status503ServiceUnavailable
+            });
+        }
         catch (AiProviderValidationException ex)
         {
             return BadRequest(new ProblemDetails
