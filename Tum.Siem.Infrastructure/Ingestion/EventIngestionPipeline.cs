@@ -113,7 +113,6 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         return results;
     }
 
-<<<<<<< HEAD
     /// <summary>
     /// Behavioral scoring on every sealed event (before sampling could hide the cadence), attached to the response and
     /// alerted with its features.
