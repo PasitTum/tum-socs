@@ -2,10 +2,10 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-// Run with: npm run test:electron   (node --test, no extra dependencies)
+// Run with: npm run test:electron  (from Tum.Siem.Web; node --test, no extra dependencies)
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { allowedOrigins, isNavigationAllowed, windowOpenDecision } = require('./navigation-policy.cjs');
+const { allowedOrigins, isNavigationAllowed, windowOpenDecision } = require('../../Tum.Siem.Web/electron/navigation-policy.cjs');
 
 const origins = allowedOrigins('http://localhost:5173', 'http://localhost:5200');
 
