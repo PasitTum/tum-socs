@@ -222,8 +222,9 @@ export const siemApi = {
     return handleResponse<SigmaRulesSummary>(res);
   },
 
-  async registerSigmaRule(yamlContent: string): Promise<RegisterSigmaRuleResult> {
-    const res = await fetch(`${API_BASE}/sigma/rules`, {
+  async registerSigmaRule(yamlContent: string, origin?: 'ai-suggested'): Promise<RegisterSigmaRuleResult> {
+    const query = origin ? `?origin=${encodeURIComponent(origin)}` : '';
+    const res = await fetch(`${API_BASE}/sigma/rules${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain', ...getAuthHeader() },
       body: yamlContent,
