@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using Tum.Siem.Server.Middleware;
+using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Siem.Application.Ports.Detection;
 
 namespace Tum.Siem.Server.Extensions;
@@ -114,6 +115,14 @@ public static class WebApplicationExtensions
         {
             var ruleLoader = scope.ServiceProvider.GetRequiredService<ISigmaRuleLoaderService>();
             ruleLoader.LoadAllRules();
+
+            // 9. Restore correlation windows that were in progress before the restart, from the sealed ledger.
+            //    ponytail: bounded by the ledger's recent-entry window (RecentEntryCacheSize); a full-file tail scan if
+            //    a correlation timespan ever covers more events than that.
+            var storage = scope.ServiceProvider.GetRequiredService<ITamperProofLogStorage>();
+            var sigma = scope.ServiceProvider.GetRequiredService<ISigmaRuleEngine>();
+            var history = storage.GetRecentEntriesAsync(int.MaxValue).GetAwaiter().GetResult();
+            sigma.WarmUpCorrelations(history, DateTimeOffset.UtcNow);
         }
 
         return app;
