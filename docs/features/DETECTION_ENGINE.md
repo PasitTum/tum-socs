@@ -30,3 +30,20 @@
 | **Passive FIM (SHA-256)** | `IMPLEMENTED` | `Tum.Siem.Agent` computes authentic file SHA-256 hashes; `EndpointDepthService` detects hash/baseline drift. |
 | **Compliance Frameworks Evaluator** | `IMPLEMENTED` | `ComplianceFrameworksService` evaluates 5 frameworks honestly from live config, WORM integrity, audit trail, and FIM state. |
 | **Kernel eBPF Probes** | `IN_PROGRESS` | `EbpfPacketSniffer`, `EbpfFileHookMonitor`, and `EbpfFileTracingService` are user-space simulated prototypes; live kernel eBPF hooks are not active. |
+
+---
+
+## Adversarial Evasion Harness (CI gate)
+
+`AdversarialEvasionHarnessTests` runs deterministic evasion mutations against four boundaries on every test run:
+
+| Target | Seeds | Mutations | Gate |
+| :--- | :--- | :--- | :--- |
+| Sigma detection | every golden-corpus attack | case, whitespace/tab, `%20`, `+`, SQL `/**/`, zero-width, Cyrillic homoglyphs, fullwidth, HTML entities, base64 | no new bypass vs. `Fixtures/adversarial-baseline.json` |
+| `TumPiiSanitizer` | Thai ID, card, email, phone | dash/space/dot groups, fullwidth digits, zero-width, adjacent letters | zero escapes |
+| `LogText` (log forging) | CR/LF, NEL, U+2028/2029, VT, FF, ANSI, NUL | — | zero escapes |
+| SSRF guard | metadata / link-local hosts | decimal, hex, octal, IPv4-mapped, trailing dot, case | zero escapes |
+
+The baseline lists tolerated bypasses (currently only base64-wrapped payloads, left to the Sigma `base64` modifiers). A new bypass fails the build; a listed one that stops bypassing also fails, so the list only shrinks. Re-record deliberately with `TUM_ADVERSARIAL_RECORD=1`. Rates are printed per target.
+
+Hardening this harness drove: Sigma `contains` also matches an evasion-normalized form of the field (`SigmaEvasionNormalizer`: HTML/URL decode, NFKC, format characters removed, SQL comments and whitespace runs collapsed, common Cyrillic/Greek confusables folded). The raw match still applies, so normalization can only add detections. `TumPiiSanitizer` strips format characters and maps fullwidth ASCII before matching, accepts any `[ .-]` grouping and adjacent letters for Thai IDs, cards and phones, and the checksum/Luhn validation still decides.

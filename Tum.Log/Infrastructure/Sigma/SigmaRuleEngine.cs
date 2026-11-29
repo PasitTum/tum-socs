@@ -843,7 +843,14 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 switch (modifiers.Match)
                 {
                     case SigmaMatch.Contains:
-                        matchExpr = Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst);
+                        // Raw OR canonical (evasion-normalized) text: normalization can only add detections.
+                        matchExpr = Expression.OrElse(
+                            Expression.Call(propExpr, StringContainsMethod, valConst, comparisonConst),
+                            Expression.Call(
+                                Expression.Call(SigmaEvasionNormalizer.NormalizeMethod, propExpr),
+                                StringContainsMethod,
+                                Expression.Constant(SigmaEvasionNormalizer.Normalize(value), typeof(string)),
+                                comparisonConst));
                         break;
                     case SigmaMatch.StartsWith:
                         matchExpr = Expression.Call(propExpr, StringStartsWithMethod, valConst, comparisonConst);
