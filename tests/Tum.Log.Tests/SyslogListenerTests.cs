@@ -168,13 +168,16 @@ namespace Tum.Trust.Security.Tests
             var (service, pipeline) = Create(o =>
             {
                 o.TcpPort = null;
-                o.TenantSources = [new SyslogTenantSource { Cidr = "127.0.0.0/8", TenantId = "acme" }, new SyslogTenantSource { Cidr = "127.0.0.2/32", TenantId = "beta" }];
+                o.TenantSources = [new SyslogTenantSource { Cidr = "127.0.0.0/8", TenantId = "acme" }, new SyslogTenantSource { Cidr = "127.0.0.2/32", TenantId = "beta" },
+                                   new SyslogTenantSource { Cidr = "::ffff:127.0.0.3/128", TenantId = "gamma" }];   // IPv4-mapped range
             });
 
             Assert.Equal("acme", service.TenantFor(IPAddress.Parse("127.0.0.1")));
             Assert.Equal("beta", service.TenantFor(IPAddress.Parse("127.0.0.2")));                   // most specific range wins
             Assert.Equal("acme", service.TenantFor(IPAddress.Parse("::ffff:127.0.0.1")));            // dual-mode sockets
             Assert.Equal("default", service.TenantFor(IPAddress.Parse("203.0.113.9")));
+            Assert.Equal("gamma", service.TenantFor(IPAddress.Parse("127.0.0.3")));
+            Assert.Equal("gamma", service.TenantFor(IPAddress.Parse("::ffff:127.0.0.3")));
 
             await service.StartAsync(CancellationToken.None);
             try

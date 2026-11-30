@@ -1168,6 +1168,13 @@ public sealed class AuthService : IAuthService, IDisposable
             return null;
         }
 
+        if (user.TenantId != TenantIds.Default && !_tenancyEnabled)
+        {
+            // With tenancy off its tenant would route nowhere and the account would see platform data.
+            _logger.LogWarning("Authentication rejected for {Username}: tenant accounts need Siem:Tenancy:Enabled.", user.Username);
+            return null;
+        }
+
         byte[] incomingHash = HashPassword(request.Password, user.Salt);
         bool matched = CryptographicOperations.FixedTimeEquals(incomingHash, user.PasswordHash);
 
@@ -1230,7 +1237,8 @@ public sealed class AuthService : IAuthService, IDisposable
 
         // Bound to the account incarnation that logged in: a token of a deleted account (or one minted before account
         // binding existed) never authenticates a recreated account with the same username.
-        if (currentUser == null || !currentUser.IsActive || !string.Equals(payload.Aid, AccountIdOf(currentUser), StringComparison.Ordinal))
+        if (currentUser == null || !currentUser.IsActive || !string.Equals(payload.Aid, AccountIdOf(currentUser), StringComparison.Ordinal)
+            || (currentUser.TenantId != TenantIds.Default && !_tenancyEnabled))
         {
             return null;
         }

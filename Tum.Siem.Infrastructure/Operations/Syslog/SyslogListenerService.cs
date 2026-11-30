@@ -93,6 +93,12 @@ public sealed class SyslogListenerService : BackgroundService
                 throw new InvalidOperationException($"Siem:Syslog:TenantSources: '{source.TenantId}' is not a valid tenant id.");
             }
 
+            // Peers arrive as plain IPv4 (mapped ones are unmapped in TenantFor), so ::ffff:a.b.c.d/n becomes a.b.c.d/(n-96).
+            if (range.BaseAddress.IsIPv4MappedToIPv6 && range.PrefixLength >= 96)
+            {
+                range = new IPNetwork(range.BaseAddress.MapToIPv4(), range.PrefixLength - 96);
+            }
+
             parsed.Add((range, tenant));
         }
 

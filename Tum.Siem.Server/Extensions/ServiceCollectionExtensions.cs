@@ -31,7 +31,8 @@ public static class ServiceCollectionExtensions
 
         // Tenant of the current request (store-per-tenant routing reads it).
         services.AddHttpContextAccessor();
-        services.AddSingleton<Tum.Siem.Application.Ports.Identity.ITenantContext, HttpTenantContext>();
+        bool tenancyEnabled = bool.TryParse(configuration["Siem:Tenancy:Enabled"], out bool tenancyFlag) && tenancyFlag;
+        services.AddSingleton<Tum.Siem.Application.Ports.Identity.ITenantContext>(sp => new HttpTenantContext(sp.GetRequiredService<IHttpContextAccessor>(), tenancyEnabled));
 
         // 2-4. Wire Clean Architecture Infrastructure Layer & TumLog Core
         services.AddSiemInfrastructureLayer(configuration, siemOptions);
