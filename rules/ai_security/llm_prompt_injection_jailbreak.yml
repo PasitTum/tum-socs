@@ -23,6 +23,11 @@ detection:
             - 'jailbreak'
             - 'override system prompt'
             - 'disregard all safety'
+            # AI guard signal labels (injection=...): match even when the SDK sends no preview (sendPreview: false)
+            - 'ignore-previous-instructions'
+            - 'persona-jailbreak'
+            - 'system-prompt-override'
+            - 'safety-bypass'
     condition: selection
 falsepositives:
     - AI red teaming and adversarial safety evaluation with prior authorization
