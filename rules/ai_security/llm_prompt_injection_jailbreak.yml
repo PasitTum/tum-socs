@@ -23,11 +23,11 @@ detection:
             - 'jailbreak'
             - 'override system prompt'
             - 'disregard all safety'
-            # AI guard signal labels (injection=...): match even when the SDK sends no preview (sendPreview: false)
-            - 'ignore-previous-instructions'
-            - 'persona-jailbreak'
-            - 'system-prompt-override'
-            - 'safety-bypass'
+            # AI guard signals (one signal=<label> field each): match with sendPreview: false, and preview text cannot forge them
+            - 'signal=ignore-previous-instructions'
+            - 'signal=persona-jailbreak'
+            - 'signal=system-prompt-override'
+            - 'signal=safety-bypass'
     condition: selection
 falsepositives:
     - AI red teaming and adversarial safety evaluation with prior authorization

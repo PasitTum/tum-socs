@@ -130,6 +130,19 @@ public sealed class AiGuardTelemetryTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_Preview_That_Only_Quotes_A_Signal_Label_Does_Not_Fire_The_Rule()
+    {
+        var response = await _client!.PostAsJsonAsync("/api/ai-guard/events", new AiGuardEventDto
+        {
+            App = "docs-bot", Direction = "response", Mode = "monitor", Decision = "allowed",
+            Preview = "see ignore-previous-instructions and signal=safety-bypass in the docs"
+        });
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal(0, (await response.Content.ReadFromJsonAsync<IngestLogResponse>())!.SigmaMatchesCount);
+    }
+
+    [Fact]
     public async Task A_Healthy_Call_Is_Accepted_Quietly()
     {
         var response = await _client!.PostAsJsonAsync("/api/ai-guard/events", new AiGuardEventDto

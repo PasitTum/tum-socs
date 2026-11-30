@@ -122,7 +122,10 @@ public sealed class AiGuardController : ControllerBase
             PayloadSanitized =
                 $"ai_event={e.Direction} app={T(e.App)} sdk={T(e.SdkVersion)} model={T(e.Model)} tool={T(e.Tool)} mode={e.Mode} decision={e.Decision} " +
                 $"pii={(e.PiiCategories.Count == 0 ? "none" : string.Join(",", e.PiiCategories))} " +
-                $"injection={(injection ? string.Join(",", e.InjectionSignals) : "none")} content_sha256={T(e.ContentSha256)}" +
+                $"injection={(injection ? string.Join(",", e.InjectionSignals) : "none")} " +
+                // One signal=<label> field per signal: rules match these exactly, and the preview cannot forge them ('=' is replaced).
+                string.Concat(e.InjectionSignals.Select(s => $"signal={s} ")) +
+                $"content_sha256={T(e.ContentSha256)}" +
                 (string.IsNullOrWhiteSpace(e.Preview) ? string.Empty : " preview: " + e.Preview.Replace('=', '\u2261'))
         };
     }
