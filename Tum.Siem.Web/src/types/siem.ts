@@ -390,6 +390,8 @@ export interface AiThreatAnalysisResult {
   recommendedActions: string[];
   suggestedRuleYaml?: string | null;
   rawModelOutput: string;
+  /** Telemetry fields withheld from the model as possible prompt injection ("logId:field (rules)"). */
+  quarantinedFields?: string[];
   /** Model citations, each verified by the server against the evidence it was sent. */
   evidenceRefs?: AiEvidenceReference[];
   /** Indicators the model reported that do not occur in the evidence (not in indicatorsOfCompromise). */
