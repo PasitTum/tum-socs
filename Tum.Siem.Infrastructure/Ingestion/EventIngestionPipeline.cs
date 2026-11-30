@@ -10,6 +10,7 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Application.Ports.Detection;
+using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Infrastructure.Detection;
 using Tum.Trust.Security.Core.Models.Risk;
@@ -31,6 +32,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly SiemServerOptions _options;
     private readonly ILogger<EventIngestionPipeline> _logger;
     private readonly IdentityRiskScorer? _identityRisk;
+    private readonly IBehavioralAnalyzer? _behavior;
     private readonly ICanaryTokenService? _canaries;
 
     public EventIngestionPipeline(
@@ -43,9 +45,11 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         ILogger<EventIngestionPipeline> logger,
         ISmartSamplingGovernor? governor = null,
         IdentityRiskScorer? identityRisk = null,
+        IBehavioralAnalyzer? behavior = null,
         ICanaryTokenService? canaries = null)
     {
         _identityRisk = identityRisk;
+        _behavior = behavior;
         _canaries = canaries;
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _sigma = sigma ?? throw new ArgumentNullException(nameof(sigma));
@@ -72,7 +76,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
             await _canaries!.ReportTriggerAsync(canary, "telemetry", processed.ClientIp, $"event {processed.LogId} {processed.EventName}", cancellationToken);
         }
 
-        return EvaluateSealed(processed);
+        return WithBehavior(processed, EvaluateSealed(processed));
     }
 
     /// <inheritdoc />
@@ -103,7 +107,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                     await _canaries!.ReportTriggerAsync(canary, "telemetry", sealedEntry.ClientIp, $"event {sealedEntry.LogId} {sealedEntry.EventName}", cancellationToken).ConfigureAwait(false);
                 }
 
-                results.Add(new IngestBatchResult(EvaluateSealed(sealedEntry), null));
+                results.Add(new IngestBatchResult(WithBehavior(sealedEntry, EvaluateSealed(sealedEntry)), null));
             }
             catch (Exception ex)
             {
@@ -112,6 +116,48 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// Behavioral scoring on every sealed event (before sampling could hide the cadence), attached to the response and
+    /// alerted with its features.
+    /// </summary>
+    private IngestLogResponse WithBehavior(TumLogEntry processed, IngestLogResponse response)
+    {
+        var findings = _behavior?.Observe(processed);
+        if (findings is not { Count: > 0 })
+        {
+            return response;
+        }
+
+        foreach (var finding in findings)
+        {
+            var alert = new AlertNotification
+            {
+                Title = $"Behavioral anomaly: {finding.Kind} from {finding.Source}",
+                Description = finding.Summary + " | " + string.Join(", ", finding.Features.Select(f => $"{f.Key}={f.Value}")),
+                RiskScore = finding.Score,
+                SeverityBand = finding.Score >= 70 ? RiskSeverityBand.High : RiskSeverityBand.Medium,
+                ClientIp = processed.ClientIp,
+                Environment = processed.Environment,
+                StandardAction = "BEHAVIORAL_" + finding.Kind.ToUpperInvariant().Replace('-', '_'),
+                TimestampUtc = processed.TimestampUtc,   // the event's time, so a backfilled event lands right on the timeline
+                LogEntry = processed
+            };
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _alertDispatcher.DispatchAlertAsync(alert);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch behavioral alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
+                }
+            }, CancellationToken.None);
+        }
+
+        return response with { BehavioralFindings = findings };
     }
 
     private Tum.Siem.Domain.Entities.Detection.CanaryTokenDto? FindCanary(TumLogEntry entry)
