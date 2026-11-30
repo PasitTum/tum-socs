@@ -53,8 +53,18 @@ public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCou
                 throw new InvalidOperationException($"Invalid tenant id '{tenant}'.");
             }
 
-            return _chains.GetOrAdd(tenant, t => new Lazy<TamperProofLogChain>(
-                () => new TamperProofLogChain(_options.WithStorageDirectory(TenantDirectory(_options.StorageDirectory, t))))).Value;
+            var chain = _chains.GetOrAdd(tenant, t => new Lazy<TamperProofLogChain>(
+                () => new TamperProofLogChain(_options.WithStorageDirectory(TenantDirectory(_options.StorageDirectory, t)))));
+            try
+            {
+                return chain.Value;
+            }
+            catch
+            {
+                // Lazy caches the exception: drop exactly this entry so the next call retries once storage recovers.
+                _chains.TryRemove(new KeyValuePair<string, Lazy<TamperProofLogChain>>(tenant, chain));
+                throw;
+            }
         }
     }
 
@@ -77,4 +87,7 @@ public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCou
 
     public Task ResetGenesisForAdminPurgeAsync(CancellationToken cancellationToken = default)
         => Current.ResetGenesisForAdminPurgeAsync(cancellationToken);
+
+    /// <summary>The whole verified chain (correlation warm-up), not the interface default's recent window.</summary>
+    public IEnumerable<TumLogEntry> ReadSealedEntries() => Current.ReadSealedEntries();
 }

@@ -11,6 +11,8 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Threading.Tasks;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Infrastructure.Logging;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
@@ -159,6 +161,68 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("Siem:Tenancy:Enabled", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "plain.user", tenantId: null, AdminUserRoles.SocAnalyst)).StatusCode);
+    }
+
+    [Fact]
+    public async Task With_Tenancy_Off_A_Tenant_Scope_Still_Writes_To_The_Default_Ledger()
+    {
+        await StartAsync(tenancyEnabled: false);
+        var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        using (Tum.Siem.Domain.Entities.Identity.TenantScope.Use("acme"))   // e.g. a syslog sender in a TenantSources range
+        {
+            await storage.AppendEntryAsync(new TumLogEntry { EventName = "MAPPED.SENDER", PayloadSanitized = "x" });
+        }
+
+        Assert.False(Directory.Exists(Path.Combine(_dir, "tenants", "acme")));
+        Assert.Contains(await storage.GetRecentEntriesAsync(50), e => e.EventName == "MAPPED.SENDER");
+    }
+
+    [Fact]
+    public async Task Tenant_Accounts_Cannot_Sign_In_Or_Use_Old_Tokens_Once_Tenancy_Is_Off()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+        var oldToken = acme.DefaultRequestHeaders.Authorization;
+        await _app!.StopAsync();
+        await _app.DisposeAsync();
+
+        await StartAsync(tenancyEnabled: false);   // same storage directory and signing key
+        using var anonymous = new HttpClient { BaseAddress = new Uri(_app.Urls.First()) };
+        var login = await anonymous.PostAsJsonAsync("/api/auth/login", new LoginRequest { Username = "acme.admin", Password = "TenantUser!2026" });
+        Assert.False(login.IsSuccessStatusCode);
+
+        anonymous.DefaultRequestHeaders.Authorization = oldToken;
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/logs/live?limit=5")).StatusCode);
+    }
+
+    [Fact]
+    public async Task The_Routed_Ledger_Streams_The_Whole_Tenant_Chain_And_Retries_A_Failed_Open()
+    {
+        Directory.CreateDirectory(_dir);
+        var options = new TumLogOptions { StorageDirectory = _dir, RecentEntryCacheSize = 2 };
+        var tenant = new FixedTenant("acme");
+        var ledger = new Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger(new TamperProofLogChain(options), options, tenant);
+
+        // A file where the tenant directory should be: opening the chain fails...
+        Directory.CreateDirectory(Path.Combine(_dir, "tenants"));
+        string blocker = Path.Combine(_dir, "tenants", "acme");
+        File.WriteAllText(blocker, "not a directory");
+        Assert.ThrowsAny<Exception>(() => ledger.Current);
+
+        // ...and works once storage is fixed, without a restart.
+        File.Delete(blocker);
+        for (int i = 0; i < 5; i++)
+        {
+            await ledger.AppendEntryAsync(new TumLogEntry { EventName = $"E{i}", PayloadSanitized = "x" });
+        }
+
+        Assert.Equal(5, ledger.ReadSealedEntries().Count());   // more than RecentEntryCacheSize: the full chain
+    }
+
+    private sealed class FixedTenant(string id) : Tum.Siem.Application.Ports.Identity.ITenantContext
+    {
+        public string TenantId => id;
     }
 
     [Fact]

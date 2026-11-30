@@ -7,15 +7,23 @@ using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Authentication;
 
-/// <summary>The authenticated caller's tenant claim; "default" for anonymous requests and work outside a request.</summary>
+/// <summary>
+/// The authenticated caller's tenant claim; "default" for anonymous requests and work outside a request, and always
+/// "default" while Siem:Tenancy:Enabled is off (no tenant-aware service may then pick another tenant).
+/// </summary>
 public sealed class HttpTenantContext : ITenantContext
 {
     private readonly IHttpContextAccessor _http;
+    private readonly bool _enabled;
 
-    public HttpTenantContext(IHttpContextAccessor http) => _http = http ?? throw new ArgumentNullException(nameof(http));
+    public HttpTenantContext(IHttpContextAccessor http, bool enabled = true)
+    {
+        _http = http ?? throw new ArgumentNullException(nameof(http));
+        _enabled = enabled;
+    }
 
     public string TenantId
-        => TenantScope.Current ?? (_http.HttpContext?.User.FindFirst(BearerAuthenticationDefaults.TenantClaimType)?.Value is { Length: > 0 } tenant
+        => !_enabled ? TenantIds.Default : TenantScope.Current ?? (_http.HttpContext?.User.FindFirst(BearerAuthenticationDefaults.TenantClaimType)?.Value is { Length: > 0 } tenant
             ? tenant
             : TenantIds.Default);
 }
