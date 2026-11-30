@@ -138,4 +138,114 @@ public sealed class AwsEc2FleetProvisionerTests
             return new HttpClient(handler);
         }
     }
+
+    [Theory]
+    [InlineData("c7i.metal-24xl")]
+    [InlineData("t3.micro")]
+    public async Task Hyphenated_Instance_Sizes_Are_Accepted(string type)
+    {
+        using var ec2 = new LaggingEc2(hiddenDescribes: 0);
+        var provisioner = new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1", AllowedInstanceTypes = [type] });
+
+        var result = await provisioner.ScaleAsync(new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "f", DesiredReplicas = 1, InstanceType = type }, CancellationToken.None);
+
+        Assert.True(result.Success, result.Message);
+    }
+
+    [Fact]
+    public async Task Launches_Describe_Does_Not_Show_Yet_Still_Count_So_Nothing_Is_Launched_Twice()
+    {
+        using var ec2 = new LaggingEc2(hiddenDescribes: 3);   // new instances stay invisible for 3 Describe calls
+        var provisioner = new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1" });
+        var request = new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "lag", DesiredReplicas = 3, InstanceType = "t3.micro" };
+
+        var first = await provisioner.ScaleAsync(request, CancellationToken.None);
+        Assert.True(first.Success, first.Message);
+        Assert.Equal((0, 3), (first.PreviousReplicas, first.CurrentReplicas));
+
+        var again = await provisioner.ScaleAsync(request, CancellationToken.None);
+        Assert.Equal((3, 3), (again.PreviousReplicas, again.CurrentReplicas));
+        Assert.Equal(3, ec2.Launched);
+
+        var down = await provisioner.ScaleAsync(request with { DesiredReplicas = 1 }, CancellationToken.None);
+        Assert.Equal((3, 1), (down.PreviousReplicas, down.CurrentReplicas));
+    }
+
+    [Fact]
+    public async Task Overlapping_Calls_For_One_Fleet_Do_Not_Exceed_The_Desired_Count()
+    {
+        using var ec2 = new LaggingEc2(hiddenDescribes: 0, delay: TimeSpan.FromMilliseconds(50));
+        var provisioner = new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1" });
+        var request = new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "race", DesiredReplicas = 20, InstanceType = "t3.micro" };
+
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => provisioner.ScaleAsync(request, CancellationToken.None)));
+
+        Assert.Equal(20, ec2.Launched);
+    }
+
+    /// <summary>In-memory EC2 whose Describe hides new instances for a few calls, like EC2's eventual consistency.</summary>
+    private sealed class LaggingEc2(int hiddenDescribes, TimeSpan delay = default)
+        : AmazonEC2Client(new BasicAWSCredentials("x", "y"), new AmazonEC2Config { ServiceURL = "http://127.0.0.1:9", MaxErrorRetry = 0 })
+    {
+        private readonly List<(Instance Instance, int HiddenFor)> _all = new();
+        private int _next;
+
+        public int Launched { get; private set; }
+
+        public override async Task<RunInstancesResponse> RunInstancesAsync(RunInstancesRequest request, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(delay, cancellationToken);
+            var made = Enumerable.Range(0, request.MaxCount ?? 0).Select(_ => new Instance
+            {
+                InstanceId = $"i-{++_next:x8}",
+                LaunchTime = DateTime.UtcNow.AddSeconds(_next),
+                State = new InstanceState { Name = InstanceStateName.Running },
+                Tags = request.TagSpecifications[0].Tags
+            }).ToList();
+            lock (_all)
+            {
+                _all.AddRange(made.Select(i => (i, hiddenDescribes)));
+            }
+
+            Launched += made.Count;
+            return new RunInstancesResponse { Reservation = new Reservation { Instances = made } };
+        }
+
+        public override async Task<DescribeInstancesResponse> DescribeInstancesAsync(DescribeInstancesRequest request, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(delay, cancellationToken);
+            string fleet = request.Filters.Single(f => f.Name == $"tag:{AwsEc2FleetProvisioner.FleetTag}").Values[0];
+            lock (_all)
+            {
+                var shown = new List<Instance>();
+                for (int i = 0; i < _all.Count; i++)
+                {
+                    var (instance, hidden) = _all[i];
+                    if (hidden > 0)
+                    {
+                        _all[i] = (instance, hidden - 1);
+                    }
+                    else if (instance.State.Name == InstanceStateName.Running && instance.Tags.Any(t => t.Key == AwsEc2FleetProvisioner.FleetTag && t.Value == fleet))
+                    {
+                        shown.Add(instance);
+                    }
+                }
+
+                return new DescribeInstancesResponse { Reservations = [new Reservation { Instances = shown }] };
+            }
+        }
+
+        public override Task<TerminateInstancesResponse> TerminateInstancesAsync(TerminateInstancesRequest request, CancellationToken cancellationToken = default)
+        {
+            lock (_all)
+            {
+                foreach (var (instance, _) in _all.Where(x => request.InstanceIds.Contains(x.Instance.InstanceId)))
+                {
+                    instance.State = new InstanceState { Name = InstanceStateName.Terminated };
+                }
+            }
+
+            return Task.FromResult(new TerminateInstancesResponse());
+        }
+    }
 }
