@@ -67,6 +67,21 @@ public sealed record AgentInventorySnapshotDto
     public IReadOnlyList<InventoryProcessDto> Processes { get; init; } = Array.Empty<InventoryProcessDto>();
     public IReadOnlyList<InventoryNetworkInterfaceDto> NetworkInterfaces { get; init; } = Array.Empty<InventoryNetworkInterfaceDto>();
     public IReadOnlyList<string> CollectionWarnings { get; init; } = Array.Empty<string>();
+
+    /// <summary>Local AI runtimes (LLM daemons, agent builders, MCP servers) found in this report.</summary>
+    public IReadOnlyList<AiShadowItFindingDto> AiRuntimeFindings { get; init; } = Array.Empty<AiShadowItFindingDto>();
+}
+
+/// <summary>An AI runtime found on an endpoint: discovered (process seen) or exposed (its port bound beyond loopback).</summary>
+public sealed record AiShadowItFindingDto
+{
+    public string AgentId { get; init; } = string.Empty;
+    public string Hostname { get; init; } = string.Empty;
+    public string Runtime { get; init; } = string.Empty;
+    public string Severity { get; init; } = "Low";
+    public bool Exposed { get; init; }
+    public string? ListenAddress { get; init; }
+    public string Evidence { get; init; } = string.Empty;
 }
 
 public sealed record AgentFimBaselineFileDto
@@ -169,6 +184,12 @@ public sealed record AgentVulnerabilityFindingDto
     public string? FixedVersion { get; init; }
     public string Summary { get; init; } = string.Empty;
     public string? ReferenceUrl { get; init; }
+
+    /// <summary>
+    /// Other ids of the same vulnerability (e.g. the CVE behind an OSV/GHSA id), for KEV matching. Null for a scan
+    /// stored before aliases were captured: such a finding is flagged for rescan rather than silently unmatched.
+    /// </summary>
+    public IReadOnlyList<string>? Aliases { get; init; }
 }
 
 public sealed record AgentVulnerabilityScanResult

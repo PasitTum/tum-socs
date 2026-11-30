@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Security.Cryptography;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -24,6 +25,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Core.Models.Alerts;
+using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
@@ -31,6 +34,8 @@ using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Application.Contracts.Persistence;
 
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Siem.Infrastructure.Security;
+
 namespace Tum.Siem.Infrastructure.Detection;
 
 /// <summary>
@@ -108,6 +113,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private readonly ITamperProofLogStorage _storage;
     private readonly ITumPiiSanitizer _piiSanitizer;
     private readonly ILogger<AiThreatAnalyzerService> _logger;
+    private readonly IAlertDispatcher? _alertDispatcher;
     private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly string _configFilePath;
     private readonly PersistedAiConfig _bootstrapConfig;
@@ -117,6 +123,29 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private bool _storeLoaded;
     private readonly AiNetworkPolicy _networkPolicy;
 
+    /// <summary>Hosts whose resolved address was validated as an allowlisted private address (locality uses this,
+    /// so response formatting never has to resolve DNS itself).</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _validatedPrivateHosts = new(StringComparer.OrdinalIgnoreCase);
+
+    // The saved BaseUrl whose host did not resolve when it was classified; retried before locality is read.
+    private volatile string? _unresolvedSavedDestination;
+    private readonly object _unresolvedDestinationLock = new();
+
+    /// <summary>Upstream calls in flight at once (<c>Ai:MaxConcurrentRequests</c>, default 4); extra calls get 503.</summary>
+    private readonly SemaphoreSlim _providerSlots;
+    private readonly int _maxConcurrentRequests;
+
+    /// <summary>Largest provider response read into memory (<c>Ai:MaxResponseBytes</c>, default 2 MiB); larger is a 502.</summary>
+    private readonly long _maxResponseBytes;
+
+    /// <summary>Associated data for the stored API key: a ciphertext cannot be replayed into another field.</summary>
+    private const string ApiKeyPurpose = "ai-provider-config:api-key";
+    private readonly SecretProtector _secretProtector;
+
+    /// <summary>A stored key that could not be decrypted: kept untouched on disk/in Postgres until replaced or cleared.</summary>
+    private string? _unreadableStoredApiKey;
+    private bool _apiKeyNeedsReencryption;
+
     public AiThreatAnalyzerService(
         IHttpClientFactory httpClientFactory,
         ITamperProofLogStorage storage,
@@ -124,8 +153,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         IOptions<SiemServerOptions> options,
         IConfiguration configuration,
         ILogger<AiThreatAnalyzerService>? logger = null,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        IAlertDispatcher? alertDispatcher = null)
     {
+        _alertDispatcher = alertDispatcher;
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _piiSanitizer = piiSanitizer ?? throw new ArgumentNullException(nameof(piiSanitizer));
@@ -141,11 +172,22 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         _configFilePath = Path.Combine(baseDir, ConfigFileName);
         _bootstrapConfig = BuildBootstrapConfig(configuration);
         _networkPolicy = AiNetworkPolicy.FromConfiguration(configuration);
+        _maxConcurrentRequests = int.TryParse(configuration["Ai:MaxConcurrentRequests"], out int slots) && slots > 0 ? slots : 4;
+        _providerSlots = new SemaphoreSlim(_maxConcurrentRequests, _maxConcurrentRequests);
+        _maxResponseBytes = long.TryParse(configuration["Ai:MaxResponseBytes"], out long maxBytes) && maxBytes > 0 ? maxBytes : 2 * 1024 * 1024;
+        _secretProtector = SecretProtector.Create(configuration, baseDir);
 
         if (_controlPlaneStore == null)
         {
             Directory.CreateDirectory(baseDir);
             _currentConfig = LoadInitialConfigFromDisk(_bootstrapConfig);
+            ClassifySavedDestination(_currentConfig.BaseUrl);
+            if (_apiKeyNeedsReencryption)
+            {
+                // Legacy plaintext key on disk: rewrite it encrypted now.
+                PersistConfigAtomically(_currentConfig, ProtectApiKey(_currentConfig.ApiKey));
+                _apiKeyNeedsReencryption = false;
+            }
         }
         else
         {
@@ -164,7 +206,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     public Task<AiProviderConfigResponse> UpdateConfigAsync(
         UpdateAiProviderConfigRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? actor = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
@@ -174,7 +217,22 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             EnsureStoreLoadedLocked();
             DateTimeOffset now = DateTimeOffset.UtcNow;
             var next = BuildValidatedConfig(request, _currentConfig, now);
-            EnsureNetworkAllowed(next.BaseUrl);
+            // A host that does not resolve yet is saved anyway; it is remembered (after the write) so locality is
+            // classified once it does.
+            bool nextResolved = EnsureNetworkAllowed(next.BaseUrl);
+
+            // A new key or an explicit clear replaces an unreadable stored key; otherwise it stays as it was, and stays
+            // bound to the destination it was entered for (it would decrypt again once the encryption key returns).
+            bool keyReplaced = request.ClearApiKey || !string.IsNullOrWhiteSpace(request.ApiKey);
+            if (!keyReplaced && _unreadableStoredApiKey != null && !IsSameKeyDestination(_currentConfig, next.Provider, next.BaseUrl))
+            {
+                throw new AiProviderValidationException(
+                    "The stored API key is bound to the provider and endpoint it was entered for. Re-enter the API key (or clear it) when changing Provider or BaseUrl.");
+            }
+
+            string? storedApiKey = next.ApiKey != null
+                ? ProtectApiKey(next.ApiKey)
+                : keyReplaced ? null : _unreadableStoredApiKey;
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertAiConfig(new ControlPlaneAiConfigRecord
@@ -184,20 +242,29 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     Provider = next.Provider,
                     BaseUrl = next.BaseUrl,
                     ModelName = next.Model,
-                    ApiKey = next.ApiKey,
+                    ApiKey = storedApiKey,
                     TimeoutSeconds = next.TimeoutSeconds,
                     Temperature = next.Temperature,
                     MaxTokens = next.MaxTokens,
-                    UpdatedBy = "admin",
+                    UpdatedBy = string.IsNullOrWhiteSpace(actor) ? "unknown" : actor,
                     UpdatedAtUtc = now
                 });
             }
             else
             {
-                PersistConfigAtomically(next);
+                PersistConfigAtomically(next, storedApiKey);
+            }
+
+            if (keyReplaced)
+            {
+                _unreadableStoredApiKey = null;
             }
 
             _currentConfig = next;
+            lock (_unresolvedDestinationLock)
+            {
+                _unresolvedSavedDestination = nextResolved ? null : next.BaseUrl;
+            }
             _logger.LogInformation(
                 "AI provider configuration updated: provider={Provider}, model={Model}, enabled={Enabled}, local={IsLocal}",
                 LogText.Sanitize(next.Provider),
@@ -220,6 +287,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             effectiveConfig = overrideRequest != null
                 ? BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc)
                 : _currentConfig;
+
+            // Checked with the config it belongs to: a key replaced right after capture must not let a stale,
+            // key-less config through.
+            bool usesStoredKey = overrideRequest == null || (!overrideRequest.ClearApiKey && string.IsNullOrWhiteSpace(overrideRequest.ApiKey));
+            if (usesStoredKey)
+            {
+                EnsureStoredKeyReadable();
+            }
         }
 
         string endpoint = ResolveCompletionEndpoint(effectiveConfig.Provider, effectiveConfig.BaseUrl, effectiveConfig.Model);
@@ -285,7 +360,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 TestedAtUtc = DateTimeOffset.UtcNow
             };
         }
-        catch (AiProviderUpstreamException ex)
+        catch (AiProviderUpstreamException ex) when (!ex.IsLimit)
         {
             sw.Stop();
             return new AiConnectionTestResponse
@@ -304,7 +379,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     public async Task<AiThreatAnalysisResponse> AnalyzeAsync(
         AnalyzeAttackRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? actor = null)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -313,6 +389,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             EnsureStoreLoadedLocked();
             config = _currentConfig;
+
+            // Under the same lock as the capture: a key replaced right after it must not let a stale, key-less
+            // config through.
+            EnsureStoredKeyReadable();
         }
 
         if (!IsConfigured(config))
@@ -343,6 +423,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
 
         List<SanitizedTelemetryEvent> sanitizedEvents = await CollectAndSanitizeEventsAsync(request, mode, cancellationToken).ConfigureAwait(false);
+        var quarantinedFields = new List<string>();
+        var originalEvents = sanitizedEvents;
+        sanitizedEvents = sanitizedEvents.Select(e => QuarantineInjectedFields(e, quarantinedFields)).ToList();
+        if (quarantinedFields.Count > 0)
+        {
+            await RaiseQuarantineAlertAsync(originalEvents, sanitizedEvents, quarantinedFields, cancellationToken).ConfigureAwait(false);
+        }
 
         string? sanitizedQuestion = string.IsNullOrWhiteSpace(request.CustomQuestion)
             ? null
@@ -350,6 +437,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         string systemPrompt = BuildSystemPrompt(language);
         string userPrompt = BuildUserPrompt(sanitizedEvents, sanitizedQuestion, language);
+
+        // Every untrusted field went through SanitizeUntrustedText; verify the assembled prompt anyway and never send
+        // one that still carries a credential pattern.
+        bool piiSanitizedBeforeSend = !AiEgressRedactor.ContainsSecret(userPrompt);
+        if (!piiSanitizedBeforeSend)
+        {
+            throw new AiProviderValidationException("Analysis aborted: the prompt still contained a credential pattern after redaction.");
+        }
 
         var sw = Stopwatch.StartNew();
         string rawModelOutput = await InvokeProviderAsync(
@@ -360,18 +455,26 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             cancellationToken).ConfigureAwait(false);
         sw.Stop();
 
-        var analysis = ParseModelAnalysisOutput(
+        var parsed = ParseModelAnalysisOutput(
             rawModelOutput,
             config,
             sanitizedEvents.Count,
-            sw.ElapsedMilliseconds);
+            sw.ElapsedMilliseconds,
+            piiSanitizedBeforeSend) with { QuarantinedFields = quarantinedFields };
+        var grounded = AiEvidenceGrounding.Apply(
+            parsed,
+            sanitizedEvents.Select(ToGroundingEvidence).ToList());
+        var analysis = grounded with
+        {
+            PromptSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(systemPrompt + "\n" + userPrompt))).ToLowerInvariant()
+        };
 
         if (_controlPlaneStore != null)
         {
             _controlPlaneStore.AppendAiHistory(new ControlPlaneAiHistoryRecord
             {
                 AnalysisId = Guid.NewGuid(),
-                RequestedBy = "system",
+                RequestedBy = string.IsNullOrWhiteSpace(actor) ? "system" : actor,
                 Mode = mode,
                 TargetLogId = string.IsNullOrWhiteSpace(request.LogId) ? null : request.LogId.Trim(),
                 Provider = analysis.Provider,
@@ -439,6 +542,84 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         return results;
     }
 
+    /// <summary>
+    /// SIEM alert for an indirect prompt-injection attempt found in telemetry (MITRE ATLAS AML.T0051.001). Best effort:
+    /// a dispatch failure is logged and never blocks the analysis, which already withholds the field.
+    /// </summary>
+    private async Task RaiseQuarantineAlertAsync(
+        IReadOnlyList<SanitizedTelemetryEvent> original,
+        IReadOnlyList<SanitizedTelemetryEvent> quarantined,
+        IReadOnlyList<string> fields,
+        CancellationToken cancellationToken)
+    {
+        if (_alertDispatcher == null)
+        {
+            return;
+        }
+
+        // The source of the first event that carried an injection (its original, pre-placeholder address).
+        int first = Enumerable.Range(0, quarantined.Count).FirstOrDefault(i => original[i] != quarantined[i]);
+        // From the quarantined copy: an address field that was itself an injection is a placeholder there, never raw text.
+        string clientIp = quarantined.Count > 0 ? quarantined[first].ClientIp : string.Empty;
+        try
+        {
+            await _alertDispatcher.DispatchAlertAsync(new AlertNotification
+            {
+                Title = "AI Prompt Injection Quarantined",
+                Description = $"Indirect prompt injection found in telemetry was withheld from the AI provider: {string.Join("; ", fields)}. The sealed record is unchanged.",
+                RiskScore = 60,
+                SeverityBand = RiskSeverityBand.Medium,
+                ClientIp = string.IsNullOrWhiteSpace(clientIp) || clientIp.StartsWith("[QUARANTINED", StringComparison.Ordinal) ? "0.0.0.0" : clientIp,
+                StandardAction = "AI_PROMPT_INJECTION_QUARANTINED",
+                MitreTechniques = ["AML.T0051.001 - LLM Prompt Injection: Indirect"]
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to dispatch the AI prompt-injection quarantine alert.");
+        }
+    }
+
+    /// <summary>
+    /// Replaces, in the prompt copy only, every field that looks like indirect prompt injection with a placeholder, and
+    /// records and logs each one (the sealed record in storage is never modified).
+    /// </summary>
+    private SanitizedTelemetryEvent QuarantineInjectedFields(SanitizedTelemetryEvent e, List<string> report)
+    {
+        string? Check(string? value, string field)
+        {
+            var rules = PromptInjectionInspector.Inspect(value);
+            if (rules.Count == 0)
+            {
+                return value;
+            }
+
+            string where = $"{e.LogId ?? "inline"}:{field} ({string.Join(", ", rules)})";
+            report.Add(where);
+            _logger.LogWarning(
+                "AI_PROMPT_INJECTION_QUARANTINED {Location}: field withheld from the AI provider; the stored record is unchanged.",
+                LogText.Sanitize(where));
+            return PromptInjectionInspector.Placeholder(rules, value!.Length);
+        }
+
+        return e with
+        {
+            EventName = Check(e.EventName, "eventName")!,
+            Category = Check(e.Category, "category")!,
+            Severity = Check(e.Severity, "severity")!,
+            ClientIp = Check(e.ClientIp, "clientIp")!,
+            HttpMethod = Check(e.HttpMethod, "httpMethod"),
+            RequestPath = Check(e.RequestPath, "requestPath"),
+            PayloadSanitized = Check(e.PayloadSanitized, "payloadSanitized")!,
+            TamperProofHash = Check(e.TamperProofHash, "tamperProofHash")
+        };
+    }
+    /// <summary>The event as the model saw it: every field it was sent, for indicator matching.</summary>
+    private static GroundingEvidence ToGroundingEvidence(SanitizedTelemetryEvent e) => new(
+        e.LogId,
+        e.TimestampUtc,
+        string.Join("\n", e.LogId, e.EventName, e.Category, e.Severity, e.ClientIp, e.HttpMethod, e.RequestPath, e.PayloadSanitized, e.TamperProofHash));
+
     private SanitizedTelemetryEvent SanitizeInlineEvent(AnalyzeInlineEventDto dto) => new()
     {
         LogId = null,
@@ -474,7 +655,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return string.Empty;
         }
 
-        var (sanitized, _) = _piiSanitizer.SanitizeText(input);
+        // The mandatory egress profile runs on the raw input first: the site sanitizer's JSON secret rule stops at an
+        // escaped quote and would leave the tail of a value behind. Then site policy (it may add masking rules), then
+        // the egress profile again over whatever site policy produced. Runtime masking toggles cannot switch it off.
+        var (sanitized, _) = _piiSanitizer.SanitizeText(AiEgressRedactor.Redact(input));
+        sanitized = AiEgressRedactor.Redact(sanitized);
         return UntrustedDelimiterRegex.Replace(sanitized, "[REDACTED_DELIMITER]");
     }
 
@@ -500,8 +685,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             "  \"mitreTechniques\": [\"T1190 - Exploit Public-Facing Application\"],\n" +
             "  \"indicatorsOfCompromise\": [\"185.220.101.5\"],\n" +
             "  \"recommendedActions\": [\"action 1\"],\n" +
-            "  \"suggestedRuleYaml\": \"optional Sigma YAML string or null\"\n" +
-            "}";
+            "  \"suggestedRuleYaml\": \"optional Sigma YAML string or null\",\n" +
+            "  \"evidenceRefs\": [{\"logId\": \"logId of an event in the evidence\", \"timestampUtc\": \"that event's timestampUtc\", \"claim\": \"the statement it supports\"}]\n" +
+            "}\n" +
+            "Ground every claim: cite the logId (and timestampUtc) of the evidence event(s) behind it in evidenceRefs, and list only " +
+            "indicatorsOfCompromise that appear verbatim in the evidence. Never invent logIds, timestamps or indicators; the server " +
+            "verifies every citation against the evidence and flags anything ungrounded.";
     }
 
     private static string BuildUserPrompt(
@@ -524,7 +713,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         sb.AppendLine("<untrusted_telemetry_evidence>");
         sb.AppendLine(evidenceJson);
         sb.AppendLine("</untrusted_telemetry_evidence>");
-        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml.");
+        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml, evidenceRefs.");
         return sb.ToString();
     }
 
@@ -539,6 +728,33 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         ValidateBaseUrl(config.BaseUrl, !string.IsNullOrWhiteSpace(config.ApiKey));
         string endpoint = ResolveCompletionEndpoint(config.Provider, config.BaseUrl, config.Model);
 
+        // Bound concurrent upstream calls (token/billing exhaustion): fail fast instead of queueing.
+        if (!_providerSlots.Wait(0, CancellationToken.None))
+        {
+            throw new AiProviderUpstreamException(
+                503,
+                $"AI provider is busy ({_maxConcurrentRequests} requests in flight); retry shortly.",
+                isLimit: true);
+        }
+
+        try
+        {
+            return await InvokeProviderCoreAsync(config, endpoint, systemPrompt, userPrompt, maxTokens, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _providerSlots.Release();
+        }
+    }
+
+    private async Task<string> InvokeProviderCoreAsync(
+        PersistedAiConfig config,
+        string endpoint,
+        string systemPrompt,
+        string userPrompt,
+        int maxTokens,
+        CancellationToken cancellationToken)
+    {
         using var request = BuildProviderHttpRequest(config, endpoint, systemPrompt, userPrompt, maxTokens);
         var client = _httpClientFactory.CreateClient(HttpClientName);
 
@@ -548,7 +764,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeoutCts.Token).ConfigureAwait(false);
+            // Headers only: the body is read below with a size cap, never buffered whole by HttpClient.
+            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -567,7 +784,26 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         using (response)
         {
-            string responseBody = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            string responseBody;
+            try
+            {
+                responseBody = await ReadBoundedAsync(response.Content, _maxResponseBytes, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new AiProviderUpstreamException(
+                    503,
+                    $"AI provider '{config.Provider}' timed out after {config.TimeoutSeconds} seconds.",
+                    ex);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                // Headers-first reads surface a dropped connection here (HttpIOException), not inside SendAsync.
+                throw new AiProviderUpstreamException(
+                    503,
+                    $"AI provider '{config.Provider}' closed the connection while sending its response.",
+                    ex);
+            }
 
             if (!response.IsSuccessStatusCode)
             {
@@ -582,7 +818,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     "AI provider {Provider} returned HTTP {Status}: {Snippet}",
                     LogText.Sanitize(config.Provider),
                     (int)response.StatusCode,
-                    LogText.Sanitize(SanitizeErrorSnippet(redactedBody)));
+                    LogText.Sanitize(SanitizeErrorSnippet(AiEgressRedactor.Redact(redactedBody)))); // credentials too (CWE-532)
                 throw new AiProviderUpstreamException(
                     statusCode,
                     $"AI provider '{config.Provider}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}). Details are in the server log.");
@@ -590,6 +826,48 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
             return ExtractModelText(config.Provider, responseBody);
         }
+    }
+
+    /// <summary>Reads at most <paramref name="maxBytes"/> of the body; a larger (or larger-announced) body is a 502.</summary>
+    private static async Task<string> ReadBoundedAsync(HttpContent content, long maxBytes, CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is long announced && announced > maxBytes)
+        {
+            throw new AiProviderUpstreamException(502, $"AI provider response of {announced} bytes exceeds the {maxBytes}-byte limit.", isLimit: true);
+        }
+
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[16 * 1024];
+        int read;
+        while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            if (buffer.Length + read > maxBytes)
+            {
+                throw new AiProviderUpstreamException(502, $"AI provider response exceeds the {maxBytes}-byte limit.", isLimit: true);
+            }
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        // Same decoding ReadAsStringAsync did: the declared charset (UTF-8 if absent or unknown), and a byte-order
+        // mark wins and is stripped.
+        Encoding encoding = Encoding.UTF8;
+        string? charset = content.Headers.ContentType?.CharSet?.Trim('"', ' ');
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try
+            {
+                encoding = Encoding.GetEncoding(charset);
+            }
+            catch (ArgumentException)
+            {
+            }
+        }
+
+        buffer.Position = 0;
+        using var reader = new StreamReader(buffer, encoding, detectEncodingFromByteOrderMarks: true);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static HttpRequestMessage BuildProviderHttpRequest(
@@ -861,7 +1139,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string model,
         bool isLocalEndpoint,
         int eventsAnalyzedCount,
-        long latencyMs)
+        long latencyMs,
+        bool piiSanitizedBeforeSend)
     {
         string cleaned = StripMarkdownCodeFences(rawModelOutput);
 
@@ -875,7 +1154,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     Provider = provider,
                     Model = model,
                     IsLocalEndpoint = isLocalEndpoint,
-                    PiiSanitizedBeforeSend = true,
+                    PiiSanitizedBeforeSend = piiSanitizedBeforeSend,
                     EventsAnalyzedCount = eventsAnalyzedCount,
                     LatencyMs = latencyMs,
                     AnalyzedAtUtc = DateTimeOffset.UtcNow,
@@ -887,6 +1166,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     IndicatorsOfCompromise = ReadStringListProperty(root, "indicatorsOfCompromise"),
                     RecommendedActions = ReadStringListProperty(root, "recommendedActions"),
                     SuggestedRuleYaml = ReadOptionalStringProperty(root, "suggestedRuleYaml"),
+                    EvidenceRefs = ReadEvidenceRefs(root, out bool refsTruncated),
+                    EvidenceRefsTruncated = refsTruncated,
                     RawModelOutput = rawModelOutput
                 };
             }
@@ -898,7 +1179,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             Provider = provider,
             Model = model,
             IsLocalEndpoint = isLocalEndpoint,
-            PiiSanitizedBeforeSend = true,
+            PiiSanitizedBeforeSend = piiSanitizedBeforeSend,
             EventsAnalyzedCount = eventsAnalyzedCount,
             LatencyMs = latencyMs,
             AnalyzedAtUtc = DateTimeOffset.UtcNow,
@@ -918,14 +1199,67 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string rawModelOutput,
         PersistedAiConfig config,
         int eventsAnalyzedCount,
-        long latencyMs) =>
+        long latencyMs,
+        bool piiSanitizedBeforeSend) =>
         ParseModelAnalysisOutput(
             rawModelOutput,
             config.Provider,
             config.Model,
             IsLocal(config.BaseUrl),
             eventsAnalyzedCount,
-            latencyMs);
+            latencyMs,
+            piiSanitizedBeforeSend);
+
+    /// <summary>The model's citations as given (unverified; <see cref="AiEvidenceGrounding"/> decides what holds).</summary>
+    private const int MaxEvidenceRefs = 100;
+
+    private static IReadOnlyList<AiEvidenceReference> ReadEvidenceRefs(JsonElement root, out bool truncated)
+    {
+        truncated = false;
+        if (!root.TryGetProperty("evidenceRefs", out var refs) || refs.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return Array.Empty<AiEvidenceReference>();   // omitted: valid (e.g. inline events have no log ids to cite)
+        }
+
+        if (refs.ValueKind != JsonValueKind.Array)
+        {
+            // Present but not an array (e.g. a bare object): kept as one unverifiable citation, never dropped.
+            return [new AiEvidenceReference { Claim = "(malformed citation container)" }];
+        }
+
+        // Only the first MaxEvidenceRefs are verified; more is reported, never silently dropped.
+        truncated = refs.GetArrayLength() > MaxEvidenceRefs;
+        var list = new List<AiEvidenceReference>();
+        foreach (var item in refs.EnumerateArray().Take(MaxEvidenceRefs))
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                // Kept as an unverifiable citation, so a malformed entry can never vanish from the grounding check.
+                list.Add(new AiEvidenceReference { Claim = "(malformed citation)" });
+                continue;
+            }
+
+            string logId = item.TryGetProperty("logId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString()!.Trim() : string.Empty;
+            DateTimeOffset? ts = null;
+            bool tsInvalid = false;
+            if (item.TryGetProperty("timestampUtc", out var t) && t.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                if (t.ValueKind == JsonValueKind.String &&
+                    DateTimeOffset.TryParse(t.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed))
+                {
+                    ts = parsed;
+                }
+                else
+                {
+                    tsInvalid = true;   // supplied but not a date: unverifiable, unlike an omitted timestamp
+                }
+            }
+            string claim = item.TryGetProperty("claim", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()!.Trim() : string.Empty;
+            list.Add(new AiEvidenceReference { LogId = logId, TimestampUtc = ts, TimestampInvalid = tsInvalid, Claim = claim });
+        }
+
+        return list;
+    }
 
     private static readonly string[] AllowedSeverities = ["Critical", "High", "Medium", "Low", "Informational"];
     private static readonly string[] AllowedConfidences = ["High", "Medium", "Low"];
@@ -1097,7 +1431,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 Provider = persisted.Provider.Trim().ToLowerInvariant(),
                 BaseUrl = (persisted.BaseUrl ?? string.Empty).Trim().TrimEnd('/'),
                 Model = (persisted.ModelName ?? string.Empty).Trim(),
-                ApiKey = persisted.ApiKey,
+                ApiKey = RevealStoredApiKey(persisted.ApiKey),
                 TimeoutSeconds = Math.Clamp(persisted.TimeoutSeconds, MinTimeoutSeconds, MaxTimeoutSeconds),
                 Temperature = Math.Clamp(persisted.Temperature, MinTemperature, MaxTemperature),
                 MaxTokens = Math.Clamp(persisted.MaxTokens, MinMaxTokens, MaxMaxTokens),
@@ -1109,7 +1443,61 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             _currentConfig = _bootstrapConfig;
         }
 
+        ClassifySavedDestination(_currentConfig.BaseUrl);
+        if (_apiKeyNeedsReencryption && persisted != null)
+        {
+            // Legacy plaintext row: store it encrypted from now on.
+            _controlPlaneStore.UpsertAiConfig(persisted with { ApiKey = ProtectApiKey(_currentConfig.ApiKey) });
+            _apiKeyNeedsReencryption = false;
+        }
         _storeLoaded = true;
+    }
+
+    /// <summary>
+    /// A stored key that cannot be decrypted blocks every provider call (keyed or not), so nothing silently runs
+    /// without the credential the administrator configured; saving a new key or clearing it lifts the block.
+    /// </summary>
+    private void EnsureStoredKeyReadable()
+    {
+        if (_unreadableStoredApiKey != null)
+        {
+            throw new AiProviderUnconfiguredException(
+                $"The stored AI provider API key cannot be decrypted (different {SecretProtector.KeyEnvironmentVariable}, or the value was altered). Restore the encryption key, or re-enter or clear the API key.");
+        }
+    }
+
+    private string? ProtectApiKey(string? apiKey)
+        => string.IsNullOrEmpty(apiKey) ? null : _secretProtector.Protect(apiKey, ApiKeyPurpose);
+
+    /// <summary>
+    /// Plaintext of a stored key. Legacy plaintext is accepted once and flagged for re-encryption. A value that does
+    /// not decrypt fails closed: every provider call is refused (see <see cref="EnsureStoredKeyReadable"/>) and the
+    /// stored value is left as is.
+    /// </summary>
+    private string? RevealStoredApiKey(string? stored)
+    {
+        _unreadableStoredApiKey = null;
+        if (string.IsNullOrEmpty(stored))
+        {
+            return null;
+        }
+
+        if (!SecretProtector.IsProtected(stored))
+        {
+            _apiKeyNeedsReencryption = true;
+            return stored;
+        }
+
+        if (_secretProtector.TryUnprotect(stored, ApiKeyPurpose, out string? plaintext))
+        {
+            return plaintext;
+        }
+
+        _unreadableStoredApiKey = stored;
+        _logger.LogError(
+            "The stored AI provider API key cannot be decrypted (different {Variable}, or the value was altered); continuing without it until a new key is saved.",
+            SecretProtector.KeyEnvironmentVariable);
+        return null;
     }
 
     private PersistedAiConfig LoadInitialConfigFromDisk(PersistedAiConfig bootstrap)
@@ -1127,6 +1515,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             {
                 return persisted with
                 {
+                    ApiKey = RevealStoredApiKey(persisted.ApiKey),
                     Provider = persisted.Provider.Trim().ToLowerInvariant(),
                     BaseUrl = (persisted.BaseUrl ?? string.Empty).Trim().TrimEnd('/'),
                     Model = (persisted.Model ?? string.Empty).Trim(),
@@ -1358,18 +1747,54 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// <summary>Local for display and key requirements: loopback/RFC 1918 literals, localhost, or an allowlisted private host.</summary>
     private bool IsLocal(string? baseUrl)
         => IsLocalEndpoint(baseUrl) ||
-           (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) && _networkPolicy.IsAllowlistedHost(uri.DnsSafeHost));
+           (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
+            (_networkPolicy.IsAllowlistedHost(uri.DnsSafeHost) || _validatedPrivateHosts.ContainsKey(uri.DnsSafeHost.Trim().TrimEnd('.'))));
+
+    /// <summary>Best-effort locality for a config loaded at start-up (the connection-time policy still decides).</summary>
+    private void ClassifySavedDestination(string baseUrl)
+    {
+        bool decided;
+        try
+        {
+            // A DNS failure is not a verdict: keep retrying until the host resolves once.
+            decided = EnsureNetworkAllowed(baseUrl);
+        }
+        catch (AiProviderValidationException)
+        {
+            // Not allowed any more: every call will be refused at connection time anyway, and it is not local.
+            decided = true;
+            if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
+            {
+                _validatedPrivateHosts.TryRemove(uri.DnsSafeHost.Trim().TrimEnd('.'), out _);
+            }
+        }
+
+        // Only this destination's marker is touched: a concurrent save may have marked a newer destination meanwhile.
+        lock (_unresolvedDestinationLock)
+        {
+            string? marker = _unresolvedSavedDestination;
+            if (decided && string.Equals(marker, baseUrl, StringComparison.Ordinal))
+            {
+                _unresolvedSavedDestination = null;
+            }
+            else if (!decided && (marker == null || string.Equals(marker, baseUrl, StringComparison.Ordinal)))
+            {
+                _unresolvedSavedDestination = baseUrl;
+            }
+        }
+    }
 
     /// <summary>
     /// Save/test-time check of the private-network policy (the SSRF handler enforces it again on every connection).
     /// Names are resolved here so the operator gets a clear error; a name that does not resolve now is left to the
     /// connection-time check rather than blocking the save.
     /// </summary>
-    private void EnsureNetworkAllowed(string baseUrl)
+    /// <returns><c>false</c> if the host name did not resolve (nothing was decided).</returns>
+    private bool EnsureNetworkAllowed(string baseUrl)
     {
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
         {
-            return;
+            return true;
         }
 
         string host = uri.DnsSafeHost.Trim().TrimEnd('.');
@@ -1386,7 +1811,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             }
             catch (System.Net.Sockets.SocketException)
             {
-                return;
+                return false;
             }
         }
 
@@ -1395,6 +1820,18 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             throw new AiProviderValidationException(
                 $"BaseUrl host '{host}' is on a private network. Add it to Ai:AllowedPrivateHosts (TUM_AI_ALLOWED_PRIVATE_HOSTS) to allow it.");
         }
+
+        // Accepted through an allowlisted private address (e.g. ai.corp -> listed 10.0.0.7): local, same as a listed name.
+        if (addresses.Length > 0 && addresses.All(AiNetworkPolicy.IsPrivate))
+        {
+            _validatedPrivateHosts[host] = 0;
+        }
+        else
+        {
+            _validatedPrivateHosts.TryRemove(host, out _);   // now (also) public: no longer local
+        }
+
+        return true;
     }
 
     internal static bool IsLocalEndpoint(string? baseUrl)
@@ -1474,6 +1911,17 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             return false;
         }
 
+        // Locality decides whether a key is required, so it must be current: re-classify a destination that has not
+        // resolved yet, and re-check a cached private host whose DNS answer may have changed since (it is dropped from
+        // the cache once it resolves to a public address). ponytail: one DNS lookup per check, OS-cached.
+        bool pending = _unresolvedSavedDestination is { } unresolved && string.Equals(unresolved, config.BaseUrl, StringComparison.Ordinal);
+        bool cachedPrivate = Uri.TryCreate(config.BaseUrl, UriKind.Absolute, out var configUri) &&
+                             _validatedPrivateHosts.ContainsKey(configUri.DnsSafeHost.Trim().TrimEnd('.'));
+        if (pending || cachedPrivate)
+        {
+            ClassifySavedDestination(config.BaseUrl);
+        }
+
         bool isLocal = IsLocal(config.BaseUrl);
         bool hasApiKey = !string.IsNullOrWhiteSpace(config.ApiKey);
         return string.Equals(config.Provider, AiProviders.Ollama, StringComparison.OrdinalIgnoreCase) ||
@@ -1484,6 +1932,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private AiProviderConfigResponse ToResponse(PersistedAiConfig config)
     {
         bool hasApiKey = !string.IsNullOrWhiteSpace(config.ApiKey);
+        bool isConfigured = IsConfigured(config);   // first: it may finish a pending classification that isLocal reads
         bool isLocal = IsLocal(config.BaseUrl);
 
         return new AiProviderConfigResponse
@@ -1497,14 +1946,16 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             TimeoutSeconds = config.TimeoutSeconds,
             Temperature = config.Temperature,
             MaxTokens = config.MaxTokens,
-            IsConfigured = IsConfigured(config),
+            IsConfigured = isConfigured,
             IsLocalEndpoint = isLocal,
             UpdatedAtUtc = config.UpdatedAtUtc
         };
     }
 
-    private void PersistConfigAtomically(PersistedAiConfig config)
+    /// <param name="storedApiKey">The API key exactly as it is stored: ciphertext, an untouched unreadable value, or null.</param>
+    private void PersistConfigAtomically(PersistedAiConfig config, string? storedApiKey)
     {
+        config = config with { ApiKey = storedApiKey };
         string? dir = Path.GetDirectoryName(_configFilePath);
         if (!string.IsNullOrEmpty(dir))
         {

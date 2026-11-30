@@ -138,6 +138,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 QueryField.StandardAction => e => e.StandardAction,
                 QueryField.ApplicationName => e => e.ApplicationName,
                 QueryField.Environment => e => e.Environment,
+                QueryField.LogId => e => e.LogId,
                 QueryField.Payload => e => e.PayloadSanitized,
                 QueryField.StatusCode => _ => null,
                 _ => throw new ArgumentOutOfRangeException(nameof(node))
@@ -154,6 +155,8 @@ namespace Tum.Trust.Security.Infrastructure.Query
                     return e => MatchWildcard(getter(e) ?? string.Empty, value);
                 case MatchKind.Contains:
                     return e => Contains(getter(e), value);
+                case MatchKind.Exact:
+                    return e => string.Equals(getter(e), value, StringComparison.Ordinal);
                 default:
                     return e => (getter(e) ?? string.Empty).Equals(value, StringComparison.OrdinalIgnoreCase);
             }

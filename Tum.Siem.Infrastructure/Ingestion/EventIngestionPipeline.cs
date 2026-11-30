@@ -9,7 +9,11 @@ using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Application.Ports.Detection;
+using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Trust.Security.Core.Models.Risk;
 
 using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Ingestion;
@@ -27,6 +31,9 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly ISmartSamplingGovernor _governor;
     private readonly SiemServerOptions _options;
     private readonly ILogger<EventIngestionPipeline> _logger;
+    private readonly IdentityRiskScorer? _identityRisk;
+    private readonly IBehavioralAnalyzer? _behavior;
+    private readonly ICanaryTokenService? _canaries;
 
     public EventIngestionPipeline(
         ITumLogEngine engine,
@@ -36,8 +43,14 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         IAlertDispatcher alertDispatcher,
         IOptions<SiemServerOptions> options,
         ILogger<EventIngestionPipeline> logger,
-        ISmartSamplingGovernor? governor = null)
+        ISmartSamplingGovernor? governor = null,
+        IdentityRiskScorer? identityRisk = null,
+        IBehavioralAnalyzer? behavior = null,
+        ICanaryTokenService? canaries = null)
     {
+        _identityRisk = identityRisk;
+        _behavior = behavior;
+        _canaries = canaries;
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _sigma = sigma ?? throw new ArgumentNullException(nameof(sigma));
         _riskEngine = riskEngine ?? throw new ArgumentNullException(nameof(riskEngine));
@@ -52,10 +65,18 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     {
         ArgumentNullException.ThrowIfNull(entry);
 
+        // 0. Canary check on the raw event: masking below may redact a canary secret, and sampling must never hide one.
+        var canary = FindCanary(entry);
+
         // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
         // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
         var processed = await _engine.LogAsync(entry);
-        return EvaluateSealed(processed);
+        if (canary != null)
+        {
+            await _canaries!.ReportTriggerAsync(canary, "telemetry", processed.ClientIp, $"event {processed.LogId} {processed.EventName}", cancellationToken);
+        }
+
+        return WithBehavior(processed, EvaluateSealed(processed));
     }
 
     /// <inheritdoc />
@@ -66,6 +87,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         // Start every seal before awaiting any: the ledger then commits the whole batch with one fsync (group commit).
         // LogAsync reaches the ledger's append queue synchronously, so the chain order is the list order.
         var sealing = new List<Task<TumLogEntry>>(entries.Count);
+        var canaries = entries.Select(e => e == null ? null : FindCanary(e)).ToList();   // raw, before masking
         foreach (var entry in entries)
         {
             sealing.Add(entry == null
@@ -75,11 +97,17 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // Detection and analytics stay sequential and in list order (correlations depend on it).
         var results = new List<IngestBatchResult>(entries.Count);
-        foreach (var seal in sealing)
+        for (int i = 0; i < sealing.Count; i++)
         {
             try
             {
-                results.Add(new IngestBatchResult(EvaluateSealed(await seal.ConfigureAwait(false)), null));
+                var sealedEntry = await sealing[i].ConfigureAwait(false);
+                if (canaries[i] is { } canary)
+                {
+                    await _canaries!.ReportTriggerAsync(canary, "telemetry", sealedEntry.ClientIp, $"event {sealedEntry.LogId} {sealedEntry.EventName}", cancellationToken).ConfigureAwait(false);
+                }
+
+                results.Add(new IngestBatchResult(WithBehavior(sealedEntry, EvaluateSealed(sealedEntry)), null));
             }
             catch (Exception ex)
             {
@@ -89,6 +117,51 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         return results;
     }
+
+    /// <summary>
+    /// Behavioral scoring on every sealed event (before sampling could hide the cadence), attached to the response and
+    /// alerted with its features.
+    /// </summary>
+    private IngestLogResponse WithBehavior(TumLogEntry processed, IngestLogResponse response)
+    {
+        var findings = _behavior?.Observe(processed);
+        if (findings is not { Count: > 0 })
+        {
+            return response;
+        }
+
+        foreach (var finding in findings)
+        {
+            var alert = new AlertNotification
+            {
+                Title = $"Behavioral anomaly: {finding.Kind} from {finding.Source}",
+                Description = finding.Summary + " | " + string.Join(", ", finding.Features.Select(f => $"{f.Key}={f.Value}")),
+                RiskScore = finding.Score,
+                SeverityBand = finding.Score >= 70 ? RiskSeverityBand.High : RiskSeverityBand.Medium,
+                ClientIp = processed.ClientIp,
+                Environment = processed.Environment,
+                StandardAction = "BEHAVIORAL_" + finding.Kind.ToUpperInvariant().Replace('-', '_'),
+                TimestampUtc = processed.TimestampUtc,   // the event's time, so a backfilled event lands right on the timeline
+                LogEntry = processed
+            };
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _alertDispatcher.DispatchAlertAsync(alert);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch behavioral alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
+                }
+            }, CancellationToken.None);
+        }
+
+        return response with { BehavioralFindings = findings };
+    }
+
+    private Tum.Siem.Domain.Entities.Detection.CanaryTokenDto? FindCanary(TumLogEntry entry)
+        => _canaries?.FindIn(string.Join("\n", entry.PayloadSanitized, entry.RequestPath, entry.UserId, entry.EventName));
 
     private IngestLogResponse EvaluateSealed(TumLogEntry processed)
     {
@@ -115,6 +188,40 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // 4. Record into threat analytics and attack graph
         _analytics.RecordEvent(processed, sigmaMatches);
+
+        // 4b. Risk-based alerting per identity: many low signals about one account become one prioritized alert.
+        if (_identityRisk?.Observe(processed, sigmaMatches, risk.Score) is { } identityRisk)
+        {
+            var rba = new AlertNotification
+            {
+                Title = $"Identity risk threshold crossed: {identityRisk.Identity} ({identityRisk.Kind})",
+                Description = $"Risk {identityRisk.RiskScore:F0} from {identityRisk.Contributions} signal(s) in {IdentityRiskScorer.Window.TotalHours:F0} h (threshold {IdentityRiskScorer.Threshold:F0}). Top rules: {string.Join(", ", identityRisk.TopRules)}.",
+                RiskScore = Math.Min(100, identityRisk.RiskScore / IdentityRiskScorer.Threshold * 80),
+                SeverityBand = RiskSeverityBand.High,
+                ClientIp = processed.ClientIp,
+                Environment = processed.Environment,
+                StandardAction = "IDENTITY_RBA",
+                LogEntry = processed
+            };
+            _ = Task.Run(async () =>
+            {
+                int delivered = 0;
+                try
+                {
+                    delivered = await _alertDispatcher.DispatchAlertAsync(rba);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch identity RBA alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
+                }
+
+                if (delivered == 0)
+                {
+                    // No channel took it: don't let the window's suppression swallow the identity's next alert.
+                    _identityRisk.ReleaseAlert(identityRisk);
+                }
+            }, CancellationToken.None);
+        }
 
         // 5. If risk exceeds alert threshold, dispatch real-time alerts asynchronously
         if (risk.ShouldAlert(_options.AlertRiskThreshold))
