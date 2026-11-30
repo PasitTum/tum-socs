@@ -1121,6 +1121,53 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                           ? 'ฟิลด์เหล่านี้ไม่ถูกส่งให้โมเดล (บันทึกต้นฉบับใน WORM ไม่ถูกแก้ไข) '
                           : 'these fields were withheld from the model (the sealed WORM record is unchanged): '}
                         <span className="font-tabular break-all">{analysisResult.quarantinedFields!.join('; ')}</span>
+                    {analysisResult.hasUngroundedClaims && (
+                      <div role="alert" className="dispatch-well px-3 py-2 text-xs border border-[var(--state-critical)] text-[var(--state-critical)]">
+                        <strong>{isTh ? 'มีข้อกล่าวอ้างที่ไม่มีหลักฐานรองรับ' : 'Ungrounded Claim'}</strong>
+                        {': '}
+                        {analysisResult.evidenceRefsMissing
+                          ? isTh
+                            ? 'โมเดลไม่ได้อ้างอิงเหตุการณ์ใดในหลักฐาน'
+                            : 'the model cited none of the analyzed events.'
+                          : isTh
+                            ? 'บางการอ้างอิงหรือ IOC ไม่พบในหลักฐานที่ส่งให้โมเดล'
+                            : 'some citations or indicators are not in the evidence sent to the model.'}
+                        {(analysisResult.ungroundedIndicators?.length ?? 0) > 0 && (
+                          <div className="mt-1 font-tabular break-all">
+                            {isTh ? 'IOC ที่ไม่มีหลักฐาน: ' : 'Unverified IOCs: '}
+                            {analysisResult.ungroundedIndicators!.join(', ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {(analysisResult.evidenceRefs?.length ?? 0) > 0 && (
+                      <div className="space-y-2">
+                        <h4 className="text-xs font-semibold text-[var(--ink-secondary)]">
+                          {isTh ? 'หลักฐานที่อ้างอิง' : 'Evidence Citations'}
+                          {typeof analysisResult.groundingRatio === 'number' &&
+                            ` (${Math.round(analysisResult.groundingRatio * 100)}% ${isTh ? 'ตรวจสอบได้' : 'verified'})`}
+                        </h4>
+                        <ul className="space-y-1">
+                          {analysisResult.evidenceRefs!.map((ref, idx) => (
+                            <li key={`${ref.logId}-${idx}`} className="text-xs flex items-start gap-2">
+                              {ref.grounded ? (
+                                <a
+                                  href={`/explorer?q=${encodeURIComponent(`logid:${ref.logId}`)}${ref.timestampUtc ? `&at=${encodeURIComponent(ref.timestampUtc)}` : ''}`}
+                                  className="stamp stamp-verified font-tabular shrink-0"
+                                  title={isTh ? 'เปิดเหตุการณ์นี้ใน Log Explorer' : 'Open this event in Log Explorer'}
+                                >
+                                  {ref.logId}
+                                </a>
+                              ) : (
+                                <span className="stamp stamp-critical font-tabular shrink-0" title={isTh ? 'ไม่พบในหลักฐาน' : 'Not in the evidence'}>
+                                  {ref.logId || '?'} ✗
+                                </span>
+                              )}
+                              <span className="text-[var(--ink-primary)]">{ref.claim}</span>
+                            </li>
+                          ))}
+                        </ul>
                       </div>
                     )}
 

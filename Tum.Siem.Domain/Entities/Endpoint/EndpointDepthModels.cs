@@ -184,6 +184,12 @@ public sealed record AgentVulnerabilityFindingDto
     public string? FixedVersion { get; init; }
     public string Summary { get; init; } = string.Empty;
     public string? ReferenceUrl { get; init; }
+
+    /// <summary>
+    /// Other ids of the same vulnerability (e.g. the CVE behind an OSV/GHSA id), for KEV matching. Null for a scan
+    /// stored before aliases were captured: such a finding is flagged for rescan rather than silently unmatched.
+    /// </summary>
+    public IReadOnlyList<string>? Aliases { get; init; }
 }
 
 public sealed record AgentVulnerabilityScanResult
