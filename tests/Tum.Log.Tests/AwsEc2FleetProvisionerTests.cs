@@ -183,14 +183,74 @@ public sealed class AwsEc2FleetProvisionerTests
         Assert.Equal(20, ec2.Launched);
     }
 
-    /// <summary>In-memory EC2 whose Describe hides new instances for a few calls, like EC2's eventual consistency.</summary>
+    [Fact]
+    public async Task A_Describe_That_Flaps_After_Agreeing_Does_Not_Cause_A_Second_Launch()
+    {
+        using var ec2 = new LaggingEc2(hiddenDescribes: 0) { FlapEveryOtherDescribe = true };
+        var provisioner = new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1", MaxInstances = 1 });
+        var request = new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "flap", DesiredReplicas = 1, InstanceType = "t3.micro" };
+
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.True((await provisioner.ScaleAsync(request, CancellationToken.None)).Success);
+        }
+
+        Assert.Equal(1, ec2.Launched);   // the cap holds even when Describe drops the instance again
+    }
+
+    [Fact]
+    public async Task Terminating_A_Launch_Ec2_Does_Not_Know_Yet_Is_Retried_Not_Taken_As_Done()
+    {
+        using var ec2 = new LaggingEc2(hiddenDescribes: 3);   // hidden instances also make TerminateInstances say NotFound
+        var provisioner = new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1" }, propagationRetryDelay: TimeSpan.FromMilliseconds(5));
+        var request = new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "young", DesiredReplicas = 2, InstanceType = "t3.micro" };
+
+        Assert.True((await provisioner.ScaleAsync(request, CancellationToken.None)).Success);
+        var down = await provisioner.ScaleAsync(request with { DesiredReplicas = 0 }, CancellationToken.None);
+
+        Assert.True(down.Success, down.Message);
+        Assert.True(ec2.NotFoundReplies > 0);
+        Assert.Equal(2, ec2.TerminatedCount);
+    }
+
+    [Fact]
+    public async Task A_Partly_Failed_Scale_Down_Is_Reconciled_So_The_Next_Scale_Up_Launches_What_Is_Missing()
+    {
+        using var ec2 = new LaggingEc2(hiddenDescribes: 0);
+        var orchestrator = new InfraOrchestratorService(new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1" }));
+        var request = new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "partial", DesiredReplicas = 3, InstanceType = "t3.micro" };
+        Assert.True((await orchestrator.ScaleAsync(request)).Success);
+
+        ec2.ProtectedId = "i-00000001";   // termination protection set outside the provisioner
+        var down = await orchestrator.ScaleAsync(request with { DesiredReplicas = 0 });
+        Assert.False(down.Success);
+        Assert.Equal("[AWS_EC2_ERROR]", down.ProviderAttribution);
+
+        var up = await orchestrator.ScaleAsync(request);
+        Assert.True(up.Success, up.Message);
+        Assert.Equal((1, 3), (up.PreviousReplicas, up.CurrentReplicas));
+        Assert.Equal(5, ec2.Launched);
+    }
+
+    /// <summary>In-memory EC2 whose Describe lags (and can flap) like EC2's eventual consistency.</summary>
     private sealed class LaggingEc2(int hiddenDescribes, TimeSpan delay = default)
         : AmazonEC2Client(new BasicAWSCredentials("x", "y"), new AmazonEC2Config { ServiceURL = "http://127.0.0.1:9", MaxErrorRetry = 0 })
     {
-        private readonly List<(Instance Instance, int HiddenFor)> _all = new();
+        private readonly List<Entry> _all = new();
         private int _next;
+        private int _describes;
+
+        private sealed class Entry(Instance instance, int hidden)
+        {
+            public Instance Instance { get; } = instance;
+            public int Hidden { get; set; } = hidden;
+        }
 
         public int Launched { get; private set; }
+        public int NotFoundReplies { get; private set; }
+        public int TerminatedCount { get { lock (_all) { return _all.Count(e => e.Instance.State.Name == InstanceStateName.Terminated); } } }
+        public bool FlapEveryOtherDescribe { get; init; }
+        public string? ProtectedId { get; set; }
 
         public override async Task<RunInstancesResponse> RunInstancesAsync(RunInstancesRequest request, CancellationToken cancellationToken = default)
         {
@@ -204,7 +264,7 @@ public sealed class AwsEc2FleetProvisionerTests
             }).ToList();
             lock (_all)
             {
-                _all.AddRange(made.Select(i => (i, hiddenDescribes)));
+                _all.AddRange(made.Select(i => new Entry(i, hiddenDescribes)));
             }
 
             Launched += made.Count;
@@ -214,20 +274,25 @@ public sealed class AwsEc2FleetProvisionerTests
         public override async Task<DescribeInstancesResponse> DescribeInstancesAsync(DescribeInstancesRequest request, CancellationToken cancellationToken = default)
         {
             await Task.Delay(delay, cancellationToken);
-            string fleet = request.Filters.Single(f => f.Name == $"tag:{AwsEc2FleetProvisioner.FleetTag}").Values[0];
             lock (_all)
             {
-                var shown = new List<Instance>();
-                for (int i = 0; i < _all.Count; i++)
+                if (request.InstanceIds is { Count: > 0 } ids)   // by id: every state, like EC2
                 {
-                    var (instance, hidden) = _all[i];
-                    if (hidden > 0)
+                    return new DescribeInstancesResponse { Reservations = [new Reservation { Instances = _all.Where(e => ids.Contains(e.Instance.InstanceId)).Select(e => e.Instance).ToList() }] };
+                }
+
+                string fleet = request.Filters.Single(f => f.Name == $"tag:{AwsEc2FleetProvisioner.FleetTag}").Values[0];
+                bool flapHidden = FlapEveryOtherDescribe && ++_describes % 2 == 0;
+                var shown = new List<Instance>();
+                foreach (var e in _all)
+                {
+                    if (e.Hidden > 0)
                     {
-                        _all[i] = (instance, hidden - 1);
+                        e.Hidden--;
                     }
-                    else if (instance.State.Name == InstanceStateName.Running && instance.Tags.Any(t => t.Key == AwsEc2FleetProvisioner.FleetTag && t.Value == fleet))
+                    else if (!flapHidden && e.Instance.State.Name == InstanceStateName.Running && e.Instance.Tags.Any(t => t.Key == AwsEc2FleetProvisioner.FleetTag && t.Value == fleet))
                     {
-                        shown.Add(instance);
+                        shown.Add(e.Instance);
                     }
                 }
 
@@ -239,9 +304,22 @@ public sealed class AwsEc2FleetProvisionerTests
         {
             lock (_all)
             {
-                foreach (var (instance, _) in _all.Where(x => request.InstanceIds.Contains(x.Instance.InstanceId)))
+                var targets = _all.Where(e => request.InstanceIds.Contains(e.Instance.InstanceId)).ToList();
+                if (targets.Any(e => e.Hidden > 0))
                 {
-                    instance.State = new InstanceState { Name = InstanceStateName.Terminated };
+                    NotFoundReplies++;
+                    targets.ForEach(e => e.Hidden = Math.Max(0, e.Hidden - 1));   // EC2 catches up while we back off
+                    throw new AmazonEC2Exception("not found yet") { ErrorCode = "InvalidInstanceID.NotFound" };
+                }
+
+                foreach (var e in targets.Where(e => e.Instance.InstanceId != ProtectedId))
+                {
+                    e.Instance.State = new InstanceState { Name = InstanceStateName.Terminated };
+                }
+
+                if (targets.Any(e => e.Instance.InstanceId == ProtectedId))
+                {
+                    throw new AmazonEC2Exception("termination protection") { ErrorCode = "OperationNotPermitted" };
                 }
             }
 

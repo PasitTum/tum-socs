@@ -42,11 +42,16 @@ public sealed class AwsEc2FleetProvisioner
     private static readonly Regex FleetName = new(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex InstanceTypeFormat = new(@"^[a-z0-9-]{1,16}\.[a-z0-9-]{1,16}\z", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    /// <summary>How long an accepted launch/termination overrides what DescribeInstances shows (EC2 is eventually consistent).</summary>
+    /// <summary>
+    /// How long an accepted launch/termination is remembered on top of DescribeInstances, which is eventually consistent
+    /// and not monotonic (one matching response does not make the next one current). Trade-off: an instance this
+    /// provisioner launched and someone else terminated keeps counting for up to this long.
+    /// </summary>
     private static readonly TimeSpan PendingWindow = TimeSpan.FromMinutes(10);
 
     private readonly IAmazonEC2 _ec2;
     private readonly AwsEc2FleetOptions _options;
+    private readonly TimeSpan _propagationRetryDelay;
     private readonly ConcurrentDictionary<string, FleetState> _fleets = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -61,8 +66,10 @@ public sealed class AwsEc2FleetProvisioner
         public Dictionary<string, DateTime> Terminated { get; } = new(StringComparer.Ordinal);
     }
 
-    public AwsEc2FleetProvisioner(IAmazonEC2 ec2, AwsEc2FleetOptions options)
+    /// <param name="propagationRetryDelay">First backoff step when EC2 does not know a just-launched id yet (default 1 s).</param>
+    public AwsEc2FleetProvisioner(IAmazonEC2 ec2, AwsEc2FleetOptions options, TimeSpan? propagationRetryDelay = null)
     {
+        _propagationRetryDelay = propagationRetryDelay ?? TimeSpan.FromSeconds(1);
         _ec2 = ec2 ?? throw new ArgumentNullException(nameof(ec2));
         _options = options ?? throw new ArgumentNullException(nameof(options));
     }
@@ -133,7 +140,17 @@ public sealed class AwsEc2FleetProvisioner
         else if (diff < 0)
         {
             var extras = live.OrderByDescending(i => i.Value).Take(-diff).Select(i => i.Key).ToList();
-            await _ec2.TerminateInstancesAsync(new TerminateInstancesRequest { InstanceIds = extras }, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await TerminateAsync(extras, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Amazon.Runtime.AmazonServiceException)
+            {
+                // EC2 may have terminated some of them before failing: learn which from Describe, then fail the request.
+                await ReconcileAsync(extras, state, CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+
             foreach (string id in extras)
             {
                 state.Launched.Remove(id);
@@ -169,8 +186,54 @@ public sealed class AwsEc2FleetProvisioner
     }
 
     /// <summary>
-    /// The fleet as id -> launch time: what Describe shows, plus launches EC2 accepted that it does not show yet, minus
-    /// terminations it accepted that still show. Overrides expire once Describe agrees or after PendingWindow.
+    /// Terminates, retrying with backoff while EC2 does not know an id yet (InvalidInstanceID.NotFound right after a
+    /// launch). NotFound is never taken as "terminated": after the last try it is thrown like any other error.
+    /// </summary>
+    private async Task TerminateAsync(List<string> ids, CancellationToken cancellationToken)
+    {
+        TimeSpan delay = _propagationRetryDelay;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await _ec2.TerminateInstancesAsync(new TerminateInstancesRequest { InstanceIds = ids }, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (AmazonEC2Exception ex) when (ex.ErrorCode == "InvalidInstanceID.NotFound" && attempt < 4)
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                delay *= 2;
+            }
+        }
+    }
+
+    /// <summary>
+    /// After a failed termination: ids Describe reports as shutting down or terminated become accepted terminations;
+    /// the rest keep their records (their outcome is unknown, so they keep counting rather than risk exceeding the cap).
+    /// </summary>
+    private async Task ReconcileAsync(List<string> ids, FleetState state, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var page = await _ec2.DescribeInstancesAsync(new DescribeInstancesRequest { InstanceIds = ids }, cancellationToken).ConfigureAwait(false);
+            foreach (var instance in (page.Reservations ?? []).SelectMany(r => r.Instances ?? []))
+            {
+                if (instance.State?.Name == InstanceStateName.ShuttingDown || instance.State?.Name == InstanceStateName.Terminated)
+                {
+                    state.Launched.Remove(instance.InstanceId);
+                    state.Terminated[instance.InstanceId] = DateTime.UtcNow;
+                }
+            }
+        }
+        catch (Amazon.Runtime.AmazonServiceException)
+        {
+            // Still unknown (e.g. NotFound): leave the records as they are; the caller reports the failure.
+        }
+    }
+
+    /// <summary>
+    /// The fleet as id -> launch time, each id once: what Describe shows plus launches EC2 accepted, minus terminations
+    /// it accepted. Records are kept for the whole PendingWindow, not dropped on the first agreeing Describe.
     /// </summary>
     private async Task<Dictionary<string, DateTime>> CurrentFleetAsync(string fleet, FleetState state, CancellationToken cancellationToken)
     {
@@ -180,21 +243,25 @@ public sealed class AwsEc2FleetProvisioner
 
         foreach (var (id, at) in state.Launched.ToList())
         {
-            if (visible.ContainsKey(id) || at < cutoff)
+            if (at < cutoff)
             {
                 state.Launched.Remove(id);
             }
             else
             {
-                visible[id] = at;
+                visible.TryAdd(id, at);
             }
         }
 
         foreach (var (id, at) in state.Terminated.ToList())
         {
-            if (at < cutoff || !visible.Remove(id))
+            if (at < cutoff)
             {
-                state.Terminated.Remove(id);   // Describe agrees now, or the override expired: trust Describe
+                state.Terminated.Remove(id);
+            }
+            else
+            {
+                visible.Remove(id);
             }
         }
 
