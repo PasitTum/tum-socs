@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Tum.Siem.Application.Ports.Audit;
@@ -67,17 +68,29 @@ public sealed class SoftwareKeyCustody : IKeyCustody, IDisposable
     /// </summary>
     private static void PublishNewKey(string keyPath, byte[] pkcs8)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(keyPath))!);
+        string dir = Path.GetDirectoryName(Path.GetFullPath(keyPath))!;
+        bool createdDir = !Directory.Exists(dir);
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(dir);
+        }
+        else
+        {
+            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
         string temp = keyPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            // Owner-only from creation: no window in which another user could open the file.
+            var create = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows())
             {
-                if (!OperatingSystem.IsWindows())
-                {
-                    File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
+                create.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
 
+            using (var file = new FileStream(temp, create))
+            {
                 file.Write(pkcs8);
                 file.Flush(true);
             }
@@ -90,12 +103,56 @@ public sealed class SoftwareKeyCustody : IKeyCustody, IDisposable
             {
                 // Lost the race to another process: keep its key.
             }
+
+            // Make the rename (and a just-created key directory) durable: otherwise a power cut can lose the key path
+            // and the next start would mint a new key that no earlier checkpoint verifies against.
+            SyncDirectory(dir);
+            if (createdDir)
+            {
+                SyncDirectory(Path.GetDirectoryName(dir)!);
+            }
         }
         finally
         {
             File.Delete(temp);
         }
     }
+
+    /// <summary>fsync on the directory itself (POSIX). Windows NTFS journals the rename, so there is nothing to do.</summary>
+    private static void SyncDirectory(string dir)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        int fd = PosixOpen(dir, 0 /* O_RDONLY */);
+        if (fd < 0)
+        {
+            throw new IOException($"Cannot open {dir} to sync it (errno {Marshal.GetLastPInvokeError()}).");
+        }
+
+        try
+        {
+            if (PosixFsync(fd) != 0)
+            {
+                throw new IOException($"fsync of {dir} failed (errno {Marshal.GetLastPInvokeError()}).");
+            }
+        }
+        finally
+        {
+            PosixClose(fd);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int PosixOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int PosixFsync(int fd);
+
+    [DllImport("libc", EntryPoint = "close")]
+    private static extern int PosixClose(int fd);
 }
 
 /// <summary>Reads the ledger head (verifying the chain) and signs it with the custody key.</summary>
