@@ -113,6 +113,22 @@ public sealed class AiGuardTelemetryTests : IAsyncLifetime
         Assert.Contains("injection=ignore-previous-instructions", stored.PayloadSanitized, StringComparison.Ordinal);
     }
 
+    public static TheoryData<string> SdkSignals() => new(TumAiGuard.InjectionPhrases.Keys);
+
+    [Theory]
+    [MemberData(nameof(SdkSignals))]   // every label the SDK can send, so a new one cannot miss the rule
+    public async Task The_Injection_Rule_Fires_From_The_Signal_Alone_When_No_Preview_Is_Sent(string signal)
+    {
+        var response = await _client!.PostAsJsonAsync("/api/ai-guard/events", new AiGuardEventDto
+        {
+            App = "hash-only-app", Direction = "prompt", Mode = "monitor", Decision = "allowed",
+            InjectionSignals = [signal], ContentSha256 = new string('b', 64)
+        });
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.True((await response.Content.ReadFromJsonAsync<IngestLogResponse>())!.SigmaMatchesCount >= 1);
+    }
+
     [Fact]
     public async Task A_Healthy_Call_Is_Accepted_Quietly()
     {

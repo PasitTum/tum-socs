@@ -101,8 +101,15 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             string? preview = null;
             if (_sendPreview)
             {
-                preview = PreviewSanitizer.SanitizeText(text).SanitizedText;
-                preview = preview.Length > MaxPreviewLength ? preview[..MaxPreviewLength] : preview;
+                try
+                {
+                    preview = PreviewSanitizer.SanitizeText(text).SanitizedText;
+                    preview = preview.Length > MaxPreviewLength ? preview[..MaxPreviewLength] : preview;
+                }
+                catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+                {
+                    preview = null;   // never fall back to unmasked text; the decision and signals still go out
+                }
             }
 
             bool reported;
