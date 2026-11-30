@@ -129,6 +129,11 @@ public sealed class LedgerCheckpointTests : IAsyncLifetime
 
         Assert.Equal(["k.p8"], Directory.GetFiles(dir).Select(f => Path.GetFileName(f)!).ToArray());
         Assert.True(new FileInfo(Path.Combine(dir, "k.p8")).Length > 0);
+        if (!OperatingSystem.IsWindows())   // CI runs Linux: owner-only key and directory (the directory fsync ran too)
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(dir, "k.p8")));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(dir));
+        }
     }
 
     [Fact]
