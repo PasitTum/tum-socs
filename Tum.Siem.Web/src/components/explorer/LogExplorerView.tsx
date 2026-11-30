@@ -31,8 +31,12 @@ function readDeepLink(): { q: string; fromUtc?: string; toUtc?: string; logId: s
 async function fetchLogs(q: string, fromUtc: string, toUtc: string | undefined, pinnedLogId: string | null): Promise<EventQueryResult> {
   const data = await siemApi.queryLogs(q, 100, 0, fromUtc, toUtc);
   if (!pinnedLogId || data.items.some((e) => e.logId === pinnedLogId)) return data;
-  const pinned = await siemApi.queryLogs(`logid:${pinnedLogId}`, 1, 0, fromUtc, toUtc);
-  return pinned.items.length > 0 ? { ...data, items: [...pinned.items, ...data.items] } : data;
+  try {
+    const pinned = await siemApi.queryLogs(`logid:${pinnedLogId}`, 1, 0, fromUtc, toUtc);
+    return pinned.items.length > 0 ? { ...data, items: [...pinned.items, ...data.items] } : data;
+  } catch {
+    return data; // the pinned lookup is a supplement: its failure must not discard the page we have
+  }
 }
 
 export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
@@ -63,7 +67,9 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchLogs(searchTerm, window?.fromUtc ?? fromUtcFor(range), window?.toUtc, window ? deepLink.logId : null);
+      // Pin the deep-linked event only for the deep link's own query: another query must not show it unmatched.
+      const pin = window && searchTerm === deepLink.q ? deepLink.logId : null;
+      const data = await fetchLogs(searchTerm, window?.fromUtc ?? fromUtcFor(range), window?.toUtc, pin);
       if (isLatest()) setResult(data);
     } catch (err) {
       if (isLatest()) setError(err instanceof Error ? err.message : 'Unable to execute log query');
@@ -202,10 +208,19 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
           </div>
           <select
             aria-label={lang === 'th' ? 'ช่วงเวลา' : 'Time range'}
-            value={timeRange}
+            value={bounds?.fromUtc ? '__citation' : timeRange}
             onChange={(e) => changeTimeRange(e.target.value as TimeRangeKey)}
             className="px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-[var(--ink-primary)] font-tabular text-xs focus:outline-none cursor-pointer"
           >
+            {bounds?.fromUtc && (
+              <option value="__citation" disabled>
+                {bounds.toUtc
+                  ? `${new Date(bounds.fromUtc).toLocaleString()} – ${new Date(bounds.toUtc).toLocaleString()}`
+                  : lang === 'th'
+                    ? `ตั้งแต่ ${new Date(bounds.fromUtc).toLocaleString()}`
+                    : `Since ${new Date(bounds.fromUtc).toLocaleString()}`}
+              </option>
+            )}
             {TIME_RANGES.map((r) => (
               <option key={r.key} value={r.key}>
                 {lang === 'th' ? `ย้อนหลัง ${r.th}` : `Last ${r.en}`}

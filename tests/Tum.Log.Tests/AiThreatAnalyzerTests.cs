@@ -29,6 +29,8 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Xunit;
 using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Contracts.Persistence;
+using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Infrastructure.Detection;
@@ -132,7 +134,8 @@ public sealed partial class AiThreatAnalyzerTests
         string storageDir,
         HttpMessageHandler? handler = null,
         IEnumerable<TumLogEntry>? entries = null,
-        Dictionary<string, string?>? configValues = null)
+        Dictionary<string, string?>? configValues = null,
+        TumPiiSanitizer? sanitizer = null)
     {
         handler ??= new StubHttpMessageHandler((_, _, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -142,7 +145,7 @@ public sealed partial class AiThreatAnalyzerTests
 
         var factory = new StubHttpClientFactory(handler);
         var storage = new InMemoryLogStorageStub(entries);
-        var sanitizer = new TumPiiSanitizer();
+        sanitizer ??= new TumPiiSanitizer();
         var options = Options.Create(new SiemServerOptions { StorageDirectory = storageDir });
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(configValues ?? new Dictionary<string, string?>())
@@ -1003,6 +1006,359 @@ public sealed partial class AiThreatAnalyzerTests
         }
     }
 
+    private sealed class AiRecordingControlPlane : IControlPlaneStore
+    {
+        public ControlPlaneAiConfigRecord? Config { get; private set; }
+        public List<ControlPlaneAiHistoryRecord> History { get; } = new();
+
+        public string BackendName => "test";
+        public Task EnsureSchemaAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> CheckHealthAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public IReadOnlyList<ControlPlaneUserRecord> LoadUsers() => Array.Empty<ControlPlaneUserRecord>();
+        public void UpsertUser(ControlPlaneUserRecord user) { }
+        public bool DeleteUser(string username) => false;
+        public IReadOnlyList<ControlPlaneRevokedTokenRecord> LoadRevokedTokens(DateTimeOffset nowUtc) => Array.Empty<ControlPlaneRevokedTokenRecord>();
+        public void UpsertRevokedToken(ControlPlaneRevokedTokenRecord token) { }
+        public int PurgeExpiredRevokedTokens(DateTimeOffset nowUtc) => 0;
+        public ControlPlaneSettingRecord? LoadSettingJson(string settingKey) => null;
+        public void UpsertSettingJson(string settingKey, string jsonValue, string? updatedBy, DateTimeOffset updatedAtUtc) { }
+        public ControlPlaneAiConfigRecord? LoadAiConfig(string configId = "default") => Config;
+        public void UpsertAiConfig(ControlPlaneAiConfigRecord config) => Config = config;
+        public void AppendAiHistory(ControlPlaneAiHistoryRecord entry) => History.Add(entry);
+        public IReadOnlyList<ControlPlaneAiHistoryRecord> LoadRecentAiHistory(int limit = 50) => History;
+        public IReadOnlyList<ControlPlaneAlertChannelRecord> LoadAlertChannels() => Array.Empty<ControlPlaneAlertChannelRecord>();
+        public void UpsertAlertChannel(ControlPlaneAlertChannelRecord channel) { }
+        public bool DeleteAlertChannel(string channelId) => false;
+        public IReadOnlyList<ControlPlaneAgentRecord> LoadAgents() => Array.Empty<ControlPlaneAgentRecord>();
+        public void UpsertAgent(ControlPlaneAgentRecord agent) { }
+        public bool DeleteAgent(string agentId) => false;
+        public IReadOnlyList<ControlPlaneIncidentRecord> LoadIncidents() => Array.Empty<ControlPlaneIncidentRecord>();
+        public void UpsertIncident(ControlPlaneIncidentRecord incident) { }
+        public bool DeleteIncident(string incidentId) => false;
+    }
+
+    [Fact]
+    public async Task Operators_Are_Recorded_And_The_Prompt_Digest_Matches_What_Was_Sent()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var store = new AiRecordingControlPlane();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                NullLogger<AiThreatAnalyzerService>.Instance,
+                store);
+
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "ollama",
+                BaseUrl = "http://localhost:11434",
+                Model = "llama3.1:8b"
+            }, actor: "alice");
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Language = "en",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", Severity = "High", ClientIp = "203.0.113.9" }
+            }, actor: "bob");
+
+            Assert.Equal("alice", store.Config!.UpdatedBy);
+            Assert.Equal("bob", Assert.Single(store.History).RequestedBy);
+
+            using var sent = JsonDocument.Parse(Assert.Single(handler.Requests).Body);
+            var messages = sent.RootElement.GetProperty("messages");
+            string prompt = messages[0].GetProperty("content").GetString() + "\n" + messages[1].GetProperty("content").GetString();
+            string expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(prompt))).ToLowerInvariant();
+            Assert.Equal(expected, result.PromptSha256);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task AI_Egress_Redacts_PII_And_Credentials_Even_When_Masking_Is_Switched_Off()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string thaiId = BuildValidThaiNationalId();
+            string[] secrets =
+            {
+                thaiId,
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",                  // PEM body
+                "opaqueBearerToken1234567890",
+                "Zm9vOmJhcmJhemJhcg==",                                     // Basic credentials
+                "hunter2SuperSecret",
+                "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+                "AKIAIOSFODNN7EXAMPLE",
+                "ghp_" + new string('a', 36),
+                "AIza" + new string('B', 35),
+                "dTpw",                                                     // 4-character Basic credential
+                "opaqueCredentialValue",                                    // quoted JSON key
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",                         // Digest response parameter
+                "escapedTailSecretValue",                                   // after an escaped quote in a JSON value
+                "jsonHeaderDigestResp",                                     // Authorization inside JSON
+            };
+            string payload =
+                $"cid={thaiId} -----BEGIN RSA PRIVATE KEY-----\n{secrets[1]}\n-----END RSA PRIVATE KEY----- " +
+                $"Authorization: Bearer {secrets[2]} Authorization: Basic {secrets[3]} password={secrets[4]} " +
+                $"openai={secrets[5]} aws={secrets[6]} gh={secrets[7]} gcp={secrets[8]} " +
+                $"\nAuthorization: Basic {secrets[9]}\n" +
+                $"{{\"access-key\":\"{secrets[10]}\"}}\n" +
+                $"Authorization: Digest username=\"alice\", response=\"{secrets[11]}\"\n" +
+                $"{{\"api_key\":\"prefix\\\"{secrets[12]}\"}}\n" +
+                $"{{\"Authorization\":\"Digest username=\\\"bob\\\", response=\\\"{secrets[13]}\\\"\"}}\n" +
+                "Basic auth is enabled";
+
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+
+            // Site policy has masking switched off entirely: AI egress must still be scrubbed.
+            var maskingOff = new TumPiiSanitizer(new TumLogOptions { EnableAutoPiiMasking = false });
+            var service = CreateService(dir, handler, sanitizer: maskingOff);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "ollama",
+                BaseUrl = "http://localhost:11434",
+                Model = "llama3.1:8b"
+            });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Language = "en",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", Severity = "High", ClientIp = "203.0.113.9", PayloadSanitized = payload }
+            });
+
+            string body = Assert.Single(handler.Requests).Body;
+            foreach (string secret in secrets)
+            {
+                Assert.DoesNotContain(secret, body, StringComparison.Ordinal);
+            }
+
+            Assert.Contains("[REDACTED_PRIVATE_KEY]", body, StringComparison.Ordinal);
+            Assert.Contains("Basic auth is enabled", body, StringComparison.Ordinal);   // prose is left alone
+            Assert.True(result.PiiSanitizedBeforeSend);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+    // =========================================================================
+    // Abuse limits: response size cap, concurrency cap, per-user rate limit
+    // =========================================================================
+
+    private static async Task<AiThreatAnalyzerService> KeyedOllama(string dir, HttpMessageHandler handler, Dictionary<string, string?>? config = null)
+    {
+        var service = CreateService(dir, handler, configValues: config);
+        await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+        {
+            Enabled = true,
+            Provider = "ollama",
+            BaseUrl = "http://localhost:11434",
+            Model = "llama3.1:8b"
+        });
+        return service;
+    }
+
+    private static AnalyzeAttackRequest InlineEvent() => new()
+    {
+        Mode = "event",
+        Language = "en",
+        Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", Severity = "High", ClientIp = "203.0.113.9" }
+    };
+
+    [Theory]
+    [InlineData(true)]    // announced Content-Length
+    [InlineData(false)]   // chunked / unknown length
+    public async Task Oversized_Provider_Responses_Are_Rejected_With_502(bool announceLength)
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            byte[] big = Encoding.UTF8.GetBytes(new string('x', 64 * 1024));
+            var handler = new StubHttpMessageHandler((_, _, _) =>
+            {
+                HttpContent content = announceLength
+                    ? new ByteArrayContent(big)
+                    : new StreamContent(new NonSeekableStream(big));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            });
+
+            var service = await KeyedOllama(dir, handler, new Dictionary<string, string?> { ["Ai:MaxResponseBytes"] = "4096" });
+            var ex = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(InlineEvent()));
+
+            Assert.Equal(502, ex.StatusCode);
+            Assert.Contains("4096-byte limit", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Calls_Beyond_The_Concurrency_Cap_Fail_Fast_With_503()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var release = new TaskCompletionSource();
+            var handler = new StubHttpMessageHandler(async (_, _, _) =>
+            {
+                await release.Task;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+                };
+            });
+
+            var service = await KeyedOllama(dir, handler, new Dictionary<string, string?> { ["Ai:MaxConcurrentRequests"] = "1" });
+            var first = service.AnalyzeAsync(InlineEvent());
+            while (handler.Requests.Count == 0)
+            {
+                await Task.Delay(10);
+            }
+
+            var busy = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(InlineEvent()));
+            Assert.Equal(503, busy.StatusCode);
+
+            release.SetResult();
+            Assert.Equal("ok", (await first).Summary);
+            Assert.Equal("ok", (await service.AnalyzeAsync(InlineEvent())).Summary);   // slot released
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task HttpPipeline_AiEndpoints_Are_Rate_Limited_Per_User()
+    {
+        string dir = CreateTempDir();
+        WebApplication? app = null;
+        try
+        {
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Siem:StorageDirectory"] = dir,
+                ["Siem:RulesDirectory"] = "nonexistent_rules_dir_for_fast_test",
+                ["Auth:SigningKey"] = "ai-integration-test-signing-key-32-bytes-minimum",
+                ["Auth:AdminPassword"] = "AiAdminPass!2026",
+                ["Auth:AnalystPassword"] = "AiAnalystPass!2026",
+                ["Ai:RateLimitPerMinute"] = "2"
+            });
+            builder.Services.AddSiemInfrastructure(builder.Configuration);
+            builder.Services.AddMvcCore().AddApplicationPart(typeof(AiController).Assembly);
+            app = builder.Build();
+            app.UseSiemPipeline();
+            await app.StartAsync();
+
+            async Task<HttpClient> LoginAs(string user, string password)
+            {
+                var c = new HttpClient { BaseAddress = new Uri(app!.Urls.First()) };
+                var login = await c.PostAsJsonAsync("/api/auth/login", new LoginRequest { Username = user, Password = password });
+                c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", (await login.Content.ReadFromJsonAsync<LoginResponse>())!.Token);
+                return c;
+            }
+
+            using var analyst = await LoginAs("analyst", "AiAnalystPass!2026");
+            using var admin = await LoginAs("admin", "AiAdminPass!2026");
+
+            // Unconfigured provider answers 503 quickly; the third call in the window is throttled before it runs.
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await analyst.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await analyst.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await analyst.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+
+            // Same client address, different user: separate budget.
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await admin.PostAsJsonAsync("/api/ai/analyze", InlineEvent())).StatusCode);
+        }
+        finally
+        {
+            if (app != null)
+            {
+                await app.StopAsync();
+                await app.DisposeAsync();
+            }
+
+            CleanupDir(dir);
+        }
+    }
+
+    private sealed class NonSeekableStream(byte[] data) : MemoryStream(data)
+    {
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task Connection_Tests_Keep_Limit_Statuses_But_Report_Dropped_Connections_As_Failed_Probes()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            // Oversized probe response: a limit, so it surfaces as 502 rather than Success=false.
+            var big = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[8192]) }));
+            var bigService = await KeyedOllama(dir, big, new Dictionary<string, string?> { ["Ai:MaxResponseBytes"] = "1024" });
+            var tooLarge = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => bigService.TestConnectionAsync());
+            Assert.Equal(502, tooLarge.StatusCode);
+            Assert.True(tooLarge.IsLimit);
+
+            // Connection dropped mid-body: an upstream failure, so analysis gets 503 and the probe reports failure.
+            var dropped = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new DroppingStream()) }));
+            string dir2 = CreateTempDir();
+            try
+            {
+                var droppedService = await KeyedOllama(dir2, dropped);
+                var analyzeError = await Assert.ThrowsAsync<AiProviderUpstreamException>(() => droppedService.AnalyzeAsync(InlineEvent()));
+                Assert.Equal(503, analyzeError.StatusCode);
+                Assert.False(analyzeError.IsLimit);
+                Assert.False((await droppedService.TestConnectionAsync()).Success);
+            }
+            finally
+            {
+                CleanupDir(dir2);
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    private sealed class DroppingStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("The response ended prematurely.");
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     // =========================================================================
     // API key encryption at rest
     // =========================================================================
@@ -1274,6 +1630,220 @@ public sealed partial class AiThreatAnalyzerTests
             Assert.Equal(502, ex.StatusCode);
             Assert.DoesNotContain("internal-db.corp", ex.Message, StringComparison.Ordinal);
             Assert.DoesNotContain("hunter2", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    // =========================================================================
+    // Egress redaction: only an exact marker counts as already redacted
+    // =========================================================================
+
+    [Theory]
+    [InlineData("Authorization: [REDACTED_CREDENTIAL] Digest username=\"alice\", response=\"d1g3stRespSecret\"", "d1g3stRespSecret")]
+    [InlineData("{\"Authorization\":\"[REDACTED_CREDENTIAL] Basic dTpwYXNzU2VjcmV0\"}", "dTpwYXNzU2VjcmV0")]
+    [InlineData("{\"access-key\":\"[REDACTED]opaqueCredentialValue\"}", "opaqueCredentialValue")]
+    [InlineData("{\"api_key\":\"[REDACTED_SECRET]tailSecretValue\"}", "tailSecretValue")]
+    [InlineData("{\"api_key\":\"abc\\\"escapedTailSecretValue\"}", "escapedTailSecretValue")]   // site masking on
+    [InlineData("{'password': 'singleQuotedSecret1'}", "singleQuotedSecret1")]
+    public async Task A_Value_That_Only_Starts_With_A_Redaction_Marker_Is_Still_Redacted(string payload, string secret)
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", ClientIp = "203.0.113.9", PayloadSanitized = payload }
+            });
+
+            Assert.DoesNotContain(secret, Assert.Single(handler.Requests).Body, StringComparison.Ordinal);
+            Assert.True(result.PiiSanitizedBeforeSend);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    private sealed class WarningLogCapture<T> : Microsoft.Extensions.Logging.ILogger<T>
+    {
+        public List<string> Lines { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Lines.Add(formatter(state, exception));
+    }
+
+    [Fact]
+    public async Task An_Api_Key_Echoed_In_An_Upstream_Error_Is_Redacted_From_The_Server_Log()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            const string key = "sk-proj-echoedSecretKey1234567890";
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent($"{{\"error\":\"invalid api key {key}\"}}")
+            }));
+            var logger = new WarningLogCapture<AiThreatAnalyzerService>();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                logger);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m", ApiKey = key });
+
+            await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+            Assert.NotEmpty(logger.Lines);
+            Assert.DoesNotContain(logger.Lines, l => l.Contains(key, StringComparison.Ordinal));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Credentials_In_An_Upstream_Error_Body_Are_Redacted_From_The_Server_Log()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("upstream rejected: password=hunter2LeakedValue Authorization: Bearer opaqueUpstreamToken99")
+            }));
+            var logger = new WarningLogCapture<AiThreatAnalyzerService>();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                logger);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+
+            string log = string.Join("\n", logger.Lines);
+            Assert.Contains("upstream rejected", log, StringComparison.Ordinal);
+            Assert.DoesNotContain("hunter2LeakedValue", log, StringComparison.Ordinal);
+            Assert.DoesNotContain("opaqueUpstreamToken99", log, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task A_Forged_Marker_Followed_By_A_Quote_Never_Reaches_The_Provider_With_Its_Credential()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            try
+            {
+                await service.AnalyzeAsync(new AnalyzeAttackRequest
+                {
+                    Mode = "event",
+                    Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", ClientIp = "203.0.113.9", PayloadSanitized = "Authorization: [REDACTED_CREDENTIAL]\"Digest response=\"forgedDigestSecret\"" }
+                });
+            }
+            catch (AiProviderValidationException)
+            {
+                // refused by the pre-send guard: fail closed
+            }
+
+            Assert.All(handler.Requests, r => Assert.DoesNotContain("forgedDigestSecret", r.Body, StringComparison.Ordinal));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Single_Quoted_Secrets_Are_Redacted_With_Site_Masking_Off()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler, sanitizer: new TumPiiSanitizer(new TumLogOptions { EnableAutoPiiMasking = false }));
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.LEAK", ClientIp = "203.0.113.9", PayloadSanitized = "{'password': 'singleQuotedSecret2', 'api_key': 'singleQuotedKey3'}" }
+            });
+
+            string body = Assert.Single(handler.Requests).Body;
+            Assert.DoesNotContain("singleQuotedSecret2", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("singleQuotedKey3", body, StringComparison.Ordinal);
+            Assert.True(result.PiiSanitizedBeforeSend);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Theory]
+    [InlineData("Authorization:[REDACTED_CREDENTIAL]\"Digest response=\"questionDigestSecret\"\"")]
+    [InlineData("Authorization:Digest response=\"questionDigestSecret")]   // no space, unmatched quote
+    public async Task A_Header_Credential_In_The_Raw_Custom_Question_Is_Redacted(string question)
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var service = CreateService(dir, handler);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                CustomQuestion = question,
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            });
+
+            Assert.DoesNotContain("questionDigestSecret", Assert.Single(handler.Requests).Body, StringComparison.Ordinal);
+            Assert.True(result.PiiSanitizedBeforeSend);
         }
         finally
         {

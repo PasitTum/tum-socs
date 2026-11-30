@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Risk;
@@ -51,13 +53,14 @@ public sealed class AlertStormShield : IAlertDispatcher
     public async Task<int> DispatchAlertAsync(AlertNotification alert, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(alert);
-        DateTimeOffset now = _time.GetUtcNow();
         string key = $"{alert.Title}|{alert.ClientIp}|{alert.StandardAction}";
         bool forward;
         List<AlertNotification> summaries;
 
         lock (_lock)
         {
+            // Sampled inside the lock so buckets enter the expiry queue in time order.
+            DateTimeOffset now = _time.GetUtcNow();
             summaries = CollectExpiredLocked(now);
             if (!_buckets.TryGetValue(key, out var bucket))
             {
@@ -135,4 +138,50 @@ public sealed class AlertStormShield : IAlertDispatcher
     public void Dispose() => _inner.Dispose();
 
     public ValueTask DisposeAsync() => _inner.DisposeAsync();
+
+}
+
+/// <summary>
+/// Sends storm summaries when windows end even if no further alert arrives (otherwise a flood that just stops
+/// would never report how much it held back). Runs every half window.
+/// </summary>
+public sealed class AlertStormFlusher : BackgroundService
+{
+    private readonly IAlertDispatcher _dispatcher;
+    private readonly TimeSpan _period;
+    private readonly ILogger<AlertStormFlusher> _logger;
+
+    public AlertStormFlusher(IAlertDispatcher dispatcher, ILogger<AlertStormFlusher> logger, TimeSpan? period = null)
+    {
+        _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _period = period ?? AlertStormShield.Window / 2;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (_dispatcher is not AlertStormShield shield)
+        {
+            return;
+        }
+
+        using var timer = new PeriodicTimer(_period);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+            {
+                try
+                {
+                    await shield.FlushExpired(stoppingToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Alert-storm summary flush failed; retrying at the next tick.");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+    }
 }

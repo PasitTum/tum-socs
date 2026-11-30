@@ -11,6 +11,8 @@
 **/dist/
 **/dist-desktop/
 **/.vite/
+**/playwright-report/
+**/test-results/
 artifacts/
 npm-debug.log*
 yarn-debug.log*
