@@ -76,6 +76,7 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
     private long _synScansDetected;
     private long _dnsQueriesExtracted;
     private bool _isRunning;
+    private KernelProbeHost? _kernel;
 
     public bool IsRunning => _isRunning;
 
@@ -86,17 +87,32 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
     }
 
     /// <inheritdoc />
-    public ValueTask StartAsync(CancellationToken cancellationToken = default)
+    public async ValueTask StartAsync(CancellationToken cancellationToken = default)
     {
         _isRunning = true;
-        return ValueTask.CompletedTask;
+        if (_options.EnableKernelProbes && _kernel == null)
+        {
+            var kernel = new KernelProbeHost(KernelProbeScripts.PacketScript, line =>
+            {
+                if (KernelProbeScripts.ParsePacketLine(line) is { } packet && IngestPacket(packet.Frame, DateTime.UtcNow) is { } ev)
+                {
+                    ev.InterfaceName = packet.Interface;
+                }
+            }, _options.BpftracePath);
+            _kernel = kernel;
+            await kernel.StartAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);   // false: Status says why; analysis still works
+        }
     }
 
     /// <inheritdoc />
-    public ValueTask StopAsync(CancellationToken cancellationToken = default)
+    public async ValueTask StopAsync(CancellationToken cancellationToken = default)
     {
+        if (Interlocked.Exchange(ref _kernel, null) is { } kernel)
+        {
+            await kernel.StopAsync().ConfigureAwait(false);
+        }
+
         _isRunning = false;
-        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -108,7 +124,11 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
         UdpPackets = Interlocked.Read(ref _udpPackets),
         IcmpPackets = Interlocked.Read(ref _icmpPackets),
         SynScansDetected = Interlocked.Read(ref _synScansDetected),
-        DnsQueriesExtracted = Interlocked.Read(ref _dnsQueriesExtracted)
+        DnsQueriesExtracted = Interlocked.Read(ref _dnsQueriesExtracted),
+        KernelProbeStatus = _kernel?.Status ?? (_options.EnableKernelProbes ? "not started" : "disabled"),
+        KernelEventsReceived = _kernel?.Received ?? 0,
+        KernelEventsLost = _kernel?.Lost ?? 0,
+        KernelEventsPerSecond = _kernel?.EventsPerSecond ?? 0
     };
 
     /// <inheritdoc />
@@ -387,6 +407,7 @@ public class EbpfPacketSniffer : IEbpfPacketSniffer
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _kernel, null)?.StopAsync().GetAwaiter().GetResult();
         _isRunning = false;
         _synTrackers.Clear();
     }
