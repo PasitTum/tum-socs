@@ -47,8 +47,9 @@ public static class WebApplicationExtensions
         // 4. Routing, CORS, Rate Limiting, Authentication & Authorization
         app.UseRouting();
         app.UseCors();
-        app.UseRateLimiter();
         app.UseAuthentication();
+        // After authentication so per-user policies (AI endpoints) see the caller; anonymous policies still key on IP.
+        app.UseRateLimiter();
         if (swaggerEnabled && !isDevelopment)
         {
             // Swagger is middleware, not an endpoint, so [Authorize] can't protect it: gate the path explicitly. A plain

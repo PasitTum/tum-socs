@@ -451,6 +451,9 @@ public sealed class WebAuditService : IWebAuditService
                entry.RequestPath.StartsWith("/api/incidents", StringComparison.OrdinalIgnoreCase) ||
                entry.RequestPath.StartsWith("/api/alerts", StringComparison.OrdinalIgnoreCase) ||
                entry.RequestPath.StartsWith("/api/ai/config", StringComparison.OrdinalIgnoreCase) ||
+               // AI calls send (redacted) telemetry to, or probe, an external endpoint: WORM evidence too.
+               entry.RequestPath.StartsWith("/api/ai/analyze", StringComparison.OrdinalIgnoreCase) ||
+               entry.RequestPath.StartsWith("/api/ai/test", StringComparison.OrdinalIgnoreCase) ||
                entry.RequestPath.StartsWith("/api/deployment", StringComparison.OrdinalIgnoreCase) ||
                entry.RequestPath.StartsWith("/api/infra", StringComparison.OrdinalIgnoreCase) ||
                entry.RequestPath.StartsWith("/api/integrations", StringComparison.OrdinalIgnoreCase);

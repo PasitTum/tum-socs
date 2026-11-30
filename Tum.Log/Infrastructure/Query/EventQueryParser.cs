@@ -49,6 +49,9 @@ namespace Tum.Trust.Security.Infrastructure.Query
     /// <summary>How a field compares its value. Shared by every backend so semantics cannot drift.</summary>
     internal enum MatchKind
     {
+        /// <summary>Case-sensitive equality: identifiers such as log ids, where Evt-A and evt-a are different entries.</summary>
+        Exact,
+
         /// <summary>Case-insensitive equality; '*' has no special meaning.</summary>
         EqualsIgnoreCase,
 
@@ -96,6 +99,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
             QueryField.EventName or QueryField.ClientIp or QueryField.UserId
                 or QueryField.RequestPath or QueryField.StandardAction => MatchKind.Wildcard,
             QueryField.StatusCode => MatchKind.Integer,
+            QueryField.LogId => MatchKind.Exact,
             QueryField.Payload => MatchKind.Contains,
             _ => MatchKind.EqualsIgnoreCase
         };
@@ -219,7 +223,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 "app" or "application" => QueryField.ApplicationName,
                 "env" or "environment" => QueryField.Environment,
                 "status" or "statuscode" => QueryField.StatusCode,
-                "logid" => QueryField.LogId,
+                "logid" or "id" => QueryField.LogId,
                 _ => QueryField.Payload
             };
 
