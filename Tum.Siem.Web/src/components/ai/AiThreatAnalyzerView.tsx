@@ -1121,6 +1121,8 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                           ? 'ฟิลด์เหล่านี้ไม่ถูกส่งให้โมเดล (บันทึกต้นฉบับใน WORM ไม่ถูกแก้ไข) '
                           : 'these fields were withheld from the model (the sealed WORM record is unchanged): '}
                         <span className="font-tabular break-all">{analysisResult.quarantinedFields!.join('; ')}</span>
+                      </div>
+                    )}
                     {analysisResult.hasUngroundedClaims && (
                       <div role="alert" className="dispatch-well px-3 py-2 text-xs border border-[var(--state-critical)] text-[var(--state-critical)]">
                         <strong>{isTh ? 'มีข้อกล่าวอ้างที่ไม่มีหลักฐานรองรับ' : 'Ungrounded Claim'}</strong>

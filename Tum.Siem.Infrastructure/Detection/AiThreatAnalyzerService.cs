@@ -459,9 +459,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             rawModelOutput,
             config,
             sanitizedEvents.Count,
-            sw.ElapsedMilliseconds) with { QuarantinedFields = quarantinedFields };
             sw.ElapsedMilliseconds,
-            piiSanitizedBeforeSend);
+            piiSanitizedBeforeSend) with { QuarantinedFields = quarantinedFields };
         var grounded = AiEvidenceGrounding.Apply(
             parsed,
             sanitizedEvents.Select(ToGroundingEvidence).ToList());
