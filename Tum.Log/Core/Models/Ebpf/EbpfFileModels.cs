@@ -100,6 +100,12 @@ public class EbpfFileHookOptions
         "/var/log/tum-siem",
         ".jsonl"
     };
+
+    /// <summary>Attach real kernel probes on StartAsync (Linux, bpftrace >= 0.20, root or CAP_BPF + CAP_PERFMON).</summary>
+    public bool EnableKernelProbes { get; set; }
+
+    /// <summary>The bpftrace binary.</summary>
+    public string BpftracePath { get; set; } = "bpftrace";
 }
 
 /// <summary>
@@ -114,4 +120,11 @@ public class EbpfFileMonitorStats
     public long PermissionEscalations { get; set; }
     public long RansomwarePatternsDetected { get; set; }
     public int MonitoredBaselinesCount { get; set; }
+
+    /// <summary>"attached", "disabled", or why the kernel probes are not running (fallback diagnostic).</summary>
+    public string KernelProbeStatus { get; set; } = "disabled";
+    public long KernelEventsReceived { get; set; }
+    /// <summary>Events the kernel dropped because user space fell behind.</summary>
+    public long KernelEventsLost { get; set; }
+    public double KernelEventsPerSecond { get; set; }
 }

@@ -63,6 +63,7 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     private long _ransomwarePatternsDetected;
 
     private bool _isRunning;
+    private KernelProbeHost? _kernel;
     private const int MaxRecentAlerts = 200;
     private const int MaxDeadLetterAlerts = 1000;
 
@@ -76,19 +77,35 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     }
 
     /// <inheritdoc />
-    public ValueTask StartAsync(CancellationToken cancellationToken = default)
+    public async ValueTask StartAsync(CancellationToken cancellationToken = default)
     {
         _isRunning = true;
         DrainDeadLetterAlerts();
-        return ValueTask.CompletedTask;
+        if (_options.EnableKernelProbes && _kernel == null)
+        {
+            var parser = new KernelProbeScripts.FileLineParser();
+            var kernel = new KernelProbeHost(KernelProbeScripts.FileScript, line =>
+            {
+                if (parser.Parse(line) is { } raw)
+                {
+                    IngestFileSyscall(raw);
+                }
+            }, _options.BpftracePath);
+            _kernel = kernel;
+            await kernel.StartAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);   // false: Status says why; analysis still works
+        }
     }
 
     /// <inheritdoc />
-    public ValueTask StopAsync(CancellationToken cancellationToken = default)
+    public async ValueTask StopAsync(CancellationToken cancellationToken = default)
     {
+        if (Interlocked.Exchange(ref _kernel, null) is { } kernel)
+        {
+            await kernel.StopAsync().ConfigureAwait(false);
+        }
+
         DrainDeadLetterAlerts();
         _isRunning = false;
-        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -102,7 +119,11 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
             DeletionsIntercepted = Interlocked.Read(ref _deletionsIntercepted),
             PermissionEscalations = Interlocked.Read(ref _permissionEscalations),
             RansomwarePatternsDetected = Interlocked.Read(ref _ransomwarePatternsDetected),
-            MonitoredBaselinesCount = _baselines.Count
+            MonitoredBaselinesCount = _baselines.Count,
+            KernelProbeStatus = _kernel?.Status ?? (_options.EnableKernelProbes ? "not started" : "disabled"),
+            KernelEventsReceived = _kernel?.Received ?? 0,
+            KernelEventsLost = _kernel?.Lost ?? 0,
+            KernelEventsPerSecond = _kernel?.EventsPerSecond ?? 0
         };
     }
 
@@ -433,6 +454,7 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _kernel, null)?.StopAsync().GetAwaiter().GetResult();
         _isRunning = false;
         _processRecentModifications.Clear();
     }

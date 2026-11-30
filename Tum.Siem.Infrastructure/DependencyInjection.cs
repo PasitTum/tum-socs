@@ -202,6 +202,15 @@ public static class DependencyInjection
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
         services.AddHostedService<KevSyncBackgroundService>();
+
+        // Kernel eBPF file and packet probes: off unless Siem:Ebpf:KernelProbes:Enabled (needs Linux + bpftrace + CAP_BPF).
+        if (bool.TryParse(configuration["Siem:Ebpf:KernelProbes:Enabled"], out bool kernelProbes) && kernelProbes)
+        {
+            string bpftrace = configuration["Siem:Ebpf:KernelProbes:BpftracePath"] ?? "bpftrace";
+            Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.Replace(services, ServiceDescriptor.Singleton(new Tum.Log.Core.Models.Ebpf.EbpfFileHookOptions { EnableKernelProbes = true, BpftracePath = bpftrace }));
+            Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.Replace(services, ServiceDescriptor.Singleton(new Tum.Log.Core.Models.Ebpf.EbpfSnifferOptions { EnableKernelProbes = true, BpftracePath = bpftrace }));
+            services.AddHostedService<Tum.Siem.Infrastructure.Endpoint.KernelProbeHostedService>();
+        }
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
