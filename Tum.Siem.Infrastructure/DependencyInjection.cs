@@ -203,7 +203,33 @@ public static class DependencyInjection
         services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
         services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
-        services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        var ec2Options = configuration.GetSection(AwsEc2FleetOptions.SectionName).Get<AwsEc2FleetOptions>() ?? new AwsEc2FleetOptions();
+        if (ec2Options.Enabled && (!string.IsNullOrWhiteSpace(ec2Options.ImageId) || !string.IsNullOrWhiteSpace(ec2Options.LaunchTemplateId)))
+        {
+            // Credentials come from the SDK's default chain (instance role, env, profile); none are stored here.
+            services.AddSingleton<Amazon.EC2.IAmazonEC2>(_ =>
+            {
+                var config = new Amazon.EC2.AmazonEC2Config();
+                if (!string.IsNullOrWhiteSpace(ec2Options.Region))
+                {
+                    config.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(ec2Options.Region);
+                }
+
+                if (!string.IsNullOrWhiteSpace(ec2Options.ServiceUrl))
+                {
+                    config.ServiceURL = ec2Options.ServiceUrl;
+                    config.AuthenticationRegion = ec2Options.Region;
+                }
+
+                return new Amazon.EC2.AmazonEC2Client(config);
+            });
+            services.AddSingleton(sp => new AwsEc2FleetProvisioner(sp.GetRequiredService<Amazon.EC2.IAmazonEC2>(), ec2Options));
+            services.AddSingleton<IInfraOrchestratorService>(sp => new InfraOrchestratorService(sp.GetRequiredService<AwsEc2FleetProvisioner>()));
+        }
+        else
+        {
+            services.AddSingleton<IInfraOrchestratorService>(_ => new InfraOrchestratorService());
+        }
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
