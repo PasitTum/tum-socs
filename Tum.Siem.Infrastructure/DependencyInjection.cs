@@ -187,6 +187,7 @@ public static class DependencyInjection
             sp.GetRequiredService<IConfiguration>(),
             sp.GetService<IControlPlaneStore>()));
         services.AddSingleton<ISigmaRuleLoaderService, SigmaRuleLoaderService>();
+        services.AddSingleton<ISigmaBacktestService, SigmaBacktestService>();
         services.AddSingleton<IDigitalReceiptService, DigitalReceiptService>();
         services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
@@ -197,6 +198,10 @@ public static class DependencyInjection
                 AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed));
         services.AddHttpClient(OidcFederationService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddHttpClient(KevPrioritizerService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
+        services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
@@ -206,7 +211,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<IConfiguration>(),
             sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<IAlertDispatcher>()));
         services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
             sp.GetRequiredService<TumLogOptions>(),
             sp.GetRequiredService<IHttpClientFactory>(),
@@ -280,6 +286,10 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<CloudConnectorsService>>(),
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IdentityRiskScorer>();
+        services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
+        services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
+        services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
         services.AddScoped<IDatasetIngestionService, DatasetIngestionService>();
 
@@ -300,6 +310,20 @@ public static class DependencyInjection
                 logger: sp.GetRequiredService<ILogger<NtpTimeSyncService>>()));
             services.AddSingleton<ITimeSyncStatus>(sp => sp.GetRequiredService<NtpTimeSyncService>());
             services.AddHostedService(sp => sp.GetRequiredService<NtpTimeSyncService>());
+        }
+
+        // SIEM self-defense: silent-sensor tamper alerts, and alert-storm clustering in front of the dispatcher.
+        services.AddSingleton<SensorSilenceMonitor>();
+        services.AddHostedService(sp => sp.GetRequiredService<SensorSilenceMonitor>());
+        if (services.LastOrDefault(d => d.ServiceType == typeof(IAlertDispatcher)) is { } dispatcher)
+        {
+            services.Remove(dispatcher);
+            services.AddSingleton<IAlertDispatcher>(sp => new AlertStormShield(
+                (IAlertDispatcher)(dispatcher.ImplementationInstance
+                    ?? dispatcher.ImplementationFactory?.Invoke(sp)
+                    ?? ActivatorUtilities.CreateInstance(sp, dispatcher.ImplementationType!))));
+            services.AddHostedService(sp => new AlertStormFlusher(
+                sp.GetRequiredService<IAlertDispatcher>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
         }
 
         return services;

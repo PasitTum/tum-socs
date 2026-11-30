@@ -222,6 +222,18 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         return events;
     }
 
+    public IReadOnlyList<TumLogEntry> GetBenignBaseline()
+    {
+        try
+        {
+            return LoadBenignBaseline();
+        }
+        catch (InvalidOperationException)
+        {
+            return Array.Empty<TumLogEntry>();
+        }
+    }
+
     private SigmaRule RegisterParsed(SigmaRule rule)
     {
         if (rule.Selections.Count == 0 && rule.Correlation == null)

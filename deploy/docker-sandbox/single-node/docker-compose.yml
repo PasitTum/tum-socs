@@ -161,6 +161,7 @@ services:
       TUM_AI_ALLOWED_PRIVATE_HOSTS: ${TUM_AI_ALLOWED_PRIVATE_HOSTS:-tum-local-ai}
       TUM_AI_MODEL: ${TUM_AI_MODEL:-llama3.1:8b}
       TUM_AI_API_KEY: ${TUM_AI_API_KEY:-}
+      TUM_AI_KEY_ENCRYPTION_KEY: ${TUM_AI_KEY_ENCRYPTION_KEY:-}
 
       # Optional External Log Store (only active when --profile log-store is enabled)
       # Leave CLICKHOUSE_ENDPOINT empty to keep the columnar store disabled.
