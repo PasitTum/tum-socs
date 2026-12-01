@@ -1,0 +1,53 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.IO;
+using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests;
+
+/// <summary>Hunting cannot starve ingestion: payload n-gram index, and the read-only hunter role's limits.</summary>
+public sealed class ClickHouseHunterIsolationTests
+{
+    [Fact]
+    public void New_And_Existing_Tables_Get_The_Payload_Ngram_Index()
+    {
+        var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { Database = "tum", TableName = "logs" });
+        Assert.Contains("INDEX payload_ngram payload_sanitized TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4", adapter.GetSchemaDefinitionSql(), StringComparison.Ordinal);
+        Assert.Equal("ALTER TABLE tum.logs ADD INDEX IF NOT EXISTS payload_ngram payload_sanitized TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4;", adapter.GetPayloadIndexMigrationSql());
+    }
+
+    [Fact]
+    public void The_Hunter_Role_Is_Read_Only_And_Bounded()
+    {
+        string script = File.ReadAllText(Find("deploy", "helm", "tum-opensiem", "files", "clickhouse-initdb", "10-tum-roles.sh"));
+
+        Assert.DoesNotContain("\r\n", script, StringComparison.Ordinal);   // runs in a Linux container
+        foreach (string limit in new[] { "readonly = 1", "max_execution_time = 15", "max_rows_to_read = 5000000", "max_memory_usage = 2147483648", "max_concurrent_queries_for_user = 2" })
+        {
+            Assert.Contains(limit, script, StringComparison.Ordinal);
+        }
+
+        var hunterGrants = System.Text.RegularExpressions.Regex.Matches(script, @"GRANT ([^;]*?) ON [^;]*? TO tum_hunter_ro;");
+        Assert.NotEmpty(hunterGrants);
+        Assert.All(hunterGrants, g => Assert.Equal("SELECT", g.Groups[1].Value.Trim()));   // nothing but SELECT
+        Assert.Contains("ALTER QUOTA tum_hunter_ro_quota TO tum_hunter_ro;", script, StringComparison.Ordinal);
+    }
+
+    private static string Find(params string[] parts)
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
+            string candidate = Path.Combine(dir.FullName, Path.Combine(parts));
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        throw new FileNotFoundException(Path.Combine(parts));
+    }
+}
