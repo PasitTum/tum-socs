@@ -16,6 +16,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -35,6 +36,7 @@ using Tum.Siem.Application.Contracts.Persistence;
 
 using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Siem.Infrastructure.Security;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Detection;
 
@@ -82,30 +84,30 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(100));
 
-    private sealed record PersistedAiConfig
+    internal sealed record PersistedAiConfig
     {
         public bool Enabled { get; init; }
-        public string Provider { get; init; } = AiProviders.Ollama;
-        public string BaseUrl { get; init; } = "http://localhost:11434";
-        public string Model { get; init; } = string.Empty;
+        public string Provider { get; set; } = AiProviders.Ollama;
+        public string BaseUrl { get; set; } = "http://localhost:11434";
+        public string Model { get; set; } = string.Empty;
         public string? ApiKey { get; init; }
-        public int TimeoutSeconds { get; init; } = DefaultTimeoutSeconds;
-        public double Temperature { get; init; } = DefaultTemperature;
-        public int MaxTokens { get; init; } = DefaultMaxTokens;
+        public int TimeoutSeconds { get; set; } = DefaultTimeoutSeconds;
+        public double Temperature { get; set; } = DefaultTemperature;
+        public int MaxTokens { get; set; } = DefaultMaxTokens;
         public DateTimeOffset? UpdatedAtUtc { get; init; }
     }
 
-    private sealed record SanitizedTelemetryEvent
+    internal sealed record SanitizedTelemetryEvent
     {
         public string? LogId { get; init; }
         public DateTimeOffset? TimestampUtc { get; init; }
-        public string EventName { get; init; } = string.Empty;
-        public string Category { get; init; } = string.Empty;
-        public string Severity { get; init; } = string.Empty;
-        public string ClientIp { get; init; } = string.Empty;
+        public string EventName { get; set; } = string.Empty;
+        public string Category { get; set; } = string.Empty;
+        public string Severity { get; set; } = string.Empty;
+        public string ClientIp { get; set; } = string.Empty;
         public string? HttpMethod { get; init; }
         public string? RequestPath { get; init; }
-        public string PayloadSanitized { get; init; } = string.Empty;
+        public string PayloadSanitized { get; set; } = string.Empty;
         public string? TamperProofHash { get; init; }
     }
 
@@ -699,7 +701,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string? customQuestion,
         string language)
     {
-        string evidenceJson = JsonSerializer.Serialize(events, CompactJsonOptions);
+        string evidenceJson = AotJson.Serialize(events, CompactJsonOptions);
         var sb = new StringBuilder();
         sb.AppendLine($"Analyze the following {events.Count} PII-sanitized SIEM telemetry event(s) (language={language}):");
         if (!string.IsNullOrWhiteSpace(customQuestion))
@@ -890,21 +892,19 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
                 }
 
-                jsonBody = JsonSerializer.Serialize(new
+                jsonBody = new JsonObject
                 {
-                    model = config.Model,
-                    stream = false,
-                    options = new
+                    ["model"] = config.Model,
+                    ["stream"] = false,
+                    ["options"] = new JsonObject
                     {
-                        temperature = config.Temperature,
-                        num_predict = maxTokens
+                        ["temperature"] = config.Temperature,
+                        ["num_predict"] = maxTokens
                     },
-                    messages = new object[]
-                    {
-                        new { role = "system", content = systemPrompt },
-                        new { role = "user", content = userPrompt }
-                    }
-                }, ProviderRequestJsonOptions);
+                    ["messages"] = new JsonArray(
+                        new JsonObject { ["role"] = "system", ["content"] = systemPrompt },
+                        new JsonObject { ["role"] = "user", ["content"] = userPrompt })
+                }.ToJsonString(ProviderRequestJsonOptions);
                 break;
 
             case AiProviders.OpenAiCompatible:
@@ -913,17 +913,15 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
                 }
 
-                jsonBody = JsonSerializer.Serialize(new
+                jsonBody = new JsonObject
                 {
-                    model = config.Model,
-                    temperature = config.Temperature,
-                    max_tokens = maxTokens,
-                    messages = new object[]
-                    {
-                        new { role = "system", content = systemPrompt },
-                        new { role = "user", content = userPrompt }
-                    }
-                }, ProviderRequestJsonOptions);
+                    ["model"] = config.Model,
+                    ["temperature"] = config.Temperature,
+                    ["max_tokens"] = maxTokens,
+                    ["messages"] = new JsonArray(
+                        new JsonObject { ["role"] = "system", ["content"] = systemPrompt },
+                        new JsonObject { ["role"] = "user", ["content"] = userPrompt })
+                }.ToJsonString(ProviderRequestJsonOptions);
                 break;
 
             case AiProviders.Gemini:
@@ -932,26 +930,24 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     request.Headers.TryAddWithoutValidation("x-goog-api-key", config.ApiKey);
                 }
 
-                jsonBody = JsonSerializer.Serialize(new
+                jsonBody = new JsonObject
                 {
-                    system_instruction = new
+                    ["system_instruction"] = new JsonObject
                     {
-                        parts = new[] { new { text = systemPrompt } }
+                        ["parts"] = new JsonArray(new JsonObject { ["text"] = systemPrompt })
                     },
-                    contents = new[]
-                    {
-                        new
+                    ["contents"] = new JsonArray(
+                        new JsonObject
                         {
-                            role = "user",
-                            parts = new[] { new { text = userPrompt } }
-                        }
-                    },
-                    generationConfig = new
+                            ["role"] = "user",
+                            ["parts"] = new JsonArray(new JsonObject { ["text"] = userPrompt })
+                        }),
+                    ["generationConfig"] = new JsonObject
                     {
-                        temperature = config.Temperature,
-                        maxOutputTokens = maxTokens
+                        ["temperature"] = config.Temperature,
+                        ["maxOutputTokens"] = maxTokens
                     }
-                }, ProviderRequestJsonOptions);
+                }.ToJsonString(ProviderRequestJsonOptions);
                 break;
 
             case AiProviders.Anthropic:
@@ -962,17 +958,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
                 request.Headers.TryAddWithoutValidation("anthropic-version", AnthropicApiVersion);
 
-                jsonBody = JsonSerializer.Serialize(new
+                jsonBody = new JsonObject
                 {
-                    model = config.Model,
-                    max_tokens = maxTokens,
-                    temperature = config.Temperature,
-                    system = systemPrompt,
-                    messages = new[]
-                    {
-                        new { role = "user", content = userPrompt }
-                    }
-                }, ProviderRequestJsonOptions);
+                    ["model"] = config.Model,
+                    ["max_tokens"] = maxTokens,
+                    ["temperature"] = config.Temperature,
+                    ["system"] = systemPrompt,
+                    ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = userPrompt })
+                }.ToJsonString(ProviderRequestJsonOptions);
                 break;
 
             default:
@@ -1547,7 +1540,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         try
         {
             string json = File.ReadAllText(_configFilePath, Encoding.UTF8);
-            var persisted = JsonSerializer.Deserialize<PersistedAiConfig>(json, IndentedJsonOptions);
+            var persisted = AotJson.Deserialize<PersistedAiConfig>(json, IndentedJsonOptions);
             if (persisted != null && AiProviders.Allowed.Contains(persisted.Provider))
             {
                 return persisted with
@@ -2002,7 +1995,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         string tempPath = $"{_configFilePath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(config, IndentedJsonOptions));
+            byte[] bytes = Encoding.UTF8.GetBytes(AotJson.Serialize(config, IndentedJsonOptions));
             using (var fs = new FileStream(
                        tempPath,
                        FileMode.CreateNew,
