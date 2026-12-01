@@ -24,6 +24,7 @@ using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Infrastructure.Serialization;
 
 using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Identity;
@@ -955,7 +956,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             new("preferred_username", user.Username),
             new("name", string.IsNullOrWhiteSpace(user.FullName) ? user.Username : user.FullName),
             new("department", user.Department ?? string.Empty),
-            new("permissions", JsonSerializer.Serialize(permissions), JsonClaimValueTypes.JsonArray)
+            new("permissions", AotJson.Serialize(permissions), JsonClaimValueTypes.JsonArray)
         };
 
         var accessDescriptor = new SecurityTokenDescriptor
@@ -1224,7 +1225,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             {
                 try
                 {
-                    var parsed = JsonSerializer.Deserialize<List<string>>(claim.Value);
+                    var parsed = AotJson.Deserialize<List<string>>(claim.Value);
                     if (parsed != null)
                     {
                         foreach (string item in parsed)
@@ -1646,7 +1647,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             return null;
         }
 
-        return JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset>>(json)
+        return AotJson.Deserialize<Dictionary<string, DateTimeOffset>>(json)
                ?? throw new InvalidDataException($"Persisted OIDC revoked JTI list at {path} deserialized as null.");
     }
 
@@ -1858,7 +1859,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
             return;
         }
 
-        foreach (string iss in JsonSerializer.Deserialize<List<string>>(json) ?? [])
+        foreach (string iss in AotJson.Deserialize<List<string>>(json) ?? [])
         {
             if (!string.IsNullOrWhiteSpace(iss))
             {
@@ -1943,7 +1944,7 @@ public sealed class OidcProviderService : IOidcProviderService, IDisposable
         string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+            byte[] bytes = Encoding.UTF8.GetBytes(AotJson.Serialize(payload));
             using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
             {
                 fs.Write(bytes, 0, bytes.Length);

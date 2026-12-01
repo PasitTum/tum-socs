@@ -26,6 +26,7 @@ using Microsoft.IdentityModel.Tokens;
 using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Infrastructure.Serialization;
 
 using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Identity;
@@ -59,7 +60,7 @@ public sealed class OidcFederationService : IOidcFederationService
         SecurityAlgorithms.EcdsaSha512
     ];
 
-    private sealed record PersistedFederationConfig
+    internal sealed record PersistedFederationConfig
     {
         public bool Enabled { get; init; }
         public string ProviderName { get; init; } = "Enterprise SSO";
@@ -1297,7 +1298,7 @@ public sealed class OidcFederationService : IOidcFederationService
         {
             try
             {
-                var items = JsonSerializer.Deserialize<List<string>>(trimmed);
+                var items = AotJson.Deserialize<List<string>>(trimmed);
                 if (items != null)
                 {
                     foreach (string item in items)
@@ -1629,7 +1630,7 @@ public sealed class OidcFederationService : IOidcFederationService
         try
         {
             string json = File.ReadAllText(_configFilePath, Encoding.UTF8);
-            var persisted = JsonSerializer.Deserialize<PersistedFederationConfig>(json, IndentedJsonOptions);
+            var persisted = AotJson.Deserialize<PersistedFederationConfig>(json, IndentedJsonOptions);
             if (persisted != null)
             {
                 string loadedType = ExternalOidcProviderTypes.Allowed.Contains(persisted.ProviderType)
@@ -1670,7 +1671,7 @@ public sealed class OidcFederationService : IOidcFederationService
         string tempPath = $"{_configFilePath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(config, IndentedJsonOptions));
+            byte[] bytes = Encoding.UTF8.GetBytes(AotJson.Serialize(config, IndentedJsonOptions));
             using (var fs = new FileStream(
                        tempPath,
                        FileMode.CreateNew,
