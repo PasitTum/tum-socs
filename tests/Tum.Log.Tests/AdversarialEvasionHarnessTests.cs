@@ -86,7 +86,7 @@ public sealed class AdversarialEvasionHarnessTests
     /// record written by the kernel or a runtime (auditd, a JVM log layout) is only mutated where attacker text lands;
     /// an empty <c>Mutable</c> means no attacker text reaches the rule, so only the identity case applies.
     /// </summary>
-    private sealed record CorpusAttack(string Id, string Kind, string Channel, string? EventName, string ClientIp, string Payload, string ExpectRuleId, string? RequestPath = null, string? Mutable = null)
+    private sealed record CorpusAttack(string Id, string Kind, string Channel, string? EventName, string ClientIp, string Payload, string ExpectRuleId, string? RequestPath = null, string? Mutable = null, Dictionary<string, string>? Attributes = null)
     {
         public string Mutate(string text, string mutatorName, Func<string, string> apply)
             => Mutable == null ? apply(text)
@@ -151,6 +151,7 @@ public sealed class AdversarialEvasionHarnessTests
                         EventName = attack.EventName ?? "GENERIC.EVENT",
                         ClientIp = attack.ClientIp,
                         RequestPath = attack.RequestPath == null ? null : attack.Mutate(attack.RequestPath, name, apply),
+                        Attributes = attack.Attributes == null ? null : new Dictionary<string, string>(attack.Attributes),
                         PayloadSanitized = payload
                     };
                 if (!engine.Evaluate(entry).Any(m => m.RuleId == attack.ExpectRuleId))

@@ -147,12 +147,15 @@ namespace Tum.Log.Infrastructure.Decoders
             }
         }
 
-        /// <summary>UTC when the zone is UTC/GMT or absent (FPM writes server-local time without a zone; it is read as UTC).</summary>
+        /// <summary>
+        /// The instant when the zone is UTC/GMT. FPM writes server-local time with no zone, and a named zone
+        /// (Asia/Bangkok) needs tz data this decoder does not carry: both give null, so ingestion time is used.
+        /// </summary>
         private static DateTimeOffset? ParseTimestamp(string text, string? zone)
         {
-            if (zone is not (null or "UTC" or "GMT"))
+            if (zone is not ("UTC" or "GMT"))
             {
-                return null;   // a named zone (Asia/Bangkok) needs tz data this decoder does not carry; ingestion time is used
+                return null;
             }
 
             return DateTimeOffset.TryParseExact(text, "dd-MMM-yyyy HH:mm:ss", CultureInfo.InvariantCulture,
