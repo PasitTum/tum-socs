@@ -15,6 +15,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Tum.Siem.Domain.Entities.Detection;
+using Tum.Siem.Infrastructure.Detection;
 using Tum.Siem.Server.Controllers;
 using Tum.Trust.Security.Core.Models.Logging;
 using Xunit;
@@ -69,9 +70,12 @@ public sealed partial class AiThreatAnalyzerTests
             var result = await service.AnalyzeAsync(new AnalyzeAttackRequest { Mode = "event", LogId = "evt-pii-001", Language = "en" });
 
             string sent = Assert.Single(handler.Requests).Body;
-            foreach (string raw in new[] { "203.0.113.9", "198.51.100.7", "alice@corp.example", "CORP\\\\bob", "fin-web-01", "2001:db8::5" })
+            // Check the decoded prompt text the model reads; inside it the evidence JSON escapes the backslash once more,
+            // so both spellings of the domain account are checked.
+            string prompt = string.Join("\n", StringsIn(JsonDocument.Parse(sent).RootElement));
+            foreach (string raw in new[] { "203.0.113.9", "198.51.100.7", "alice@corp.example", "CORP\\bob", "CORP\\\\bob", "fin-web-01", "2001:db8::5" })
             {
-                Assert.DoesNotContain(raw, sent, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(raw, prompt, StringComparison.OrdinalIgnoreCase);
             }
 
             Assert.Contains("10:00:00", sent, StringComparison.Ordinal);   // a time is not an address
@@ -81,6 +85,57 @@ public sealed partial class AiThreatAnalyzerTests
             Assert.Contains(proposal.Target, result.IndicatorsOfCompromise);
             Assert.True(result.PseudonymizedIdentifierCount >= 5);
             Assert.False(result.HasUngroundedClaims);   // grounding runs on the restored values
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    private static IEnumerable<string> StringsIn(JsonElement e) => e.ValueKind switch
+    {
+        JsonValueKind.String => new[] { e.GetString()! },
+        JsonValueKind.Object => e.EnumerateObject().SelectMany(p => StringsIn(p.Value)),
+        JsonValueKind.Array => e.EnumerateArray().SelectMany(StringsIn),
+        _ => Array.Empty<string>()
+    };
+
+    [Fact]
+    public void A_Local_Only_Request_Cannot_Connect_To_A_Public_Address()
+    {
+        using var localOnly = new HttpRequestMessage(HttpMethod.Post, "http://ai.corp:11434/api/chat");
+        localOnly.Options.Set(AiThreatAnalyzerService.LocalOnlyOption, true);
+        using var permitted = new HttpRequestMessage(HttpMethod.Post, "https://llm.example.com/api/chat");
+
+        Assert.False(AiThreatAnalyzerService.AllowsConnection(localOnly, IPAddress.Parse("203.0.113.10")));   // DNS changed after the gate
+        Assert.False(AiThreatAnalyzerService.AllowsConnection(localOnly, IPAddress.Parse("::ffff:203.0.113.10")));
+        Assert.True(AiThreatAnalyzerService.AllowsConnection(localOnly, IPAddress.Parse("10.0.0.7")));
+        Assert.True(AiThreatAnalyzerService.AllowsConnection(localOnly, IPAddress.Loopback));
+        Assert.True(AiThreatAnalyzerService.AllowsConnection(permitted, IPAddress.Parse("203.0.113.10")));
+    }
+
+    [Fact]
+    public async Task Requests_Are_Marked_Local_Only_Unless_Https_And_A_Basis_Are_Recorded()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var marks = new List<bool>();
+            var echo = new HttpMessageInvoker(EchoFirstIpToken(), disposeHandler: true);
+            var handler = new StubHttpMessageHandler(async (req, _, ct) =>
+            {
+                marks.Add(req.Options.TryGetValue(AiThreatAnalyzerService.LocalOnlyOption, out bool v) && v);
+                return await echo.SendAsync(req, ct);
+            });
+            var service = CreateService(dir, handler, new[] { IdentifiedEvent });
+            var request = new AnalyzeAttackRequest { Mode = "event", LogId = "evt-pii-001", Language = "en" };
+
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+            await service.AnalyzeAsync(request);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "https://llm.example.com", Model = "m", CrossBorderBasis = "PDPA s.29 (test)" });
+            await service.AnalyzeAsync(request);
+
+            Assert.Equal(new[] { true, false }, marks);
         }
         finally
         {

@@ -111,12 +111,6 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
 
         private const string ClickHouseTimestampFormat = "yyyy-MM-dd HH:mm:ss.fff";
 
-        /// <summary>
-        /// ClickHouse 24.3 ignores skip indexes under FINAL by default. Using them is safe here: rows are a projection of
-        /// the immutable ledger, so the only duplicates FINAL collapses are identical replays, and skipping a granule
-        /// can never hide a newer, different version of a matching row.
-        /// </summary>
-        private const string FinalIndexSettings = "SETTINGS use_skip_indexes_if_final = 1";
         private const string UtcTimestampType = "DateTime64(3, 'UTC')";
 
         private readonly ClickHouseSinkOptions _options;
@@ -427,10 +421,10 @@ ORDER BY (timestamp, log_id);";
             // FINAL: a batch re-sent by the replicator after a crash stays visible twice until ReplacingMergeTree
             // merges it; FINAL collapses rows per (timestamp, log_id) so counts and pages never show duplicates.
             var (countBody, countSummaryRows) = await SendQueryAsync(
-                $"SELECT count() FROM {table} FINAL WHERE {where} {FinalIndexSettings} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
+                $"SELECT count() FROM {table} FINAL WHERE {where} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
             // log_id breaks timestamp ties so pages are stable across separate queries.
             var (rowsBody, _) = await SendQueryAsync(
-                $"SELECT {SelectColumns} FROM {table} FINAL WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} {FinalIndexSettings} FORMAT JSONEachRow",
+                $"SELECT {SelectColumns} FROM {table} FINAL WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} FORMAT JSONEachRow",
                 parameters, cancellationToken).ConfigureAwait(false);
 
             if (!long.TryParse(countBody.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long totalMatched))
@@ -479,6 +473,8 @@ ORDER BY (timestamp, log_id);";
             CancellationToken cancellationToken)
         {
             ValidateTransportSecurity(_options);
+            // readonly=1 also forbids per-query SETTINGS, so query tuning (use_skip_indexes_if_final for the payload
+            // index under FINAL) lives in the server-side profile (10-tum-roles.sh), not in the SQL.
             var url = new StringBuilder(_options.EndpointUri.TrimEnd('/')).Append("/?readonly=1");
             foreach (var p in parameters)
             {

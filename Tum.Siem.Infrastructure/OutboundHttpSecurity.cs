@@ -86,7 +86,10 @@ internal static class OutboundHttpSecurity
     /// metadata/link-local IP blocking apply directly to the target host rather than a proxy server.
     /// </summary>
     /// <param name="addressFilter">Optional extra policy on (host, resolved address); a refused address blocks the request.</param>
-    public static SocketsHttpHandler CreateSsrfProtectedHandler(Func<string, IPAddress, bool>? addressFilter = null)
+    /// <param name="requestFilter">Optional policy on (request that opens the connection, resolved address), checked at connect time.</param>
+    public static SocketsHttpHandler CreateSsrfProtectedHandler(
+        Func<string, IPAddress, bool>? addressFilter = null,
+        Func<HttpRequestMessage?, IPAddress, bool>? requestFilter = null)
     {
         bool allowUniqueLocalForFilter = addressFilter != null;
         return new SocketsHttpHandler
@@ -114,6 +117,11 @@ internal static class OutboundHttpSecurity
                 if (addressFilter != null && addresses.Any(a => !addressFilter(host, a)))
                 {
                     throw new HttpRequestException($"Blocked outbound request: '{host}' resolves to a private-network address that is not allowlisted.");
+                }
+
+                if (requestFilter != null && addresses.Any(a => !requestFilter(context.InitialRequestMessage, a)))
+                {
+                    throw new HttpRequestException($"Blocked outbound request: '{host}' now resolves to an address this request may not reach.");
                 }
 
                 Exception? lastError = null;
