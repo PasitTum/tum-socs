@@ -201,6 +201,7 @@ public static class DependencyInjection
         services.AddHttpClient(KevPrioritizerService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
+        services.AddSingleton<IPersonaReportService, PersonaReportService>();
         services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
