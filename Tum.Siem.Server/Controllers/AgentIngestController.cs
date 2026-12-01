@@ -145,21 +145,21 @@ public sealed class AgentIngestController : ControllerBase
             : HttpContext?.Connection?.RemoteIpAddress?.ToString() ?? "unknown";
 
         string applicationName = $"agent:{agent.Hostname}";
-        var logIds = new List<string>(request.Events.Count);
-        var results = new List<IngestLogResponse>(request.Events.Count);
+        var entries = request.Events
+            .Where(submitted => submitted != null)
+            .Select(submitted => MapToLogEntry(submitted, agent, applicationName, clientIp))
+            .ToList();
 
-        foreach (AgentSubmittedEventDto submitted in request.Events)
+        // One batch: the ledger seals it with shared (group-commit) fsyncs, in submission order, then each event is
+        // evaluated in order. A storage failure still fails the request (500), as it did per event, so the agent retries.
+        var batch = await _pipeline.IngestBatchAsync(entries, cancellationToken).ConfigureAwait(false);
+        if (batch.FirstOrDefault(r => r.Error != null) is { Error: { } error })
         {
-            if (submitted == null)
-            {
-                continue;
-            }
-
-            TumLogEntry entry = MapToLogEntry(submitted, agent, applicationName, clientIp);
-            IngestLogResponse ingested = await _pipeline.IngestAsync(entry, cancellationToken).ConfigureAwait(false);
-            logIds.Add(ingested.LogId);
-            results.Add(ingested);
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
         }
+
+        var results = batch.Select(r => r.Response!).ToList();
+        var logIds = results.Select(r => r.LogId).ToList();
 
         if (results.Count == 0)
         {
