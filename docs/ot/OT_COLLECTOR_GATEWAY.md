@@ -62,6 +62,10 @@ The pure disk queue with synced files and a checkpoint per record survives a cra
 
 A faster `queue.type="LinkedList"` (disk-assisted) queue keeps records in memory until it spills. `queue.saveOnShutdown` saves them only on an orderly shutdown, so a crash loses what was in memory. Use it only where that loss is acceptable, and say so in the deployment record.
 
+Delivery is at least once. After a crash, rsyslog can replay disk-queue records that it handed to the next stage but had not yet checkpointed, so the SIEM can receive the same record more than once. Consumers and detections must tolerate duplicates.
+
+The TCP/TLS action (`omfwd`) gets no application-level acknowledgement from the SIEM: a record already handed to the connection can be lost if the connection fails before the SIEM receives it, even when no queue is full. Where that loss is not acceptable, use RELP (`omrelp` on the collector, `imrelp` in front of the SIEM).
+
 ## Not built yet
 
 The collector's own receive-only dissector, and replaying PCAPs through it with drop and lag counters, are not in this repository yet. This document and the controls above define the boundary that collector must respect.
