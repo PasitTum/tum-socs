@@ -200,6 +200,9 @@ public sealed class RbacPermissionsTests
         Assert.Contains(SiemPermissions.HuntingRun, upgraded!.User.Permissions);
         Assert.Contains(SiemPermissions.HuntingRun, harness.LoadUsers().Single(u => u.Username == "old.analyst").Permissions);
         Assert.Equal(revokedByOtherReplica, harness.LoadUsers().Single(u => u.Username == "raced.analyst").Permissions);   // not overwritten
+        // ...and this process authorizes from the row as it is now, so the other replica's revocation applies here too.
+        var raced = first.Authenticate(new LoginRequest { Username = "raced.analyst", Password = "UpgradePass!2026" });
+        Assert.DoesNotContain(SiemPermissions.AgentsRead, raced!.User.Permissions);
         Assert.Equal("3", harness.LoadSettingJson("rbac.templates.version")!.SettingValueJson);
 
         // After the marker, an administrator's revocation of the new code is never undone by a reload.
