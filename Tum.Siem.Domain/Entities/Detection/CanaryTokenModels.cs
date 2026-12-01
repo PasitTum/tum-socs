@@ -31,17 +31,17 @@ public static class CanaryTokenKinds
 /// <summary>A tracked canary: nothing legitimate ever uses it, so any sighting is an attacker or a leak.</summary>
 public sealed record CanaryTokenDto
 {
-    public string Id { get; init; } = string.Empty;
-    public string Kind { get; init; } = CanaryTokenKinds.ApiKey;
-    public string Label { get; init; } = string.Empty;
+    public string Id { get; set; } = string.Empty;
+    public string Kind { get; set; } = CanaryTokenKinds.ApiKey;
+    public string Label { get; set; } = string.Empty;
 
     /// <summary>The value to plant (or, for a decoy route, its path).</summary>
-    public string Value { get; init; } = string.Empty;
+    public string Value { get; set; } = string.Empty;
 
     /// <summary>For an AWS-style key: the decoy secret that goes with <see cref="Value"/>.</summary>
     public string? Secret { get; init; }
 
-    public string CreatedBy { get; init; } = string.Empty;
+    public string CreatedBy { get; set; } = string.Empty;
     public DateTimeOffset CreatedAtUtc { get; init; }
     public bool Revoked { get; init; }
     public DateTimeOffset? RevokedAtUtc { get; init; }
@@ -52,6 +52,6 @@ public sealed record CanaryTokenDto
 
 public sealed record MintCanaryTokenRequest
 {
-    public string Kind { get; init; } = CanaryTokenKinds.ApiKey;
-    public string Label { get; init; } = string.Empty;
+    public string Kind { get; set; } = CanaryTokenKinds.ApiKey;
+    public string Label { get; set; } = string.Empty;
 }
