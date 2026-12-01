@@ -103,8 +103,8 @@ public sealed class SensorSilenceMonitor : BackgroundService
 
         // Forget agents that no longer exist.
         // Both maps: an agent deleted while its first delivery is still being retried exists only in _attempts.
-        foreach (var gone in _reported.Keys.Concat(_attempts.Keys).Distinct(StringComparer.OrdinalIgnoreCase)
-                     .Where(id => agents.All(a => !string.Equals(a.AgentId, id, StringComparison.OrdinalIgnoreCase))).ToList())
+        var fleetIds = new HashSet<string>(agents.Select(a => a.AgentId), StringComparer.OrdinalIgnoreCase);
+        foreach (var gone in _reported.Keys.Concat(_attempts.Keys).Where(id => !fleetIds.Contains(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToList())
         {
             _reported.Remove(gone);
             _attempts.Remove(gone);
