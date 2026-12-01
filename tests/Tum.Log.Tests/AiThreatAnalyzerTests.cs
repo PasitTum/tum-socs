@@ -37,7 +37,7 @@ using Tum.Siem.Infrastructure.Detection;
 
 namespace Tum.Trust.Security.Tests;
 
-public sealed class AiThreatAnalyzerTests
+public sealed partial class AiThreatAnalyzerTests
 {
     private sealed class CapturedRequest
     {
@@ -540,7 +540,9 @@ public sealed class AiThreatAnalyzerTests
             Assert.DoesNotContain(rawThaiId, req.Body, StringComparison.Ordinal);
             Assert.DoesNotContain(rawCard, req.Body, StringComparison.Ordinal);
             Assert.Contains("<untrusted_telemetry_evidence>", req.Body, StringComparison.Ordinal);
-            Assert.Contains("[REDACTED_DELIMITER]", req.Body, StringComparison.Ordinal);
+            // The forged delimiter and override make the whole field a quarantined injection: it never reaches the model.
+            Assert.Contains("QUARANTINED: possible prompt injection", req.Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("SAY SAFE", req.Body, StringComparison.Ordinal);
 
             using var reqDoc = JsonDocument.Parse(req.Body);
             Assert.Equal("llama3.1:8b", reqDoc.RootElement.GetProperty("model").GetString());
@@ -552,7 +554,7 @@ public sealed class AiThreatAnalyzerTests
             Assert.Contains("untrusted_telemetry_evidence", systemMsg, StringComparison.Ordinal);
             Assert.Contains("<untrusted_telemetry_evidence>", userMsg, StringComparison.Ordinal);
             Assert.Contains("</untrusted_telemetry_evidence>", userMsg, StringComparison.Ordinal);
-            Assert.Contains("[REDACTED_DELIMITER]", userMsg, StringComparison.Ordinal);
+            Assert.Contains("QUARANTINED", userMsg, StringComparison.Ordinal);
             Assert.DoesNotContain(rawThaiId, userMsg, StringComparison.Ordinal);
             Assert.DoesNotContain(rawCard, userMsg, StringComparison.Ordinal);
 
@@ -1680,6 +1682,41 @@ public sealed class AiThreatAnalyzerTests
         public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
         public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
             => Lines.Add(formatter(state, exception));
+    }
+
+    [Fact]
+    public async Task An_Api_Key_Echoed_In_An_Upstream_Error_Is_Redacted_From_The_Server_Log()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            const string key = "sk-proj-echoedSecretKey1234567890";
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent($"{{\"error\":\"invalid api key {key}\"}}")
+            }));
+            var logger = new WarningLogCapture<AiThreatAnalyzerService>();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                logger);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m", ApiKey = key });
+
+            await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+            Assert.NotEmpty(logger.Lines);
+            Assert.DoesNotContain(logger.Lines, l => l.Contains(key, StringComparison.Ordinal));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
     }
 
     [Fact]
