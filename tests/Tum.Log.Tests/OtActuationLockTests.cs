@@ -109,6 +109,29 @@ public sealed class OtActuationLockTests : IDisposable
         => Assert.True(new OtActuationLock(["10.50.0.0/16"]).Protects("::ffff:10.50.3.7"));
 
     [Fact]
+    public void Addresses_Match_By_Identity_Not_Spelling()
+    {
+        var telemetry = new[] { new TumLogEntry { EventName = "OT.COMMAND.WRITE", Attributes = new() { [TumLogAttributes.DestinationIp] = "fd00:50:0:0:0:0:0:9" } } };
+        var otLock = new OtActuationLock(protectedHosts: ["::ffff:10.20.1.7"]);
+
+        Assert.True(otLock.Protects("fd00:50::9", telemetry));
+        Assert.True(otLock.Protects("10.20.1.7"));
+        Assert.False(otLock.Protects("10.20.1.8", telemetry));
+    }
+
+    [Fact]
+    public async Task An_Executed_Proposal_Keeps_Its_Outcome_When_Its_Target_Is_Later_Seen_As_Ot()
+    {
+        var service = Service(new OtActuationLock());
+        var proposal = Assert.Single((await service.RegisterAsync(Analysis(("isolate-host", "rtu-9")), "analyst")).ContainmentProposals);
+        await service.ApproveAsync(proposal.Id, "lead", "approved before anything was known");
+        await _ledger.AppendEntryAsync(new TumLogEntry { EventName = "OT.TELEMETRY.SAMPLE", Attributes = new() { ["device_id"] = "rtu-9" } });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.ApproveAsync(proposal.Id, "lead", "approving it a second time"));
+        Assert.Equal(ContainmentStatuses.Executed, Assert.Single(service.List()).Status);   // not overwritten
+    }
+
+    [Fact]
     public void A_Malformed_Cidr_Stops_Start_Up_Rather_Than_Protecting_Nothing()
         => Assert.Throws<InvalidOperationException>(() => new OtActuationLock(["10.50.0.0/33"]));
 }

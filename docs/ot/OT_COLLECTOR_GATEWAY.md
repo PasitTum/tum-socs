@@ -23,7 +23,7 @@ L4     TUM-OpenSIEM (decodes OT records, stores samples, alerts)
 
 | Control | Where |
 | :--- | :--- |
-| The SIEM pods get no egress to OT networks on any port. Set `ot.protectedCidrs` in Helm values to render a NetworkPolicy that allows egress everywhere except those CIDRs. | `deploy/helm/tum-opensiem/templates/siem-ot-egress-networkpolicy.yaml` |
+| The SIEM pods get no egress to OT networks on any port. Set `ot.protectedCidrs` with `networkPolicy.enabled=true` to render a NetworkPolicy that allows egress everywhere except those CIDRs. It needs a CNI that enforces NetworkPolicy (Calico, Cilium, ...). NetworkPolicies are additive, so no other policy selecting the SIEM pods may allow those networks. | `deploy/helm/tum-opensiem/templates/siem-ot-egress-networkpolicy.yaml` |
 | Automated containment never targets an OT asset. A proposal whose target falls in `Siem:Ot:ProtectedCidrs`, matches `Siem:Ot:ProtectedHosts`, or is a device seen in recent `OT.*` telemetry is `ot-safety-locked`: alert only, with a hand-off to the OT engineer. No approval unlocks it, and approval re-checks the lock, so it fails closed. | `Tum.Siem.Infrastructure/Detection/OtActuationLock.cs`, `ContainmentApprovalService.cs`; `tests/Tum.Log.Tests/OtActuationLockTests.cs` |
 
 The source of an OT event (for example, an unauthorized host writing to a PLC) is not locked: blocking it is IT containment, not actuation on the plant.
@@ -45,8 +45,13 @@ global(DefaultNetstreamDriverCAFile="/etc/tum/ca.crt"
 action(type="omfwd" target="siem.example.internal" port="6514" protocol="tcp"
        StreamDriver="gtls" StreamDriverMode="1" StreamDriverAuthMode="x509/name"
        StreamDriverPermittedPeers="siem.example.internal"
-       queue.type="LinkedList" queue.filename="ot_spool" queue.saveOnShutdown="on")
+       TCP_Framing="octet-counted"
+       action.resumeRetryCount="-1"
+       queue.type="LinkedList" queue.filename="ot_spool" queue.saveOnShutdown="on"
+       queue.maxDiskSpace="10g")
 ```
+
+RFC 5425 uses octet-counted framing, so multi-line records stay whole. With `action.resumeRetryCount="-1"` the action retries indefinitely while the SIEM is unreachable, and the disk-assisted queue holds records meanwhile. Records are lost only once `queue.maxDiskSpace` is full, so size it for the longest outage you plan for (at about 200 bytes a record, 10 GB holds about 50 million records).
 
 ## Not built yet
 
