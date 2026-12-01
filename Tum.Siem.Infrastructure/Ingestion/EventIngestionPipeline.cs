@@ -103,21 +103,35 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
             try
             {
                 sealedEntry = await sealing[i].ConfigureAwait(false);
-                if (canaries[i] is { } canary)
-                {
-                    await _canaries!.ReportTriggerAsync(canary, "telemetry", sealedEntry.ClientIp, $"event {sealedEntry.LogId} {sealedEntry.EventName}", cancellationToken).ConfigureAwait(false);
-                }
-
-                results.Add(new IngestBatchResult(WithBehavior(sealedEntry, EvaluateSealed(sealedEntry)), null));
+                results.Add(new IngestBatchResult(await ProcessSealedAsync(canaries[i], sealedEntry, cancellationToken).ConfigureAwait(false), null));
             }
             catch (Exception ex)
             {
-                // Sealed but not evaluated: still report the seal, so a retry does not append the entry again.
-                results.Add(new IngestBatchResult(sealedEntry == null ? null : new IngestLogResponse { LogId = sealedEntry.LogId }, ex));
+                // Sealed but not processed: hand the sealed entry back, so a retry finishes it instead of appending it again.
+                results.Add(new IngestBatchResult(null, ex) { SealedEntry = sealedEntry });
             }
         }
 
         return results;
+    }
+
+    /// <inheritdoc />
+    public Task<IngestLogResponse> ResumeSealedAsync(TumLogEntry raw, TumLogEntry sealedEntry, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(raw);
+        ArgumentNullException.ThrowIfNull(sealedEntry);
+        return ProcessSealedAsync(FindCanary(raw), sealedEntry, cancellationToken);
+    }
+
+    /// <summary>Everything after the seal: canary report, then evaluation and behavioral scoring.</summary>
+    private async Task<IngestLogResponse> ProcessSealedAsync(Tum.Siem.Domain.Entities.Detection.CanaryTokenDto? canary, TumLogEntry sealedEntry, CancellationToken cancellationToken)
+    {
+        if (canary != null)
+        {
+            await _canaries!.ReportTriggerAsync(canary, "telemetry", sealedEntry.ClientIp, $"event {sealedEntry.LogId} {sealedEntry.EventName}", cancellationToken).ConfigureAwait(false);
+        }
+
+        return WithBehavior(sealedEntry, EvaluateSealed(sealedEntry));
     }
 
     /// <summary>

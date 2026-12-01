@@ -64,13 +64,20 @@ public sealed class AgentIngestController : ControllerBase
     public const int MaxEventsPerBatch = 100;
     public const int MaxEventIdLength = 128;
 
-    // Events already sealed, by agent and EventId, with the response they got. A batch that failed part-way is retried
-    // whole by the agent; the events that did seal are answered from here instead of being appended a second time.
+    // Events already sealed, by agent and EventId. A batch that failed part-way is retried whole by the agent; the
+    // events that did seal are answered from here instead of being appended a second time, and one whose processing
+    // failed after the seal is finished on the retry (ResumeSealedAsync) before it is answered.
     // ponytail: in-memory, per server process and 15 min. The agent retries within seconds, so that covers it; a retry
     // that lands after a restart or on another replica can still duplicate. A ledger-side index would close that.
     private static readonly MemoryCache SealedEvents = new(new MemoryCacheOptions { SizeLimit = 200_000 });
     private static readonly TimeSpan SealedEventTtl = TimeSpan.FromMinutes(15);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> AgentGates = new(StringComparer.Ordinal);
+
+    /// <summary>A sealed event: its final response, or the sealed entry whose processing is still to finish.</summary>
+    private sealed record SealedEvent(IngestLogResponse? Done, TumLogEntry? Unfinished);
+
+    private static void Remember(string key, SealedEvent state)
+        => SealedEvents.Set(key, state, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = SealedEventTtl });
 
     private static readonly IReadOnlyDictionary<string, string> CanonicalSeverities =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -187,26 +194,49 @@ public sealed class AgentIngestController : ControllerBase
         var submittedEvents =request.Events.Where(submitted => submitted != null).ToList();
         var answers = new IngestLogResponse?[submittedEvents.Count];
         var fresh = new List<(int Index, string? Key, TumLogEntry Entry)>();
+        var unfinished = new List<(int Index, string Key, TumLogEntry Raw, TumLogEntry Sealed)>();
         for (int i = 0; i < submittedEvents.Count; i++)
         {
             string? key = string.IsNullOrWhiteSpace(submittedEvents[i].EventId) ? null : $"{agent.AgentId}/{submittedEvents[i].EventId!.Trim()}";
-            if (key != null && SealedEvents.TryGetValue(key, out IngestLogResponse? earlier))
+            var raw = MapToLogEntry(submittedEvents[i], agent, applicationName, clientIp);
+            if (key != null && SealedEvents.TryGetValue(key, out SealedEvent? earlier) && earlier != null)
             {
-                answers[i] = earlier;   // sealed by an earlier attempt of this batch
+                if (earlier.Done is { } done)
+                {
+                    answers[i] = done;   // sealed and processed by an earlier attempt of this batch
+                }
+                else
+                {
+                    unfinished.Add((i, key, raw, earlier.Unfinished!));   // sealed earlier, processing still owed
+                }
             }
             else
             {
-                fresh.Add((i, key, MapToLogEntry(submittedEvents[i], agent, applicationName, clientIp)));
+                fresh.Add((i, key, raw));
+            }
+        }
+
+        // Finish what an earlier attempt sealed but could not process, without appending it again.
+        Exception? firstError = null;
+        foreach (var (index, key, raw, sealedEntry) in unfinished)
+        {
+            try
+            {
+                answers[index] = await _pipeline.ResumeSealedAsync(raw, sealedEntry, cancellationToken).ConfigureAwait(false);
+                Remember(key, new SealedEvent(answers[index], null));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                firstError ??= ex;   // still owed; the next retry tries again
             }
         }
 
         // One batch: the ledger seals it with shared (group-commit) fsyncs, in submission order, then each event is
         // evaluated in order. A storage failure still fails the request (500), as it did per event, so the agent retries;
-        // the events that did seal are remembered first, so the retry does not append them again.
+        // every event that did seal is remembered first, so the retry does not append it again.
         var batch = fresh.Count == 0
             ? Array.Empty<IngestBatchResult>()
             : await _pipeline.IngestBatchAsync(fresh.Select(f => f.Entry).ToList(), cancellationToken).ConfigureAwait(false);
-        Exception? firstError = null;
         for (int j = 0; j < batch.Count; j++)
         {
             if (batch[j].Response is { } response)
@@ -214,11 +244,15 @@ public sealed class AgentIngestController : ControllerBase
                 answers[fresh[j].Index] = response;
                 if (fresh[j].Key is { } key)
                 {
-                    SealedEvents.Set(key, response, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = SealedEventTtl });
+                    Remember(key, new SealedEvent(response, null));
                 }
             }
+            else if (batch[j].SealedEntry is { } sealedEntry && fresh[j].Key is { } pendingKey)
+            {
+                Remember(pendingKey, new SealedEvent(null, sealedEntry));
+            }
 
-            firstError ??= batch[j].Error;   // also set when the event sealed but its evaluation failed
+            firstError ??= batch[j].Error;
         }
 
         if (firstError != null)
