@@ -54,7 +54,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             var files = Directory.Exists(_directory)
                 ? Directory.GetFiles(_directory, FilePattern)
                     .Select(f => Path.GetFileName(f)!)
-                    .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(f => f, LedgerFileOrder.Comparer)
                     .ToList()
                 : new List<string>();
 
@@ -126,7 +126,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             // Checkpointed file is gone (retention/purge): continue with the first later file.
-            int later = files.FindIndex(f => string.Compare(f, from.FileName, StringComparison.OrdinalIgnoreCase) > 0);
+            int later = files.FindIndex(f => LedgerFileOrder.Comparer.Compare(f, from.FileName) > 0);
             return later >= 0 ? later : files.Count;
         }
 

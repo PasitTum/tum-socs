@@ -140,7 +140,7 @@ public sealed class IncidentManagementService : IIncidentManagementService
         }
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
-        string incidentId = $"INC-{now:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8].ToUpperInvariant()}";
+        string incidentId = $"INC-{now.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture)}-{Guid.NewGuid().ToString("N")[..8].ToUpperInvariant()}";
 
         var record = new PersistedIncidentRecord
         {
