@@ -34,6 +34,12 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
     /// <summary>Rows per insert.</summary>
     public const int BatchSize = 5000;
 
+    /// <summary>The table TTL; older samples are refused at the door.</summary>
+    public static readonly TimeSpan Retention = TimeSpan.FromDays(90);
+
+    /// <summary>How far ahead of this clock a collector timestamp may be.</summary>
+    public static readonly TimeSpan FutureSkew = TimeSpan.FromDays(1);
+
     /// <summary>How long the shutdown drain may keep inserting.</summary>
     public static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(5);
 
@@ -61,6 +67,14 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
     /// <inheritdoc />
     public bool TryAppend(TumLogEntry sample)
     {
+        // A timestamp the table cannot hold (past the TTL, or far in the future) would make its whole batch fail.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (sample.TimestampUtc < now - Retention || sample.TimestampUtc > now + FutureSkew)
+        {
+            Interlocked.Increment(ref _dropped);
+            return false;
+        }
+
         if (_buffer.Writer.TryWrite(sample))
         {
             return true;
@@ -187,18 +201,33 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
 
     private async Task<bool> TryCreateSchemaAsync(CancellationToken cancellationToken)
     {
+        if (!_clickHouse.AutoCreateSchema)
+        {
+            return true;   // provisioned by the operator (SchemaSql is the required shape): no DDL, start flushing
+        }
+
         try
         {
             await _clickHouse.ExecuteAsync(SchemaSql(_clickHouse.Database), cancellationToken).ConfigureAwait(false);
-            await _clickHouse.ExecuteAsync(
-                $"ALTER TABLE {_clickHouse.Database}.{TableName} MODIFY SETTING non_replicated_deduplication_window = 1000", cancellationToken).ConfigureAwait(false);
-            return true;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Could not create {Table}; samples stay buffered and the DDL is retried", TableName);
             return false;
         }
+
+        try
+        {
+            // Tables created before the deduplication window existed get it; failing here only weakens retry dedup.
+            await _clickHouse.ExecuteAsync(
+                $"ALTER TABLE {_clickHouse.Database}.{TableName} MODIFY SETTING non_replicated_deduplication_window = 1000", cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Could not set the deduplication window on {Table}; continuing", TableName);
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -228,6 +257,13 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
             try
             {
                 await _clickHouse.InsertJsonEachRowAsync(TableName, rows, cancellationToken, deduplicationToken: token).ConfigureAwait(false);
+                pending.Clear();
+            }
+            catch (ClickHouseRequestException ex) when (ex.IsPermanent)
+            {
+                // The same rows would fail forever and block everything behind them: drop and count this batch only.
+                Interlocked.Add(ref _dropped, pending.Count);
+                _logger.LogError(ex, "ClickHouse rejected an OT telemetry batch (code {Code}); {Count} samples dropped", ex.ErrorCode, pending.Count);
                 pending.Clear();
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
