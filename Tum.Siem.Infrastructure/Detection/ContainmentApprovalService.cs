@@ -32,9 +32,11 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
     private readonly ITamperProofLogStorage _storage;
     private readonly IContainmentExecutor? _executor;
     private readonly TimeProvider _time;
+    private readonly OtActuationLock _otLock;
 
-    public ContainmentApprovalService(ITamperProofLogStorage storage, IContainmentExecutor? executor = null, TimeProvider? timeProvider = null)
+    public ContainmentApprovalService(ITamperProofLogStorage storage, IContainmentExecutor? executor = null, TimeProvider? timeProvider = null, OtActuationLock? otLock = null)
     {
+        _otLock = otLock ?? new OtActuationLock();
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _executor = executor;
         _time = timeProvider ?? TimeProvider.System;
@@ -53,10 +55,11 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
         var registered = analysis.ContainmentProposals.Select(p =>
         {
             int touched = recent.Count(e => Touches(p.Action, p.Target, e));
+            bool otLocked = _otLock.Protects(p.Target, recent);
             return p with
             {
                 Id = Guid.NewGuid().ToString("N"),
-                Status = ContainmentStatuses.Pending,
+                Status = otLocked ? ContainmentStatuses.OtSafetyLocked : ContainmentStatuses.Pending,
                 ProposedBy = "ai",
                 RequestedBy = requestedBy,
                 ProposedAtUtc = now,
@@ -73,7 +76,7 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
                 DecidedBy = null,
                 DecidedAtUtc = null,
                 Justification = null,
-                Outcome = null
+                Outcome = otLocked ? OtActuationLock.HandoffNotice : null
             };
         }).ToList();
 
@@ -129,6 +132,9 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
 
         await FlushAuditBacklogAsync().ConfigureAwait(false);
 
+        // OT telemetry that arrived after the proposal can make its target an OT asset: re-read it for an approval.
+        var recent = approve ? await _storage.GetRecentEntriesAsync(BlastRadiusSample, cancellationToken).ConfigureAwait(false) : null;
+
         ContainmentProposalDto pending;
         ContainmentProposalDto proposal;
         lock (_lock)
@@ -136,6 +142,13 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
             if (!_proposals.TryGetValue(id, out var current))
             {
                 throw new KeyNotFoundException($"Containment proposal '{id}' was not found.");
+            }
+
+            // Fail closed: an OT/ICS target is never approved, also when it became protected after the proposal.
+            if (approve && (current.Status == ContainmentStatuses.OtSafetyLocked || _otLock.Protects(current.Target, recent)))
+            {
+                _proposals[id] = current with { Status = ContainmentStatuses.OtSafetyLocked, Outcome = OtActuationLock.HandoffNotice };
+                throw new InvalidOperationException(OtActuationLock.HandoffNotice);
             }
 
             if (current.Status != ContainmentStatuses.Pending)

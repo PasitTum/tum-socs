@@ -65,6 +65,13 @@ networkPolicy:
   # Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...).
   enabled: true
 
+ot:
+  # Purdue L0-L2 networks (PLCs, RTUs, field devices). When set, the SIEM pods get no egress to them at all (any port),
+  # and automated containment on an address in them is refused (alert only, OT engineer hand-off).
+  protectedCidrs: []
+  # Host names of OT assets, for the same containment lock.
+  protectedHosts: []
+
 ingress:
   enabled: true
   className: "nginx"
