@@ -25,6 +25,7 @@ import argparse
 import base64
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -80,6 +81,13 @@ def selftest() -> None:
     s = summarize(data)
     assert s["p50"] <= s["p90"] <= s["p99"]
     assert degradation(10.0, 11.9) < 0.2 and degradation(10.0, 12.5) > 0.2
+    a = argparse.Namespace(hunters=2, max_degradation=0.2)
+    base, loaded = summarize([10.0] * 100), summarize([11.0] * 100)
+    ok_hunts = [{"http": 200}]
+    assert "PASS" in verdict_line({"baseline": base, "hunter-load": loaded}, {"baseline": 0.0, "hunter-load": 0.0}, ok_hunts, a)
+    assert "INVALID" in verdict_line({"baseline": base, "hunter-load": loaded}, {"baseline": 0.0, "hunter-load": 0.0}, [{"http": 401}], a)
+    assert "INVALID" in verdict_line({"baseline": base, "hunter-load": None}, {"baseline": 0.0, "hunter-load": 1.0}, ok_hunts, a)
+    assert "FAIL" in verdict_line({"baseline": base, "hunter-load": loaded}, {"baseline": 0.0, "hunter-load": 0.05}, ok_hunts, a)
     print("selftest ok")
 
 
@@ -146,7 +154,7 @@ def ingest_phase(base: str, token: str, seconds: int, eps: int, label: str) -> l
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 r.read()
-        except (urllib.error.URLError, TimeoutError):
+        except (OSError, http.client.HTTPException):   # URLError/HTTPError/timeouts/resets are OSError; dropped connections are HTTPException
             ok = False
         rows.append({"phase": label, "i": i, "ms": (time.perf_counter() - t0) * 1000, "ok": ok, "t_utc": time.time()})
         i += 1
@@ -176,44 +184,73 @@ def ch_query(ch: str, user: str, password: str, sql: str) -> tuple[int, str]:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, TimeoutError) as e:
+    except (OSError, http.client.HTTPException) as e:
         return 0, str(e)
 
 
-def run_ingest(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
-    token = login(args.siem, args.user, os.environ["BENCH_SIEM_PASSWORD"])
-    base_rows = ingest_phase(args.siem, token, args.seconds, args.eps, "baseline")
-    stop, hunts = threading.Event(), []
-    workers = [threading.Thread(target=hunter_load, args=(args.clickhouse, args.hunter_user, os.environ["BENCH_HUNTER_PASSWORD"], args.database, stop, hunts))
-               for _ in range(args.hunters)]
-    for w in workers:
-        w.start()
-    loaded_rows = ingest_phase(args.siem, token, args.seconds, args.eps, "hunter-load")
-    stop.set()
-    for w in workers:
-        w.join()
+def require_env(*names: str) -> dict[str, str]:
+    missing = [n for n in names if not os.environ.get(n)]
+    if missing:
+        sys.exit(f"set {', '.join(missing)} before running (nothing was measured)")
+    return {n: os.environ[n] for n in names}
 
-    raw = [write_raw(args.raw_dir, "ingest-baseline.jsonl", base_rows), write_raw(args.raw_dir, "ingest-hunter-load.jsonl", loaded_rows),
-           write_raw(args.raw_dir, "hunter-queries.jsonl", hunts)]
+
+def run_ingest(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
+    env = require_env("BENCH_SIEM_PASSWORD", "BENCH_HUNTER_PASSWORD")   # before the baseline, so a typo costs nothing
+    token = login(args.siem, args.user, env["BENCH_SIEM_PASSWORD"])
+    base_rows = ingest_phase(args.siem, token, args.seconds, args.eps, "baseline")
+    raw = [write_raw(args.raw_dir, "ingest-baseline.jsonl", base_rows)]   # kept even if the loaded phase dies
+    stop, hunts = threading.Event(), []
+    workers = [threading.Thread(target=hunter_load, args=(args.clickhouse, args.hunter_user, env["BENCH_HUNTER_PASSWORD"], args.database, stop, hunts), daemon=True)
+               for _ in range(args.hunters)]
+    loaded_rows: list[dict] = []
+    try:
+        for w in workers:
+            w.start()
+        loaded_rows = ingest_phase(args.siem, token, args.seconds, args.eps, "hunter-load")
+    finally:
+        stop.set()
+        for w in workers:
+            if w.is_alive():
+                w.join(timeout=90)
+        raw += [write_raw(args.raw_dir, "ingest-hunter-load.jsonl", loaded_rows), write_raw(args.raw_dir, "hunter-queries.jsonl", list(hunts))]
+
     lines = ["## Sealed ingest (WORM, disk-flushed acknowledgement)", ""]
-    results = {}
+    results, fail_rate = {}, {}
     for label, rows in (("baseline", base_rows), ("hunter-load", loaded_rows)):
         ok = [r["ms"] for r in rows if r["ok"]]
         failed = len(rows) - len(ok)
+        fail_rate[label] = failed / len(rows) if rows else 1.0
+        if not ok:
+            results[label] = None
+            lines.append(f"- **{label}**: no acknowledged request ({failed} failed)")
+            continue
         span = rows[-1]["t_utc"] - rows[0]["t_utc"] if len(rows) > 1 else 1
         results[label] = summarize(ok)
-        lines.append(f"- **{label}**: {fmt(results[label])} | achieved {len(ok) / span:.0f} acknowledged EPS (target {args.eps}) | {failed} failed")
-    d = degradation(results["baseline"]["p99"], results["hunter-load"]["p99"])
-    verdict = "PASS" if d < args.max_degradation else "FAIL"
-    lines += ["", f"WORM p99 degradation under {args.hunters} concurrent hunter clients: {d * 100:.1f} % (limit {args.max_degradation * 100:.0f} %): **{verdict}**",
-              f"Hunter queries run: {len(hunts)} ({sum(1 for h in hunts if h['http'] != 200)} refused or failed; refusals by the hunter limits are expected)", ""]
+        lines.append(f"- **{label}**: {fmt(results[label])} | achieved {len(ok) / span:.0f} acknowledged EPS (target {args.eps}) | {failed} failed ({fail_rate[label] * 100:.2f} %)")
+    lines.append("")
+    lines.append(verdict_line(results, fail_rate, hunts, args))
+    lines += [f"Hunter queries run: {len(hunts)} ({sum(1 for h in hunts if h['http'] != 200)} refused or failed; refusals by the hunter limits are expected)", ""]
     return lines, raw
+
+
+def verdict_line(results: dict, fail_rate: dict, hunts: list[dict], args: argparse.Namespace) -> str:
+    """Failed requests are not latency samples, so they gate the verdict instead of silently leaving the p99."""
+    if results.get("baseline") is None or results.get("hunter-load") is None:
+        return "Verdict: **INVALID** (a phase had no acknowledged request)"
+    if not any(h["http"] == 200 for h in hunts):
+        return "Verdict: **INVALID** (no hunter query succeeded, so no hunter load was applied)"
+    d = degradation(results["baseline"]["p99"], results["hunter-load"]["p99"])
+    head = f"WORM p99 degradation under {args.hunters} concurrent hunter clients: {d * 100:.1f} % (limit {args.max_degradation * 100:.0f} %)"
+    if fail_rate["hunter-load"] > fail_rate["baseline"]:
+        return f"{head}: **FAIL** (more requests failed under hunter load: {fail_rate['hunter-load'] * 100:.2f} % vs {fail_rate['baseline'] * 100:.2f} %)"
+    return f"{head}: **{'PASS' if d < args.max_degradation else 'FAIL'}**"
 
 # ---------------------------------------------------------------- hunt latency
 
 
 def run_hunt(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
-    password = os.environ["BENCH_HUNTER_PASSWORD"]
+    password = require_env("BENCH_HUNTER_PASSWORD")["BENCH_HUNTER_PASSWORD"]
     queries = {
         "payload-substring": f"SELECT count() FROM {args.database}.logs FINAL WHERE like(lowerUTF8(payload_sanitized), '%union select%')",
         "auth-failures-by-user": f"SELECT user_id, count() FROM {args.database}.logs FINAL WHERE event_name = 'AUTH.FAILED' GROUP BY user_id ORDER BY 2 DESC LIMIT 50",
@@ -242,18 +279,33 @@ def run_detection(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
               if l.strip() and '"_comment"' not in l]
     attacks = sum(1 for c in corpus if c["kind"] == "attack")
     benign = len(corpus) - attacks
-    proc = subprocess.run(["dotnet", "test", str(pathlib.Path(args.repo, "tests/Tum.Log.Tests")), "-p:LangVersion=12",
-                           "--filter", "FullyQualifiedName~GoldenCorpusReplayTests|FullyQualifiedName~AdversarialEvasionHarnessTests",
-                           "--logger", "console;verbosity=detailed"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    passed = proc.returncode == 0
-    bypass = re.findall(r"([\w-]+): (\d+)/(\d+) bypassed \(([\d.]+)% bypass", proc.stdout)
-    lines = ["## Detection quality (golden corpus + adversarial mutations)", "",
-             f"- Corpus: {attacks} attack and {benign} benign entries. Replay test {'passed' if passed else 'FAILED'}: "
-             + (f"precision 1.00, recall 1.00 (TP {attacks}, FP 0, FN 0, TN {benign})" if passed else "see the raw test log")]
+    classes = ("GoldenCorpusReplayTests", "AdversarialEvasionHarnessTests")
+    try:
+        proc = subprocess.run(["dotnet", "test", str(pathlib.Path(args.repo, "tests/Tum.Log.Tests")), "-p:LangVersion=12",
+                               "--filter", "|".join(f"FullyQualifiedName~{c}" for c in classes),
+                               "--logger", "console;verbosity=detailed"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
+        out = proc.stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        out = f"could not run the tests: {e}"
+
+    # Count executed tests per class from the per-test lines, so a filter matching nothing never reads as a pass.
+    counts = {c: {"Passed": 0, "Failed": 0} for c in classes}
+    for verdict, name in re.findall(r"^\s+(Passed|Failed) [\w.]*\.(\w+)\.\w+", out, re.MULTILINE):
+        if name in counts:
+            counts[name][verdict] += 1
+    replay = counts["GoldenCorpusReplayTests"]
+    replay_ok = replay["Passed"] > 0 and replay["Failed"] == 0
+    bypass = re.findall(r"([\w-]+): (\d+)/(\d+) bypassed \(([\d.]+)% bypass", out)
+    lines = ["## Detection quality (golden corpus + adversarial mutations)", ""]
+    for c in classes:
+        lines.append(f"- {c}: {counts[c]['Passed']} passed, {counts[c]['Failed']} failed" + (" (**not run**)" if sum(counts[c].values()) == 0 else ""))
+    lines.append(f"- Corpus: {attacks} attack and {benign} benign entries. "
+                 + (f"Replay passed: precision 1.00, recall 1.00 (TP {attacks}, FP 0, FN 0, TN {benign})" if replay_ok
+                    else "No precision/recall stated: the replay test did not run and pass (see the raw test log)"))
     for target, bypassed, cases, pct in bypass:
         lines.append(f"- Mutation coverage ({target}): {int(cases) - int(bypassed)}/{cases} mutated cases detected ({100 - float(pct):.1f} %), {bypassed} known bypasses tracked in the baseline")
     lines.append("")
-    raw = [write_raw(args.raw_dir, "detection-test-log.jsonl", [{"line": l} for l in proc.stdout.splitlines()])]
+    raw = [write_raw(args.raw_dir, "detection-test-log.jsonl", [{"line": l} for l in out.splitlines()])]
     return lines, raw
 
 # ---------------------------------------------------------------- main

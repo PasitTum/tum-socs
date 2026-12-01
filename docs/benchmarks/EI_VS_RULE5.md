@@ -19,15 +19,16 @@
 
 ## Example
 
+One line, so it runs the same in PowerShell, cmd and a POSIX shell:
+
 ```text
-py -3 tests/benchmarks/ei_vs_rule5_bench.py ingest --siem http://localhost:5200 --clickhouse http://localhost:8123 \
-   --eps 200 --seconds 600 --hunters 2 --storage "<disk model>, <filesystem>" \
-   --report docs/audits/<date>-ei-vs-rule5-ingest.md
+py -3 tests/benchmarks/ei_vs_rule5_bench.py ingest --siem http://localhost:5200 --clickhouse http://localhost:8123 --eps 200 --seconds 600 --hunters 2 --storage "<disk model>, <filesystem>" --report docs/audits/<date>-ei-vs-rule5-ingest.md
 ```
 
-For OT telemetry, run the same procedure with collector records sent through a decoding path (decoders endpoint or syslog). Samples go to `ot_telemetry_metrics`, and writes and state changes are sealed. Report the two separately; never add sample throughput to the ledger's.
+The verdict is **INVALID** when a phase has no acknowledged request or no hunter query succeeded, and **FAIL** when more requests fail under hunter load than in the baseline. Failed requests are counted, never hidden in the latency figures.
 
 ## Not covered by the script
 
+- OT telemetry: `ingest` posts one structured event to `/api/logs/ingest`. It does not send collector records through a decoder or syslog, so it measures nothing about `ot_telemetry_metrics`. Do not publish OT numbers from it.
 - PCAP capture and replay of OT traffic (no collector exists yet). Keep captures off Git and list their SHA-256 in the report.
 - Multi-node ClickHouse, and runs longer than the chosen `--seconds`. The 24 h disk-flushed soak (`tests/stress-test/run-disk-flushed-soak.ps1`) remains the long-duration gate.
