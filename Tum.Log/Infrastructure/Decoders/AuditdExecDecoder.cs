@@ -28,6 +28,9 @@ namespace Tum.Log.Infrastructure.Decoders
         /// <summary>At most this many EXECVE arguments are joined into the command line.</summary>
         public const int MaxArguments = 128;
 
+        /// <summary>The last second <see cref="DateTimeOffset"/> can represent (9999-12-31T23:59:59Z).</summary>
+        private const long MaxUnixSeconds = 253_402_300_799;
+
         private static readonly string[] Formats = ["Auditd-Syscall", "Auditd-Execve"];
 
         // execve / execveat per audit arch: x86_64 59/322, aarch64 221/281, i386 11/358.
@@ -109,7 +112,14 @@ namespace Tum.Log.Infrastructure.Decoders
                     fields.TryAdd(key, value);
                 }
 
-                var timestamp = DateTimeOffset.FromUnixTimeSeconds(long.Parse(record.Groups["sec"].Value, CultureInfo.InvariantCulture))
+                // Beyond year 9999 DateTimeOffset cannot hold it: not an audit record, leave it to the raw fallback.
+                long seconds = long.Parse(record.Groups["sec"].Value, CultureInfo.InvariantCulture);
+                if (seconds > MaxUnixSeconds)
+                {
+                    return false;
+                }
+
+                var timestamp = DateTimeOffset.FromUnixTimeSeconds(seconds)
                     .AddMilliseconds(int.Parse(record.Groups["ms"].Value.PadRight(3, '0'), CultureInfo.InvariantCulture));
                 string serial = record.Groups["serial"].Value;
                 string? node = record.Groups["node"].Success ? record.Groups["node"].Value : null;

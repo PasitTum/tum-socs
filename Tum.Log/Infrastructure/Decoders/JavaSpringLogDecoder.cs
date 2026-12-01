@@ -27,13 +27,16 @@ namespace Tum.Log.Infrastructure.Decoders
         private static readonly string[] Formats = ["SpringBoot-Default"];
 
         [GeneratedRegex(
-            @"^(?<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[.,]\d{1,9}(?:Z|[+-]\d{2}:?\d{2})?)\s+(?<level>TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s+(?<pid>\d{1,10})\s+---\s+(?:\[(?<app>[^\]\[]{0,128})\]\s+)?\[\s*(?<thread>[^\]\[]{1,128})\]\s+(?<logger>[^\s:]{1,256})\s*:\s?(?<msg>.*)$",
+            // [app]? [thread] [traceId-spanId or blank]? logger : message. The thread may not look like a correlation id,
+            // so "[main] [<trace>-<span>]" reads as thread + correlation, not app + thread.
+            @"^(?<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[.,]\d{1,9}(?:Z|[+-]\d{2}:?\d{2})?)\s+(?<level>TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s+(?<pid>\d{1,10})\s+---\s+(?:\[(?<app>[^\]\[]{0,128})\]\s+)?\[\s*(?![0-9a-fA-F]{16,32}-[0-9a-fA-F]{8,16}\])(?<thread>[^\]\[\s][^\]\[]{0,127})\]\s+(?:\[(?<corr>[0-9a-fA-F]{16,32}-[0-9a-fA-F]{8,16}|\s*)\]\s+)?(?<logger>[^\s:]{1,256})\s*:\s?(?<msg>.*)$",
             RegexOptions.CultureInvariant,
             matchTimeoutMilliseconds: 100)]
         private static partial Regex LineRegex();
 
         [GeneratedRegex(
-            @"\b(?<ex>(?:[a-z_$][A-Za-z0-9_$]{0,63}\.){1,16}[A-Z][A-Za-z0-9_$]{0,127}(?:Exception|Error))\b",
+            // The class name may be exactly Exception or Error (java.lang.Exception) or end with either.
+            @"\b(?<ex>(?:[a-z_$][A-Za-z0-9_$]{0,63}\.){1,16}(?:[A-Z][A-Za-z0-9_$]{0,127})?(?:Exception|Error))\b",
             RegexOptions.CultureInvariant,
             matchTimeoutMilliseconds: 100)]
         private static partial Regex ExceptionRegex();
