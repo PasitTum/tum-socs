@@ -4,5 +4,8 @@
 
 namespace Tum.Siem.Application.Contracts.Ingestion;
 
-/// <summary>Outcome of one entry in a batch ingest: a response, or the exception that entry failed with.</summary>
+/// <summary>
+/// Outcome of one entry in a batch ingest: a response, or the exception that entry failed with. Both are set when the
+/// entry sealed and its evaluation then failed: the entry is in the ledger and must not be appended again on retry.
+/// </summary>
 public sealed record IngestBatchResult(IngestLogResponse? Response, Exception? Error);
