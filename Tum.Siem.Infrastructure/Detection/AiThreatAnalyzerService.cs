@@ -1368,7 +1368,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// </summary>
     private static IReadOnlyList<ContainmentProposalDto> ReadContainment(JsonElement root)
     {
-        if (!root.TryGetProperty("containment", out var items) || items.ValueKind != JsonValueKind.Array)
+        if (!TryGetPropertyIgnoreCase(root, "containment", out var items) || items.ValueKind != JsonValueKind.Array)
         {
             return Array.Empty<ContainmentProposalDto>();
         }

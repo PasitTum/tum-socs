@@ -124,6 +124,10 @@ public sealed class ContainmentApprovalTests : IAsyncLifetime
     }
 
     [Fact]
+    public void The_Containment_Property_Is_Read_Whatever_Its_Casing()
+        => Assert.Equal(2, Parse(ModelOutput.Replace("\"containment\"", "\"Containment\"", StringComparison.Ordinal)).ContainmentProposals.Count);
+
+    [Fact]
     public async Task Ai_Output_Only_Creates_Pending_Proposals_And_Execution_Waits_For_A_Justified_Approval()
     {
         using var admin = await Login("admin", "ContainAdmin!2026");
