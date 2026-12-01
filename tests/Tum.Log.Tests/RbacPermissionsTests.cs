@@ -169,6 +169,40 @@ public sealed class RbacPermissionsTests
     }
 
     [Fact]
+    public void A_Name_Recreated_During_The_Upgrade_Gets_A_New_Identity_And_Old_Tokens_Stop_Validating()
+    {
+        byte[] key = RandomNumberGenerator.GetBytes(32);
+        var before = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun).ToArray();
+        ControlPlaneUserRecord Row(DateTimeOffset created, string[] permissions)
+        {
+            byte[] salt = RandomNumberGenerator.GetBytes(16);
+            return new ControlPlaneUserRecord
+            {
+                Username = "reused.name", Salt = salt, PasswordHash = Rfc2898DeriveBytes.Pbkdf2("ReusePass!2026", salt, 120_000, HashAlgorithmName.SHA256, 32),
+                FullName = "Reused", Role = AdminUserRoles.SocAnalyst, IsActive = true, Permissions = permissions,
+                CreatedAtUtc = created, UpdatedAtUtc = created
+            };
+        }
+
+        var harness = new InMemoryUsersControlPlaneHarness();
+        harness.UpsertUser(Row(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), before));
+        var replicaB = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, Array.Empty<AuthBootstrapUser>(), signingKey: key, controlPlaneStore: harness);
+        string oldToken = replicaB.Authenticate(new LoginRequest { Username = "reused.name", Password = "ReusePass!2026" })!.Token;
+
+        // Replica A starts its upgrade from the old row; meanwhile the name is deleted and recreated as a new account.
+        harness.UpsertUser(Row(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), before));
+        harness.UpsertSettingJson("rbac.templates.version", "2", "test", DateTimeOffset.UtcNow);
+        var recreated = Row(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero), before.Where(c => c != SiemPermissions.AgentsRead).ToArray());
+        harness.BeforeConditionalUpdate = name => harness.UpsertUser(recreated);
+        var replicaA = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, Array.Empty<AuthBootstrapUser>(), signingKey: key, controlPlaneStore: harness);
+
+        Assert.Null(replicaA.ValidateToken(oldToken));   // the deleted account's token does not carry over to the new one
+        var fresh = replicaA.Authenticate(new LoginRequest { Username = "reused.name", Password = "ReusePass!2026" });
+        Assert.NotNull(replicaA.ValidateToken(fresh!.Token));
+        Assert.DoesNotContain(SiemPermissions.AgentsRead, fresh.User.Permissions);
+    }
+
+    [Fact]
     public void The_Postgres_Template_Upgrade_Runs_Once_And_Never_Overwrites_A_Concurrent_Change()
     {
         var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun).ToArray();

@@ -628,14 +628,19 @@ public sealed class AuthService : IAuthService, IDisposable
                 }
 
                 string freshRole = AdminUserRoles.TryNormalize(fresh.Role, out var normalizedFreshRole) ? normalizedFreshRole : AdminUserRoles.SocAnalyst;
-                _users[user.Username] = user with
-                {
-                    Role = freshRole,
-                    IsActive = fresh.IsActive,
-                    Salt = fresh.Salt.ToArray(),
-                    PasswordHash = fresh.PasswordHash.ToArray(),
-                    Permissions = SiemPermissions.ResolveEffectivePermissions(freshRole, fresh.Permissions)
-                };
+                // The whole record comes from the row, identity included: if the name was deleted and recreated, the
+                // account id (derived from CreatedAtUtc) changes, so the deleted account's tokens stop validating.
+                _users[user.Username] = new UserRecord(
+                    Username: user.Username,
+                    Salt: fresh.Salt.ToArray(),
+                    PasswordHash: fresh.PasswordHash.ToArray(),
+                    FullName: string.IsNullOrWhiteSpace(fresh.FullName) ? user.Username : fresh.FullName.Trim(),
+                    Role: freshRole,
+                    Department: (fresh.Department ?? string.Empty).Trim(),
+                    IsActive: fresh.IsActive,
+                    Permissions: SiemPermissions.ResolveEffectivePermissions(freshRole, fresh.Permissions),
+                    CreatedAtUtc: fresh.CreatedAtUtc,
+                    UpdatedAtUtc: fresh.UpdatedAtUtc);
             }
 
             _controlPlaneStore.UpsertSettingJson(TemplateVersionSettingKey, templateVersion, "rbac-template-upgrade", _timeProvider.GetUtcNow());
