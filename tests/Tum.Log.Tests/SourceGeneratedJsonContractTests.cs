@@ -40,6 +40,7 @@ public sealed class SourceGeneratedJsonContractTests
             .ToList();
         Assert.True(roots.Count > 3, $"{contextTypeName} exposes {roots.Count} types");
 
+        var defaultLosses = new List<string>();
         foreach (var naming in new[] { null, JsonNamingPolicy.CamelCase })
         {
             var reflection = new JsonSerializerOptions { PropertyNamingPolicy = naming, TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
@@ -57,6 +58,18 @@ public sealed class SourceGeneratedJsonContractTests
                 var actual = generated.GetTypeInfo(type);   // throws if a reachable type is not generated
                 Assert.Equal(Describe(expected), Describe(actual));
 
+                // Same values too: .NET 8 source generation sets an init-only property that the JSON omits to its CLR
+                // default, not its initializer (dotnet/runtime#84484). An object read from "{}" must come out the same.
+                if (expected.Kind == JsonTypeInfoKind.Object && !expected.Properties.Any(p => p.IsRequired))
+                {
+                    string viaReflection = FromEmpty(expected, expected, out var volatileKeys);
+                    string viaGenerated = FromEmpty(actual, expected, out _, volatileKeys);
+                    if (viaReflection != viaGenerated)
+                    {
+                        defaultLosses.Add($"{type.FullName}:\n  reflection {viaReflection}\n  generated  {viaGenerated}");
+                    }
+                }
+
                 if (expected.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.Dictionary)
                 {
                     foreach (var argument in CollectionArguments(type)) pending.Enqueue(argument);
@@ -65,6 +78,21 @@ public sealed class SourceGeneratedJsonContractTests
                 foreach (var property in expected.Properties) pending.Enqueue(property.PropertyType);
             }
         }
+
+        Assert.True(defaultLosses.Count == 0, "Omitted properties lose their initializers:\n" + string.Join("\n", defaultLosses.Distinct()));
+    }
+
+    /// <summary>
+    /// Reads "{}" with <paramref name="reader"/> and writes it with <paramref name="writer"/>. Initializers that differ on
+    /// every run (UtcNow, NewGuid) are found by reading twice and left out, so only stable defaults are compared.
+    /// </summary>
+    private static string FromEmpty(JsonTypeInfo reader, JsonTypeInfo writer, out HashSet<string> volatileKeys, HashSet<string>? skip = null)
+    {
+        var first = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(JsonSerializer.Deserialize("{}", reader), writer))!.AsObject();
+        var second = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(JsonSerializer.Deserialize("{}", reader), writer))!.AsObject();
+        volatileKeys = skip ?? first.Where(p => !System.Text.Json.Nodes.JsonNode.DeepEquals(p.Value, second[p.Key])).Select(p => p.Key).ToHashSet();
+        foreach (string key in volatileKeys) first.Remove(key);
+        return first.ToJsonString();
     }
 
     /// <summary>Element type, or key and value types, of a collection (.NET 8 JsonTypeInfo does not expose them).</summary>

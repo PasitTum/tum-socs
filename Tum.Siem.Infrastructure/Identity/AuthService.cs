@@ -26,11 +26,11 @@ namespace Tum.Siem.Infrastructure.Identity;
 /// </summary>
 public sealed record AuthBootstrapUser
 {
-    public string Username { get; init; } = string.Empty;
-    public string Password { get; init; } = string.Empty;
-    public string FullName { get; init; } = string.Empty;
-    public string Role { get; init; } = string.Empty;
-    public string Department { get; init; } = string.Empty;
+    public string Username { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+    public string FullName { get; set; } = string.Empty;
+    public string Role { get; set; } = string.Empty;
+    public string Department { get; set; } = string.Empty;
     public IReadOnlyList<string>? Permissions { get; init; }
 }
 
@@ -96,13 +96,13 @@ public sealed class AuthService : IAuthService, IDisposable
     internal sealed record PersistedUserRecord
     {
         public int SchemaVersion { get; init; }
-        public string Username { get; init; } = string.Empty;
-        public string SaltBase64 { get; init; } = string.Empty;
-        public string PasswordHashBase64 { get; init; } = string.Empty;
-        public string FullName { get; init; } = string.Empty;
-        public string Role { get; init; } = string.Empty;
-        public string Department { get; init; } = string.Empty;
-        public bool IsActive { get; init; } = true;
+        public string Username { get; set; } = string.Empty;
+        public string SaltBase64 { get; set; } = string.Empty;
+        public string PasswordHashBase64 { get; set; } = string.Empty;
+        public string FullName { get; set; } = string.Empty;
+        public string Role { get; set; } = string.Empty;
+        public string Department { get; set; } = string.Empty;
+        public bool IsActive { get; set; } = true;
         public List<string>? Permissions { get; init; }
         public DateTimeOffset CreatedAtUtc { get; init; }
         public DateTimeOffset UpdatedAtUtc { get; init; }
@@ -137,9 +137,9 @@ public sealed class AuthService : IAuthService, IDisposable
 
     internal sealed record PersistedGroupRecord
     {
-        public string GroupId { get; init; } = string.Empty;
-        public string Name { get; init; } = string.Empty;
-        public string Description { get; init; } = string.Empty;
+        public string GroupId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Description { get; set; } = string.Empty;
         public List<string>? Permissions { get; init; }
         public List<string>? MemberUsernames { get; init; }
         public DateTimeOffset CreatedAtUtc { get; init; }

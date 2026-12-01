@@ -87,13 +87,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     internal sealed record PersistedAiConfig
     {
         public bool Enabled { get; init; }
-        public string Provider { get; init; } = AiProviders.Ollama;
-        public string BaseUrl { get; init; } = "http://localhost:11434";
-        public string Model { get; init; } = string.Empty;
+        public string Provider { get; set; } = AiProviders.Ollama;
+        public string BaseUrl { get; set; } = "http://localhost:11434";
+        public string Model { get; set; } = string.Empty;
         public string? ApiKey { get; init; }
-        public int TimeoutSeconds { get; init; } = DefaultTimeoutSeconds;
-        public double Temperature { get; init; } = DefaultTemperature;
-        public int MaxTokens { get; init; } = DefaultMaxTokens;
+        public int TimeoutSeconds { get; set; } = DefaultTimeoutSeconds;
+        public double Temperature { get; set; } = DefaultTemperature;
+        public int MaxTokens { get; set; } = DefaultMaxTokens;
         public DateTimeOffset? UpdatedAtUtc { get; init; }
     }
 
@@ -101,13 +101,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     {
         public string? LogId { get; init; }
         public DateTimeOffset? TimestampUtc { get; init; }
-        public string EventName { get; init; } = string.Empty;
-        public string Category { get; init; } = string.Empty;
-        public string Severity { get; init; } = string.Empty;
-        public string ClientIp { get; init; } = string.Empty;
+        public string EventName { get; set; } = string.Empty;
+        public string Category { get; set; } = string.Empty;
+        public string Severity { get; set; } = string.Empty;
+        public string ClientIp { get; set; } = string.Empty;
         public string? HttpMethod { get; init; }
         public string? RequestPath { get; init; }
-        public string PayloadSanitized { get; init; } = string.Empty;
+        public string PayloadSanitized { get; set; } = string.Empty;
         public string? TamperProofHash { get; init; }
     }
 
