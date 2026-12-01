@@ -40,6 +40,7 @@ export const ThreatHuntingView: React.FC<ThreatHuntingViewProps> = ({ lang, user
   const canRunHunts = hasPermission(user, PERMISSIONS.HUNTING_RUN);
 
   const [subTab, setSubTab] = useState<'hunting' | 'malware' | 'autonomous'>('hunting');
+  const [huntRefreshKey, setHuntRefreshKey] = useState<number>(0);
   const [hunting, setHunting] = useState<ThreatHuntingSummaryResponse | null>(null);
   const [malware, setMalware] = useState<MalwareDetectionSummaryResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -200,7 +201,7 @@ export const ThreatHuntingView: React.FC<ThreatHuntingViewProps> = ({ lang, user
 
         <button
           type="button"
-          onClick={() => void loadData()}
+          onClick={() => (subTab === 'autonomous' ? setHuntRefreshKey((k) => k + 1) : void loadData())}
           disabled={loading}
           className="px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
         >
@@ -393,7 +394,7 @@ export const ThreatHuntingView: React.FC<ThreatHuntingViewProps> = ({ lang, user
         </div>
       )}
 
-      {subTab === 'autonomous' && canRunHunts && <AutonomousHuntPanel lang={lang} />}
+      {subTab === 'autonomous' && canRunHunts && <AutonomousHuntPanel lang={lang} refreshKey={huntRefreshKey} />}
 
       {subTab === 'malware' && (
         <section className="dispatch-surface overflow-hidden">
