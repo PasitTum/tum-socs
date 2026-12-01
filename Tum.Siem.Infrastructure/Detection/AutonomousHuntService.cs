@@ -117,27 +117,36 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
             status = "failed";
             error = ex.Message;
         }
-
-        var record = new HuntRunRecord
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Id = id,
-            Template = template,
-            Trigger = trigger,
-            RequestedBy = requestedBy,
-            StartedAtUtc = started,
-            FinishedAtUtc = _time.GetUtcNow(),
-            WindowFromUtc = fromUtc,
-            WindowToUtc = toUtc,
-            Backend = scan.Backend,
-            EventsScanned = scan.Scanned,
-            Truncated = scan.Truncated,
-            Status = status,
-            Error = error,
-            Findings = findings
-        };
+            // Any other failure (e.g. registering a proposal) is still audited as a failed run before it propagates.
+            Persist(Record(id, template, trigger, requestedBy, started, fromUtc, toUtc, scan, "failed", ex.Message, findings));
+            throw;
+        }
+
+        var record = Record(id, template, trigger, requestedBy, started, fromUtc, toUtc, scan, status, error, findings);
         Persist(record);
         return record;
     }
+
+    private HuntRunRecord Record(string id, string template, string trigger, string? requestedBy, DateTimeOffset started, DateTimeOffset fromUtc, DateTimeOffset toUtc,
+        Scan scan, string status, string? error, IReadOnlyList<HuntFinding> findings) => new()
+    {
+        Id = id,
+        Template = template,
+        Trigger = trigger,
+        RequestedBy = requestedBy,
+        StartedAtUtc = started,
+        FinishedAtUtc = _time.GetUtcNow(),
+        WindowFromUtc = fromUtc,
+        WindowToUtc = toUtc,
+        Backend = scan.Backend,
+        EventsScanned = scan.Scanned,
+        Truncated = scan.Truncated,
+        Status = status,
+        Error = error,
+        Findings = findings
+    };
 
     // ---------------- H1 ----------------
 

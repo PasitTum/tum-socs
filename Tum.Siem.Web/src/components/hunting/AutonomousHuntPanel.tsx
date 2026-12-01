@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Play, RefreshCw } from 'lucide-react';
 import { waveBApi, type HuntRunRecord } from '../../api/waveBApi';
 import type { Language } from '../../i18n/translations';
@@ -33,13 +33,18 @@ export const AutonomousHuntPanel: React.FC<AutonomousHuntPanelProps> = ({ lang, 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Only the newest load may update the view: an older response arriving late must not hide a newer run.
+  const latestLoad = useRef(0);
   const load = useCallback(async () => {
+    const requestId = ++latestLoad.current;
     try {
       const [t, r] = await Promise.all([waveBApi.getHuntTemplates(), waveBApi.getHuntRuns(50)]);
+      if (requestId !== latestLoad.current) return;
       setTemplates(t);
       setRuns(r);
       setError(null);
     } catch (e) {
+      if (requestId !== latestLoad.current) return;
       setError(e instanceof Error ? e.message : String(e));
     }
   }, []);
