@@ -17,8 +17,14 @@ namespace Tum.Siem.Infrastructure.Ingestion;
 
 /// <summary>
 /// OT samples into <c>ot_telemetry_metrics</c> (MergeTree, daily partitions, 90-day TTL, Delta/Gorilla + ZSTD codecs).
-/// Samples are buffered (bounded) and written in batches every second or every <see cref="BatchSize"/> rows; a failed
-/// write is retried with the same rows, and a full buffer drops new samples and counts them.
+/// <para>
+/// Delivery: an accepted sample is queued in memory (bounded), not persisted, until its batch is inserted (every second
+/// or every <see cref="BatchSize"/> rows). A failed batch is retried unchanged, with the same rows and a deduplication
+/// token, before newer samples are taken, so a batch ClickHouse committed but did not acknowledge is not counted
+/// twice. A full buffer drops new samples and counts them. On stop, queued samples get <see cref="DrainTimeout"/> to be
+/// written; whatever is still queued after that, or at a crash, is lost (samples have no ledger copy). Rows are ordered
+/// by (device, metric, collector timestamp), not by arrival.
+/// </para>
 /// </summary>
 public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetryStore
 {
@@ -27,6 +33,9 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
 
     /// <summary>Rows per insert.</summary>
     public const int BatchSize = 5000;
+
+    /// <summary>How long the shutdown drain may keep inserting.</summary>
+    public static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(5);
 
     // ponytail: in-memory buffer, ~100k samples (minutes at fleet rate); a disk spool belongs to the collector (TS-77).
     private const int Capacity = 100_000;
@@ -83,6 +92,7 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         PARTITION BY toDate(timestamp)
         ORDER BY (device_id, metric_name, timestamp)
         TTL toDateTime(timestamp) + INTERVAL 90 DAY
+        SETTINGS non_replicated_deduplication_window = 1000
         """;
 
     /// <summary>One JSONEachRow line per sample; an unreadable value is written as null, never 0.</summary>
@@ -131,28 +141,47 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         var pending = new List<TumLogEntry>(BatchSize);
         bool schemaReady = false;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            // A ClickHouse outage at start-up must not stop the host: retry the DDL each tick, buffering meanwhile.
-            schemaReady = schemaReady || await TryCreateSchemaAsync(stoppingToken).ConfigureAwait(false);
-            if (schemaReady)
+            while (!stoppingToken.IsCancellationRequested)
             {
-                await FlushOnceAsync(pending, stoppingToken).ConfigureAwait(false);
-            }
+                // A ClickHouse outage at start-up must not stop the host: retry the DDL each tick, buffering meanwhile.
+                schemaReady = schemaReady || await TryCreateSchemaAsync(stoppingToken).ConfigureAwait(false);
+                if (schemaReady)
+                {
+                    await FlushOnceAsync(pending, stoppingToken).ConfigureAwait(false);
+                }
 
-            try
-            {
                 await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Stopping, possibly mid-insert: fall through to the drain (the interrupted batch is still in pending).
         }
 
         if (schemaReady)
         {
-            await FlushOnceAsync(pending, CancellationToken.None).ConfigureAwait(false);   // drain on shutdown
+            await DrainAsync(pending).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Bounded shutdown drain: no new batch starts after <see cref="DrainTimeout"/>.</summary>
+    public async Task DrainAsync(List<TumLogEntry> pending)
+    {
+        using var deadline = new CancellationTokenSource(DrainTimeout);
+        try
+        {
+            await FlushOnceAsync(pending, deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        int left = pending.Count + _buffer.Reader.Count;
+        if (left > 0)
+        {
+            _logger.LogWarning("OT telemetry: {Count} queued samples were not written before shutdown", left);
         }
     }
 
@@ -161,6 +190,8 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         try
         {
             await _clickHouse.ExecuteAsync(SchemaSql(_clickHouse.Database), cancellationToken).ConfigureAwait(false);
+            await _clickHouse.ExecuteAsync(
+                $"ALTER TABLE {_clickHouse.Database}.{TableName} MODIFY SETTING non_replicated_deduplication_window = 1000", cancellationToken).ConfigureAwait(false);
             return true;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -170,24 +201,33 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         }
     }
 
-    /// <summary>Moves buffered samples into <paramref name="pending"/> and writes them in batches; keeps them on failure.</summary>
+    /// <summary>
+    /// Writes <paramref name="pending"/> (a batch that failed before) unchanged first, then fills new batches from the
+    /// buffer. Each batch is sent with a token derived from its rows, so a retry of a batch ClickHouse already committed
+    /// is deduplicated. A failed batch stays in <paramref name="pending"/>; cancellation stops before the next batch.
+    /// </summary>
     public async Task FlushOnceAsync(List<TumLogEntry> pending, CancellationToken cancellationToken)
     {
-        while (true)
+        while (!cancellationToken.IsCancellationRequested)
         {
-            while (pending.Count < BatchSize && _buffer.Reader.TryRead(out var sample))
-            {
-                pending.Add(sample);
-            }
-
             if (pending.Count == 0)
             {
-                return;
+                while (pending.Count < BatchSize && _buffer.Reader.TryRead(out var sample))
+                {
+                    pending.Add(sample);
+                }
+
+                if (pending.Count == 0)
+                {
+                    return;
+                }
             }
 
+            string rows = FormatRows(pending);
+            string token = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(rows)));
             try
             {
-                await _clickHouse.InsertJsonEachRowAsync(TableName, FormatRows(pending), cancellationToken).ConfigureAwait(false);
+                await _clickHouse.InsertJsonEachRowAsync(TableName, rows, cancellationToken, deduplicationToken: token).ConfigureAwait(false);
                 pending.Clear();
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)

@@ -23,7 +23,7 @@ namespace Tum.Log.Infrastructure.Decoders
     /// <see cref="OtEventNames.CommandWrite"/> (or <see cref="OtEventNames.SetpointChange"/> for a setpoint), and a
     /// door state report becomes <see cref="OtEventNames.DoorState"/>. A function or service this decoder does not
     /// know counts as a write, so it is kept in the ledger and never sampled. A value that is missing, not a number,
-    /// or not finite is left out (<c>metric_quality=unreadable</c>), never replaced by 0 or interpolated.
+    /// a boolean, or not finite is left out (<c>metric_quality=unreadable</c>), never replaced by 0 or interpolated.
     /// </para>
     /// </summary>
     public sealed class OtProtocolLogDecoder : ILogDecoder
@@ -132,14 +132,14 @@ namespace Tum.Log.Infrastructure.Decoders
                 };
                 if (Text(root, "facility_zone") is { } zone) fields[OtFields.FacilityZone] = zone;
 
-                double? value = ReadValue(root, out bool present);
+                double? value = ReadValue(root);
                 if (value is double v)
                 {
                     fields[OtFields.MetricValue] = v.ToString("R", CultureInfo.InvariantCulture);
                 }
-                else if (present)
+                else
                 {
-                    fields[OtFields.MetricQuality] = "unreadable";
+                    fields[OtFields.MetricQuality] = "unreadable";   // missing, null, text, boolean or not finite
                 }
 
                 int? dstPort = root.TryGetProperty("dst_port", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int port) && port is > 0 and <= 65535
@@ -178,11 +178,10 @@ namespace Tum.Log.Infrastructure.Decoders
             return MqttCommandSegments.Contains(slash >= 0 ? topic[(slash + 1)..] : topic);
         }
 
-        /// <summary>The value as a finite number, or null; <paramref name="present"/> says whether one was sent at all.</summary>
-        private static double? ReadValue(JsonElement root, out bool present)
+        /// <summary>The value as a finite number (a JSON number or numeric string), else null. A boolean is not a reading.</summary>
+        private static double? ReadValue(JsonElement root)
         {
-            present = root.TryGetProperty("metric_value", out var v) && v.ValueKind != JsonValueKind.Null;
-            if (!present)
+            if (!root.TryGetProperty("metric_value", out var v))
             {
                 return null;
             }
@@ -192,8 +191,6 @@ namespace Tum.Log.Infrastructure.Decoders
             {
                 JsonValueKind.Number when v.TryGetDouble(out double n) => n,
                 JsonValueKind.String when double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double s) => s,
-                JsonValueKind.True => 1,
-                JsonValueKind.False => 0,
                 _ => double.NaN
             };
             return double.IsFinite(parsed) ? parsed : null;
@@ -268,7 +265,7 @@ namespace Tum.Log.Infrastructure.Decoders
         /// <summary>Finite numeric value (invariant culture); absent when unreadable.</summary>
         public const string MetricValue = "metric_value";
 
-        /// <summary>"unreadable" when a value was sent but was not a finite number.</summary>
+        /// <summary>"unreadable" whenever there is no finite numeric value (missing, null, text, boolean, NaN/Infinity).</summary>
         public const string MetricQuality = "metric_quality";
     }
 }
