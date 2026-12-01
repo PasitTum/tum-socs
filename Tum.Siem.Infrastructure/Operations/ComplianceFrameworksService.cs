@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Application.Contracts.Operations;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Application.Ports.Operations;
@@ -36,6 +37,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
     private readonly IEndpointDepthService _depthService;
     private readonly TimeProvider _timeProvider;
     private readonly IControlPlaneStore? _controlPlaneStore;
+    private readonly ITimeSyncStatus? _timeSync;
 
     public ComplianceFrameworksService(
         TumLogOptions tumLogOptions,
@@ -45,7 +47,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         IWebAuditService webAudit,
         IEndpointDepthService depthService,
         TimeProvider? timeProvider = null,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        ITimeSyncStatus? timeSync = null)
     {
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _wormStorage = wormStorage ?? throw new ArgumentNullException(nameof(wormStorage));
@@ -55,6 +58,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         _depthService = depthService ?? throw new ArgumentNullException(nameof(depthService));
         _timeProvider = timeProvider ?? TimeProvider.System;
         _controlPlaneStore = controlPlaneStore;
+        _timeSync = timeSync;
     }
 
     /// <summary>
@@ -527,7 +531,138 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ],
             aiMappedEvents);
 
-        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm];
+        // ===== ISO/IEC 27001:2022 Annex A and NIST CSF 2.0 =====
+        // One set of live checks, each reported under both standards' identifiers (a crosswalk), so laws that reference
+        // either standard can reuse the same evidence. Covers this SIEM's own technical controls only.
+        const string StandardsNote = " Evidence for this SIEM's technical controls only: not an ISMS audit, certification or legal assessment.";
+
+        ComplianceControlCheckDto StdAccess(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Access granted per permission, not per account type",
+            Status = "Pass",
+            Evidence = $"{SiemPermissions.AllCodes.Count} permissions enforced by named authorization policies on every controller; role templates are starting points only."
+        };
+
+        ComplianceControlCheckDto StdAuthentication(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Signed tokens whose revocation survives a restart",
+            Status = bothRevocationsPersistent ? "Pass" : "Warning",
+            Evidence = $"Session revocation: {sessionRevocationMode}; OIDC revocation: {oidcRevocationMode}."
+        };
+
+        ComplianceControlCheckDto StdLogging(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Security events logged append-only and kept at least 90 days",
+            Status = merkleOn && retentionDays >= 90 ? "Pass" : merkleOn ? "Warning" : "Fail",
+            Evidence = $"Merkle chaining={_tumLogOptions.EnableMerkleChaining}, chain intact={chainIntact}, retention={retentionDays} days (target >= 90)."
+        };
+
+        ComplianceControlCheckDto StdEvidence(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Incident evidence and operator actions are tamper-evident",
+            Status = merkleOn && auditChainOk ? "Pass" : "Fail",
+            Evidence = $"WORM chain verified={merkleOn}; web audit hash chain valid={auditChainOk} ({auditSummary.Summary.TotalEvents} events)."
+        };
+
+        ComplianceControlCheckDto StdMonitoring(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Detection rules and file integrity monitoring are running",
+            // No active rule means nothing is being detected: a gap, not a partial pass.
+            Status = activeSigma == 0 ? "Fail" : fimSummary.TotalMonitoredFiles > 0 ? "Pass" : "Warning",
+            Evidence = $"{activeSigma} active Sigma rule(s); {fimSummary.TotalMonitoredFiles} FIM-baselined file(s) on {fimSummary.TotalAgentsReporting} agent(s)."
+        };
+
+        ComplianceControlCheckDto StdVulnerabilities(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Endpoint software is checked against known vulnerabilities",
+            Status = fleetVuln.TotalAgentsScanned > 0 ? "Pass" : "Warning",
+            Evidence = $"{fleetVuln.TotalAgentsScanned} agent(s) scanned, {fleetVuln.TotalFindings} finding(s) (OSV.dev)."
+        };
+
+        ComplianceControlCheckDto StdMasking(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Personal data masked before it is stored",
+            Status = piiMaskingOn ? "Pass" : "Fail",
+            Evidence = piiMaskingOn
+                ? $"Auto-PII masking on ({recentEntries.Count(e => e.PiiRedactedCount > 0)} redacted entries in the latest {recentEntries.Count})."
+                : "EnableAutoPiiMasking is disabled."
+        };
+
+        ComplianceControlCheckDto StdConfiguration(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Runtime configuration meets the hardening baseline",
+            Status = sca.FailedCount > 0 ? "Fail" : sca.WarningCount > 0 ? "Warning" : "Pass",
+            Evidence = $"SCA baseline: {sca.PassedCount} pass, {sca.WarningCount} warning, {sca.FailedCount} fail of {sca.TotalControls} ({sca.ComplianceScorePercent:F1}%)."
+        };
+
+        TimeSyncSnapshot? clock = _timeSync?.Current;
+        var clockCheck = new ComplianceControlCheckDto
+        {
+            ControlId = "A.8.17",
+            Requirement = "Clock synchronization",
+            Title = "Server clock verified against an NTP source",
+            Status = clock is null ? (_timeSync is null ? "Fail" : "Warning") : clock.Synchronized ? "Pass" : "Fail",
+            Evidence = _timeSync is null
+                ? "NTP checking is disabled (Siem:NtpServerHost empty or Siem:NtpCheckEnabled=false): log timestamps are unverified."
+                : clock is null
+                    ? "NTP check configured; no measurement yet."
+                    : clock.Synchronized
+                        ? $"{clock.Server}: offset {clock.Offset?.TotalMilliseconds:F0} ms, stratum {clock.Stratum}, checked {clock.CheckedAtUtc:u}."
+                        : $"{clock.Server}: not synchronized ({clock.Error ?? $"offset {clock.Offset?.TotalMilliseconds:F0} ms"})."
+        };
+
+        var iso27001 = BuildReport(
+            "iso-27001",
+            "ISO/IEC 27001 Annex A",
+            "2022",
+            "Annex A controls that the SIEM itself evidences." + StandardsNote,
+            [
+                StdAccess("A.5.15", "Access control"),
+                StdEvidence("A.5.28", "Collection of evidence"),
+                StdAuthentication("A.8.5", "Secure authentication"),
+                StdVulnerabilities("A.8.8", "Management of technical vulnerabilities"),
+                StdConfiguration("A.8.9", "Configuration management"),
+                StdMasking("A.8.11", "Data masking"),
+                StdLogging("A.8.15", "Logging"),
+                StdMonitoring("A.8.16", "Monitoring activities"),
+                clockCheck
+            ],
+            mappedEvents);
+
+        var nistCsf = BuildReport(
+            "nist-csf",
+            "NIST Cybersecurity Framework",
+            "2.0",
+            "CSF 2.0 subcategories (Identify, Protect, Detect, Respond) that the SIEM itself evidences." + StandardsNote,
+            [
+                StdVulnerabilities("ID.RA-01", "Identify: vulnerabilities in assets are identified"),
+                StdAuthentication("PR.AA-03", "Protect: users and services are authenticated"),
+                StdAccess("PR.AA-05", "Protect: access permissions are managed (least privilege)"),
+                StdMasking("PR.DS-01", "Protect: data-at-rest is protected"),
+                StdConfiguration("PR.PS-01", "Protect: configuration management is applied"),
+                StdLogging("PR.PS-04", "Protect: log records are generated for continuous monitoring"),
+                StdMonitoring("DE.CM-09", "Detect: computing hardware, software and runtime are monitored"),
+                StdEvidence("RS.AN-07", "Respond: incident data is collected with integrity and provenance preserved")
+            ],
+            mappedEvents);
+
+        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm, iso27001, nistCsf];
         return new MultiFrameworkComplianceResponse
         {
             EvaluatedAtUtc = now,

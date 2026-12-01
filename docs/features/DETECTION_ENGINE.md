@@ -28,5 +28,5 @@
 | :--- | :--- | :--- |
 | **SCA Posture & OSV.dev CVE Scan** | `IMPLEMENTED` | `PostureAndCveService` evaluates runtime posture checks and queries `https://api.osv.dev/v1/querybatch` (max `100` packages/batch) fail-closed. |
 | **Passive FIM (SHA-256)** | `IMPLEMENTED` | `Tum.Siem.Agent` computes authentic file SHA-256 hashes; `EndpointDepthService` detects hash/baseline drift. |
-| **Compliance Frameworks Evaluator** | `IMPLEMENTED` | `ComplianceFrameworksService` evaluates 5 frameworks honestly from live config, WORM integrity, audit trail, and FIM state. |
+| **Compliance Frameworks Evaluator** | `IMPLEMENTED` | `ComplianceFrameworksService` evaluates 12 frameworks honestly from live config, WORM integrity, audit trail, FIM and NTP state, including ISO/IEC 27001:2022 Annex A and NIST CSF 2.0 (one set of checks reported under both identifiers). Readiness evidence only, never a certification. |
 | **Kernel eBPF Probes** | `IN_PROGRESS` | `EbpfPacketSniffer`, `EbpfFileHookMonitor`, and `EbpfFileTracingService` are user-space simulated prototypes; live kernel eBPF hooks are not active. |
