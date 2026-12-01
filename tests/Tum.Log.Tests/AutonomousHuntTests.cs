@@ -159,6 +159,8 @@ public sealed class AutonomousHuntTests : IDisposable
         _containment.FailNext = true;
 
         await Assert.ThrowsAsync<IOException>(() => service.RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-1), T0.AddHours(1), "schedule", null));
+        var failed = Assert.Single(service.ListRuns());   // the failed run is audited before the error propagates
+        Assert.Equal(("failed", "ledger unavailable"), (failed.Status, failed.Error));
         var retry = await service.RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-1), T0.AddHours(1), "schedule", null);
 
         Assert.NotNull(Assert.Single(retry.Findings).ProposedContainmentId);

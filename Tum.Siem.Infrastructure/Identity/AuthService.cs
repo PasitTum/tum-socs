@@ -77,6 +77,9 @@ public sealed class AuthService : IAuthService, IDisposable
     private readonly string? _registryFilePath;
     private readonly string? _groupsFilePath;
     private readonly IControlPlaneStore? _controlPlaneStore;
+
+    /// <summary>Control-plane setting recording that role templates were upgraded to <see cref="SiemPermissions.TemplateVersion"/>.</summary>
+    internal const string TemplateVersionSettingKey = "rbac.templates.version";
     private readonly List<AuthBootstrapUser> _pendingBootstrapUsers = new();
     private readonly object _usersLock = new();
     private bool _storeLoaded;
@@ -558,6 +561,12 @@ public sealed class AuthService : IAuthService, IDisposable
         var persistedUsers = _controlPlaneStore.LoadUsers();
         var persistedRevoked = _controlPlaneStore.LoadRevokedTokens(_timeProvider.GetUtcNow());
 
+        // Rows carry no schema version, so the template upgrade runs once per database, marked by a setting; after it,
+        // a revocation an administrator saves is never undone by a reload.
+        string templateVersion = SiemPermissions.TemplateVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        bool promoteTemplates = _controlPlaneStore.LoadSettingJson(TemplateVersionSettingKey)?.SettingValueJson?.Trim() != templateVersion;
+        var upgraded = new List<UserRecord>();
+
         _users.Clear();
         foreach (var entry in persistedUsers)
         {
@@ -587,9 +596,23 @@ public sealed class AuthService : IAuthService, IDisposable
                 Role: role,
                 Department: (entry.Department ?? string.Empty).Trim(),
                 IsActive: entry.IsActive,
-                Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions),
+                Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, promotePreviousTemplate: promoteTemplates),
                 CreatedAtUtc: entry.CreatedAtUtc,
                 UpdatedAtUtc: entry.UpdatedAtUtc);
+            if (promoteTemplates && !_users[username].Permissions.OrderBy(c => c, StringComparer.Ordinal).SequenceEqual(entry.Permissions.OrderBy(c => c, StringComparer.Ordinal)))
+            {
+                upgraded.Add(_users[username]);
+            }
+        }
+
+        if (promoteTemplates)
+        {
+            foreach (var user in upgraded)
+            {
+                _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(user));   // written back before the marker
+            }
+
+            _controlPlaneStore.UpsertSettingJson(TemplateVersionSettingKey, templateVersion, "rbac-template-upgrade", _timeProvider.GetUtcNow());
         }
 
         _revokedTokens.Clear();
@@ -762,7 +785,8 @@ public sealed class AuthService : IAuthService, IDisposable
                     Role: role,
                     Department: (entry.Department ?? string.Empty).Trim(),
                     IsActive: entry.IsActive,
-                    Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2),
+                    Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2,
+                        promotePreviousTemplate: entry.SchemaVersion < SiemPermissions.TemplateVersion),
                     CreatedAtUtc: created,
                     UpdatedAtUtc: updated));
             }
@@ -922,7 +946,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private static PersistedUserRecord ToPersisted(UserRecord u) => new()
         {
-            SchemaVersion = 2,
+            SchemaVersion = SiemPermissions.TemplateVersion,
             Username = u.Username,
             SaltBase64 = Convert.ToBase64String(u.Salt),
             PasswordHashBase64 = Convert.ToBase64String(u.PasswordHash),

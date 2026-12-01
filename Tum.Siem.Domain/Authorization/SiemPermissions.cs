@@ -250,7 +250,10 @@ public static class SiemPermissions
         return true;
     }
 
-    /// <summary>Codes added to role templates after release 2.0; stored lists from before them are upgraded.</summary>
+    /// <summary>Version of the role templates; records written before it get the one-time upgrade.</summary>
+    public const int TemplateVersion = 3;
+
+    /// <summary>Codes added to role templates after release 2.0; stored lists from before them are upgraded once.</summary>
     private static readonly HashSet<string> AddedAfterRelease2 = new(StringComparer.Ordinal) { HuntingRun };
 
     private static readonly HashSet<string> Legacy22AdminCodes = new(new[]
@@ -270,7 +273,8 @@ public static class SiemPermissions
     public static IReadOnlyList<string> ResolveEffectivePermissions(
         string? role,
         IReadOnlyList<string>? storedPermissions,
-        bool allowLegacyMigration = false)
+        bool allowLegacyMigration = false,
+        bool promotePreviousTemplate = false)
     {
         if (storedPermissions == null || storedPermissions.Count == 0)
         {
@@ -292,14 +296,18 @@ public static class SiemPermissions
             return GetDefaultPermissionsForRole(role);
         }
 
-        // Accounts saved by an earlier release store their role template as an explicit list. A list that is exactly
-        // the previous template (today's minus the codes added since) is the template, so it gains the new codes;
-        // any other list is a custom grant and is kept as it is.
-        var template = GetDefaultPermissionsForRole(role);
-        var previousTemplate = template.Where(c => !AddedAfterRelease2.Contains(c)).ToHashSet(StringComparer.Ordinal);
-        if (previousTemplate.Count < template.Count && validSet.SetEquals(previousTemplate))
+        // One-time upgrade, only for records written before the new codes existed (the caller decides from the record's
+        // provenance): a list that is exactly the previous template (today's minus the codes added since) is the
+        // template, so it gains the new codes. A list saved by this release is never promoted, so an administrator's
+        // revocation of a new code survives reloads; any other list is a custom grant and is kept as it is.
+        if (promotePreviousTemplate)
         {
-            return template;
+            var template = GetDefaultPermissionsForRole(role);
+            var previousTemplate = template.Where(c => !AddedAfterRelease2.Contains(c)).ToHashSet(StringComparer.Ordinal);
+            if (previousTemplate.Count < template.Count && validSet.SetEquals(previousTemplate))
+            {
+                return template;
+            }
         }
 
         // Seamless schema migration: only for legacy persisted records (never newly created accounts)
