@@ -39,7 +39,7 @@ WAZUH_NAME = re.compile(r"wazuh", re.I)
 # FROM may carry options (--platform=...) before the image.
 IMAGE_LINE = re.compile(r"^\s*(?:image:|FROM)\s+(?:--\S+\s+)*([^\s-]\S*)", re.I | re.M)
 PACKAGE_REF = re.compile(r"<PackageReference\s+Include=\"([^\"]+)\"", re.I)
-SIGMAHQ_DERIVED = re.compile(r"github\.com/SigmaHQ|\bSigmaHQ\b|^license:\s*DRL", re.I | re.M)
+SIGMAHQ_DERIVED = re.compile(r"github\.com/SigmaHQ|\bSigmaHQ\b|^license:[ \t]*[\"']?DRL", re.I | re.M)
 
 
 def tracked_files(root: pathlib.Path) -> list[str]:
@@ -105,7 +105,7 @@ def check(root: pathlib.Path, files: list[str]) -> list[str]:
                 errors.append(f"{rel}: SigmaHQ-derived rule without an author line (DRL 1.1 requires attribution)")
             if yaml_value(text, "license") != "DRL-1.1":
                 errors.append(f"{rel}: SigmaHQ-derived rule without 'license: DRL-1.1'")
-            if not re.search(r"^references:[ \t]*\r?\n(?:[ \t]*#.*\n)*[ \t]+-[ \t]*\S", text, re.M):
+            if not re.search(r"^references:[ \t]*\r?\n(?:[ \t]*#.*\n)*[ \t]*-[ \t]*\S", text, re.M):   # YAML allows the list flush with the key
                 errors.append(f"{rel}: SigmaHQ-derived rule without a source rule under 'references' (DRL 1.1)")
 
     if derived_rules:
@@ -127,7 +127,9 @@ def self_test() -> None:
         "rules/web/no-ref.yml": "title: n\nid: 3\nauthor: Example\nlicense: DRL-1.1\ndescription: from SigmaHQ\n",
         "rules/web/empty-author.yml": "title: e\nid: 4\nauthor:\nlicense: DRL-1.1\nreferences:\n  - https://github.com/SigmaHQ/sigma\n",
         "rules/web/bad-license.yml": "title: b\nid: 5\nauthor: Example\nlicense: DRL-invalid\nreferences:\n  - https://github.com/SigmaHQ/sigma\n",
-        "rules/web/quoted.yml": "title: q\nid: 6\nauthor: Example\nlicense: \"DRL-1.1\"\nreferences:\n  - https://github.com/SigmaHQ/sigma\n",
+        "rules/web/quoted-only.yml": "title: o\nid: 7\nlicense: \"DRL-1.1\"\n",
+        "rules/web/flush-ref.yml": "title: f\nid: 8\nauthor: Example\nlicense: DRL-1.1\nreferences:\n- https://github.com/SigmaHQ/sigma/blob/master/rules/x.yml\n",
+        "rules/web/quoted.yml":"title: q\nid: 6\nauthor: Example\nlicense: \"DRL-1.1\"\nreferences:\n  - https://github.com/SigmaHQ/sigma\n",
         "app/App.csproj": "<PackageReference Include=\"Wazuh.Client\" Version=\"1.0\" />\n<PackageReference Include=\"Npgsql\" Version=\"8\" />\n",
         "web/package.json": json.dumps({"dependencies": {"react": "19", "wazuh-api": "1"}}),
         "deploy/docker-compose.yml": "services:\n  m:\n    image: wazuh/wazuh-manager:4.9.0\n  c:\n    image: clickhouse/clickhouse-server:24.3\n",
@@ -147,9 +149,10 @@ def self_test() -> None:
                          "derived.yml: SigmaHQ-derived rule without 'license", "no Detection Rule License",
                          "0020-decoders.xml: Wazuh-format", "deploy/Dockerfile: banned container image wazuh/wazuh-manager",
                          "no-ref.yml: SigmaHQ-derived rule without a source rule", "empty-author.yml: SigmaHQ-derived rule without an author",
-                         "bad-license.yml: SigmaHQ-derived rule without 'license"]:
+                         "bad-license.yml: SigmaHQ-derived rule without 'license",
+                         "quoted-only.yml: SigmaHQ-derived rule without an author"]:
             assert expected in joined, f"self-test: missing '{expected}' in:\n{joined}"
-        for clean in ["Ok.cs", "OrLater.cs", "original.yml", "Npgsql", "clickhouse", "quoted.yml", "dotnet/aspnet"]:
+        for clean in ["Ok.cs", "OrLater.cs", "original.yml", "Npgsql", "clickhouse", "quoted.yml", "dotnet/aspnet", "flush-ref.yml"]:
             assert clean not in joined, f"self-test: false positive on {clean}:\n{joined}"
 
         # A properly attributed derived rule passes once the notice has a DRL section.
