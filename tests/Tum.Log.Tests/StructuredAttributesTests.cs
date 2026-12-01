@@ -72,6 +72,20 @@ public sealed class StructuredAttributesTests : IDisposable
     }
 
     [Fact]
+    public void Well_Known_Keys_Survive_A_Flood_And_Take_Their_Canonical_Spelling()
+    {
+        var source = Enumerable.Range(0, 200).ToDictionary(i => $"A{i:D3}", _ => "x");
+        source["destinationport"] = "4444";
+        source["IMAGE"] = "/bin/sh";
+
+        var normalized = TumLogAttributes.Normalize(source)!;
+
+        Assert.Equal(TumLogAttributes.MaxCount, normalized.Count);
+        Assert.Contains(normalized, kv => kv.Key == TumLogAttributes.DestinationPort && kv.Value == "4444");
+        Assert.Contains(normalized, kv => kv.Key == TumLogAttributes.Image && kv.Value == "/bin/sh");
+    }
+
+    [Fact]
     public async Task Attributes_Are_Sealed_And_Tampering_With_One_Breaks_The_Chain()
     {
         var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
@@ -138,8 +152,8 @@ public sealed class StructuredAttributesTests : IDisposable
         Assert.Equal(1, result.TotalMatched);
 
         var sql = ClickHouseQueryTranslator.Translate("parent:*w3wp* AND image:*cmd.exe").Sql;
-        Assert.Contains("attributes['ParentImage']", sql, StringComparison.Ordinal);
-        Assert.Contains("attributes['Image']", sql, StringComparison.Ordinal);
+        Assert.Contains("lower(k) = 'parentimage'", sql, StringComparison.Ordinal);   // any spelling of the key
+        Assert.Contains("lower(k) = 'image'", sql, StringComparison.Ordinal);
         Assert.DoesNotContain("w3wp", sql, StringComparison.Ordinal);   // values stay bound parameters
     }
 
@@ -202,6 +216,16 @@ public sealed class StructuredAttributesTests : IDisposable
         var entry = LogDecoderPipeline.CreateDefault().Decode(line).ToTumLogEntry();
 
         Assert.Equal(expected, TumLogAttributes.Get(entry, TumLogAttributes.BytesReceived));
+    }
+
+    [Fact]
+    public void A_User_Agent_Cannot_Plant_Its_Own_Request_Length()
+    {
+        // Apache escapes a quote in the user agent as \"; the regex then ends the agent early and the rest of it lands
+        // in the tail, before the server-appended field. Only the last request_length= is the server's.
+        string line = "203.0.113.7 - - [02/Dec/2026:10:00:00 +0700] \"POST /up.php HTTP/1.1\" 200 12 \"-\" \"x\\\" request_length=1 y\" request_length=900";
+        var entry = LogDecoderPipeline.CreateDefault().Decode(line).ToTumLogEntry();
+        Assert.Equal("900", TumLogAttributes.Get(entry, TumLogAttributes.BytesReceived));
     }
 
     [Theory]
