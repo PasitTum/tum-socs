@@ -68,12 +68,12 @@ public sealed class AlertChannelManagerService : IAlertChannelManagerService
 
     internal sealed record PersistedAlertChannel
     {
-        public string Id { get; init; } = string.Empty;
-        public string Name { get; init; } = string.Empty;
-        public string Type { get; init; } = AlertChannelTypes.Webhook;
-        public string EndpointUrl { get; init; } = string.Empty;
-        public bool Enabled { get; init; } = true;
-        public int MinRiskScore { get; init; } = 70;
+        public string Id { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Type { get; set; } = AlertChannelTypes.Webhook;
+        public string EndpointUrl { get; set; } = string.Empty;
+        public bool Enabled { get; set; } = true;
+        public int MinRiskScore { get; set; } = 70;
         public DateTimeOffset CreatedAtUtc { get; init; }
         public DateTimeOffset UpdatedAtUtc { get; init; }
         public DateTimeOffset? LastTestedAtUtc { get; init; }
