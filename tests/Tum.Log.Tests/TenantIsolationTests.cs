@@ -30,7 +30,7 @@ using Xunit;
 namespace Tum.Trust.Security.Tests;
 
 /// <summary>Store per tenant: each tenant's WORM ledger is its own chain, and tenant admins stay in their tenant.</summary>
-public sealed class TenantIsolationTests : IAsyncDisposable
+public sealed class TenantIsolationTests : IAsyncLifetime
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "tenancy_" + Guid.NewGuid().ToString("N"));
     private WebApplication? _app;
@@ -84,7 +84,9 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         return client;
     }
 
-    public async ValueTask DisposeAsync()
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
     {
         _clients.ForEach(c => c.Dispose());
         if (_app != null)
