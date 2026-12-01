@@ -1,0 +1,117 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
+
+using System;
+using System.Collections.Generic;
+
+namespace Tum.Trust.Security.Core.Models.Logging
+{
+    /// <summary>
+    /// Well-known <see cref="TumLogEntry.Attributes"/> keys (Sigma field names) and the limits applied before an entry
+    /// is sealed. Decoders may add other keys; these are the ones detection and query understand.
+    /// </summary>
+    public static class TumLogAttributes
+    {
+        public const string ParentImage = "ParentImage";
+        public const string Image = "Image";
+        public const string DestinationIp = "DestinationIp";
+        public const string DestinationPort = "DestinationPort";
+        public const string BytesReceived = "BytesReceived";
+        public const string SourcePort = "SourcePort";
+        public const string Protocol = "Protocol";
+        public const string Hostname = "Hostname";
+        public const string ParentProcessId = "ParentProcessId";
+        public const string ProcessId = "ProcessId";
+
+        /// <summary>At most this many attributes are kept per entry; the rest are dropped.</summary>
+        public const int MaxCount = 64;
+
+        /// <summary>Keys longer than this, or with characters outside [A-Za-z0-9_.-], are dropped.</summary>
+        public const int MaxKeyLength = 64;
+
+        /// <summary>Values longer than this are truncated.</summary>
+        public const int MaxValueLength = 2048;
+
+        /// <summary>
+        /// Valid keys (case-insensitive, first spelling wins), values truncated, empty values dropped, capped at
+        /// <see cref="MaxCount"/> in key order. Returns null when nothing is left, so the entry carries no attributes.
+        /// </summary>
+        public static Dictionary<string, string>? Normalize(IEnumerable<KeyValuePair<string, string>>? source)
+        {
+            if (source == null)
+            {
+                return null;
+            }
+
+            var result = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in source)
+            {
+                string? k = key?.Trim();
+                if (string.IsNullOrEmpty(k) || k.Length > MaxKeyLength || !IsValidKey(k) || string.IsNullOrWhiteSpace(value) || result.ContainsKey(k))
+                {
+                    continue;
+                }
+
+                result[k] = value.Length > MaxValueLength ? value[..MaxValueLength] : value;
+            }
+
+            if (result.Count == 0)
+            {
+                return null;
+            }
+
+            var capped = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in result)
+            {
+                if (capped.Count == MaxCount)
+                {
+                    break;
+                }
+
+                capped[key] = value;
+            }
+
+            return capped;
+        }
+
+        /// <summary>The value for <paramref name="key"/> (case-insensitive), or null.</summary>
+        public static string? Get(TumLogEntry entry, string key)
+        {
+            var attributes = entry.Attributes;
+            if (attributes == null || attributes.Count == 0)
+            {
+                return null;
+            }
+
+            if (attributes.TryGetValue(key, out string? value))
+            {
+                return value;
+            }
+
+            // A dictionary deserialized from the ledger is case-sensitive; fall back to a scan.
+            foreach (var (k, v) in attributes)
+            {
+                if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return v;
+                }
+            }
+
+            return null;
+        }
+
+        private static bool IsValidKey(string key)
+        {
+            foreach (char c in key)
+            {
+                if (!(char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-'))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+}
