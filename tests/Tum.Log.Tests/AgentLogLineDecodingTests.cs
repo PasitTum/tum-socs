@@ -79,6 +79,15 @@ public sealed class AgentLogLineDecodingTests
     }
 
     [Fact]
+    public async Task Hostname_Is_The_Enrolled_Agent_And_A_Host_In_The_Line_Is_Kept_Apart()
+    {
+        var entry = Assert.Single(await Ingest(true, "<38>1 2026-12-02T03:00:00Z db-07 sshd 2101 - - Failed password for root from 203.0.113.9 port 50522 ssh2"));
+
+        Assert.Equal("web-01", TumLogAttributes.Get(entry, TumLogAttributes.Hostname));
+        Assert.Equal("db-07", TumLogAttributes.Get(entry, "log_hostname"));
+    }
+
+    [Fact]
     public async Task An_Unrecognised_Line_Or_No_Decoder_Keeps_The_Old_Mapping()
     {
         var unknown = Assert.Single(await Ingest(true, "just some text the app printed"));
