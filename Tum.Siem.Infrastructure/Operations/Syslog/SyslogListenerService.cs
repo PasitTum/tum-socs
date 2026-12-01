@@ -515,7 +515,9 @@ public sealed class SyslogListenerService : BackgroundService
             return false;
         }
 
-        if (!trust.IsAllowed(client, DateTimeOffset.UtcNow, out string reason))
+        // ChainElements[1] is the certificate whose key verified the leaf (a root, or an intermediate the client sent).
+        var issuer = chain.ChainElements.Count > 1 ? chain.ChainElements[1].Certificate : client;
+        if (!trust.IsAllowed(client, issuer, DateTimeOffset.UtcNow, out string reason))
         {
             _logger.LogWarning("Syslog TLS client {Peer} ({Subject}) rejected: {Reason}", peer, client.Subject, reason);
             return false;

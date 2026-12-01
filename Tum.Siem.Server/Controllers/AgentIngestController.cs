@@ -5,6 +5,7 @@
 using System.Text;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Endpoint;
@@ -26,6 +27,8 @@ public sealed record AgentEventBatchRequest
 /// </summary>
 public sealed record AgentSubmittedEventDto
 {
+    /// <summary>Agent-assigned id, the same on every retry; an event whose id was already sealed is not sealed again.</summary>
+    public string? EventId { get; init; }
     public string? EventName { get; init; }
     public string? Severity { get; init; }
     public string? Message { get; init; }
@@ -59,6 +62,14 @@ public sealed record AgentEventBatchResponse
 public sealed class AgentIngestController : ControllerBase
 {
     public const int MaxEventsPerBatch = 100;
+    public const int MaxEventIdLength = 128;
+
+    // Events already sealed, by agent and EventId, with the response they got. A batch that failed part-way is retried
+    // whole by the agent; the events that did seal are answered from here instead of being appended a second time.
+    // ponytail: in-memory, per server process and 15 min. The agent retries within seconds, so that covers it; a retry
+    // that lands after a restart or on another replica can still duplicate. A ledger-side index would close that.
+    private static readonly MemoryCache SealedEvents = new(new MemoryCacheOptions { SizeLimit = 200_000 });
+    private static readonly TimeSpan SealedEventTtl = TimeSpan.FromMinutes(15);
 
     private static readonly IReadOnlyDictionary<string, string> CanonicalSeverities =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -144,21 +155,62 @@ public sealed class AgentIngestController : ControllerBase
             ? agent.IpAddress
             : HttpContext?.Connection?.RemoteIpAddress?.ToString() ?? "unknown";
 
-        string applicationName = $"agent:{agent.Hostname}";
-        var entries = request.Events
-            .Where(submitted => submitted != null)
-            .Select(submitted => MapToLogEntry(submitted, agent, applicationName, clientIp))
-            .ToList();
-
-        // One batch: the ledger seals it with shared (group-commit) fsyncs, in submission order, then each event is
-        // evaluated in order. A storage failure still fails the request (500), as it did per event, so the agent retries.
-        var batch = await _pipeline.IngestBatchAsync(entries, cancellationToken).ConfigureAwait(false);
-        if (batch.FirstOrDefault(r => r.Error != null) is { Error: { } error })
+        if (request.Events.Any(e => e?.EventId is { Length: > MaxEventIdLength }))
         {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Agent Event Batch",
+                Detail = $"'eventId' may be at most {MaxEventIdLength} characters.",
+                Status = StatusCodes.Status400BadRequest
+            });
         }
 
-        var results = batch.Select(r => r.Response!).ToList();
+        string applicationName = $"agent:{agent.Hostname}";
+        var submittedEvents = request.Events.Where(submitted => submitted != null).ToList();
+        var answers = new IngestLogResponse?[submittedEvents.Count];
+        var fresh = new List<(int Index, string? Key, TumLogEntry Entry)>();
+        for (int i = 0; i < submittedEvents.Count; i++)
+        {
+            string? key = string.IsNullOrWhiteSpace(submittedEvents[i].EventId) ? null : $"{agent.AgentId}/{submittedEvents[i].EventId!.Trim()}";
+            if (key != null && SealedEvents.TryGetValue(key, out IngestLogResponse? earlier))
+            {
+                answers[i] = earlier;   // sealed by an earlier attempt of this batch
+            }
+            else
+            {
+                fresh.Add((i, key, MapToLogEntry(submittedEvents[i], agent, applicationName, clientIp)));
+            }
+        }
+
+        // One batch: the ledger seals it with shared (group-commit) fsyncs, in submission order, then each event is
+        // evaluated in order. A storage failure still fails the request (500), as it did per event, so the agent retries;
+        // the events that did seal are remembered first, so the retry does not append them again.
+        var batch = fresh.Count == 0
+            ? Array.Empty<IngestBatchResult>()
+            : await _pipeline.IngestBatchAsync(fresh.Select(f => f.Entry).ToList(), cancellationToken).ConfigureAwait(false);
+        Exception? firstError = null;
+        for (int j = 0; j < batch.Count; j++)
+        {
+            if (batch[j].Response is { } response)
+            {
+                answers[fresh[j].Index] = response;
+                if (fresh[j].Key is { } key)
+                {
+                    SealedEvents.Set(key, response, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = SealedEventTtl });
+                }
+            }
+            else
+            {
+                firstError ??= batch[j].Error;
+            }
+        }
+
+        if (firstError != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+        }
+
+        var results = answers.Select(r => r!).ToList();
         var logIds = results.Select(r => r.LogId).ToList();
 
         if (results.Count == 0)

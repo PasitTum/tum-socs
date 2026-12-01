@@ -1,0 +1,228 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.Formats.Asn1;
+using System.Linq;
+using System.Numerics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Operations.Syslog;
+using Tum.Siem.Server.Controllers;
+using Tum.Trust.Security.Core.Models.Logging;
+using Xunit;
+
+namespace Tum.Log.Tests;
+
+public sealed class SyslogCrlKeyAndAgentRetryTests
+{
+    private sealed class Ca : IDisposable
+    {
+        private readonly RSA _key = RSA.Create(2048);
+        public X509Certificate2 Certificate { get; }
+
+        public Ca(string name)
+        {
+            var request = new CertificateRequest($"CN={name}", _key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+            Certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        }
+
+        public X509Certificate2 Issue(string cn)
+        {
+            using var key = RSA.Create(2048);
+            var request = new CertificateRequest($"CN={cn}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            return request.Create(Certificate, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(30), RandomNumberGenerator.GetBytes(12));
+        }
+
+        public byte[] Crl(params X509Certificate2[] revoked)
+        {
+            var builder = new CertificateRevocationListBuilder();
+            foreach (var cert in revoked)
+            {
+                builder.AddEntry(cert, DateTimeOffset.UtcNow.AddMinutes(-1));
+            }
+
+            return builder.Build(Certificate, BigInteger.One, DateTimeOffset.UtcNow.AddDays(1), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1, DateTimeOffset.UtcNow.AddMinutes(-2));
+        }
+
+        /// <summary>A hand-built, correctly signed CRL carrying one extra crlExtension.</summary>
+        public byte[] CrlWithExtension(string oid, bool critical)
+        {
+            const string sha256Rsa = "1.2.840.113549.1.1.11";
+            var tbs = new AsnWriter(AsnEncodingRules.DER);
+            using (tbs.PushSequence())
+            {
+                tbs.WriteInteger(1);
+                using (tbs.PushSequence())
+                {
+                    tbs.WriteObjectIdentifier(sha256Rsa);
+                    tbs.WriteNull();
+                }
+
+                tbs.WriteEncodedValue(Certificate.SubjectName.RawData);
+                tbs.WriteUtcTime(DateTimeOffset.UtcNow.AddMinutes(-2));
+                tbs.WriteUtcTime(DateTimeOffset.UtcNow.AddDays(1));
+                using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)))
+                using (tbs.PushSequence())
+                using (tbs.PushSequence())
+                {
+                    tbs.WriteObjectIdentifier(oid);
+                    if (critical)
+                    {
+                        tbs.WriteBoolean(true);
+                    }
+
+                    var value = new AsnWriter(AsnEncodingRules.DER);
+                    value.WriteInteger(1);
+                    tbs.WriteOctetString(value.Encode());
+                }
+            }
+
+            byte[] tbsBytes = tbs.Encode();
+            var outer = new AsnWriter(AsnEncodingRules.DER);
+            using (outer.PushSequence())
+            {
+                outer.WriteEncodedValue(tbsBytes);
+                using (outer.PushSequence())
+                {
+                    outer.WriteObjectIdentifier(sha256Rsa);
+                    outer.WriteNull();
+                }
+
+                outer.WriteBitString(_key.SignData(tbsBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+            }
+
+            return outer.Encode();
+        }
+
+        public void Dispose()
+        {
+            Certificate.Dispose();
+            _key.Dispose();
+        }
+    }
+
+    private static ClientCertificateTrust.Snapshot Snapshot(X509Certificate2Collection roots, params ClientCertificateTrust.Crl[] crls)
+        => new(roots, crls.ToDictionary(c => c.SignerKeyId), null);
+
+    [Fact]
+    public void During_A_Ca_Key_Rollover_The_Old_Keys_Crl_Does_Not_Vouch_For_The_New_Keys_Clients()
+    {
+        using var oldCa = new Ca("Syslog Rollover CA");
+        using var newCa = new Ca("Syslog Rollover CA");   // same name, new key
+        var roots = new X509Certificate2Collection { oldCa.Certificate, newCa.Certificate };
+        using var newClient = newCa.Issue("forwarder-new");
+        using var oldClient = oldCa.Issue("forwarder-old");
+
+        var oldOnly = Snapshot(roots, ClientCertificateTrust.ParseAndVerify(oldCa.Crl(), roots));
+        Assert.True(oldOnly.IsAllowed(oldClient, oldCa.Certificate, DateTimeOffset.UtcNow, out _));
+        Assert.False(oldOnly.IsAllowed(newClient, newCa.Certificate, DateTimeOffset.UtcNow, out string why));
+        Assert.Contains("no CRL", why, StringComparison.Ordinal);
+
+        // The new key's CRL loads although the old certificate (same subject) comes first in the bundle.
+        var parsed = ClientCertificateTrust.ParseAndVerify(newCa.Crl(newClient), roots);
+        Assert.Equal(ClientCertificateTrust.KeyId(newCa.Certificate), parsed.SignerKeyId);
+        Assert.False(Snapshot(roots, parsed).IsAllowed(newClient, newCa.Certificate, DateTimeOffset.UtcNow, out why));
+        Assert.Contains("revoked", why, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("2.5.29.27", true)]    // deltaCRLIndicator
+    [InlineData("2.5.29.27", false)]   // delta even if (wrongly) marked non-critical
+    [InlineData("2.5.29.28", true)]    // issuingDistributionPoint: partitioned scope
+    [InlineData("1.2.3.4.5", true)]    // any other critical extension
+    public void A_Delta_Or_Unsupported_Critical_Crl_Is_Refused(string oid, bool critical)
+    {
+        using var ca = new Ca("Syslog Delta CA");
+        var roots = new X509Certificate2Collection { ca.Certificate };
+        Assert.ThrowsAny<CryptographicException>(() => ClientCertificateTrust.ParseAndVerify(ca.CrlWithExtension(oid, critical), roots));
+    }
+
+    [Fact]
+    public void A_Non_Critical_Unknown_Crl_Extension_Is_Accepted()
+    {
+        using var ca = new Ca("Syslog Plain CA");
+        var roots = new X509Certificate2Collection { ca.Certificate };
+        Assert.NotNull(ClientCertificateTrust.ParseAndVerify(ca.CrlWithExtension("2.5.29.20", critical: false), roots));   // cRLNumber
+    }
+
+    private sealed class OneAgentFleet : IAgentFleetService
+    {
+        public AgentFleetSummaryResponse GetFleetSummary() => throw new NotSupportedException();
+        public EnrollAgentResponse EnrollAgent(EnrollAgentRequest request, string? baseUrl = null) => throw new NotSupportedException();
+        public bool DeleteAgent(string agentId) => throw new NotSupportedException();
+
+        public AgentSummaryDto? RecordHeartbeat(string agentId, string? agentToken, AgentHeartbeatRequest request)
+            => agentToken == "token" ? new AgentSummaryDto { AgentId = agentId, Hostname = "host01", IpAddress = "10.0.0.5" } : null;
+    }
+
+    /// <summary>Seals everything, except that the first batch fails its first entry after the rest sealed.</summary>
+    private sealed class FlakyPipeline : IEventIngestionPipeline
+    {
+        public List<string> Sealed { get; } = new();
+        private bool _failedOnce;
+
+        public Task<IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<IngestBatchResult>> IngestBatchAsync(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+        {
+            var results = new List<IngestBatchResult>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (i == 0 && !_failedOnce)
+                {
+                    _failedOnce = true;
+                    results.Add(new IngestBatchResult(null, new System.IO.IOException("disk full")));
+                    continue;
+                }
+
+                Sealed.Add(entries[i].RequestPath!);
+                results.Add(new IngestBatchResult(new IngestLogResponse { LogId = Guid.NewGuid().ToString("N") }, null));
+            }
+
+            return Task.FromResult<IReadOnlyList<IngestBatchResult>>(results);
+        }
+    }
+
+    [Fact]
+    public async Task A_Retried_Batch_Does_Not_Seal_Again_The_Events_That_Sealed_Before_It_Failed()
+    {
+        var pipeline = new FlakyPipeline();
+        string agentId = "agt-" + Guid.NewGuid().ToString("N");
+        var request = new AgentEventBatchRequest
+        {
+            Events = new[]
+            {
+                new AgentSubmittedEventDto { EventId = "e1", EventName = "AGENT.LOG_LINE", SourcePath = "first" },
+                new AgentSubmittedEventDto { EventId = "e2", EventName = "AGENT.LOG_LINE", SourcePath = "second" },
+                new AgentSubmittedEventDto { EventId = "e3", EventName = "AGENT.LOG_LINE", SourcePath = "third" }
+            }
+        };
+
+        AgentIngestController Controller()
+        {
+            var http = new DefaultHttpContext();
+            http.Request.Headers[AgentsController.AgentTokenHeaderName] = "token";
+            return new AgentIngestController(new OneAgentFleet(), pipeline) { ControllerContext = new ControllerContext { HttpContext = http } };
+        }
+
+        await Assert.ThrowsAsync<System.IO.IOException>(() => Controller().IngestEvents(agentId, request));
+        Assert.Equal(new[] { "second", "third" }, pipeline.Sealed);
+
+        var ok = Assert.IsType<OkObjectResult>(await Controller().IngestEvents(agentId, request));
+        Assert.Equal(new[] { "second", "third", "first" }, pipeline.Sealed);   // only the failed one sealed on retry
+        Assert.Equal(3, Assert.IsType<AgentEventBatchResponse>(ok.Value).IngestedCount);
+    }
+}
