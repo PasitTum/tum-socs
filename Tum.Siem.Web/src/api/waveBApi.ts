@@ -106,6 +106,34 @@ export interface MalwareDetectionSummaryResponse {
   findings: MalwareDetectionFinding[];
 }
 
+export interface HuntFinding {
+  template: string;
+  summary: string;
+  entity: string;
+  firstSeenUtc: string;
+  lastSeenUtc: string;
+  evidenceLogIds: string[];
+  proposedContainmentId?: string | null;
+}
+
+export interface HuntRunRecord {
+  id: string;
+  tenantId?: string | null;
+  template: string;
+  trigger: string;
+  requestedBy?: string | null;
+  startedAtUtc: string;
+  finishedAtUtc: string;
+  windowFromUtc: string;
+  windowToUtc: string;
+  backend: string;
+  eventsScanned: number;
+  truncated: boolean;
+  status: string;
+  error?: string | null;
+  findings: HuntFinding[];
+}
+
 function getAuthHeader(): Record<string, string> {
   const token = localStorage.getItem(TOKEN_STORAGE_KEY);
   return token ? { Authorization: `Bearer ${token}` } : {};
@@ -137,4 +165,20 @@ export const waveBApi = {
 
   getMalwareSummary: (limit = 100) =>
     fetchJson<MalwareDetectionSummaryResponse>(`/api/malware/summary?limit=${limit}`),
+
+  getHuntTemplates: () => fetchJson<string[]>('/api/hunting/autonomous/templates'),
+
+  getHuntRuns: (limit = 50) => fetchJson<HuntRunRecord[]>(`/api/hunting/autonomous/runs?limit=${limit}`),
+
+  runHunt: async (template: string, fromUtc: string, toUtc: string): Promise<HuntRunRecord> => {
+    const sp = new URLSearchParams({ fromUtc, toUtc });
+    const res = await fetch(`/api/hunting/autonomous/${encodeURIComponent(template)}/run?${sp.toString()}`, {
+      method: 'POST',
+      headers: { ...getAuthHeader() },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+    }
+    return (await res.json()) as HuntRunRecord;
+  },
 };
