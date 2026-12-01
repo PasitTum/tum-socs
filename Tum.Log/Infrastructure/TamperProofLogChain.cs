@@ -620,8 +620,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return Array.Empty<string>();
             }
 
-            return Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl")
-                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+            return LedgerFileOrder.Sort(Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl"));
         }
 
         private static TumLogEntry? TryParse(string line)
@@ -855,7 +854,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private async Task PersistBatchToFileAsync(ReadOnlyMemory<byte> lines)
         {
             EnsureStorageDirectoryExists();
-            string dateFile = Path.Combine(_options.StorageDirectory, $"tumlog_{DateTime.UtcNow:yyyyMMdd}.jsonl");
+            string dateFile = Path.Combine(_options.StorageDirectory, LedgerFileOrder.FileNameFor(DateTime.UtcNow));
 
             var fs = new FileStream(
                 dateFile,
