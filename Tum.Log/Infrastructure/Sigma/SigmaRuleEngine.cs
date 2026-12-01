@@ -34,6 +34,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         private readonly SigmaCorrelationEngine _correlations = new();
         private volatile Dictionary<string, string> _aliasMap = new(StringComparer.OrdinalIgnoreCase);
 
+        private static readonly MethodInfo AttributeGetMethod = typeof(TumLogAttributes).GetMethod(nameof(TumLogAttributes.Get))!;
+
         private static readonly MethodInfo StringContainsMethod = typeof(string).GetMethod(
             nameof(string.Contains),
             new[] { typeof(string), typeof(StringComparison) })!;
@@ -696,6 +698,12 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         private static Expression? ResolvePropertyExpression(ParameterExpression entryParam, string fieldName)
         {
             if (!SigmaFieldMap.TryResolve(fieldName, out string mappedName)) return null;
+
+            if (mappedName.StartsWith(SigmaFieldMap.AttributePrefix, StringComparison.Ordinal))
+            {
+                // A structured attribute: compared as text, like any other string field (null when absent).
+                return Expression.Call(AttributeGetMethod, entryParam, Expression.Constant(mappedName[SigmaFieldMap.AttributePrefix.Length..]));
+            }
 
             var prop = typeof(TumLogEntry).GetProperty(mappedName);
             if (prop == null) return null;

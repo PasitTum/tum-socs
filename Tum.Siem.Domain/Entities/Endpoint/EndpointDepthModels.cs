@@ -30,6 +30,8 @@ public sealed record InventoryProcessDto
     public int Pid { get; init; }
     public string Name { get; set; } = string.Empty;
     public double WorkingSetMb { get; init; }
+    public int? ParentPid { get; init; }
+    public string? ParentName { get; init; }
 }
 
 public sealed record InventoryNetworkInterfaceDto
