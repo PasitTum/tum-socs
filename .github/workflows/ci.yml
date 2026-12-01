@@ -288,6 +288,8 @@ jobs:
           helm template tum-opensiem deploy/helm/tum-opensiem > /dev/null
           helm template tum-opensiem deploy/helm/tum-opensiem --set syslog.tls.existingSecret=syslog-tls --set syslog.tls.clientCrlKey=ca.crl > /dev/null
           helm template tum-opensiem deploy/helm/tum-opensiem | grep -q "kind: NetworkPolicy"
+          # OT networks: the SIEM pods get no egress to them (TS-77).
+          helm template tum-opensiem deploy/helm/tum-opensiem --set 'ot.protectedCidrs={10.50.0.0/16,fd00:50::/64}' | grep -A30 "siem-ot-egress" | grep -q -- "- 10.50.0.0/16"
 
       - name: Validate JavaScript Syntax
         run: |

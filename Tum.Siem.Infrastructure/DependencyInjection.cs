@@ -209,7 +209,8 @@ public static class DependencyInjection
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
-            sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
+            sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>(),
+            otLock: OtActuationLock.FromConfiguration(configuration)));
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),

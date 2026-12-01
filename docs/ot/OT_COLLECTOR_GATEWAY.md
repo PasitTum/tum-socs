@@ -1,0 +1,53 @@
+# OT Passive Collector Gateway (Purdue L3.5) and the OT Actuation Lock
+
+How OT telemetry reaches TUM-OpenSIEM without the SIEM ever being able to act on the plant.
+
+## Zones and flows
+
+```text
+L0-L2  PLCs / RTUs / BACnet controllers / MQTT broker
+          |  SPAN or TAP (receive-only)        |  MQTT SUBSCRIBE (TLS 1.3, read-only ACL)
+          v                                    v
+L3.5   OT collector gateway: dissector + local disk spool
+          |  one way: syslog over TLS with client certificates (RFC 5425, 6514) or batched HTTPS
+          v
+L4     TUM-OpenSIEM (decodes OT records, stores samples, alerts)
+```
+
+- **Receive-only capture.** The collector's capture interface sits on a SPAN port or a hardware TAP, has no IP address, and does not transmit. Modbus/TCP (502) and BACnet/IP (47808) are read off the wire, and nothing is polled.
+- **MQTT is subscribe-only.** The broker ACL lets the collector's account read topics and never publish (see below). Use TLS 1.3 with a client certificate.
+- **Spool, then forward one way.** Records are written to a local disk spool first. They are forwarded north only, as syslog over TLS with client certificates (RFC 5425, port 6514) or as batched HTTPS to the SIEM. Nothing flows south.
+- **Record format.** One JSON object per line, as `OtProtocolLogDecoder` reads it (`ot_protocol`, `device_id`, `function_code`, `register_or_topic`, `metric_name`, `metric_value`, ...).
+
+## What this repository enforces
+
+| Control | Where |
+| :--- | :--- |
+| The SIEM pods get no egress to OT networks on any port. Set `ot.protectedCidrs` in Helm values to render a NetworkPolicy that allows egress everywhere except those CIDRs. | `deploy/helm/tum-opensiem/templates/siem-ot-egress-networkpolicy.yaml` |
+| Automated containment never targets an OT asset. A proposal whose target falls in `Siem:Ot:ProtectedCidrs`, matches `Siem:Ot:ProtectedHosts`, or is a device seen in recent `OT.*` telemetry is `ot-safety-locked`: alert only, with a hand-off to the OT engineer. No approval unlocks it, and approval re-checks the lock, so it fails closed. | `Tum.Siem.Infrastructure/Detection/OtActuationLock.cs`, `ContainmentApprovalService.cs`; `tests/Tum.Log.Tests/OtActuationLockTests.cs` |
+
+The source of an OT event (for example, an unauthorized host writing to a PLC) is not locked: blocking it is IT containment, not actuation on the plant.
+
+## Broker ACL example (Mosquitto)
+
+```text
+# The collector's account may read plant topics and may never publish.
+user tum-ot-collector
+topic read plant/#
+```
+
+## Forwarder example (rsyslog, RFC 5425 with client certificates)
+
+```text
+global(DefaultNetstreamDriverCAFile="/etc/tum/ca.crt"
+       DefaultNetstreamDriverCertFile="/etc/tum/collector.crt"
+       DefaultNetstreamDriverKeyFile="/etc/tum/collector.key")
+action(type="omfwd" target="siem.example.internal" port="6514" protocol="tcp"
+       StreamDriver="gtls" StreamDriverMode="1" StreamDriverAuthMode="x509/name"
+       StreamDriverPermittedPeers="siem.example.internal"
+       queue.type="LinkedList" queue.filename="ot_spool" queue.saveOnShutdown="on")
+```
+
+## Not built yet
+
+The collector's own receive-only dissector, and replaying PCAPs through it with drop and lag counters, are not in this repository yet. This document and the controls above define the boundary that collector must respect.
