@@ -233,24 +233,39 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 return 0;
             }
 
+            await InsertJsonEachRowAsync(_options.TableName, FormatJsonEachRowPayload(batch), cancellationToken).ConfigureAwait(false);
+            return batch.Count;
+        }
+
+        /// <summary>The configured database (tables beside the log table live here).</summary>
+        public string Database => _options.Database;
+
+        /// <summary>Inserts JSONEachRow <paramref name="rows"/> into <paramref name="table"/> of the configured database.</summary>
+        public async Task InsertJsonEachRowAsync(string table, string rows, CancellationToken cancellationToken = default)
+        {
+            ValidateIdentifier(table, nameof(table));
             ValidateTransportSecurity(_options);
-            string payload = FormatJsonEachRowPayload(batch);
-            string endpoint = _options.EndpointUri.TrimEnd('/');
-            string insertQuery = $"INSERT INTO {_options.Database}.{_options.TableName} FORMAT JSONEachRow";
-            string requestUrl = $"{endpoint}/?query={Uri.EscapeDataString(insertQuery)}";
+            string insertQuery = $"INSERT INTO {_options.Database}.{table} FORMAT JSONEachRow";
+            string requestUrl = $"{_options.EndpointUri.TrimEnd('/')}/?query={Uri.EscapeDataString(insertQuery)}";
 
-            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var content = new StringContent(rows, Encoding.UTF8, "application/json");
             var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken).ConfigureAwait(false);
-
             if (!response.IsSuccessStatusCode)
             {
                 string errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                _logger.LogError("ClickHouse bulk ingestion failed with status {StatusCode}: {ErrorBody}",
-                    response.StatusCode, errorBody);
+                _logger.LogError("ClickHouse bulk ingestion into {Table} failed with status {StatusCode}: {ErrorBody}",
+                    table, response.StatusCode, errorBody);
                 throw new HttpRequestException($"ClickHouse batch insertion error ({response.StatusCode}): {errorBody}");
             }
+        }
 
-            return batch.Count;
+        /// <summary>Runs one statement (DDL from code, never user input) against the configured endpoint.</summary>
+        public async Task ExecuteAsync(string sql, CancellationToken cancellationToken = default)
+        {
+            ValidateTransportSecurity(_options);
+            using var content = new StringContent(sql, Encoding.UTF8, "text/plain");
+            var response = await _httpClient.PostAsync($"{_options.EndpointUri.TrimEnd('/')}/", content, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
         }
 
         /// <inheritdoc />

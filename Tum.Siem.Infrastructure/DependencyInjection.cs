@@ -95,6 +95,11 @@ public static class DependencyInjection
                     logger);
             });
             services.AddHostedService<ColumnarReplicationService>();
+
+            // OT telemetry samples go to ot_telemetry_metrics instead of the ledger (TS-78).
+            services.AddSingleton<ClickHouseOtTelemetryStore>();
+            services.AddSingleton<IOtTelemetryStore>(sp => sp.GetRequiredService<ClickHouseOtTelemetryStore>());
+            services.AddHostedService(sp => sp.GetRequiredService<ClickHouseOtTelemetryStore>());
         }
 
         // 0.6 Embedded DuckDB analytical projection (registered ONLY when Siem:Storage:DuckDb:DatabasePath is set).
