@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Briefcase,
   Plus,
@@ -207,17 +207,22 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [notificationDraft, setNotificationDraft] = useState<{ incidentId: string; text: string } | null>(null);
   const [draftingId, setDraftingId] = useState<string | null>(null);
+  // Only the latest draft request may update the panel or the loading marker; earlier ones finish silently.
+  const latestDraftRequest = useRef(0);
 
   const handleNotificationDraft = async (inc: IncidentItem, form: NotificationForm) => {
+    const request = ++latestDraftRequest.current;
     setDraftingId(inc.incidentId);
     setNotice(null);
     try {
       const draft = await operationsApi.getNotificationDraft(inc.incidentId, form);
+      if (request !== latestDraftRequest.current) return;
       setNotificationDraft({ incidentId: inc.incidentId, text: formatNotificationDraft(draft) });
     } catch (err) {
+      if (request !== latestDraftRequest.current) return;
       setNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setDraftingId(null);
+      if (request === latestDraftRequest.current) setDraftingId(null);
     }
   };
 
