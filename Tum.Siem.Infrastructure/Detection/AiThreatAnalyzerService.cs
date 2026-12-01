@@ -47,6 +47,13 @@ namespace Tum.Siem.Infrastructure.Detection;
 public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 {
     public const string HttpClientName = "AiThreatAnalyzer";
+
+    /// <summary>
+    /// The client for requests that must stay local (no https + transfer basis). It has its own connection pool, so a
+    /// connection opened for a public-eligible request is never reused for a local-only one, and every connection in
+    /// it was checked against a local-only request when it opened.
+    /// </summary>
+    public const string LocalOnlyHttpClientName = "AiThreatAnalyzer.LocalOnly";
     private const string ConfigFileName = "ai_provider_config.json";
     private const string AnthropicApiVersion = "2023-06-01";
     private const int DefaultTimeoutSeconds = 60;
@@ -299,7 +306,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             EnsureStoreLoadedLocked();
             effectiveConfig = overrideRequest != null
-                ? BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc)
+                ? ApplyEgressPolicy(overrideRequest, _currentConfig,
+                    BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc), actor: null, DateTimeOffset.UtcNow)
                 : _currentConfig;
 
             // Checked with the config it belongs to: a key replaced right after capture must not let a stale,
@@ -837,6 +845,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             ClientIp = pseudonyms.Field(e.ClientIp),
             Hostname = string.IsNullOrWhiteSpace(e.Hostname) ? e.Hostname : pseudonyms.Token("host", e.Hostname),
             RequestPath = e.RequestPath == null ? null : pseudonyms.Text(e.RequestPath),
+            EventName = pseudonyms.Text(e.EventName),   // agent-supplied names can carry hosts or DOMAIN\user
             PayloadSanitized = pseudonyms.Text(e.PayloadSanitized)
         }).ToList();
     }
@@ -1026,12 +1035,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         CancellationToken cancellationToken)
     {
         using var request = BuildProviderHttpRequest(config, endpoint, systemPrompt, userPrompt, maxTokens);
-        if (!PermitsPublicEgress(config))
+        bool localOnly = !PermitsPublicEgress(config);
+        if (localOnly)
         {
             request.Options.Set(LocalOnlyOption, true);   // enforced at connect time against the address actually used
         }
 
-        var client = _httpClientFactory.CreateClient(HttpClientName);
+        var client = _httpClientFactory.CreateClient(localOnly ? LocalOnlyHttpClientName : HttpClientName);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(config.TimeoutSeconds));

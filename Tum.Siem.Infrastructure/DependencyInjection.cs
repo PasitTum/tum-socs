@@ -196,10 +196,14 @@ public static class DependencyInjection
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
         services.AddHttpClient();
-        services.AddHttpClient(AiThreatAnalyzerService.HttpClientName)
-            .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
-                AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed,
-                AiThreatAnalyzerService.AllowsConnection));
+        // Two pools: local-only requests never share a connection that a public-eligible request opened.
+        foreach (string aiClient in new[] { AiThreatAnalyzerService.HttpClientName, AiThreatAnalyzerService.LocalOnlyHttpClientName })
+        {
+            services.AddHttpClient(aiClient)
+                .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
+                    AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed,
+                    AiThreatAnalyzerService.AllowsConnection));
+        }
         services.AddHttpClient(OidcFederationService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddHttpClient(KevPrioritizerService.HttpClientName)

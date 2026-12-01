@@ -35,6 +35,61 @@ public sealed partial class AiThreatAnalyzerTests
         PayloadSanitized = "login failed for alice@corp.example from 198.51.100.7 (CORP\\bob) on fin-web-01, v6 2001:db8::5 at 10:00:00"
     };
 
+    [Fact]
+    public async Task Identifiers_In_The_Event_Name_Are_Pseudonymized_Too()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = EchoFirstIpToken();
+            var named = new TumLogEntry
+            {
+                LogId = "evt-name-001", EventName = "AGENT.LOGIN.CORP\\carol.FROM.203.0.113.44", ClientIp = "203.0.113.9", PayloadSanitized = "x"
+            };
+            var service = CreateService(dir, handler, new[] { named });
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            await service.AnalyzeAsync(new AnalyzeAttackRequest { Mode = "event", LogId = "evt-name-001", Language = "en" });
+
+            string prompt = string.Join("\n", StringsIn(JsonDocument.Parse(Assert.Single(handler.Requests).Body).RootElement));
+            Assert.DoesNotContain("203.0.113.44", prompt, StringComparison.Ordinal);
+            Assert.DoesNotContain("carol", prompt, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task A_Connection_Test_Override_Keeps_Its_Transfer_Basis()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((req, _, _) =>
+            {
+                Assert.False(req.Options.TryGetValue(AiThreatAnalyzerService.LocalOnlyOption, out bool v) && v);   // basis given: may go public
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "ok" } }), Encoding.UTF8, "application/json")
+                });
+            });
+            var service = CreateService(dir, handler);
+
+            await service.TestConnectionAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true, Provider = "ollama", BaseUrl = "https://llm.example.com", Model = "m", CrossBorderBasis = "PDPA s.29 (test)"
+            });
+
+            Assert.Equal(AiThreatAnalyzerService.HttpClientName, Assert.Single(handler.ClientNames));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
     /// <summary>A model that answers with the first IP token it was shown, as an indicator and a block target.</summary>
     private static StubHttpMessageHandler EchoFirstIpToken() => new((_, body, _) =>
     {
@@ -136,6 +191,8 @@ public sealed partial class AiThreatAnalyzerTests
             await service.AnalyzeAsync(request);
 
             Assert.Equal(new[] { true, false }, marks);
+            // Separate pools: the local-only request never rides a connection a public-eligible request opened.
+            Assert.Equal(new[] { AiThreatAnalyzerService.LocalOnlyHttpClientName, AiThreatAnalyzerService.HttpClientName }, handler.ClientNames);
         }
         finally
         {
