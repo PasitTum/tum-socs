@@ -38,6 +38,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
     private readonly TimeProvider _timeProvider;
     private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly ITimeSyncStatus? _timeSync;
+    private readonly IIncidentManagementService? _incidents;
 
     public ComplianceFrameworksService(
         TumLogOptions tumLogOptions,
@@ -48,7 +49,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         IEndpointDepthService depthService,
         TimeProvider? timeProvider = null,
         IControlPlaneStore? controlPlaneStore = null,
-        ITimeSyncStatus? timeSync = null)
+        ITimeSyncStatus? timeSync = null,
+        IIncidentManagementService? incidents = null)
     {
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _wormStorage = wormStorage ?? throw new ArgumentNullException(nameof(wormStorage));
@@ -59,6 +61,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         _timeProvider = timeProvider ?? TimeProvider.System;
         _controlPlaneStore = controlPlaneStore;
         _timeSync = timeSync;
+        _incidents = incidents;
     }
 
     /// <summary>
@@ -662,7 +665,105 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ],
             mappedEvents);
 
-        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm, iso27001, nistCsf];
+        // ===== Thai statutory readiness pack (reuses the standards checks above) =====
+        const string ThaiNote = " Technical readiness evidence only: not a legal opinion or regulator approval; have Thai counsel confirm obligations.";
+
+        var cca26Clock = new ComplianceControlCheckDto
+        {
+            ControlId = "CCA26-NTP",
+            Requirement = "Traffic-data timestamps synchronized to a reference clock",
+            Title = "Clock synchronized to a Stratum-1 NTP source",
+            // Synchronized to a lower-stratum server is still unverified against the reference clock the notification expects.
+            Status = clock is { Synchronized: true, Stratum: 1 } ? "Pass"
+                : clock is { Synchronized: true } || (_timeSync is not null && clock is null) ? "Warning"
+                : "Fail",
+            Evidence = clockCheck.Evidence + (clock is { Synchronized: true } && clock.Stratum != 1 ? $" Stratum {clock.Stratum}, not 1." : string.Empty)
+        };
+
+        var cca26 = BuildReport(
+            "th-cca-26",
+            "Thailand Computer Crime Act s.26",
+            "B.E. 2550 (amended B.E. 2560)",
+            "Service-provider traffic-data retention: at least 90 days, unaltered, with trustworthy timestamps." + ThaiNote,
+            [
+                new()
+                {
+                    ControlId = "CCA26-RET",
+                    Requirement = "Retain computer traffic data at least 90 days",
+                    Title = "WORM retention of at least 90 days",
+                    Status = retentionDays >= 90 ? "Pass" : "Fail",
+                    Evidence = $"WormRetentionDays={retentionDays} (an official order can require up to 2 years)."
+                },
+                StdLogging("CCA26-INT", "Traffic data kept intact and attributable"),
+                cca26Clock,
+                new()
+                {
+                    ControlId = "CCA26-IMM",
+                    Requirement = "Retained data cannot be altered or deleted",
+                    Title = "Storage-level immutability (beyond tamper detection)",
+                    // ponytail: no OS/storage immutability probe exists; report the gap until the S3 Object Lock sink ships.
+                    Status = "Warning",
+                    Evidence = "The hash chain detects tampering but the SIEM cannot verify the OS or storage prevents deletion; the S3 Object Lock sink is not implemented. Use an append-only or object-locked volume and keep its evidence."
+                },
+                StdAccess("CCA26-ACC", "Access to retained data restricted to authorized staff")
+            ],
+            mappedEvents);
+
+        IReadOnlyList<SecurityIncidentDto> unresolved = _incidents?.ListIncidents().Items.Where(ThaiBreachNotification.IsUnresolved).ToList()
+            ?? (IReadOnlyList<SecurityIncidentDto>)Array.Empty<SecurityIncidentDto>();
+        var overdue = unresolved
+            .Where(i => ThaiBreachNotification.IsPastPdpaDeadline(i, now))
+            .ToList();
+
+        var pdpaBreach = BuildReport(
+            "th-pdpa-breach",
+            "Thailand PDPA breach notification",
+            "B.E. 2562 s.37(1), s.37(4)",
+            "Security measures for personal data and the 72-hour breach notification to the PDPC Office." + ThaiNote,
+            [
+                StdMasking("PDPA-37(1)", "Appropriate security measures"),
+                StdMonitoring("PDPA-37(4)-D", "Breaches can be detected"),
+                StdEvidence("PDPA-37(4)-E", "Breach timeline can be evidenced"),
+                new()
+                {
+                    ControlId = "PDPA-37(4)-72H",
+                    Requirement = "Notify the PDPC Office within 72 hours of becoming aware",
+                    Title = "No High/Critical case open past 72 hours without a notification decision",
+                    Status = _incidents is null ? "Warning" : overdue.Count == 0 ? "Pass" : "Warning",
+                    Evidence = _incidents is null
+                        ? "Incident management unavailable: the 72-hour clock cannot be tracked."
+                        : overdue.Count == 0
+                            ? $"{unresolved.Count} unresolved case(s); none High/Critical and older than 72 h."
+                            : $"{overdue.Count} High/Critical case(s) open over 72 h ({string.Join(", ", overdue.Take(5).Select(i => i.IncidentId))}): if personal data is involved, confirm the PDPC notification. Draft: GET /api/incidents/{{id}}/notification-draft?form=pdpa. The SIEM does not record whether a notification was made."
+                }
+            ],
+            mappedEvents);
+
+        var serious = unresolved.Where(ThaiBreachNotification.IsHighOrCritical).ToList();
+        var csaCii = BuildReport(
+            "th-csa-cii",
+            "Thailand Cybersecurity Act (CII)",
+            "B.E. 2562 s.57-60",
+            "Threat monitoring, evidence and threat-level classification for Critical Information Infrastructure operators reporting to the regulator and NCSA." + ThaiNote,
+            [
+                StdMonitoring("CSA-57-MON", "Monitor threats to CII systems"),
+                StdEvidence("CSA-58-EVD", "Keep evidence for the threat report"),
+                new()
+                {
+                    ControlId = "CSA-60-LVL",
+                    Requirement = "Classify threats as non-serious, serious or critical",
+                    Title = "Unresolved serious/critical cases have a report draft",
+                    Status = _incidents is null ? "Warning" : serious.Count == 0 ? "Pass" : "Warning",
+                    Evidence = _incidents is null
+                        ? "Incident management unavailable: threat levels cannot be proposed."
+                        : serious.Count == 0
+                            ? $"{unresolved.Count} unresolved case(s), none at a proposed serious/critical level."
+                            : $"{serious.Count} unresolved case(s) at a proposed serious/critical level ({string.Join(", ", serious.Take(5).Select(i => $"{i.IncidentId}={ThaiBreachNotification.ProposedCsaLevel(i.Severity)}"))}): report without delay if the system is CII. Draft: GET /api/incidents/{{id}}/notification-draft?form=csa."
+                }
+            ],
+            mappedEvents);
+
+        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm, iso27001, nistCsf, cca26, pdpaBreach, csaCii];
         return new MultiFrameworkComplianceResponse
         {
             EvaluatedAtUtc = now,

@@ -179,7 +179,7 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal(HttpStatusCode.OK, fwResp.StatusCode);
             var frameworks = await fwResp.Content.ReadFromJsonAsync<MultiFrameworkComplianceResponse>();
             Assert.NotNull(frameworks);
-            Assert.Equal(12, frameworks!.Frameworks.Count);   // 5 security frameworks, the 5-framework AI readiness pack, ISO 27001, NIST CSF
+            Assert.Equal(15, frameworks!.Frameworks.Count);   // 5 security, 5 AI readiness, ISO 27001, NIST CSF, 3 Thai statutory
 
             // ISO 27001 / NIST CSF: honest on a fresh install with no rules, no agents and NTP checking off.
             var iso = frameworks.Frameworks.Single(f => f.FrameworkId == "iso-27001");
@@ -197,6 +197,16 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal("Fail", iso.Controls.Single(c => c.ControlId == "A.8.16").Status);    // zero detection rules
             Assert.Equal("Fail", csf.Controls.Single(c => c.ControlId == "DE.CM-09").Status);
             Assert.Equal("Warning", csf.Controls.Single(c => c.ControlId == "ID.RA-01").Status); // no agent scanned yet
+            // Thai pack: default 90-day retention passes; unverified clock and unprovable immutability never do.
+            var cca = frameworks.Frameworks.Single(f => f.FrameworkId == "th-cca-26");
+            Assert.Equal("Pass", cca.Controls.Single(c => c.ControlId == "CCA26-RET").Status);
+            Assert.Equal("Fail", cca.Controls.Single(c => c.ControlId == "CCA26-NTP").Status);
+            Assert.Equal("Warning", cca.Controls.Single(c => c.ControlId == "CCA26-IMM").Status);
+            foreach (string id in new[] { "th-cca-26", "th-pdpa-breach", "th-csa-cii" })
+            {
+                Assert.Contains("not a legal opinion or regulator approval", frameworks.Frameworks.Single(f => f.FrameworkId == id).Description, StringComparison.Ordinal);
+            }
+            Assert.Equal("Pass", frameworks.Frameworks.Single(f => f.FrameworkId == "th-pdpa-breach").Controls.Single(c => c.ControlId == "PDPA-37(4)-72H").Status);
             // The crosswalk: the same live check backs both identifiers.
             Assert.Equal(iso.Controls.Single(c => c.ControlId == "A.8.15").Evidence, csf.Controls.Single(c => c.ControlId == "PR.PS-04").Evidence);
             foreach (string id in new[] { "th-pdpc-ai", "eu-ai-act", "iso-42001", "nist-ai-600-1", "owasp-llm-top10" })
@@ -234,6 +244,31 @@ public sealed class WaveCComplianceAndConnectorsTests
                 EndpointUrl = "http://169.254.169.254/latest/meta-data"
             });
             Assert.Equal(HttpStatusCode.BadRequest, ssrfResp.StatusCode);
+
+            // 3. Thai notification drafts: a fresh Critical case is proposed 'critical' for CSA and flagged on the CII check.
+            var created = await (await client.PostAsJsonAsync("/api/incidents", new CreateIncidentRequest
+            {
+                Title = "Customer DB exfiltration",
+                Severity = "Critical"
+            })).Content.ReadFromJsonAsync<SecurityIncidentDto>();
+            var pdpaDraft = await client.GetFromJsonAsync<ThaiBreachNotificationDraft>($"/api/incidents/{created!.IncidentId}/notification-draft?form=pdpa");
+            Assert.Equal(created.CreatedAtUtc.AddHours(72), pdpaDraft!.NotifyByUtc);
+            Assert.NotEmpty(pdpaDraft.FieldsToComplete);
+            var csaDraft = await client.GetFromJsonAsync<ThaiBreachNotificationDraft>($"/api/incidents/{created.IncidentId}/notification-draft?form=csa");
+            Assert.Null(csaDraft!.NotifyByUtc);
+            Assert.StartsWith("critical", csaDraft.ProposedCsaLevel, StringComparison.Ordinal);
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/incidents/{created.IncidentId}/notification-draft?form=gdpr")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/incidents/nope/notification-draft?form=pdpa")).StatusCode);
+
+            var afterCase = await client.GetFromJsonAsync<MultiFrameworkComplianceResponse>("/api/compliance/frameworks");
+            var level = afterCase!.Frameworks.Single(f => f.FrameworkId == "th-csa-cii").Controls.Single(c => c.ControlId == "CSA-60-LVL");
+            Assert.Equal("Warning", level.Status);
+            Assert.Contains(created.IncidentId, level.Evidence, StringComparison.Ordinal);
+            // Opened just now: not yet past the PDPA 72-hour mark.
+            Assert.Equal("Pass", afterCase.Frameworks.Single(f => f.FrameworkId == "th-pdpa-breach").Controls.Single(c => c.ControlId == "PDPA-37(4)-72H").Status);
+
+            client.DefaultRequestHeaders.Authorization = null;
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync($"/api/incidents/{created.IncidentId}/notification-draft?form=pdpa")).StatusCode);
         }
         finally
         {
@@ -246,6 +281,28 @@ public sealed class WaveCComplianceAndConnectorsTests
             CleanupDir(dir);
         }
     }
+
+    [Theory]
+    [InlineData("Critical", "open", 72, true)]
+    [InlineData("high", "investigating", 100, true)]
+    [InlineData("Critical", "open", 71, false)]      // not yet 72 h
+    [InlineData("Medium", "open", 200, false)]       // below High
+    [InlineData("Critical", "resolved", 200, false)] // closed
+    [InlineData("Critical", "false_positive", 200, false)]
+    public void Pdpa_72_Hour_Flag_Covers_Unresolved_High_Or_Critical_Cases_Only(string severity, string status, int ageHours, bool expected)
+    {
+        var now = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        var incident = new SecurityIncidentDto { Severity = severity, Status = status, CreatedAtUtc = now.AddHours(-ageHours) };
+        Assert.Equal(expected, ThaiBreachNotification.IsPastPdpaDeadline(incident, now));
+    }
+
+    [Theory]
+    [InlineData("Critical", "critical")]
+    [InlineData("High", "serious")]
+    [InlineData("Medium", "non-serious")]
+    [InlineData("Low", "non-serious")]
+    public void Csa_Level_Is_Proposed_From_Severity(string severity, string expectedPrefix)
+        => Assert.StartsWith(expectedPrefix + " (", ThaiBreachNotification.ProposedCsaLevel(severity), StringComparison.Ordinal);
 
     [Theory]
     [InlineData("AI Agent Tool Abuse", true)]
