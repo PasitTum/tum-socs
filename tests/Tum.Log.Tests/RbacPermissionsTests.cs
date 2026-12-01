@@ -157,13 +157,16 @@ public sealed class RbacPermissionsTests
     public void Accounts_Saved_With_The_Previous_Role_Template_Gain_The_Ot_Permissions_But_Custom_Lists_Do_Not()
     {
         var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.OtRead).ToList();
-        Assert.Contains(SiemPermissions.OtRead, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore));
+        Assert.Contains(SiemPermissions.OtRead, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore, promotePreviousTemplate: true));
 
         var adminBefore = SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Where(c => c != SiemPermissions.OtRead && c != SiemPermissions.OtManage).ToList();
-        Assert.Equal(37, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore).Count);
+        Assert.Equal(37, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore, promotePreviousTemplate: true).Count);
 
         var custom = analystBefore.Skip(1).ToList();
-        Assert.Equal(custom.OrderBy(x => x), SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, custom).OrderBy(x => x));
+        Assert.Equal(custom.OrderBy(x => x), SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, custom, promotePreviousTemplate: true).OrderBy(x => x));
+
+        // Saved by this release (no promotion): an administrator's revocation of ot:read survives every reload.
+        Assert.DoesNotContain(SiemPermissions.OtRead, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore));
     }
 
     [Fact]
