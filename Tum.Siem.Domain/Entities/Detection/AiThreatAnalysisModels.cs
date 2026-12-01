@@ -143,6 +143,43 @@ public sealed record AiThreatAnalysisResponse
     public IReadOnlyList<ContainmentProposalDto> ContainmentProposals { get; init; } = Array.Empty<ContainmentProposalDto>();
     public string? SuggestedRuleYaml { get; init; }
     public string RawModelOutput { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Telemetry fields withheld from the model as possible indirect prompt injection, as "logId:field (rules)".
+    /// Only the prompt copy is replaced; the sealed WORM/ClickHouse record is unchanged.
+    /// </summary>
+    public IReadOnlyList<string> QuarantinedFields { get; init; } = Array.Empty<string>();
+    /// <summary>Events the model cited for its claims, each checked against the evidence actually sent.</summary>
+    public IReadOnlyList<AiEvidenceReference> EvidenceRefs { get; init; } = Array.Empty<AiEvidenceReference>();
+
+    /// <summary>Indicators the model reported that do not occur in the evidence (removed from <see cref="IndicatorsOfCompromise"/>).</summary>
+    public IReadOnlyList<string> UngroundedIndicators { get; init; } = Array.Empty<string>();
+
+    /// <summary>The model returned more citations than are verified (the rest were not checked): treated as ungrounded.</summary>
+    public bool EvidenceRefsTruncated { get; init; }
+
+    /// <summary>Events with ids were analyzed but the model cited none of them.</summary>
+    public bool EvidenceRefsMissing { get; init; }
+
+    /// <summary>Share of cited events and indicators that check out (null when there was nothing to check).</summary>
+    public double? GroundingRatio { get; init; }
+
+    /// <summary>True when any citation or indicator is not backed by the evidence, or citations are missing.</summary>
+    public bool HasUngroundedClaims { get; init; }
+}
+
+/// <summary>A model citation: the event it relies on, optionally its timestamp, and the claim it supports.</summary>
+public sealed record AiEvidenceReference
+{
+    public string LogId { get; init; } = string.Empty;
+    public DateTimeOffset? TimestampUtc { get; init; }
+    public string Claim { get; init; } = string.Empty;
+
+    /// <summary>The model supplied a timestamp that is not a valid date (an omitted one is fine): never grounded.</summary>
+    public bool TimestampInvalid { get; init; }
+
+    /// <summary>Set by the server: the cited event was in the evidence batch (at the cited time, if one was given).</summary>
+    public bool Grounded { get; init; }
 }
 
 /// <summary>
