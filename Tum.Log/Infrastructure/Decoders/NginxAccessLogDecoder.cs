@@ -31,7 +31,9 @@ namespace Tum.Log.Infrastructure.Decoders
             matchTimeoutMilliseconds: 100)]
         private static partial Regex AccessLogRegex();
 
-        [GeneratedRegex(@"(?:^|\s)request_length=(\d{1,12})(?:\s|$)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 100)]
+        // Right to left: the server appends request_length after the user agent, and a user agent can contain an
+        // escaped quote followed by its own "request_length=", so only the last occurrence is the server's.
+        [GeneratedRegex(@"(?:^|\s)request_length=(\d{1,12})(?:\s|$)", RegexOptions.CultureInvariant | RegexOptions.RightToLeft, matchTimeoutMilliseconds: 100)]
         private static partial Regex RequestLengthRegex();
 
         /// <inheritdoc />
