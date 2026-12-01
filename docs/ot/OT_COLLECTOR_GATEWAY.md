@@ -42,18 +42,22 @@ topic read plant/#
 global(DefaultNetstreamDriverCAFile="/etc/tum/ca.crt"
        DefaultNetstreamDriverCertFile="/etc/tum/collector.crt"
        DefaultNetstreamDriverKeyFile="/etc/tum/collector.key")
+# The main queue is in memory by default: make it durable too, or a crash between acceptance and the action
+# queue loses records that never reached the disk queue below.
+main_queue(queue.type="Disk" queue.filename="ot_main" queue.syncQueueFiles="on" queue.checkpointInterval="1"
+           queue.size="50000000" queue.maxDiskSpace="10g")
 action(type="omfwd" target="siem.example.internal" port="6514" protocol="tcp"
        StreamDriver="gtls" StreamDriverMode="1" StreamDriverAuthMode="x509/name"
        StreamDriverPermittedPeers="siem.example.internal"
        TCP_Framing="octet-counted"
        action.resumeRetryCount="-1"
        queue.type="Disk" queue.filename="ot_spool" queue.syncQueueFiles="on"
-       queue.checkpointInterval="1" queue.maxDiskSpace="10g")
+       queue.checkpointInterval="1" queue.size="50000000" queue.maxDiskSpace="10g")
 ```
 
 RFC 5425 uses octet-counted framing, so multi-line records stay whole. With `action.resumeRetryCount="-1"` the action retries indefinitely while the SIEM is unreachable.
 
-The pure disk queue with synced files and a checkpoint per record survives a crash or power loss. It costs throughput, so measure it at your record rate. Records are lost only once `queue.maxDiskSpace` is full, so size it for the longest outage you plan for (at about 200 bytes a record, 10 GB holds about 50 million records).
+The pure disk queue with synced files and a checkpoint per record survives a crash or power loss. It costs throughput, so measure it at your record rate. A queue is full at whichever limit comes first: `queue.size` (a record count; rsyslog's default can be as low as 1,000 for action queues) or `queue.maxDiskSpace`. Records arriving after that are discarded once the enqueue timeout passes. Set both for the longest outage you plan for. At about 200 bytes a record, 10 GB is about 50 million records, which is why `queue.size` is 50,000,000 here.
 
 A faster `queue.type="LinkedList"` (disk-assisted) queue keeps records in memory until it spills. `queue.saveOnShutdown` saves them only on an orderly shutdown, so a crash loses what was in memory. Use it only where that loss is acceptable, and say so in the deployment record.
 
