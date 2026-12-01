@@ -16,10 +16,14 @@ import {
   Save,
   X,
   MessageSquarePlus,
+  FileText,
+  Copy,
 } from 'lucide-react';
 import {
   operationsApi,
   ApiError,
+  type NotificationDraft,
+  type NotificationForm,
   type IncidentItem,
   type IncidentsListResult,
   type IncidentSeverity,
@@ -52,6 +56,34 @@ function mapLogSeverityToIncident(sev?: string): IncidentSeverity {
   if (s === 'error' || s === 'high') return 'high';
   if (s === 'warning' || s === 'medium') return 'medium';
   return 'low';
+}
+
+/** Plain text the organization pastes into the authority's own form and completes there. */
+function formatNotificationDraft(d: NotificationDraft): string {
+  const list = (items: string[]) => (items.length ? items.map((i) => `  - ${i}`).join('\n') : '  -');
+  return [
+    `${d.authority}`,
+    `${d.legalBasis}`,
+    '',
+    `Incident: ${d.incidentId} ${d.title}`,
+    `Severity: ${d.severity}    Status: ${d.status}`,
+    d.form === 'csa' ? `Proposed CSA level: ${d.proposedCsaLevel}` : '',
+    `Case opened: ${d.caseOpenedAtUtc}`,
+    `Deadline: ${d.deadline}${d.notifyByUtc ? ` (estimate: ${d.notifyByUtc})` : ''}`,
+    d.sourceIp ? `Source IP: ${d.sourceIp}` : '',
+    'MITRE ATT&CK:',
+    list(d.mitreTechniques),
+    'Related log IDs:',
+    list(d.relatedLogIds),
+    'Timeline:',
+    list(d.timeline),
+    'To complete before submitting:',
+    list(d.fieldsToComplete),
+    '',
+    d.disclaimer,
+  ]
+    .filter((line, i, all) => line !== '' || all[i - 1] !== '')
+    .join('\n');
 }
 
 function getSeverityStamp(severity: string): string {
@@ -173,6 +205,21 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
   const [savingId, setSavingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [notificationDraft, setNotificationDraft] = useState<{ incidentId: string; text: string } | null>(null);
+  const [draftingId, setDraftingId] = useState<string | null>(null);
+
+  const handleNotificationDraft = async (inc: IncidentItem, form: NotificationForm) => {
+    setDraftingId(inc.incidentId);
+    setNotice(null);
+    try {
+      const draft = await operationsApi.getNotificationDraft(inc.incidentId, form);
+      setNotificationDraft({ incidentId: inc.incidentId, text: formatNotificationDraft(draft) });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setDraftingId(null);
+    }
+  };
 
   // Sync prefillEvent if passed after mount
   useEffect(() => {
@@ -908,6 +955,27 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
                               </button>
                             )}
 
+                            {(['pdpa', 'csa'] as const).map((form) => (
+                              <button
+                                key={form}
+                                type="button"
+                                onClick={() => void handleNotificationDraft(inc, form)}
+                                disabled={draftingId === inc.incidentId}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-medium bg-[var(--bg-elevated)] hover:bg-[var(--border-hairline)] border border-[var(--border-strong)] hover:border-[var(--accent-dispatch)] text-[var(--ink-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-[var(--accent-dispatch)] shrink-0" />
+                                <span>
+                                  {form === 'pdpa'
+                                    ? isTh
+                                      ? 'ร่างแจ้ง สคส. (PDPA)'
+                                      : 'PDPC notice draft'
+                                    : isTh
+                                    ? 'ร่างแจ้ง สกมช. (CSA)'
+                                    : 'NCSA notice draft'}
+                                </span>
+                              </button>
+                            ))}
+
                             {canDelete && (
                               <>
                                 {isConfirmDelete && (
@@ -964,6 +1032,43 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({
                             </button>
                           )}
                         </div>
+
+                        {notificationDraft?.incidentId === inc.incidentId && (
+                          <div className="space-y-2 pt-2 border-t border-[var(--border-hairline)]">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] text-[var(--ink-secondary)]">
+                                {isTh
+                                  ? 'ร่างสำหรับคัดลอกไปกรอกในแบบฟอร์มของหน่วยงาน ระบบไม่ได้ส่งให้'
+                                  : 'Draft to copy into the authority’s own form. The SIEM does not send it.'}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void navigator.clipboard.writeText(notificationDraft.text)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[3px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>{isTh ? 'คัดลอก' : 'Copy'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setNotificationDraft(null)}
+                                  aria-label={isTh ? 'ปิดร่าง' : 'Close draft'}
+                                  className="p-1 rounded-[3px] text-[var(--ink-secondary)] cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <textarea
+                              readOnly
+                              rows={14}
+                              value={notificationDraft.text}
+                              aria-label={isTh ? 'ร่างหนังสือแจ้งเหตุ' : 'Notification draft'}
+                              className="w-full p-2.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
