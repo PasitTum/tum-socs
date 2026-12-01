@@ -565,7 +565,7 @@ public sealed class AuthService : IAuthService, IDisposable
         // a revocation an administrator saves is never undone by a reload.
         string templateVersion = SiemPermissions.TemplateVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
         bool promoteTemplates = _controlPlaneStore.LoadSettingJson(TemplateVersionSettingKey)?.SettingValueJson?.Trim() != templateVersion;
-        var upgraded = new List<UserRecord>();
+        var upgraded = new List<(UserRecord User, IReadOnlyList<string> Loaded)>();
 
         _users.Clear();
         foreach (var entry in persistedUsers)
@@ -601,15 +601,21 @@ public sealed class AuthService : IAuthService, IDisposable
                 UpdatedAtUtc: entry.UpdatedAtUtc);
             if (promoteTemplates && !_users[username].Permissions.OrderBy(c => c, StringComparer.Ordinal).SequenceEqual(entry.Permissions.OrderBy(c => c, StringComparer.Ordinal)))
             {
-                upgraded.Add(_users[username]);
+                upgraded.Add((_users[username], entry.Permissions));
             }
         }
 
         if (promoteTemplates)
         {
-            foreach (var user in upgraded)
+            foreach (var (user, loaded) in upgraded)
             {
-                _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(user));   // written back before the marker
+                // Permissions only, and only if nobody changed them since this load: another instance's newer change
+                // (a revocation, a password reset, a deactivation) is never overwritten. If it was changed, keep the
+                // loaded list here too rather than grant what the database no longer says.
+                if (!_controlPlaneStore.TryUpdatePermissions(user.Username, loaded, user.Permissions, _timeProvider.GetUtcNow()))
+                {
+                    _users[user.Username] = user with { Permissions = SiemPermissions.ResolveEffectivePermissions(user.Role, loaded) };
+                }
             }
 
             _controlPlaneStore.UpsertSettingJson(TemplateVersionSettingKey, templateVersion, "rbac-template-upgrade", _timeProvider.GetUtcNow());

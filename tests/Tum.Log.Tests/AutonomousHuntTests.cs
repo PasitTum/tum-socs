@@ -263,6 +263,61 @@ public sealed class AutonomousHuntTests : IDisposable
     }
 
     [Fact]
+    public async Task H2_Does_Not_Count_Failures_Just_Before_The_Outage_Window()
+    {
+        for (int i = 0; i < 288; i++)
+        {
+            _events.Add(new TumLogEntry { TimestampUtc = T0.AddDays(-1).AddMinutes(i * 5), EventName = "AUTH.FAILED" });
+        }
+
+        _events.Add(new TumLogEntry { TimestampUtc = T0.AddMinutes(62), EventName = "CLOUD.SERVICE.OUTAGE", ApplicationName = "MicrosoftGraph", PayloadSanitized = "outage" });
+        for (int i = 0; i < 40; i++)
+        {
+            _events.Add(new TumLogEntry { TimestampUtc = T0.AddMinutes(30).AddSeconds(i), EventName = "AUTH.FAILED" });   // window opens at +32 min
+        }
+
+        Assert.Empty((await Service().RunAsync(HuntTemplates.OutageAuthBurst, T0, T0.AddHours(3), "manual", null)).Findings);
+    }
+
+    [Fact]
+    public async Task A_Run_That_Fails_After_A_Proposal_Records_The_Finding_It_Already_Made()
+    {
+        _events.Add(Web(T0, "web-01", "/x.php", 2_000_000));
+        _events.Add(Allow(T0.AddMinutes(2), "web-01", "185.220.101.71"));
+        _events.Add(Web(T0, "web-02", "/y.php", 2_000_000));
+        _events.Add(Allow(T0.AddMinutes(2), "web-02", "185.220.101.72"));
+        var containment = new FailSecond();
+        var service = new AutonomousHuntService(_store, containment, Path.Combine(_dir, "runs.jsonl"));
+
+        await Assert.ThrowsAsync<IOException>(() => service.RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-1), T0.AddHours(1), "manual", null));
+
+        var failed = Assert.Single(service.ListRuns());
+        var kept = Assert.Single(failed.Findings);
+        Assert.Equal(containment.FirstId, kept.ProposedContainmentId);   // the accepted proposal is in the audit trail
+    }
+
+    private sealed class FailSecond : IContainmentApprovalService
+    {
+        private int _calls;
+        public string? FirstId { get; private set; }
+
+        public Task<AiThreatAnalysisResponse> RegisterAsync(AiThreatAnalysisResponse analysis, string? requestedBy, CancellationToken cancellationToken = default)
+        {
+            if (++_calls == 2)
+            {
+                throw new IOException("ledger unavailable");
+            }
+
+            FirstId = Guid.NewGuid().ToString("N");
+            return Task.FromResult(analysis with { ContainmentProposals = analysis.ContainmentProposals.Select(p => p with { Id = FirstId }).ToList() });
+        }
+
+        public IReadOnlyList<ContainmentProposalDto> List(string? status = null) => Array.Empty<ContainmentProposalDto>();
+        public Task<ContainmentProposalDto> ApproveAsync(string id, string actor, string justification, CancellationToken cancellationToken = default) => throw new InvalidOperationException();
+        public Task<ContainmentProposalDto> RejectAsync(string id, string actor, string justification, CancellationToken cancellationToken = default) => throw new InvalidOperationException();
+    }
+
+    [Fact]
     public async Task H2_Stays_Quiet_For_An_Outage_Without_A_Burst_And_A_Burst_Without_An_Outage()
     {
         _events.Add(new TumLogEntry { TimestampUtc = T0, EventName = "CLOUD.SERVICE.OUTAGE", ApplicationName = "MicrosoftGraph", PayloadSanitized = "outage" });
