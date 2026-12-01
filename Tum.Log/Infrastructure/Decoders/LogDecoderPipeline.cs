@@ -57,6 +57,9 @@ namespace Tum.Log.Infrastructure.Decoders
                 new WindowsEventXmlDecoder(),
                 new OcsfAiTelemetryDecoder(),
                 new NginxAccessLogDecoder(),
+                new JavaSpringLogDecoder(),
+                new PhpFpmErrorLogDecoder(),
+                new AuditdExecDecoder(),
                 new OpenSshAuthLogDecoder(),
                 new FirewallLogDecoder(),
                 new SyslogRfcDecoder()
