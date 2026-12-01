@@ -300,6 +300,26 @@ public sealed class AdversarialEvasionHarnessTests
     }
 
     [Theory]
+    [InlineData("{\"pass​word\":\"prefix＂s3cr3t\"}")]   // obfuscated key + quote only canonicalization creates
+    [InlineData("{\"pass\U000E0001word\":\"s3cr3t\"}")]           // supplementary (surrogate-pair) format character
+    public void An_Obfuscated_Secret_Key_Still_Masks_The_Whole_Value(string input)
+    {
+        var (text, detections) = new TumPiiSanitizer().SanitizeText(input);
+        Assert.DoesNotContain("s3cr3t", text, StringComparison.Ordinal);
+        Assert.Contains(detections, d => d.Type == PiiType.SecretOrPassword);
+    }
+
+    [Theory]
+    [InlineData("ref 1 378282246310005", "378282246310005", PiiType.CreditCardNumber)]
+    [InlineData("ref 1 1-1017-00203-45-0", "00203", PiiType.ThaiNationalId)]
+    public void A_Checksum_Rejected_Window_Does_Not_Hide_An_Overlapping_Valid_Number(string input, string leaked, PiiType type)
+    {
+        var (text, detections) = new TumPiiSanitizer().SanitizeText(input);
+        Assert.DoesNotContain(leaked, text, StringComparison.Ordinal);
+        Assert.Contains(detections, d => d.Type == type);
+    }
+
+    [Theory]
     [InlineData("{\"password\":\"hunter2-secret\"} \u200B", PiiType.SecretOrPassword)]
     [InlineData("contact somchai.k@example.co.th \u200B", PiiType.EmailAddress)]
     public void An_Already_Masked_Value_Is_Not_Reported_Again_By_The_Canonical_Pass(string input, PiiType type)
@@ -308,6 +328,7 @@ public sealed class AdversarialEvasionHarnessTests
     [Theory]
     [InlineData("{\"password\":\"[REDACTED_but_actually_the_password]\"}", "actually_the_password", PiiType.SecretOrPassword)]
     [InlineData("contact *somchai.k@example.co.th", "somchai.k@", PiiType.EmailAddress)]
+    [InlineData("contact *somchai.k＠example.co.th", "somchai.k@", PiiType.EmailAddress)]   // fullwidth @: canonical pass
     public void Caller_Supplied_Mask_Lookalikes_Are_Still_Masked(string input, string secret, PiiType type)
     {
         var (text, detections) = new TumPiiSanitizer().SanitizeText(input);

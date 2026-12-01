@@ -18,13 +18,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     public class TumPiiSanitizer : ITumPiiSanitizer
     {
         private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(100);
-        private static readonly Regex ThaiIdCandidateRegex = new(@"(?<!\d)\d(?:[ .-]?\d){12}(?!\d)", RegexOptions.Compiled, RegexTimeout);   // any separators; checksum decides
-        private static readonly Regex CardCandidateRegex = new(@"(?<!\d)\d(?:[ .-]?\d){14,15}(?!\d)", RegexOptions.Compiled, RegexTimeout);   // 15-16 digits, any separators; Luhn decides
+        // A whole run of digit groups joined by single separators. IDs and cards are searched inside it group by group
+        // (MaskInDigitRuns), so a checksum-rejected window never hides a valid number that overlaps it.
+        private static readonly Regex DigitRunRegex = new(@"(?<![0-9])[0-9](?:[ .-]?[0-9])*", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex PassportRegex = new(@"\b[A-Z]{1,2}\d{7,8}\b", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex ThaiPhoneRegex = new(@"(?:(?<!\d)0[689](?:[ .-]?\d){8}|(?<!\w)\+66[ .-]?[689](?:[ .-]?\d){8})(?!\d)", RegexOptions.Compiled, RegexTimeout);   // separators anywhere after the 0/+66 prefix digit
         private static readonly Regex EmailRegex = new(@"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex BearerJwtRegex = new(@"Bearer\s+(eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+)", RegexOptions.Compiled, RegexTimeout);
-        private static readonly Regex SecretJsonRegex = new(@"(""(?i)(?:password|secret|apiKey|api_key|token|access_token|private_key|pin)""\s*:\s*"")([^""]+)("")", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex SecretJsonRegex = new(@"(""(?i)(?:password|secret|apiKey|api_key|token|access_token|private_key|pin)""\s*:\s*"")((?:[^""]|""(?!\s*(?:[,}\]]|$)))+)("")", RegexOptions.Compiled, RegexTimeout);
 
         private readonly TumLogOptions? _options;
 
@@ -68,13 +69,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             var detections = new List<PiiDetectionResult>();
+            var emailMasks = new List<string>();
             // Pass 1 on the original text (secret boundaries intact), pass 2 on its canonical form for
             // obfuscated values (fullwidth, zero-width). Pass 1 masks first, so nothing is reported twice.
-            string sanitized = SanitizeCore(input, detections, canonicalPass: false);
+            string sanitized = SanitizeCore(input, detections, emailMasks, canonicalPass: false);
             string canonical = Canonicalize(sanitized);
             if (!ReferenceEquals(canonical, sanitized))
             {
-                sanitized = SanitizeCore(canonical, detections, canonicalPass: true);
+                sanitized = SanitizeCore(canonical, detections, emailMasks, canonicalPass: true);
             }
 
             return (sanitized, detections);
@@ -84,7 +86,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// True for the second pass, whose input already went through the first: only there are this call's own masks
         /// recognized and skipped. In the first pass nothing the caller supplied is trusted as a mask.
         /// </param>
-        private string SanitizeCore(string input, List<PiiDetectionResult> detections, bool canonicalPass)
+        /// <param name="input">Text to mask.</param>
+        /// <param name="detections">Receives one entry per masked value.</param>
+        /// <param name="emailMasks">Email masks the first pass wrote; the second pass skips exactly these, once each.</param>
+        private string SanitizeCore(string input, List<PiiDetectionResult> detections, List<string> emailMasks, bool canonicalPass)
         {
             string sanitized = input;
 
@@ -126,46 +131,42 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             // 3. Thai National ID (13 Digits with Modulo-11 Checksum Validation)
             if (IsCategoryEnabled(PiiType.ThaiNationalId))
-            sanitized = ThaiIdCandidateRegex.Replace(sanitized, match =>
+            sanitized = MaskInDigitRuns(sanitized, 13, 13, (digits, offset) =>
             {
-                string raw = match.Value;
-                string digits = Regex.Replace(raw, @"[ .-]", string.Empty);
-                if (digits.Length == 13 && IsValidThaiNationalId(digits))
+                if (!IsValidThaiNationalId(digits))
                 {
-                    string masked = $"{digits[0]}-XXXX-XXXXX-XX-{digits[12]}";
-                    detections.Add(new PiiDetectionResult
-                    {
-                        Type = PiiType.ThaiNationalId,
-                        MaskedSnippet = masked,
-                        ConfidenceScore = 0.99,
-                        CharacterOffset = match.Index
-                    });
-                    return masked;
+                    return null;
                 }
-                return raw;
+
+                string masked = $"{digits[0]}-XXXX-XXXXX-XX-{digits[12]}";
+                detections.Add(new PiiDetectionResult
+                {
+                    Type = PiiType.ThaiNationalId,
+                    MaskedSnippet = masked,
+                    ConfidenceScore = 0.99,
+                    CharacterOffset = offset
+                });
+                return masked;
             });
 
             // 4. Credit / Debit Cards (with Luhn Validation)
             if (IsCategoryEnabled(PiiType.CreditCardNumber))
-            sanitized = CardCandidateRegex.Replace(sanitized, match =>
+            sanitized = MaskInDigitRuns(sanitized, 15, 16, (digits, offset) =>
             {
-                string raw = match.Value;
-                string digits = Regex.Replace(raw, @"[ .-]", string.Empty);
-                if (digits.Length >= 13 && digits.Length <= 19 && IsValidCreditCard(digits))
+                if (!IsValidCreditCard(digits))
                 {
-                    string first4 = digits.Substring(0, 4);
-                    string last4 = digits.Substring(digits.Length - 4);
-                    string masked = $"{first4}-XXXX-XXXX-{last4}";
-                    detections.Add(new PiiDetectionResult
-                    {
-                        Type = PiiType.CreditCardNumber,
-                        MaskedSnippet = masked,
-                        ConfidenceScore = 0.98,
-                        CharacterOffset = match.Index
-                    });
-                    return masked;
+                    return null;
                 }
-                return raw;
+
+                string masked = $"{digits.Substring(0, 4)}-XXXX-XXXX-{digits.Substring(digits.Length - 4)}";
+                detections.Add(new PiiDetectionResult
+                {
+                    Type = PiiType.CreditCardNumber,
+                    MaskedSnippet = masked,
+                    ConfidenceScore = 0.98,
+                    CharacterOffset = offset
+                });
+                return masked;
             });
 
             // 5. Thai Mobile Phone Numbers
@@ -216,9 +217,16 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             sanitized = EmailRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
-                if (canonicalPass && match.Index > 0 && beforeEmails[match.Index - 1] == '*')
+                if (canonicalPass && match.Index >= 4)
                 {
-                    return raw;   // the tail of an address the first pass already masked (a***z@...)
+                    // The tail of an address the first pass masked (a***z@...) matches again here. Skip it only if this
+                    // call wrote that exact mask; a '*' the caller wrote proves nothing.
+                    int own = emailMasks.IndexOf(beforeEmails.Substring(match.Index - 4, match.Length + 4));
+                    if (own >= 0)
+                    {
+                        emailMasks.RemoveAt(own);
+                        return raw;
+                    }
                 }
 
                 int atIdx = raw.IndexOf('@');
@@ -228,6 +236,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     string domain = raw.Substring(atIdx);
                     string maskedName = name.Length > 2 ? $"{name[0]}***{name[name.Length - 1]}" : "***";
                     string masked = $"{maskedName}{domain}";
+                    if (!canonicalPass)
+                    {
+                        emailMasks.Add(masked);
+                    }
 
                     detections.Add(new PiiDetectionResult
                     {
@@ -251,25 +263,86 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private static string Canonicalize(string input)
         {
             StringBuilder? sb = null;
-            for (int i = 0; i < input.Length; i++)
+            for (int i = 0; i < input.Length;)
             {
-                char c = input[i];
-                bool format = char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format;
-                bool fullwidth = c >= (char)0xFF01 && c <= (char)0xFF5E;
-                if (sb == null && !format && !fullwidth)
+                // Whole scalar values, so a supplementary format character (e.g. U+E0001) is removed too.
+                Rune.DecodeFromUtf16(input.AsSpan(i), out Rune rune, out int width);
+                bool format = Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.Format;
+                bool fullwidth = rune.Value is >= 0xFF01 and <= 0xFF5E;
+                if (sb != null || format || fullwidth)
                 {
-                    continue;
+                    sb ??= new StringBuilder(input, 0, i, input.Length);
+                    if (fullwidth)
+                    {
+                        sb.Append((char)(rune.Value - 0xFF01 + '!'));
+                    }
+                    else if (!format)
+                    {
+                        sb.Append(input, i, width);
+                    }
                 }
 
-                sb ??= new StringBuilder(input, 0, i, input.Length);
-                if (!format)
-                {
-                    sb.Append(fullwidth ? (char)(c - 0xFF01 + '!') : c);
-                }
+                i += width;
             }
 
             return sb?.ToString() ?? input;
         }
+
+        /// <summary>
+        /// Masks numbers of <paramref name="minDigits"/>..<paramref name="maxDigits"/> digits inside each digit run. A
+        /// candidate starts and ends on a digit-group boundary, the longest valid one from each start wins, and a start
+        /// whose candidates all fail validation moves on to the next group, so overlapping numbers are still found.
+        /// </summary>
+        /// <param name="text">Text to mask.</param>
+        /// <param name="minDigits">Fewest digits in a candidate.</param>
+        /// <param name="maxDigits">Most digits in a candidate.</param>
+        /// <param name="tryMask">Gets the digits and their offset; returns the mask, or null when validation fails.</param>
+        private static string MaskInDigitRuns(string text, int minDigits, int maxDigits, Func<string, int, string?> tryMask)
+            => DigitRunRegex.Replace(text, run =>
+            {
+                string raw = run.Value;
+                var output = new StringBuilder(raw.Length);
+                var digits = new StringBuilder(maxDigits);
+                var ends = new List<(int End, string Digits)>();
+                int copied = 0;
+                for (int start = 0; start < raw.Length; start++)
+                {
+                    if (start < copied || !char.IsAsciiDigit(raw[start]) || (start > 0 && char.IsAsciiDigit(raw[start - 1])))
+                    {
+                        continue;
+                    }
+
+                    digits.Clear();
+                    ends.Clear();
+                    for (int j = start; j < raw.Length && digits.Length <= maxDigits; j++)
+                    {
+                        if (!char.IsAsciiDigit(raw[j]))
+                        {
+                            continue;
+                        }
+
+                        digits.Append(raw[j]);
+                        bool groupEnd = j + 1 == raw.Length || !char.IsAsciiDigit(raw[j + 1]);
+                        if (groupEnd && digits.Length >= minDigits && digits.Length <= maxDigits)
+                        {
+                            ends.Add((j + 1, digits.ToString()));
+                        }
+                    }
+
+                    for (int k = ends.Count - 1; k >= 0; k--)
+                    {
+                        string? masked = tryMask(ends[k].Digits, run.Index + start);
+                        if (masked != null)
+                        {
+                            output.Append(raw, copied, start - copied).Append(masked);
+                            copied = ends[k].End;
+                            break;
+                        }
+                    }
+                }
+
+                return output.Append(raw, copied, raw.Length - copied).ToString();
+            });
 
         /// <inheritdoc />
         public List<PiiDetectionResult> DetectPii(string input)
