@@ -20,7 +20,7 @@ public sealed record PermissionDefinition(
     IReadOnlyList<string> DefaultRoles);
 
 /// <summary>
-/// Canonical 35-permission granular RBAC catalog, claim type, default role templates,
+/// Canonical 37-permission granular RBAC catalog, claim type, default role templates,
 /// and strict fail-closed permission validation utilities.
 /// </summary>
 public static class SiemPermissions
@@ -44,6 +44,8 @@ public static class SiemPermissions
     public const string AgentsDelete = "agents:delete";
     public const string AiAnalyze = "ai:analyze";
     public const string AiConfigure = "ai:configure";
+    public const string OtRead = "ot:read";
+    public const string OtManage = "ot:manage";
     public const string ComplianceRead = "compliance:read";
     public const string ComplianceWrite = "compliance:write";
     public const string AuditRead = "audit:read";
@@ -121,6 +123,10 @@ public static class SiemPermissions
             "Revoke agent credentials and remove endpoint agent registrations.", AdminOnlyRoles),
         new(AiAnalyze, "AI Analyzer", "Run AI Threat Analysis",
             "View masked AI provider status and invoke AI-assisted threat triage.", AdminAndAnalystRoles),
+        new(OtRead, "OT Hygiene & Drift", "View OT Baselines & Alerts",
+            "View deterministic OT drift baselines (learning/active) and OT hygiene alerts (unauthorized writes, off-shift setpoints, drift).", AdminAndAnalystRoles),
+        new(OtManage, "OT Hygiene & Drift", "Reset OT Baselines",
+            "Reset a device's drift baselines after maintenance or recalibration so it relearns.", AdminOnlyRoles),
         new(AiConfigure, "AI Analyzer", "Configure & Test AI Providers",
             "Configure BYOM AI provider settings, credentials, and run live connectivity tests.", AdminOnlyRoles),
         new(ComplianceRead, "Compliance", "View Compliance, PDPA & WORM Verification",

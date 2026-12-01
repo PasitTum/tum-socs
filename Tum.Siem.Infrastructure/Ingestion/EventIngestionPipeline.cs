@@ -34,6 +34,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly IdentityRiskScorer? _identityRisk;
     private readonly IBehavioralAnalyzer? _behavior;
     private readonly ICanaryTokenService? _canaries;
+    private readonly OtDriftDetector? _otDrift;
 
     public EventIngestionPipeline(
         ITumLogEngine engine,
@@ -46,8 +47,10 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         ISmartSamplingGovernor? governor = null,
         IdentityRiskScorer? identityRisk = null,
         IBehavioralAnalyzer? behavior = null,
-        ICanaryTokenService? canaries = null)
+        ICanaryTokenService? canaries = null,
+        OtDriftDetector? otDrift = null)
     {
+        _otDrift = otDrift;
         _identityRisk = identityRisk;
         _behavior = behavior;
         _canaries = canaries;
@@ -67,6 +70,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // 0. Canary check on the raw event: masking below may redact a canary secret, and sampling must never hide one.
         var canary = FindCanary(entry);
+        ObserveOt(entry);
 
         // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
         // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
@@ -88,6 +92,13 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         // LogAsync reaches the ledger's append queue synchronously, so the chain order is the list order.
         var sealing = new List<Task<TumLogEntry>>(entries.Count);
         var canaries = entries.Select(e => e == null ? null : FindCanary(e)).ToList();   // raw, before masking
+        foreach (var entry in entries)
+        {
+            if (entry != null)
+            {
+                ObserveOt(entry);   // every OT event, in order, before any sampling or routing
+            }
+        }
         foreach (var entry in entries)
         {
             sealing.Add(entry == null
@@ -174,6 +185,44 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         }
 
         return response with { BehavioralFindings = findings };
+    }
+
+    /// <summary>OT drift and hygiene: alerts for unauthorized writes, off-shift setpoints and baseline drift.</summary>
+    private void ObserveOt(TumLogEntry entry)
+    {
+        var alerts = _otDrift?.Observe(entry);
+        if (alerts is not { Count: > 0 })
+        {
+            return;
+        }
+
+        foreach (var a in alerts)
+        {
+            bool critical = a.Severity == "Critical";
+            var alert = new AlertNotification
+            {
+                Title = $"OT {a.Kind}: {a.DeviceId}",
+                Description = a.Summary + " (deterministic statistical baseline, not machine learning)",
+                RiskScore = critical ? 95 : 75,
+                SeverityBand = critical ? RiskSeverityBand.Critical : RiskSeverityBand.High,
+                ClientIp = entry.ClientIp,
+                Environment = entry.Environment,
+                StandardAction = "OT_" + a.Kind.ToUpperInvariant().Replace('-', '_'),
+                TimestampUtc = a.AtUtc,
+                LogEntry = entry
+            };
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _alertDispatcher.DispatchAlertAsync(alert);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch OT alert for EventId: {EventId}", LogText.Sanitize(entry.LogId));
+                }
+            }, CancellationToken.None);
+        }
     }
 
     private Tum.Siem.Domain.Entities.Detection.CanaryTokenDto? FindCanary(TumLogEntry entry)
