@@ -607,7 +607,6 @@ public sealed class AuthService : IAuthService, IDisposable
 
         if (promoteTemplates)
         {
-            IReadOnlyList<ControlPlaneUserRecord>? current = null;
             foreach (var (user, _loaded) in upgraded)
             {
                 // Permissions only, and only if nobody changed them since this load: another instance's newer change
@@ -619,8 +618,8 @@ public sealed class AuthService : IAuthService, IDisposable
 
                 // The row changed meanwhile: this process must authorize from what the database says now, not from the
                 // list it loaded before that change (a revocation must take effect here too). Gone means not cached.
-                current ??= _controlPlaneStore.LoadUsers();
-                var fresh = current.FirstOrDefault(u => string.Equals(u.Username?.Trim(), user.Username, StringComparison.OrdinalIgnoreCase));
+                // Read again for every conflict: a snapshot taken for an earlier conflict can predate this account's change.
+                var fresh = _controlPlaneStore.LoadUsers().FirstOrDefault(u => string.Equals(u.Username?.Trim(), user.Username, StringComparison.OrdinalIgnoreCase));
                 if (fresh == null || fresh.Salt.Length == 0 || fresh.PasswordHash.Length == 0)
                 {
                     _users.Remove(user.Username);
