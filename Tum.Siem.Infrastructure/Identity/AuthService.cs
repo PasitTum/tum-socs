@@ -607,15 +607,35 @@ public sealed class AuthService : IAuthService, IDisposable
 
         if (promoteTemplates)
         {
-            foreach (var (user, loaded) in upgraded)
+            IReadOnlyList<ControlPlaneUserRecord>? current = null;
+            foreach (var (user, _loaded) in upgraded)
             {
                 // Permissions only, and only if nobody changed them since this load: another instance's newer change
-                // (a revocation, a password reset, a deactivation) is never overwritten. If it was changed, keep the
-                // loaded list here too rather than grant what the database no longer says.
-                if (!_controlPlaneStore.TryUpdatePermissions(user.Username, loaded, user.Permissions, _timeProvider.GetUtcNow()))
+                // (a revocation, a password reset, a deactivation) is never overwritten.
+                if (_controlPlaneStore.TryUpdatePermissions(user.Username, _loaded, user.Permissions, _timeProvider.GetUtcNow()))
                 {
-                    _users[user.Username] = user with { Permissions = SiemPermissions.ResolveEffectivePermissions(user.Role, loaded) };
+                    continue;
                 }
+
+                // The row changed meanwhile: this process must authorize from what the database says now, not from the
+                // list it loaded before that change (a revocation must take effect here too). Gone means not cached.
+                current ??= _controlPlaneStore.LoadUsers();
+                var fresh = current.FirstOrDefault(u => string.Equals(u.Username?.Trim(), user.Username, StringComparison.OrdinalIgnoreCase));
+                if (fresh == null || fresh.Salt.Length == 0 || fresh.PasswordHash.Length == 0)
+                {
+                    _users.Remove(user.Username);
+                    continue;
+                }
+
+                string freshRole = AdminUserRoles.TryNormalize(fresh.Role, out var normalizedFreshRole) ? normalizedFreshRole : AdminUserRoles.SocAnalyst;
+                _users[user.Username] = user with
+                {
+                    Role = freshRole,
+                    IsActive = fresh.IsActive,
+                    Salt = fresh.Salt.ToArray(),
+                    PasswordHash = fresh.PasswordHash.ToArray(),
+                    Permissions = SiemPermissions.ResolveEffectivePermissions(freshRole, fresh.Permissions)
+                };
             }
 
             _controlPlaneStore.UpsertSettingJson(TemplateVersionSettingKey, templateVersion, "rbac-template-upgrade", _timeProvider.GetUtcNow());
