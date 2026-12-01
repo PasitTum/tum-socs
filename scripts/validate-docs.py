@@ -37,7 +37,7 @@ GOVERNED_LINK_FILES = [
     REPO_ROOT / ".github" / "copilot-instructions.md",
 ]
 
-for sub in ("architecture", "development", "security", "features", "ai"):
+for sub in ("architecture", "development", "security", "features", "ai", "legal"):
     subdir = REPO_ROOT / "docs" / sub
     if subdir.exists():
         GOVERNED_LINK_FILES.extend(sorted(subdir.rglob("*.md")))

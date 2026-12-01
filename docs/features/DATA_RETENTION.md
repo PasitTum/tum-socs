@@ -38,3 +38,17 @@ dotnet run --project Tum.Siem.Server -- ledger scrub-raw-pii --storage /path/to/
 
 - Verifies chain integrity **before** rewriting files and **after** rewriting files.
 - Never removes `MaskedSnippet` / `RedactedSnippet` metadata; removes stale `.replication/*.checkpoint.json` files so ClickHouse replays cleanly; restores original files automatically if post-verification fails.
+
+---
+
+## Persona Reports (`IMPLEMENTED`; AI-written brief `PLANNED`)
+
+`GET /api/reports/persona?days=30` (`compliance:read`) renders three layouts of the same telemetry, shown in the Compliance view with a Print / PDF button:
+
+| Layout | Audience | Content |
+| :--- | :--- | :--- |
+| Board / Executive | executives, non-technical stakeholders | 7 plain-language KPIs with Green/Amber/Red risk-appetite lights and trend vs the previous period (serious alerts, overdue fixes for actively exploited flaws, exposed systems, personal-data leaks stopped, monitoring coverage, audit-trail integrity, detections in force), a one-page brief and a Decision / Ask list derived from red indicators. No SOC jargon (a test enforces it). |
+| IT / Infra Ops | IT and infrastructure | each affected asset with its business area (from the agent group tag: revenue, factory, personal data, internal), the business impact and a dated patch checklist, overdue and business-critical first |
+| SOC / Auditor appendix | analysts, auditors | serious events in the window with Sigma rule ids, MITRE techniques and WORM hashes, plus the chain-integrity result |
+
+Thresholds are constants in `PersonaReportService`; periods are measured over the most recent 20,000 ledger entries (a ClickHouse aggregate is the upgrade path for exact month-over-month figures at high volume). Rule matches for the appendix come from a sandbox engine, so the live engine's correlation state is untouched. The brief is deterministic text from verified data; an AI-written brief (guarded by TS-42 redaction and TS-49 grounding) is planned.
