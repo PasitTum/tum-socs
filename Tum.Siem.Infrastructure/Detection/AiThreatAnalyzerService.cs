@@ -25,6 +25,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Core.Models.Alerts;
+using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
@@ -111,6 +113,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private readonly ITamperProofLogStorage _storage;
     private readonly ITumPiiSanitizer _piiSanitizer;
     private readonly ILogger<AiThreatAnalyzerService> _logger;
+    private readonly IAlertDispatcher? _alertDispatcher;
     private readonly IControlPlaneStore? _controlPlaneStore;
     private readonly string _configFilePath;
     private readonly PersistedAiConfig _bootstrapConfig;
@@ -150,8 +153,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         IOptions<SiemServerOptions> options,
         IConfiguration configuration,
         ILogger<AiThreatAnalyzerService>? logger = null,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        IAlertDispatcher? alertDispatcher = null)
     {
+        _alertDispatcher = alertDispatcher;
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _piiSanitizer = piiSanitizer ?? throw new ArgumentNullException(nameof(piiSanitizer));
@@ -418,6 +423,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
 
         List<SanitizedTelemetryEvent> sanitizedEvents = await CollectAndSanitizeEventsAsync(request, mode, cancellationToken).ConfigureAwait(false);
+        var quarantinedFields = new List<string>();
+        var originalEvents = sanitizedEvents;
+        sanitizedEvents = sanitizedEvents.Select(e => QuarantineInjectedFields(e, quarantinedFields)).ToList();
+        if (quarantinedFields.Count > 0)
+        {
+            await RaiseQuarantineAlertAsync(originalEvents, sanitizedEvents, quarantinedFields, cancellationToken).ConfigureAwait(false);
+        }
 
         string? sanitizedQuestion = string.IsNullOrWhiteSpace(request.CustomQuestion)
             ? null
@@ -448,8 +460,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             config,
             sanitizedEvents.Count,
             sw.ElapsedMilliseconds,
-            piiSanitizedBeforeSend);
-        var analysis = parsed with
+            piiSanitizedBeforeSend) with { QuarantinedFields = quarantinedFields };
+        var grounded = AiEvidenceGrounding.Apply(
+            parsed,
+            sanitizedEvents.Select(ToGroundingEvidence).ToList());
+        var analysis = grounded with
         {
             PromptSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(systemPrompt + "\n" + userPrompt))).ToLowerInvariant()
         };
@@ -527,6 +542,84 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         return results;
     }
 
+    /// <summary>
+    /// SIEM alert for an indirect prompt-injection attempt found in telemetry (MITRE ATLAS AML.T0051.001). Best effort:
+    /// a dispatch failure is logged and never blocks the analysis, which already withholds the field.
+    /// </summary>
+    private async Task RaiseQuarantineAlertAsync(
+        IReadOnlyList<SanitizedTelemetryEvent> original,
+        IReadOnlyList<SanitizedTelemetryEvent> quarantined,
+        IReadOnlyList<string> fields,
+        CancellationToken cancellationToken)
+    {
+        if (_alertDispatcher == null)
+        {
+            return;
+        }
+
+        // The source of the first event that carried an injection (its original, pre-placeholder address).
+        int first = Enumerable.Range(0, quarantined.Count).FirstOrDefault(i => original[i] != quarantined[i]);
+        // From the quarantined copy: an address field that was itself an injection is a placeholder there, never raw text.
+        string clientIp = quarantined.Count > 0 ? quarantined[first].ClientIp : string.Empty;
+        try
+        {
+            await _alertDispatcher.DispatchAlertAsync(new AlertNotification
+            {
+                Title = "AI Prompt Injection Quarantined",
+                Description = $"Indirect prompt injection found in telemetry was withheld from the AI provider: {string.Join("; ", fields)}. The sealed record is unchanged.",
+                RiskScore = 60,
+                SeverityBand = RiskSeverityBand.Medium,
+                ClientIp = string.IsNullOrWhiteSpace(clientIp) || clientIp.StartsWith("[QUARANTINED", StringComparison.Ordinal) ? "0.0.0.0" : clientIp,
+                StandardAction = "AI_PROMPT_INJECTION_QUARANTINED",
+                MitreTechniques = ["AML.T0051.001 - LLM Prompt Injection: Indirect"]
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to dispatch the AI prompt-injection quarantine alert.");
+        }
+    }
+
+    /// <summary>
+    /// Replaces, in the prompt copy only, every field that looks like indirect prompt injection with a placeholder, and
+    /// records and logs each one (the sealed record in storage is never modified).
+    /// </summary>
+    private SanitizedTelemetryEvent QuarantineInjectedFields(SanitizedTelemetryEvent e, List<string> report)
+    {
+        string? Check(string? value, string field)
+        {
+            var rules = PromptInjectionInspector.Inspect(value);
+            if (rules.Count == 0)
+            {
+                return value;
+            }
+
+            string where = $"{e.LogId ?? "inline"}:{field} ({string.Join(", ", rules)})";
+            report.Add(where);
+            _logger.LogWarning(
+                "AI_PROMPT_INJECTION_QUARANTINED {Location}: field withheld from the AI provider; the stored record is unchanged.",
+                LogText.Sanitize(where));
+            return PromptInjectionInspector.Placeholder(rules, value!.Length);
+        }
+
+        return e with
+        {
+            EventName = Check(e.EventName, "eventName")!,
+            Category = Check(e.Category, "category")!,
+            Severity = Check(e.Severity, "severity")!,
+            ClientIp = Check(e.ClientIp, "clientIp")!,
+            HttpMethod = Check(e.HttpMethod, "httpMethod"),
+            RequestPath = Check(e.RequestPath, "requestPath"),
+            PayloadSanitized = Check(e.PayloadSanitized, "payloadSanitized")!,
+            TamperProofHash = Check(e.TamperProofHash, "tamperProofHash")
+        };
+    }
+    /// <summary>The event as the model saw it: every field it was sent, for indicator matching.</summary>
+    private static GroundingEvidence ToGroundingEvidence(SanitizedTelemetryEvent e) => new(
+        e.LogId,
+        e.TimestampUtc,
+        string.Join("\n", e.LogId, e.EventName, e.Category, e.Severity, e.ClientIp, e.HttpMethod, e.RequestPath, e.PayloadSanitized, e.TamperProofHash));
+
     private SanitizedTelemetryEvent SanitizeInlineEvent(AnalyzeInlineEventDto dto) => new()
     {
         LogId = null,
@@ -592,8 +685,12 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             "  \"mitreTechniques\": [\"T1190 - Exploit Public-Facing Application\"],\n" +
             "  \"indicatorsOfCompromise\": [\"185.220.101.5\"],\n" +
             "  \"recommendedActions\": [\"action 1\"],\n" +
-            "  \"suggestedRuleYaml\": \"optional Sigma YAML string or null\"\n" +
-            "}";
+            "  \"suggestedRuleYaml\": \"optional Sigma YAML string or null\",\n" +
+            "  \"evidenceRefs\": [{\"logId\": \"logId of an event in the evidence\", \"timestampUtc\": \"that event's timestampUtc\", \"claim\": \"the statement it supports\"}]\n" +
+            "}\n" +
+            "Ground every claim: cite the logId (and timestampUtc) of the evidence event(s) behind it in evidenceRefs, and list only " +
+            "indicatorsOfCompromise that appear verbatim in the evidence. Never invent logIds, timestamps or indicators; the server " +
+            "verifies every citation against the evidence and flags anything ungrounded.";
     }
 
     private static string BuildUserPrompt(
@@ -616,7 +713,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         sb.AppendLine("<untrusted_telemetry_evidence>");
         sb.AppendLine(evidenceJson);
         sb.AppendLine("</untrusted_telemetry_evidence>");
-        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml.");
+        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml, evidenceRefs.");
         return sb.ToString();
     }
 
@@ -1069,6 +1166,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     IndicatorsOfCompromise = ReadStringListProperty(root, "indicatorsOfCompromise"),
                     RecommendedActions = ReadStringListProperty(root, "recommendedActions"),
                     SuggestedRuleYaml = ReadOptionalStringProperty(root, "suggestedRuleYaml"),
+                    EvidenceRefs = ReadEvidenceRefs(root, out bool refsTruncated),
+                    EvidenceRefsTruncated = refsTruncated,
                     RawModelOutput = rawModelOutput
                 };
             }
@@ -1110,6 +1209,57 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             eventsAnalyzedCount,
             latencyMs,
             piiSanitizedBeforeSend);
+
+    /// <summary>The model's citations as given (unverified; <see cref="AiEvidenceGrounding"/> decides what holds).</summary>
+    private const int MaxEvidenceRefs = 100;
+
+    private static IReadOnlyList<AiEvidenceReference> ReadEvidenceRefs(JsonElement root, out bool truncated)
+    {
+        truncated = false;
+        if (!root.TryGetProperty("evidenceRefs", out var refs) || refs.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return Array.Empty<AiEvidenceReference>();   // omitted: valid (e.g. inline events have no log ids to cite)
+        }
+
+        if (refs.ValueKind != JsonValueKind.Array)
+        {
+            // Present but not an array (e.g. a bare object): kept as one unverifiable citation, never dropped.
+            return [new AiEvidenceReference { Claim = "(malformed citation container)" }];
+        }
+
+        // Only the first MaxEvidenceRefs are verified; more is reported, never silently dropped.
+        truncated = refs.GetArrayLength() > MaxEvidenceRefs;
+        var list = new List<AiEvidenceReference>();
+        foreach (var item in refs.EnumerateArray().Take(MaxEvidenceRefs))
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                // Kept as an unverifiable citation, so a malformed entry can never vanish from the grounding check.
+                list.Add(new AiEvidenceReference { Claim = "(malformed citation)" });
+                continue;
+            }
+
+            string logId = item.TryGetProperty("logId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString()!.Trim() : string.Empty;
+            DateTimeOffset? ts = null;
+            bool tsInvalid = false;
+            if (item.TryGetProperty("timestampUtc", out var t) && t.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                if (t.ValueKind == JsonValueKind.String &&
+                    DateTimeOffset.TryParse(t.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed))
+                {
+                    ts = parsed;
+                }
+                else
+                {
+                    tsInvalid = true;   // supplied but not a date: unverifiable, unlike an omitted timestamp
+                }
+            }
+            string claim = item.TryGetProperty("claim", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()!.Trim() : string.Empty;
+            list.Add(new AiEvidenceReference { LogId = logId, TimestampUtc = ts, TimestampInvalid = tsInvalid, Claim = claim });
+        }
+
+        return list;
+    }
 
     private static readonly string[] AllowedSeverities = ["Critical", "High", "Medium", "Low", "Informational"];
     private static readonly string[] AllowedConfidences = ["High", "Medium", "Low"];

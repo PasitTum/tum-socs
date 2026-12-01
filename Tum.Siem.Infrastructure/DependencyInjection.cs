@@ -283,7 +283,8 @@ public static class DependencyInjection
                 sp.GetRequiredService<IOptions<SiemServerOptions>>(),
                 sp.GetRequiredService<IConfiguration>(),
                 sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-                sp.GetService<IControlPlaneStore>()),
+                sp.GetService<IControlPlaneStore>(),
+                sp.GetService<IAlertDispatcher>()),
             tenant => new AiThreatAnalyzerService(
                 sp.GetRequiredService<IHttpClientFactory>(),
                 sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -291,7 +292,8 @@ public static class DependencyInjection
                 Options.Create(new SiemServerOptions { StorageDirectory = TenantDir(tenant) }),
                 sp.GetRequiredService<IConfiguration>(),
                 sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-                TenantStore(sp, tenant))));
+                TenantStore(sp, tenant),
+                sp.GetService<IAlertDispatcher>())));
         services.AddSingleton<ILogDecoderPipeline>(_ => LogDecoderPipeline.CreateDefault());
         services.AddSingleton<IPostureAndCveService>(sp => new PostureAndCveService(
             sp.GetRequiredService<TumLogOptions>(),
@@ -350,6 +352,8 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<CloudConnectorsService>>(),
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IdentityRiskScorer>();
+        services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
         services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
