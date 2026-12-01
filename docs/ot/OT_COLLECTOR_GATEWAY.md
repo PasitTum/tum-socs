@@ -47,11 +47,15 @@ action(type="omfwd" target="siem.example.internal" port="6514" protocol="tcp"
        StreamDriverPermittedPeers="siem.example.internal"
        TCP_Framing="octet-counted"
        action.resumeRetryCount="-1"
-       queue.type="LinkedList" queue.filename="ot_spool" queue.saveOnShutdown="on"
-       queue.maxDiskSpace="10g")
+       queue.type="Disk" queue.filename="ot_spool" queue.syncQueueFiles="on"
+       queue.checkpointInterval="1" queue.maxDiskSpace="10g")
 ```
 
-RFC 5425 uses octet-counted framing, so multi-line records stay whole. With `action.resumeRetryCount="-1"` the action retries indefinitely while the SIEM is unreachable, and the disk-assisted queue holds records meanwhile. Records are lost only once `queue.maxDiskSpace` is full, so size it for the longest outage you plan for (at about 200 bytes a record, 10 GB holds about 50 million records).
+RFC 5425 uses octet-counted framing, so multi-line records stay whole. With `action.resumeRetryCount="-1"` the action retries indefinitely while the SIEM is unreachable.
+
+The pure disk queue with synced files and a checkpoint per record survives a crash or power loss. It costs throughput, so measure it at your record rate. Records are lost only once `queue.maxDiskSpace` is full, so size it for the longest outage you plan for (at about 200 bytes a record, 10 GB holds about 50 million records).
+
+A faster `queue.type="LinkedList"` (disk-assisted) queue keeps records in memory until it spills. `queue.saveOnShutdown` saves them only on an orderly shutdown, so a crash loses what was in memory. Use it only where that loss is acceptable, and say so in the deployment record.
 
 ## Not built yet
 
