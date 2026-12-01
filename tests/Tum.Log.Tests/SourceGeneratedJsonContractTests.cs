@@ -1,0 +1,95 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
+using Tum.Siem.Infrastructure.Identity;
+using Tum.Siem.Server.Controllers;
+using Xunit;
+
+namespace Tum.Log.Tests;
+
+/// <summary>
+/// The JSON calls moved from reflection to source-generated metadata (TS-15, trim/AOT). Persisted stores and wire
+/// payloads must not change: for every registered type, and every type reachable from it, the generated contract must
+/// match the reflection one (property names, order, types, and whether each can be read and written).
+/// </summary>
+public sealed class SourceGeneratedJsonContractTests
+{
+    public static IEnumerable<object[]> Contexts() => new[]
+    {
+        new object[] { typeof(AuthService).Assembly.GetName().Name!, "Tum.Siem.Infrastructure.Serialization.SiemInfrastructureJsonContext" },
+        new object[] { typeof(SettingsController).Assembly.GetName().Name!, "Tum.Siem.Server.Serialization.SiemServerJsonContext" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Contexts))]
+    public void Every_Source_Generated_Contract_Matches_The_Reflection_Contract(string assembly, string contextTypeName)
+    {
+        var contextType = Assembly.Load(assembly).GetType(contextTypeName, throwOnError: true)!;
+        var context = (JsonSerializerContext)contextType.GetProperty("Default", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+        var roots = contextType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.PropertyType.IsGenericType && p.PropertyType.GetGenericTypeDefinition() == typeof(JsonTypeInfo<>))
+            .Select(p => p.PropertyType.GetGenericArguments()[0])
+            .ToList();
+        Assert.True(roots.Count > 3, $"{contextTypeName} exposes {roots.Count} types");
+
+        foreach (var naming in new[] { null, JsonNamingPolicy.CamelCase })
+        {
+            var reflection = new JsonSerializerOptions { PropertyNamingPolicy = naming, TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+            var generated = new JsonSerializerOptions { PropertyNamingPolicy = naming, TypeInfoResolver = context };
+            var seen = new HashSet<Type>();
+            var pending = new Queue<Type>(roots);
+            while (pending.TryDequeue(out var type))
+            {
+                if (!seen.Add(type))
+                {
+                    continue;
+                }
+
+                var expected = reflection.GetTypeInfo(type);
+                var actual = generated.GetTypeInfo(type);   // throws if a reachable type is not generated
+                Assert.Equal(Describe(expected), Describe(actual));
+
+                if (expected.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.Dictionary)
+                {
+                    foreach (var argument in CollectionArguments(type)) pending.Enqueue(argument);
+                }
+
+                foreach (var property in expected.Properties) pending.Enqueue(property.PropertyType);
+            }
+        }
+    }
+
+    /// <summary>Element type, or key and value types, of a collection (.NET 8 JsonTypeInfo does not expose them).</summary>
+    private static Type[] CollectionArguments(Type type)
+    {
+        if (type.IsArray)
+        {
+            return new[] { type.GetElementType()! };
+        }
+
+        var shapes = new[] { typeof(IDictionary<,>), typeof(IReadOnlyDictionary<,>), typeof(IEnumerable<>) };
+        var all = type.IsInterface ? type.GetInterfaces().Append(type) : type.GetInterfaces();
+        foreach (var shape in shapes)
+        {
+            var match = all.FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == shape);
+            if (match != null)
+            {
+                return match.GetGenericArguments();   // [element] or [key, value]
+            }
+        }
+
+        return Type.EmptyTypes;
+    }
+
+    private static string Describe(JsonTypeInfo info)
+        => $"{info.Type}: {info.Kind} [" + string.Join(", ", info.Properties.Select(p =>
+            $"{p.Name}:{p.PropertyType.Name}{(p.Get != null ? " get" : "")}{(p.Set != null ? " set" : "")}{(p.IsRequired ? " required" : "")}")) + "]";
+}
