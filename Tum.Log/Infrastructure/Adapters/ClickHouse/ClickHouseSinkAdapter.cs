@@ -721,20 +721,28 @@ ORDER BY (timestamp, log_id);";
     /// <summary>A ClickHouse HTTP error with its status and ClickHouse error code, so callers can tell a retryable failure from a rejection.</summary>
     public sealed class ClickHouseRequestException : HttpRequestException
     {
-        // Data or block-shape errors: the same rows fail every time (parse/type errors, too many partitions per block).
-        private static readonly HashSet<int> PermanentCodes = new() { 6, 26, 27, 38, 41, 53, 69, 70, 72, 117, 252 };
+        // Data errors: the same rows fail every time (parse and type errors).
+        private static readonly HashSet<int> PermanentCodes = new() { 6, 26, 27, 38, 41, 53, 69, 70, 72, 117 };
+
+        // Code 252 is both "too many partitions for single INSERT block" (the batch's shape: permanent) and "too many
+        // parts" (merges lagging: transient, must be retried). Only the first message makes it permanent.
+        private const int TooManyPartsOrPartitions = 252;
+        private const string PartitionsPerBlockMessage = "partitions for single INSERT block";
+
+        private readonly bool _blockShapeRejected;
 
         public ClickHouseRequestException(HttpStatusCode status, int? errorCode, string message)
             : base(message, null, status)
         {
             ErrorCode = errorCode;
+            _blockShapeRejected = errorCode == TooManyPartsOrPartitions && message.Contains(PartitionsPerBlockMessage, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>The ClickHouse error code (X-ClickHouse-Exception-Code, else "Code: N" in the body), when known.</summary>
         public int? ErrorCode { get; }
 
         /// <summary>True when retrying the same request cannot succeed (a rejected batch must not block newer data).</summary>
-        public bool IsPermanent => ErrorCode is int code && PermanentCodes.Contains(code);
+        public bool IsPermanent => _blockShapeRejected || (ErrorCode is int code && PermanentCodes.Contains(code));
 
         /// <summary>Reads the error code from the response header or body.</summary>
         public static int? ErrorCodeOf(HttpResponseMessage response, string body)
