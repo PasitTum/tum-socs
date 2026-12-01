@@ -73,7 +73,7 @@ public static class ThaiBreachNotification
             return null;
         }
 
-        var timeline = new List<string> { $"{incident.CreatedAtUtc:u} {incident.CreatedBy}: case opened ({incident.Severity}) {incident.Title}" };
+        var timeline = new List<string> { $"{incident.CreatedAtUtc:u} {incident.CreatedBy}: case opened: {incident.Title}" };
         timeline.AddRange(incident.Notes.OrderBy(n => n.CreatedAtUtc).Select(n => $"{n.CreatedAtUtc:u} {n.Author}: {n.Content}"));
 
         return new ThaiBreachNotificationDraft

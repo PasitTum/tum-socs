@@ -195,6 +195,7 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal(8, csf.Controls.Count);
             Assert.Equal("Fail", iso.Controls.Single(c => c.ControlId == "A.8.17").Status);    // unverified clock is not a pass
             Assert.Equal("Fail", iso.Controls.Single(c => c.ControlId == "A.8.16").Status);    // zero detection rules
+            Assert.StartsWith("Threat detection enabled=True;", iso.Controls.Single(c => c.ControlId == "A.8.16").Evidence, StringComparison.Ordinal);
             Assert.Equal("Fail", csf.Controls.Single(c => c.ControlId == "DE.CM-09").Status);
             Assert.Equal("Warning", csf.Controls.Single(c => c.ControlId == "ID.RA-01").Status); // no agent scanned yet
             // Thai pack: default 90-day retention passes; unverified clock and unprovable immutability never do.
@@ -303,6 +304,16 @@ public sealed class WaveCComplianceAndConnectorsTests
     [InlineData("Low", "non-serious")]
     public void Csa_Level_Is_Proposed_From_Severity(string severity, string expectedPrefix)
         => Assert.StartsWith(expectedPrefix + " (", ThaiBreachNotification.ProposedCsaLevel(severity), StringComparison.Ordinal);
+
+    [Fact]
+    public void The_Draft_Timeline_Does_Not_Present_The_Current_Severity_As_The_Opening_One()
+    {
+        // Opened Critical, later downgraded: only the current value is known, so the opening entry names none.
+        var incident = new SecurityIncidentDto { Title = "Exfil", Severity = "Low", Status = "open", CreatedBy = "analyst", CreatedAtUtc = DateTimeOffset.UtcNow };
+        var draft = ThaiBreachNotification.Build(incident, ThaiBreachNotification.PdpaForm)!;
+        Assert.DoesNotContain("Low", draft.Timeline[0], StringComparison.Ordinal);
+        Assert.Equal("Low", draft.Severity);
+    }
 
     [Theory]
     [InlineData("AI Agent Tool Abuse", true)]

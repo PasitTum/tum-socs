@@ -580,9 +580,9 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ControlId = id,
             Requirement = requirement,
             Title = "Detection rules and file integrity monitoring are running",
-            // No active rule means nothing is being detected: a gap, not a partial pass.
-            Status = activeSigma == 0 ? "Fail" : fimSummary.TotalMonitoredFiles > 0 ? "Pass" : "Warning",
-            Evidence = $"{activeSigma} active Sigma rule(s); {fimSummary.TotalMonitoredFiles} FIM-baselined file(s) on {fimSummary.TotalAgentsReporting} agent(s)."
+            // Threat detection off, or no active rule, means nothing is being detected: a gap, not a partial pass.
+            Status = !_tumLogOptions.EnableThreatDetection || activeSigma == 0 ? "Fail" : fimSummary.TotalMonitoredFiles > 0 ? "Pass" : "Warning",
+            Evidence = $"Threat detection enabled={_tumLogOptions.EnableThreatDetection}; {activeSigma} active Sigma rule(s); {fimSummary.TotalMonitoredFiles} FIM-baselined file(s) on {fimSummary.TotalAgentsReporting} agent(s)."
         };
 
         ComplianceControlCheckDto StdVulnerabilities(string id, string requirement) => new()
