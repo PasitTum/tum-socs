@@ -334,7 +334,15 @@ public sealed class AgentIngestController : ControllerBase
 
             entry.ApplicationName = applicationName;
             attributes["agent_id"] = agent.AgentId;
-            attributes.TryAdd(TumLogAttributes.Hostname, agent.Hostname);
+
+            // Hostname is the enrolled agent that read the file; a host the line itself names is kept beside it.
+            if (attributes.TryGetValue(TumLogAttributes.Hostname, out string? named) &&
+                !string.Equals(named, agent.Hostname, StringComparison.OrdinalIgnoreCase))
+            {
+                attributes["log_hostname"] = named;
+            }
+
+            attributes[TumLogAttributes.Hostname] = agent.Hostname;
             if (!string.IsNullOrWhiteSpace(submitted.SourcePath))
             {
                 attributes["source_path"] = submitted.SourcePath.Trim();
