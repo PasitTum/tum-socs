@@ -41,7 +41,7 @@ On any Docker host whose kernel has BTF (Docker Desktop's WSL2 kernel does), run
 
 ```powershell
 docker build -t tum-ebpf-test tests/ebpf
-docker run --rm --privileged --pid=host -v /sys:/sys -v "${PWD}:/src:ro" tum-ebpf-test sh /src/tests/ebpf/run-live.sh
+docker run --rm --privileged --user root --pid=host -v /sys:/sys -v "${PWD}:/src:ro" tum-ebpf-test sh /src/tests/ebpf/run-live.sh
 ```
 
 The benchmark test prints received/lost kernel events for 20,000 file creations. It is a development check of the
