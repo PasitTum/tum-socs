@@ -51,6 +51,7 @@ public sealed partial class AiThreatAnalyzerTests
     {
         private readonly Func<HttpRequestMessage, string, CancellationToken, Task<HttpResponseMessage>> _responder;
         public List<CapturedRequest> Requests { get; } = new();
+        public List<string> ClientNames { get; } = new();
 
         public StubHttpMessageHandler(Func<HttpRequestMessage, string, CancellationToken, Task<HttpResponseMessage>> responder)
         {
@@ -90,7 +91,11 @@ public sealed partial class AiThreatAnalyzerTests
             _handler = handler;
         }
 
-        public HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+        public HttpClient CreateClient(string name)
+        {
+            (_handler as StubHttpMessageHandler)?.ClientNames.Add(name);
+            return new(_handler, disposeHandler: false);
+        }
     }
 
     private sealed class InMemoryLogStorageStub : ITamperProofLogStorage
