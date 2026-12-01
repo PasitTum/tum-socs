@@ -34,6 +34,14 @@ public sealed class OtProtocolLogDecoderTests
     private static string Record(string protocol, string function, string target, string metric, string value, string extra = "")
         => $$"""{"ts":"2026-12-02T10:00:00.120Z","ot_protocol":"{{protocol}}","facility_zone":"cold-room-a","device_id":"plc-07","src_ip":"10.20.0.5","dst_ip":"10.20.1.7","dst_port":502,"function_code":"{{function}}","register_or_topic":"{{target}}","metric_name":"{{metric}}","metric_value":{{value}}{{extra}}}""";
 
+    /// <summary>A decoded sample stamped now, for store tests (the store refuses samples older than its 90-day TTL).</summary>
+    private static TumLogEntry Fresh(string raw)
+    {
+        var entry = Decode(raw);
+        entry.TimestampUtc = DateTimeOffset.UtcNow;
+        return entry;
+    }
+
     private static TumLogEntry Decode(string raw)
     {
         Assert.True(new OtProtocolLogDecoder().TryDecode(raw, out var result));
@@ -288,13 +296,13 @@ public sealed class OtProtocolLogDecoderTests
         });
         var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true, CustomHttpMessageHandler = handler });
         var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance);
-        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40001", "temp_c", "4.2"))));
-        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40002", "rh", "\"ERR\""))));
+        Assert.True(store.TryAppend(Fresh(Record("modbus", "3", "40001", "temp_c", "4.2"))));
+        Assert.True(store.TryAppend(Fresh(Record("modbus", "3", "40002", "rh", "\"ERR\""))));
 
         var pending = new List<TumLogEntry>();
         await store.FlushOnceAsync(pending, CancellationToken.None);
         Assert.Equal(2, pending.Count);   // kept for the retry
-        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40003", "late", "1"))));   // arrives between attempts
+        Assert.True(store.TryAppend(Fresh(Record("modbus", "3", "40003", "late", "1"))));   // arrives between attempts
 
         status = HttpStatusCode.OK;
         await store.FlushOnceAsync(pending, CancellationToken.None);
@@ -334,7 +342,7 @@ public sealed class OtProtocolLogDecoderTests
         });
         var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true, CustomHttpMessageHandler = handler });
         var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance);
-        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40001", "temp_c", "1"))));
+        Assert.True(store.TryAppend(Fresh(Record("modbus", "3", "40001", "temp_c", "1"))));
 
         var pending = new List<TumLogEntry>();
         await store.FlushOnceAsync(pending, CancellationToken.None);
@@ -342,9 +350,27 @@ public sealed class OtProtocolLogDecoderTests
         Assert.Equal(1, store.DroppedSamples);
 
         reject = false;
-        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40002", "rh", "2"))));
+        Assert.True(store.TryAppend(Fresh(Record("modbus", "3", "40002", "rh", "2"))));
         await store.FlushOnceAsync(pending, CancellationToken.None);
         Assert.Contains("\"rh\"", posted[^1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Too_Many_Parts_Is_Transient_And_The_Batch_Is_Kept()
+    {
+        var handler = new Handler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent("Code: 252. DB::Exception: Too many parts (300 with average size of 1.00 MiB) in table. Merges are processing significantly slower than inserts")
+        }));
+        var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true, CustomHttpMessageHandler = handler });
+        var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance);
+        Assert.True(store.TryAppend(Fresh(Record("modbus", "3", "40001", "temp_c", "1"))));
+
+        var pending = new List<TumLogEntry>();
+        await store.FlushOnceAsync(pending, CancellationToken.None);
+
+        Assert.Single(pending);                    // kept: ClickHouse recovers once merges catch up
+        Assert.Equal(0, store.DroppedSamples);
     }
 
     [Fact]
@@ -370,7 +396,7 @@ public sealed class OtProtocolLogDecoderTests
         });
         var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true, AutoCreateSchema = false, CustomHttpMessageHandler = handler });
         var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance);
-        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40001", "temp_c", "1"))));
+        Assert.True(store.TryAppend(Fresh(Record("modbus", "3", "40001", "temp_c", "1"))));
 
         using var cts = new CancellationTokenSource();
         await store.StartAsync(cts.Token);
