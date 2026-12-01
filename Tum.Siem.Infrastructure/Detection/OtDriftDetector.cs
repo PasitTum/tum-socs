@@ -29,7 +29,7 @@ public sealed class OtDriftDetector : IOtDriftMonitor
     private const int MaxAlertsKept = 500;
 
     private readonly object _lock = new();
-    private readonly Dictionary<string, OtBaseline> _baselines = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<(string Device, string Metric, string Shift), OtBaseline> _baselines = new();
     private readonly Dictionary<string, (bool Open, DateTimeOffset LastOpenedUtc)> _doors = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<OtDriftAlert> _alerts = new();
     private readonly HashSet<IPAddress> _authorized;
@@ -131,13 +131,14 @@ public sealed class OtDriftDetector : IOtDriftMonitor
         {
             bool open = v >= 0.5;
             var prior = _doors.TryGetValue(zone, out var d) ? d : (Open: false, LastOpenedUtc: DateTimeOffset.MinValue);
-            _doors[zone] = (open, open ? e.TimestampUtc : prior.LastOpenedUtc);
+            // Only the closed-to-open transition is the opening; repeated "open" readings keep its time.
+            _doors[zone] = (open, open && !prior.Open ? e.TimestampUtc : prior.LastOpenedUtc);
         }
     }
 
     private IEnumerable<OtDriftAlert> ObserveSample(string device, string metric, string zone, string shift, double x, TumLogEntry e)
     {
-        string key = device + "|" + metric + "|" + shift;
+        var key = Key(device, metric, shift);
         if (!_baselines.TryGetValue(key, out var b))
         {
             b = new OtBaseline { DeviceId = device, MetricName = metric, Shift = shift, Mean = x };
@@ -145,7 +146,8 @@ public sealed class OtDriftDetector : IOtDriftMonitor
         }
 
         var door = _doors.TryGetValue(zone, out var d) ? d : (Open: false, LastOpenedUtc: DateTimeOffset.MinValue);
-        double z = b.Variance > 0 ? (x - b.Mean) / Math.Sqrt(b.Variance) : 0;
+        // A constant baseline (variance 0) has no spread: any different value is out of range, the same value is not.
+        double z = b.Variance > 0 ? (x - b.Mean) / Math.Sqrt(b.Variance) : x == b.Mean ? 0 : Math.Sign(x - b.Mean) * double.PositiveInfinity;
         bool beyond = b.Samples >= MinSamples && Math.Abs(z) > ZThreshold;
 
         if (beyond && door.Open)
@@ -167,7 +169,7 @@ public sealed class OtDriftDetector : IOtDriftMonitor
             yield break;
         }
 
-        string zText = z.ToString("0.0", CultureInfo.InvariantCulture);
+        string zText = double.IsInfinity(z) ? (z > 0 ? "+inf, constant baseline" : "-inf, constant baseline") : z.ToString("0.0", CultureInfo.InvariantCulture);
         bool afterDoor = e.TimestampUtc - door.LastOpenedUtc <= DoorWindow && door.LastOpenedUtc <= e.TimestampUtc;
         yield return afterDoor
             ? new OtDriftAlert("door-then-drift", "High", device, metric,
@@ -227,7 +229,7 @@ public sealed class OtDriftDetector : IOtDriftMonitor
         {
             foreach (var b in baselines.Where(b => !string.IsNullOrWhiteSpace(b.DeviceId) && !string.IsNullOrWhiteSpace(b.MetricName)))
             {
-                _baselines[b.DeviceId + "|" + b.MetricName + "|" + b.Shift] = Copy(b);
+                _baselines[Key(b.DeviceId, b.MetricName, b.Shift)] = Copy(b);
             }
         }
     }
@@ -243,7 +245,14 @@ public sealed class OtDriftDetector : IOtDriftMonitor
             : hour < _shiftStartHour && hour >= _shiftEndHour;   // a shift across midnight
     }
 
-    private static bool IsDoorMetric(string? metric) => metric != null && metric.Contains("door", StringComparison.OrdinalIgnoreCase);
+    /// <summary>Door-state metrics by name (outdoor_temp is a temperature, not a door).</summary>
+    private static readonly HashSet<string> DoorMetrics = new(StringComparer.OrdinalIgnoreCase) { "door_open", "door_state", "door_status", "door" };
+
+    private static bool IsDoorMetric(string? metric) => metric != null && DoorMetrics.Contains(metric.Trim());
+
+    /// <summary>A structured, case-insensitive key: device "plc|temp" + metric "c" never collides with "plc" + "temp|c".</summary>
+    private static (string, string, string) Key(string device, string metric, string shift)
+        => (device.Trim().ToUpperInvariant(), metric.Trim().ToUpperInvariant(), shift.ToUpperInvariant());
 
     private static double? Value(TumLogEntry e)
         => e.Attributes!.TryGetValue("metric_value", out var v) && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d) ? d : null;
