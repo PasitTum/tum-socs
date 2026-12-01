@@ -20,6 +20,7 @@ namespace Tum.Siem.Infrastructure.Serialization;
 /// Add a type here when a new <c>AotJson</c> call needs it; a missing one throws on first use.
 /// </summary>
 // Shared shapes
+[JsonSerializable(typeof(Tum.Siem.Domain.Entities.Detection.HuntRunRecord))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(IReadOnlyList<string>))]
 [JsonSerializable(typeof(Dictionary<string, bool>))]
