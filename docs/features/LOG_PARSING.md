@@ -11,6 +11,7 @@ Raw logs arriving via HTTP batch endpoints (`DecodersController`) or Syslog (`Sy
 | Decoder | Format Coverage | Cascading Behavior | Status |
 | :--- | :--- | :--- | :--- |
 | `WindowsEventXmlDecoder` | Windows Event Log XML | Normalizes EventID, channel, provider, host | `IMPLEMENTED` |
+| `OcsfAiTelemetryDecoder` | OCSF JSON from LLM gateways / AI agents (direct or in syslog) | Normalizes to `AI.TOOL_CALL` / `AI.EGRESS` / `AI.PROMPT` with a `key=value` summary (tool, `authorized`, `bytes_out`, `egress_volume`) that the ATT&CK v20 AI rules (T1698, T1700) match | `IMPLEMENTED` |
 | `NginxAccessLogDecoder` | Nginx / Apache combined access logs | Extracts IP, method, path, HTTP status, user-agent | `IMPLEMENTED` |
 | `OpenSshAuthLogDecoder` | `sshd` & `sudo` auth syslog messages | Normalizes failed/accepted auth & source IP | `IMPLEMENTED` |
 | `FirewallLogDecoder` | UFW, iptables, pf kernel drop/allow logs | Extracts src/dst IP, ports, protocol, action | `IMPLEMENTED` |

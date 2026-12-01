@@ -104,7 +104,7 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
         lock (_lock)
         {
             var state = StateFor(source, at);
-            state.LastSeen = at;
+            state.LastSeen = now;   // observation time: a backfilled event must not make an active source look idle to eviction
 
             state.Recent.Enqueue(at);
             while (state.Recent.Count > CadenceWindow)

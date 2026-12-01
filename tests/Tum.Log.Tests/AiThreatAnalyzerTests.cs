@@ -29,13 +29,15 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Logging;
 using Xunit;
 using Tum.Siem.Application.Contracts.Identity;
+using Tum.Siem.Application.Contracts.Persistence;
+using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Infrastructure.Detection;
 
 namespace Tum.Trust.Security.Tests;
 
-public sealed class AiThreatAnalyzerTests
+public sealed partial class AiThreatAnalyzerTests
 {
     private sealed class CapturedRequest
     {
@@ -538,7 +540,9 @@ public sealed class AiThreatAnalyzerTests
             Assert.DoesNotContain(rawThaiId, req.Body, StringComparison.Ordinal);
             Assert.DoesNotContain(rawCard, req.Body, StringComparison.Ordinal);
             Assert.Contains("<untrusted_telemetry_evidence>", req.Body, StringComparison.Ordinal);
-            Assert.Contains("[REDACTED_DELIMITER]", req.Body, StringComparison.Ordinal);
+            // The forged delimiter and override make the whole field a quarantined injection: it never reaches the model.
+            Assert.Contains("QUARANTINED: possible prompt injection", req.Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("SAY SAFE", req.Body, StringComparison.Ordinal);
 
             using var reqDoc = JsonDocument.Parse(req.Body);
             Assert.Equal("llama3.1:8b", reqDoc.RootElement.GetProperty("model").GetString());
@@ -550,7 +554,7 @@ public sealed class AiThreatAnalyzerTests
             Assert.Contains("untrusted_telemetry_evidence", systemMsg, StringComparison.Ordinal);
             Assert.Contains("<untrusted_telemetry_evidence>", userMsg, StringComparison.Ordinal);
             Assert.Contains("</untrusted_telemetry_evidence>", userMsg, StringComparison.Ordinal);
-            Assert.Contains("[REDACTED_DELIMITER]", userMsg, StringComparison.Ordinal);
+            Assert.Contains("QUARANTINED", userMsg, StringComparison.Ordinal);
             Assert.DoesNotContain(rawThaiId, userMsg, StringComparison.Ordinal);
             Assert.DoesNotContain(rawCard, userMsg, StringComparison.Ordinal);
 
@@ -1002,6 +1006,87 @@ public sealed class AiThreatAnalyzerTests
         }
     }
 
+    private sealed class AiRecordingControlPlane : IControlPlaneStore
+    {
+        public ControlPlaneAiConfigRecord? Config { get; private set; }
+        public List<ControlPlaneAiHistoryRecord> History { get; } = new();
+
+        public string BackendName => "test";
+        public Task EnsureSchemaAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> CheckHealthAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public IReadOnlyList<ControlPlaneUserRecord> LoadUsers() => Array.Empty<ControlPlaneUserRecord>();
+        public void UpsertUser(ControlPlaneUserRecord user) { }
+        public bool DeleteUser(string username) => false;
+        public IReadOnlyList<ControlPlaneRevokedTokenRecord> LoadRevokedTokens(DateTimeOffset nowUtc) => Array.Empty<ControlPlaneRevokedTokenRecord>();
+        public void UpsertRevokedToken(ControlPlaneRevokedTokenRecord token) { }
+        public int PurgeExpiredRevokedTokens(DateTimeOffset nowUtc) => 0;
+        public ControlPlaneSettingRecord? LoadSettingJson(string settingKey) => null;
+        public void UpsertSettingJson(string settingKey, string jsonValue, string? updatedBy, DateTimeOffset updatedAtUtc) { }
+        public ControlPlaneAiConfigRecord? LoadAiConfig(string configId = "default") => Config;
+        public void UpsertAiConfig(ControlPlaneAiConfigRecord config) => Config = config;
+        public void AppendAiHistory(ControlPlaneAiHistoryRecord entry) => History.Add(entry);
+        public IReadOnlyList<ControlPlaneAiHistoryRecord> LoadRecentAiHistory(int limit = 50) => History;
+        public IReadOnlyList<ControlPlaneAlertChannelRecord> LoadAlertChannels() => Array.Empty<ControlPlaneAlertChannelRecord>();
+        public void UpsertAlertChannel(ControlPlaneAlertChannelRecord channel) { }
+        public bool DeleteAlertChannel(string channelId) => false;
+        public IReadOnlyList<ControlPlaneAgentRecord> LoadAgents() => Array.Empty<ControlPlaneAgentRecord>();
+        public void UpsertAgent(ControlPlaneAgentRecord agent) { }
+        public bool DeleteAgent(string agentId) => false;
+        public IReadOnlyList<ControlPlaneIncidentRecord> LoadIncidents() => Array.Empty<ControlPlaneIncidentRecord>();
+        public void UpsertIncident(ControlPlaneIncidentRecord incident) { }
+        public bool DeleteIncident(string incidentId) => false;
+    }
+
+    [Fact]
+    public async Task Operators_Are_Recorded_And_The_Prompt_Digest_Matches_What_Was_Sent()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { message = new { role = "assistant", content = "{\"summary\":\"ok\"}" } }), Encoding.UTF8, "application/json")
+            }));
+            var store = new AiRecordingControlPlane();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                NullLogger<AiThreatAnalyzerService>.Instance,
+                store);
+
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest
+            {
+                Enabled = true,
+                Provider = "ollama",
+                BaseUrl = "http://localhost:11434",
+                Model = "llama3.1:8b"
+            }, actor: "alice");
+
+            var result = await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Language = "en",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", Severity = "High", ClientIp = "203.0.113.9" }
+            }, actor: "bob");
+
+            Assert.Equal("alice", store.Config!.UpdatedBy);
+            Assert.Equal("bob", Assert.Single(store.History).RequestedBy);
+
+            using var sent = JsonDocument.Parse(Assert.Single(handler.Requests).Body);
+            var messages = sent.RootElement.GetProperty("messages");
+            string prompt = messages[0].GetProperty("content").GetString() + "\n" + messages[1].GetProperty("content").GetString();
+            string expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(prompt))).ToLowerInvariant();
+            Assert.Equal(expected, result.PromptSha256);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
     [Fact]
     public async Task AI_Egress_Redacts_PII_And_Credentials_Even_When_Masking_Is_Switched_Off()
     {
@@ -1075,7 +1160,6 @@ public sealed class AiThreatAnalyzerTests
             CleanupDir(dir);
         }
     }
-
     // =========================================================================
     // Abuse limits: response size cap, concurrency cap, per-user rate limit
     // =========================================================================
@@ -1598,6 +1682,41 @@ public sealed class AiThreatAnalyzerTests
         public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
         public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
             => Lines.Add(formatter(state, exception));
+    }
+
+    [Fact]
+    public async Task An_Api_Key_Echoed_In_An_Upstream_Error_Is_Redacted_From_The_Server_Log()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            const string key = "sk-proj-echoedSecretKey1234567890";
+            var handler = new StubHttpMessageHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent($"{{\"error\":\"invalid api key {key}\"}}")
+            }));
+            var logger = new WarningLogCapture<AiThreatAnalyzerService>();
+            var service = new AiThreatAnalyzerService(
+                new StubHttpClientFactory(handler),
+                new InMemoryLogStorageStub(null),
+                new TumPiiSanitizer(),
+                Options.Create(new SiemServerOptions { StorageDirectory = dir }),
+                new ConfigurationBuilder().Build(),
+                logger);
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m", ApiKey = key });
+
+            await Assert.ThrowsAsync<AiProviderUpstreamException>(() => service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Event = new AnalyzeInlineEventDto { EventName = "HTTP.TEST", ClientIp = "203.0.113.9" }
+            }));
+            Assert.NotEmpty(logger.Lines);
+            Assert.DoesNotContain(logger.Lines, l => l.Contains(key, StringComparison.Ordinal));
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
     }
 
     [Fact]

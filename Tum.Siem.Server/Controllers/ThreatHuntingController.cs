@@ -16,7 +16,7 @@ namespace Tum.Siem.Server.Controllers;
 
 /// <summary>
 /// Wave B Wazuh-parity controller serving Threat Hunting analytics,
-/// MITRE ATT&amp;CK 14-tactic Matrix coverage, and Malware/Process Anomaly detection.
+/// MITRE ATT&amp;CK 15-tactic Matrix coverage, and Malware/Process Anomaly detection.
 /// </summary>
 [Authorize]
 [ApiController]
