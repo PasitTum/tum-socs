@@ -17,6 +17,7 @@ spec:
     metadata:
       labels:
         {{- include "tum-opensiem.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: siem
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
@@ -33,12 +34,19 @@ spec:
             - name: http
               containerPort: 5200
               protocol: TCP
+            {{- if .Values.syslog.plaintextEnabled }}
             - name: syslog-udp
               containerPort: {{ .Values.service.syslogContainerPort }}
               protocol: UDP
             - name: syslog-tcp
               containerPort: {{ .Values.service.syslogContainerPort }}
               protocol: TCP
+            {{- end }}
+            {{- if .Values.syslog.tls.existingSecret }}
+            - name: syslog-tls
+              containerPort: {{ .Values.syslog.tls.port }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: ASPNETCORE_ENVIRONMENT
               value: {{ .Values.siemConfig.environment | quote }}
@@ -47,10 +55,30 @@ spec:
             # Env, not only the mounted appsettings.Production.json: that file is ignored in other environments (Staging).
             - name: Siem__Api__EnableSwagger
               value: {{ .Values.siemConfig.enableSwagger | default false | quote }}
+            {{- if .Values.syslog.plaintextEnabled }}
             - name: Siem__Syslog__UdpPort
               value: {{ .Values.service.syslogContainerPort | quote }}
             - name: Siem__Syslog__TcpPort
               value: {{ .Values.service.syslogContainerPort | quote }}
+            {{- end }}
+            {{- with .Values.syslog.tls }}
+            {{- if .existingSecret }}
+            - name: Siem__Syslog__TlsPort
+              value: {{ .port | quote }}
+            - name: Siem__Syslog__TlsCertificatePath
+              value: "/app/certs/syslog/{{ .certKey }}"
+            - name: Siem__Syslog__TlsCertificateKeyPath
+              value: "/app/certs/syslog/{{ .keyKey }}"
+            {{- if .clientCaKey }}
+            - name: Siem__Syslog__TlsClientCaPath
+              value: "/app/certs/syslog/{{ .clientCaKey }}"
+            {{- end }}
+            {{- if .clientCrlKey }}
+            - name: Siem__Syslog__TlsClientCrlPath
+              value: "/app/certs/syslog/{{ .clientCrlKey }}"
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: Siem__Storage__ClickHouse__Endpoint
               {{- if .Values.clickhouse.enabled }}
               value: "http://{{ include "tum-opensiem.fullname" . }}-clickhouse:8123"
@@ -116,6 +144,11 @@ spec:
             - name: config-volume
               mountPath: /app/appsettings.Production.json
               subPath: appsettings.Production.json
+            {{- if .Values.syslog.tls.existingSecret }}
+            - name: syslog-tls
+              mountPath: /app/certs/syslog
+              readOnly: true
+            {{- end }}
       volumes:
         - name: worm-data
           {{- if .Values.persistence.enabled }}
@@ -129,3 +162,9 @@ spec:
         - name: config-volume
           configMap:
             name: {{ include "tum-opensiem.fullname" . }}-config
+        {{- if .Values.syslog.tls.existingSecret }}
+        - name: syslog-tls
+          secret:
+            secretName: {{ .Values.syslog.tls.existingSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
