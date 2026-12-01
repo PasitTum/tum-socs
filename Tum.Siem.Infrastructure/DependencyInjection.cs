@@ -211,7 +211,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<IConfiguration>(),
             sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<IAlertDispatcher>()));
         services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
             sp.GetRequiredService<TumLogOptions>(),
             sp.GetRequiredService<IHttpClientFactory>(),
@@ -286,6 +287,8 @@ public static class DependencyInjection
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
         services.AddSingleton<ProcessLineageTracker>();
+        services.AddSingleton<IdentityRiskScorer>();
+        services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
         services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
