@@ -22,8 +22,9 @@ public sealed class ClientCertificateTrust
     {
         /// <summary>
         /// Revocation decision for a leaf whose chain to <see cref="Roots"/> already built. <paramref name="issuer"/> is
-        /// the certificate that chain used to verify the leaf: the CRL must be signed by that key, not just that name,
-        /// so during a CA key rollover the old key's CRL never vouches for the new key's clients.
+        /// the certificate that chain used to verify the leaf: the CRL must come from that issuer name and that key, so
+        /// during a CA key rollover the old key's CRL never vouches for the new key's clients, and two CAs that share a
+        /// key never use each other's CRL.
         /// </summary>
         public bool IsAllowed(X509Certificate2 leaf, X509Certificate2 issuer, DateTimeOffset now, out string reason)
         {
@@ -247,9 +248,12 @@ public sealed class ClientCertificateTrust
         return new Crl(KeyId(ca), thisUpdate, nextUpdate, revoked);
     }
 
-    /// <summary>SHA-256 of the certificate's SubjectPublicKeyInfo: identifies the key, whatever the name.</summary>
+    /// <summary>
+    /// A CA's subject name plus the SHA-256 of its SubjectPublicKeyInfo. RFC 5280 scopes a CRL to its issuer name, and
+    /// the key separates a rolled-over CA from its predecessor of the same name.
+    /// </summary>
     public static string KeyId(X509Certificate2 certificate)
-        => Convert.ToHexString(SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo()));
+        => Convert.ToHexString(certificate.SubjectName.RawData) + "/" + Convert.ToHexString(SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo()));
 
     /// <summary>
     /// RFC 5280 5.2/5.3: a CRL with an unrecognized critical extension must not be used for status. Delta CRLs are

@@ -28,11 +28,12 @@ public sealed class SyslogCrlKeyAndAgentRetryTests
 {
     private sealed class Ca : IDisposable
     {
-        private readonly RSA _key = RSA.Create(2048);
+        private readonly RSA _key;
         public X509Certificate2 Certificate { get; }
 
-        public Ca(string name)
+        public Ca(string name, RSA? key = null)
         {
+            _key = key ?? RSA.Create(2048);
             var request = new CertificateRequest($"CN={name}", _key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
             request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
@@ -138,6 +139,22 @@ public sealed class SyslogCrlKeyAndAgentRetryTests
         Assert.Contains("revoked", why, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Two_Cas_Sharing_A_Key_Do_Not_Use_Each_Others_Crl()
+    {
+        using var shared = RSA.Create(2048);
+        using var caA = new Ca("Syslog Shared Key CA A", shared);
+        using var caB = new Ca("Syslog Shared Key CA B", shared);
+        var roots = new X509Certificate2Collection { caA.Certificate, caB.Certificate };
+        using var revokedByA = caA.Issue("forwarder-a");
+
+        var crlA = ClientCertificateTrust.ParseAndVerify(caA.Crl(revokedByA), roots);
+        var crlB = ClientCertificateTrust.ParseAndVerify(caB.Crl(), roots);   // omits A's serial
+        Assert.NotEqual(crlA.SignerKeyId, crlB.SignerKeyId);
+        Assert.False(Snapshot(roots, crlA, crlB).IsAllowed(revokedByA, caA.Certificate, DateTimeOffset.UtcNow, out string why));
+        Assert.Contains("revoked", why, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("2.5.29.27", true)]    // deltaCRLIndicator
     [InlineData("2.5.29.27", false)]   // delta even if (wrongly) marked non-critical
@@ -194,6 +211,82 @@ public sealed class SyslogCrlKeyAndAgentRetryTests
 
             return Task.FromResult<IReadOnlyList<IngestBatchResult>>(results);
         }
+    }
+
+    /// <summary>Seals every entry; the first entry's evaluation fails once after it sealed. Optionally holds the first call.</summary>
+    private sealed class SealThenFailPipeline : IEventIngestionPipeline
+    {
+        public List<string> Sealed { get; } = new();
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Hold { get; init; }
+        private int _calls;
+
+        public Task<IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public async Task<IReadOnlyList<IngestBatchResult>> IngestBatchAsync(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+        {
+            bool first = Interlocked.Increment(ref _calls) == 1;
+            lock (Sealed)
+            {
+                Sealed.AddRange(entries.Select(e => e.RequestPath!));
+            }
+
+            if (first && Hold)
+            {
+                Entered.TrySetResult();
+                await Release.Task;
+            }
+
+            return entries.Select((e, i) => new IngestBatchResult(
+                new IngestLogResponse { LogId = Guid.NewGuid().ToString("N") },
+                first && !Hold && i == 0 ? new InvalidOperationException("canary report failed") : null)).ToList();
+        }
+    }
+
+    private static AgentIngestController ControllerFor(IEventIngestionPipeline pipeline)
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Headers[AgentsController.AgentTokenHeaderName] = "token";
+        return new AgentIngestController(new OneAgentFleet(), pipeline) { ControllerContext = new ControllerContext { HttpContext = http } };
+    }
+
+    private static AgentEventBatchRequest ThreeEvents() => new()
+    {
+        Events = new[]
+        {
+            new AgentSubmittedEventDto { EventId = "e1", EventName = "AGENT.LOG_LINE", SourcePath = "first" },
+            new AgentSubmittedEventDto { EventId = "e2", EventName = "AGENT.LOG_LINE", SourcePath = "second" },
+            new AgentSubmittedEventDto { EventId = "e3", EventName = "AGENT.LOG_LINE", SourcePath = "third" }
+        }
+    };
+
+    [Fact]
+    public async Task An_Event_Whose_Evaluation_Failed_After_Sealing_Is_Not_Sealed_Again_On_Retry()
+    {
+        var pipeline = new SealThenFailPipeline();
+        string agentId = "agt-" + Guid.NewGuid().ToString("N");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ControllerFor(pipeline).IngestEvents(agentId, ThreeEvents()));
+        Assert.IsType<OkObjectResult>(await ControllerFor(pipeline).IngestEvents(agentId, ThreeEvents()));
+        Assert.Equal(new[] { "first", "second", "third" }, pipeline.Sealed);
+    }
+
+    [Fact]
+    public async Task A_Retry_That_Overlaps_The_First_Attempt_Waits_For_It_Instead_Of_Sealing_Again()
+    {
+        var pipeline = new SealThenFailPipeline { Hold = true };
+        string agentId = "agt-" + Guid.NewGuid().ToString("N");
+
+        var firstAttempt = ControllerFor(pipeline).IngestEvents(agentId, ThreeEvents());
+        await pipeline.Entered.Task;
+        var retry = ControllerFor(pipeline).IngestEvents(agentId, ThreeEvents());
+        await Task.Delay(100);
+        pipeline.Release.SetResult();
+
+        Assert.IsType<OkObjectResult>(await firstAttempt);
+        Assert.IsType<OkObjectResult>(await retry);
+        Assert.Equal(new[] { "first", "second", "third" }, pipeline.Sealed);
     }
 
     [Fact]

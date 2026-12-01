@@ -99,9 +99,10 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         var results = new List<IngestBatchResult>(entries.Count);
         for (int i = 0; i < sealing.Count; i++)
         {
+            TumLogEntry? sealedEntry = null;
             try
             {
-                var sealedEntry = await sealing[i].ConfigureAwait(false);
+                sealedEntry = await sealing[i].ConfigureAwait(false);
                 if (canaries[i] is { } canary)
                 {
                     await _canaries!.ReportTriggerAsync(canary, "telemetry", sealedEntry.ClientIp, $"event {sealedEntry.LogId} {sealedEntry.EventName}", cancellationToken).ConfigureAwait(false);
@@ -111,7 +112,8 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
             }
             catch (Exception ex)
             {
-                results.Add(new IngestBatchResult(null, ex));
+                // Sealed but not evaluated: still report the seal, so a retry does not append the entry again.
+                results.Add(new IngestBatchResult(sealedEntry == null ? null : new IngestLogResponse { LogId = sealedEntry.LogId }, ex));
             }
         }
 

@@ -70,6 +70,7 @@ public sealed class AgentIngestController : ControllerBase
     // that lands after a restart or on another replica can still duplicate. A ledger-side index would close that.
     private static readonly MemoryCache SealedEvents = new(new MemoryCacheOptions { SizeLimit = 200_000 });
     private static readonly TimeSpan SealedEventTtl = TimeSpan.FromMinutes(15);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> AgentGates = new(StringComparer.Ordinal);
 
     private static readonly IReadOnlyDictionary<string, string> CanonicalSeverities =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -165,8 +166,25 @@ public sealed class AgentIngestController : ControllerBase
             });
         }
 
+        // One request per agent at a time: a retry that arrives while the first attempt is still sealing waits for it
+        // and then finds its events in SealedEvents, instead of submitting them a second time. Released on failure too.
+        // ponytail: per-agent, not per-event; agents send one batch at a time, so this costs nothing in practice.
+        var gate = AgentGates.GetOrAdd(agent.AgentId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await IngestUnderGateAsync(request, agent, clientIp, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<IActionResult> IngestUnderGateAsync(AgentEventBatchRequest request, AgentSummaryDto agent, string clientIp, CancellationToken cancellationToken)
+    {
         string applicationName = $"agent:{agent.Hostname}";
-        var submittedEvents = request.Events.Where(submitted => submitted != null).ToList();
+        var submittedEvents =request.Events.Where(submitted => submitted != null).ToList();
         var answers = new IngestLogResponse?[submittedEvents.Count];
         var fresh = new List<(int Index, string? Key, TumLogEntry Entry)>();
         for (int i = 0; i < submittedEvents.Count; i++)
@@ -199,10 +217,8 @@ public sealed class AgentIngestController : ControllerBase
                     SealedEvents.Set(key, response, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = SealedEventTtl });
                 }
             }
-            else
-            {
-                firstError ??= batch[j].Error;
-            }
+
+            firstError ??= batch[j].Error;   // also set when the event sealed but its evaluation failed
         }
 
         if (firstError != null)
