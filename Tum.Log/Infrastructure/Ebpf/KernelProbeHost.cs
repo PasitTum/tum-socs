@@ -77,6 +77,7 @@ public sealed class KernelProbeHost : IAsyncDisposable
         };
         // 1024 pages per CPU for the kernel->user event buffer (bpftrace default: 64): fewer drops under bursts.
         start.Environment["BPFTRACE_PERF_RB_PAGES"] = "1024";
+        start.Environment["BPFTRACE_MAX_STRLEN"] = KernelProbeScripts.MaxStrLen.ToString(CultureInfo.InvariantCulture);
         start.ArgumentList.Add("-B");
         start.ArgumentList.Add("line");   // a pipe would otherwise hold a few events in bpftrace's 4 KB stdout buffer
         start.ArgumentList.Add("-f");

@@ -56,6 +56,10 @@ public class EbpfSnifferStats
     public long IcmpPackets { get; set; }
     public long SynScansDetected { get; set; }
     public long DnsQueriesExtracted { get; set; }
+    /// <summary>SYNs not tracked for scan detection because the per-source tracker map was full of active sources.</summary>
+    public long UntrackedSynSources { get; set; }
+    /// <summary>Packet entries the RingBuffer refused (full).</summary>
+    public long RingBufferRejected { get; set; }
 
     /// <summary>"attached", "disabled", or why the kernel probes are not running (fallback diagnostic).</summary>
     public string KernelProbeStatus { get; set; } = "disabled";

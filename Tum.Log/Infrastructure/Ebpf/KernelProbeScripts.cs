@@ -28,6 +28,12 @@ public static class KernelProbeScripts
     private const int OTrunc = 0x200;
 
     /// <summary>
+    /// str() limit passed as BPFTRACE_MAX_STRLEN (default 64). 200 is bpftrace 0.20's ceiling (strings live on the
+    /// 512-byte BPF stack), so paths keep 199 bytes; a path that reaches it is flagged PathTruncated.
+    /// </summary>
+    public const int MaxStrLen = 200;
+
+    /// <summary>
     /// File syscalls (openat only with O_WRONLY | O_RDWR | O_CREAT | O_TRUNC = 0x243, i.e. opens that can change a file). Paths are the syscall arguments as given (relative paths stay relative).
     /// ponytail: argument paths, not resolved ones; kfunc:security_file_open + path() resolves symlinks/dirfds if needed.
     /// </summary>
@@ -85,11 +91,14 @@ public static class KernelProbeScripts
 
                 raw.NewFilePath = raw.FilePath;
                 raw.FilePath = from;
+                raw.PathTruncated |= IsTruncated(from);
             }
 
             return raw;
         }
     }
+
+    private static bool IsTruncated(string path) => System.Text.Encoding.UTF8.GetByteCount(path) >= MaxStrLen - 1;
 
     /// <summary>A single-line file event (for a rename: the N half, new name in FilePath), or null.</summary>
     public static EbpfFileTraceRaw? ParseFileLine(string line)
@@ -108,6 +117,7 @@ public static class KernelProbeScripts
             Uid = uid,
             ProcessName = CString(Unescape(f[4])),
             FilePath = f[5],
+            PathTruncated = IsTruncated(f[5]),
             Timestamp = DateTime.UtcNow
         };
 

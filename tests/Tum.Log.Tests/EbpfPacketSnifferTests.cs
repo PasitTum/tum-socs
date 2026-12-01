@@ -170,6 +170,63 @@ public class EbpfPacketSnifferTests
         }
     }
 
+    private static byte[] Syn(int source, ushort dstPort = 80) => CreateMockTcpPacket(
+        srcIp: new byte[] { 10, (byte)(source >> 16), (byte)(source >> 8), (byte)source },
+        dstIp: new byte[] { 10, 0, 0, 1 }, srcPort: 40000, dstPort: dstPort, tcpFlags: 0x02);
+
+    [Fact]
+    public void Spoofed_Syn_Sources_Cannot_Grow_The_Tracker_Map_Past_Its_Cap()
+    {
+        var t0 = new DateTime(2026, 11, 27, 12, 0, 0, DateTimeKind.Utc);
+
+        // All sources active: the new one past the cap goes untracked (and is counted).
+        var full = new EbpfPacketSniffer();
+        for (int i = 0; i <= BoundedTrackerMapCap; i++)
+        {
+            full.IngestPacket(Syn(i), t0);
+        }
+
+        Assert.Equal(1, full.GetStatistics().UntrackedSynSources);
+
+        // Sources idle for longer than the scan window are swept, so a new source is tracked again.
+        var idle = new EbpfPacketSniffer();
+        for (int i = 0; i < BoundedTrackerMapCap; i++)
+        {
+            idle.IngestPacket(Syn(i), t0);
+        }
+
+        idle.IngestPacket(Syn(BoundedTrackerMapCap), t0.AddMinutes(2));
+        Assert.Equal(0, idle.GetStatistics().UntrackedSynSources);
+    }
+
+    private const int BoundedTrackerMapCap = 10_000;
+
+    [Fact]
+    public async Task Kernel_Packets_Stream_Only_The_Scan_Alert_Once_Per_Source()
+    {
+        var received = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>();
+        await using var ringBuffer = new TumRingBufferIngestor(
+            new TumRingBufferOptions { Capacity = 100, BatchSize = 1, FlushIntervalMs = 10 },
+            (batch, ct) => { lock (received) { received.AddRange(batch); } return Task.CompletedTask; });
+        var sniffer = new EbpfPacketSniffer(new EbpfSnifferOptions { AutoStreamToRingBuffer = true }, ringBuffer);
+        var t0 = new DateTime(2026, 11, 27, 12, 0, 0, DateTimeKind.Utc);
+
+        sniffer.IngestPacket(CreateMockTcpPacket(new byte[] { 10, 0, 0, 9 }, new byte[] { 10, 0, 0, 1 }, 443, 50000, 0x10), t0, streamEveryPacket: false);
+        for (ushort port = 1; port <= 30; port++)   // detected from the 10th port on
+        {
+            sniffer.IngestPacket(Syn(7, port), t0.AddMilliseconds(port), streamEveryPacket: false);
+        }
+
+        await Task.Delay(500);
+        lock (received)
+        {
+            var only = Assert.Single(received);
+            Assert.Equal("Network.eBPF.SynScan", only.EventName);
+        }
+
+        Assert.True(sniffer.GetStatistics().SynScansDetected >= 20);   // analysis still sees every packet
+    }
+
     private static byte[] CreateMockTcpPacket(byte[] srcIp, byte[] dstIp, ushort srcPort, ushort dstPort, byte tcpFlags)
     {
         var list = new List<byte>();

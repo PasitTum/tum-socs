@@ -27,6 +27,15 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     {
         private readonly Queue<DateTime> _timestamps = new();
         private readonly object _gate = new();
+        private DateTime _newest;
+
+        public bool IdleBefore(DateTime cutoff)
+        {
+            lock (_gate)
+            {
+                return _newest < cutoff;
+            }
+        }
 
         public int RecordAndCount(DateTime timestamp, TimeSpan window)
         {
@@ -40,6 +49,11 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
                 }
 
                 _timestamps.Enqueue(effectiveTs);
+                if (effectiveTs > _newest)
+                {
+                    _newest = effectiveTs;
+                }
+
                 return _timestamps.Count;
             }
         }
@@ -55,6 +69,9 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
     private readonly object _deadLetterGate = new();
     private readonly ConcurrentDictionary<string, SlidingWindowTracker> _processRecentModifications = new(StringComparer.OrdinalIgnoreCase);
 
+    private long _trackerSweepTicks;
+    private long _untrackedWriteEvents;
+    private long _truncatedPathEvents;
     private long _totalFileEventsCaptured;
     private long _binaryModificationsDetected;
     private long _tamperingAlertsGenerated;
@@ -120,6 +137,8 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
             PermissionEscalations = Interlocked.Read(ref _permissionEscalations),
             RansomwarePatternsDetected = Interlocked.Read(ref _ransomwarePatternsDetected),
             MonitoredBaselinesCount = _baselines.Count,
+            UntrackedWriteEvents = Interlocked.Read(ref _untrackedWriteEvents),
+            TruncatedPathEvents = Interlocked.Read(ref _truncatedPathEvents),
             KernelProbeStatus = _kernel?.Status ?? (_options.EnableKernelProbes ? "not started" : "disabled"),
             KernelEventsReceived = _kernel?.Received ?? 0,
             KernelEventsLost = _kernel?.Lost ?? 0,
@@ -159,6 +178,11 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
         if (rawTrace == null || string.IsNullOrWhiteSpace(rawTrace.FilePath)) return null;
 
         Interlocked.Increment(ref _totalFileEventsCaptured);
+        if (rawTrace.PathTruncated)
+        {
+            Interlocked.Increment(ref _truncatedPathEvents);
+        }
+
         string normalizedPath = NormalizePath(rawTrace.FilePath);
 
         var fileEvent = new EbpfFileEvent
@@ -265,8 +289,19 @@ public class EbpfFileHookMonitor : IEbpfFileHookMonitor
         if (_options.DetectRansomwarePatterns && rawTrace.Syscall == EbpfFileSyscall.Write)
         {
             string procKey = string.IsNullOrEmpty(rawTrace.ProcessName) ? $"pid:{rawTrace.Pid}" : rawTrace.ProcessName;
-            var tracker = _processRecentModifications.GetOrAdd(procKey, static _ => new SlidingWindowTracker());
-            int modCount = tracker.RecordAndCount(rawTrace.Timestamp, RansomwareBurstWindow);
+            DateTime idleCutoff = (rawTrace.Timestamp == default ? DateTime.UtcNow : rawTrace.Timestamp) - RansomwareBurstWindow;
+            var tracker = BoundedTrackerMap.GetOrAdd(_processRecentModifications, procKey, static () => new SlidingWindowTracker(),
+                t => t.IdleBefore(idleCutoff), ref _trackerSweepTicks);
+            int modCount = 0;
+            if (tracker == null)
+            {
+                Interlocked.Increment(ref _untrackedWriteEvents);
+            }
+            else
+            {
+                modCount = tracker.RecordAndCount(rawTrace.Timestamp, RansomwareBurstWindow);
+            }
+
             if (modCount >= 50 && !fileEvent.IsTampering)
             {
                 fileEvent.IsTampering = true;

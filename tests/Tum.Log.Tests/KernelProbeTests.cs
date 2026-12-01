@@ -37,6 +37,8 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         Assert.Null(parser.Parse("R\t7\t0\t71\tmv\\x00\t/home/a/doc\ttab.txt"));
         Assert.Null(parser.Parse("R\t8\t0\t81\tmv\\x00\t/other"));
         var rename = parser.Parse("N\t7\t0\t71\tmv\\x00\t/home/a/doc.txt.locked")!;
+        Assert.False(rename.PathTruncated);
+        Assert.True(KernelProbeScripts.ParseFileLine("O\t1\t0\t65\tsh\t/" + new string('x', KernelProbeScripts.MaxStrLen - 2))!.PathTruncated);
         Assert.Equal((EbpfFileSyscall.RenameAt, "/home/a/doc\ttab.txt", "/home/a/doc.txt.locked"), (rename.Syscall, rename.FilePath, rename.NewFilePath));
         Assert.Null(parser.Parse("N\t9\t0\t99\tmv\t/no-first-half"));
 
@@ -119,13 +121,17 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         {
             Assert.Equal("attached", monitor.GetStatistics().KernelProbeStatus);
             string dir = Directory.CreateTempSubdirectory("ebpf_").FullName;
-            // Another process: the probes skip the SIEM's own pid on purpose.
-            await Sh($"echo data > {dir}/report.docx && mv {dir}/report.docx {dir}/report.docx.locked && chmod 4755 {dir}/report.docx.locked && rm {dir}/report.docx.locked");
+            // Another process: the probes skip the SIEM's own pid on purpose. The paths are longer than bpftrace's
+            // default 64-byte strings, so the .locked extension is only seen with the raised limit.
+            string deep = $"{dir}/{new string('q', 100)}";
+            string beyond = $"{deep}/{new string('z', 100)}";   // > 199 bytes: reported as truncated
+            await Sh($"mkdir {deep} && echo data > {deep}/report.docx && mv {deep}/report.docx {deep}/report.docx.locked && chmod 4755 {deep}/report.docx.locked && rm {deep}/report.docx.locked && touch {beyond}");
 
             var alerts = await WaitFor(() => monitor.GetRecentTamperingAlerts(50), a => a.Any(e => e.MitreTechniqueId == "T1486") && a.Any(e => e.MitreTechniqueId == "T1548.001"), assert: false);
             var st = monitor.GetStatistics();
             output.WriteLine($"kernel probe status={st.KernelProbeStatus} received={st.KernelEventsReceived} lost={st.KernelEventsLost} total={st.TotalFileEventsCaptured} alerts={string.Join(" | ", alerts.Select(e => $"{e.MitreTechniqueId} {e.ProcessName} {e.FilePath} -> {e.DestinationPath}"))}");
-            Assert.Contains(alerts, e => e.MitreTechniqueId == "T1486" && e.DestinationPath == $"{dir}/report.docx.locked" && e.ProcessName == "mv");
+            Assert.Contains(alerts, e => e.MitreTechniqueId == "T1486" && e.DestinationPath == $"{deep}/report.docx.locked" && e.ProcessName == "mv");
+            Assert.True((await WaitFor(monitor.GetStatistics, s => s.TruncatedPathEvents >= 1, assert: false)).TruncatedPathEvents >= 1);
             Assert.Contains(alerts, e => e.MitreTechniqueId == "T1548.001" && e.ProcessName == "chmod");
             Assert.True(monitor.GetStatistics().KernelEventsReceived >= 4);
         }
