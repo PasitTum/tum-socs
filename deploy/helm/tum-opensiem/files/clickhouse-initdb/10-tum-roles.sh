@@ -21,13 +21,17 @@ lit() {
   printf "'%s'" "$1"
 }
 
-q "CREATE SETTINGS PROFILE IF NOT EXISTS tum_hunter_ro_profile SETTINGS
-     readonly = 1,
+# use_skip_indexes_if_final lets FINAL hunts use the payload n-gram index (duplicates are identical ledger replays,
+# so skipping a granule never hides a newer row). It must be here: readonly=1 rejects a per-query SETTINGS change.
+HUNTER_SETTINGS="readonly = 1,
      max_execution_time = 15,
      max_rows_to_read = 5000000,
      max_memory_usage = 2147483648,
      max_concurrent_queries_for_user = 2,
-     do_not_merge_across_partitions_select_final = 1;"
+     do_not_merge_across_partitions_select_final = 1,
+     use_skip_indexes_if_final = 1"
+q "CREATE SETTINGS PROFILE IF NOT EXISTS tum_hunter_ro_profile SETTINGS ${HUNTER_SETTINGS};"
+q "ALTER SETTINGS PROFILE tum_hunter_ro_profile SETTINGS ${HUNTER_SETTINGS};"   # an existing volume gets the current list
 q "CREATE QUOTA IF NOT EXISTS tum_hunter_ro_quota FOR INTERVAL 1 minute MAX queries = 120, read_rows = 100000000;"
 
 if [ -n "${CLICKHOUSE_HUNTER_PASSWORD:-}" ]; then

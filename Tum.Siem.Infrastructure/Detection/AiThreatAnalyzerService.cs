@@ -755,6 +755,31 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     /// A provider outside loopback and private networks must be reached over https, and data may only go to it once a
     /// PDPA section 28/29 basis is recorded for the transfer (fail closed: 400 for http, 503 without a basis).
     /// </summary>
+    /// <summary>
+    /// Set on a provider request whose configuration does not permit public egress (no https, or no recorded transfer
+    /// basis): the connection must reach a loopback or private address, whatever the name resolves to at that moment.
+    /// </summary>
+    public static readonly HttpRequestOptionsKey<bool> LocalOnlyOption = new("tum.ai.local-only");
+
+    /// <summary>
+    /// Connection-time check (the SSRF handler calls it for each resolved address): a local-only request may not reach a
+    /// public address. This binds the egress gate to the address actually connected, not to an earlier DNS answer.
+    /// </summary>
+    public static bool AllowsConnection(HttpRequestMessage? request, IPAddress address)
+    {
+        if (request == null || !request.Options.TryGetValue(LocalOnlyOption, out bool localOnly) || !localOnly)
+        {
+            return true;
+        }
+
+        var a = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        return IPAddress.IsLoopback(a) || AiNetworkPolicy.IsPrivate(a);
+    }
+
+    /// <summary>Whether this configuration may send data to a public address: https and a recorded transfer basis.</summary>
+    private static bool PermitsPublicEgress(PersistedAiConfig config)
+        => config.BaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(config.CrossBorderBasis);
+
     private void EnsureEgressAllowed(PersistedAiConfig config)
     {
         if (IsLocal(config.BaseUrl))
@@ -1001,6 +1026,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         CancellationToken cancellationToken)
     {
         using var request = BuildProviderHttpRequest(config, endpoint, systemPrompt, userPrompt, maxTokens);
+        if (!PermitsPublicEgress(config))
+        {
+            request.Options.Set(LocalOnlyOption, true);   // enforced at connect time against the address actually used
+        }
+
         var client = _httpClientFactory.CreateClient(HttpClientName);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

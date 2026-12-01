@@ -26,7 +26,7 @@ public sealed class ClickHouseHunterIsolationTests
         string script = File.ReadAllText(Find("deploy", "helm", "tum-opensiem", "files", "clickhouse-initdb", "10-tum-roles.sh"));
 
         Assert.DoesNotContain("\r\n", script, StringComparison.Ordinal);   // runs in a Linux container
-        foreach (string limit in new[] { "readonly = 1", "max_execution_time = 15", "max_rows_to_read = 5000000", "max_memory_usage = 2147483648", "max_concurrent_queries_for_user = 2" })
+        foreach (string limit in new[] { "readonly = 1", "max_execution_time = 15", "max_rows_to_read = 5000000", "max_memory_usage = 2147483648", "max_concurrent_queries_for_user = 2", "use_skip_indexes_if_final = 1" })
         {
             Assert.Contains(limit, script, StringComparison.Ordinal);
         }
@@ -35,6 +35,7 @@ public sealed class ClickHouseHunterIsolationTests
         Assert.NotEmpty(hunterGrants);
         Assert.All(hunterGrants, g => Assert.Equal("SELECT", g.Groups[1].Value.Trim()));   // nothing but SELECT
         Assert.Contains("ALTER QUOTA tum_hunter_ro_quota TO tum_hunter_ro;", script, StringComparison.Ordinal);
+        Assert.Contains("ALTER SETTINGS PROFILE tum_hunter_ro_profile SETTINGS ${HUNTER_SETTINGS};", script, StringComparison.Ordinal);   // existing volumes
     }
 
     private static string Find(params string[] parts)

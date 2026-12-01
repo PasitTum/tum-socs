@@ -163,9 +163,9 @@ namespace Tum.Trust.Security.Tests
                 " AND timestamp >= {r_from:DateTime64(3, 'UTC')}" +
                 " AND timestamp <= {r_to:DateTime64(3, 'UTC')}" +
                 " AND category = {r_category:String}";
-            Assert.Equal($"SELECT count() FROM siem.events FINAL WHERE {expectedWhere} SETTINGS use_skip_indexes_if_final = 1 FORMAT TabSeparated", countSql);
+            Assert.Equal($"SELECT count() FROM siem.events FINAL WHERE {expectedWhere} FORMAT TabSeparated", countSql);
             Assert.StartsWith("SELECT log_id, timestamp,", rowsSql);
-            Assert.EndsWith($" FROM siem.events FINAL WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 SETTINGS use_skip_indexes_if_final = 1 FORMAT JSONEachRow", rowsSql);
+            Assert.EndsWith($" FROM siem.events FINAL WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
 
             string decoded = Uri.UnescapeDataString(rowsUrl);
             Assert.StartsWith("http://clickhouse:8123/?readonly=1&", decoded);
