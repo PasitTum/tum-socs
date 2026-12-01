@@ -113,6 +113,12 @@ namespace Tum.Trust.Security.Infrastructure.Query
             QueryField.LogId => "log_id",
             QueryField.StatusCode => "status_code",
             QueryField.Payload => "payload_sanitized",
+            // Map lookups return '' for a missing key, like the ifNull columns above. Keys are fixed literals.
+            QueryField.ParentImage => "attributes['ParentImage']",
+            QueryField.Image => "attributes['Image']",
+            QueryField.DestinationIp => "attributes['DestinationIp']",
+            QueryField.DestinationPort => "attributes['DestinationPort']",
+            QueryField.BytesReceived => "attributes['BytesReceived']",
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, null)
         };
 

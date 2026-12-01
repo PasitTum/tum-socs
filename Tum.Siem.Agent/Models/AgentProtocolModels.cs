@@ -210,6 +210,12 @@ public sealed record AgentProcessItem
     public int Pid { get; init; }
     public string Name { get; init; } = string.Empty;
     public double WorkingSetMb { get; init; }
+
+    /// <summary>Parent process id where the platform exposes it (Linux /proc); null otherwise.</summary>
+    public int? ParentPid { get; init; }
+
+    /// <summary>Parent process name, when the parent was alive in the same snapshot.</summary>
+    public string? ParentName { get; init; }
 }
 
 /// <summary>

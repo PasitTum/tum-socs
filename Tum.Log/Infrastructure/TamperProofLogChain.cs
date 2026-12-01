@@ -793,6 +793,19 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 Number(l.TimestampUtc.UtcTicks);
             }
 
+            // Structured attributes are sealed only when present, so entries without them (every entry written
+            // before attributes existed) keep their v2 hash. Ordinal key order makes the payload deterministic.
+            if (entry.Attributes is { Count: > 0 } attributes)
+            {
+                Field("attributes");
+                Number(attributes.Count);
+                foreach (var (key, value) in attributes.OrderBy(a => a.Key, StringComparer.Ordinal))
+                {
+                    Field(key);
+                    Field(value);
+                }
+            }
+
             Field(entry.PreviousEntryHash);
             return sb.ToString();
         }
