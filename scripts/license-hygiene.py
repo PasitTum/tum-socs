@@ -33,9 +33,11 @@ BANNED_TEXT = [
     # [\s*#/]+ lets the phrase wrap across comment lines (" * ", "# ", "// ").
     (re.compile(r"GNU General Public[\s*#/]+License[\s*#/]*(\(version 2\)|,?[\s*#/]*version 2)(?![\s*#/,]*(or|\.\d))", re.I), "GPLv2-only license header"),
 ]
-WAZUH_XML = re.compile(r"<group\s+name=\"[^\"]*\"\s*>.*?<(rule\s+id=|decoder\s+name=)", re.I | re.S)
+# Grouped rules (<group><rule id=...>) and decoders, which Wazuh also writes standalone.
+WAZUH_XML = re.compile(r"<group\s+name=\"[^\"]*\"\s*>.*?<rule\s+id=|<decoder\s+name=", re.I | re.S)
 WAZUH_NAME = re.compile(r"wazuh", re.I)
-IMAGE_LINE = re.compile(r"^\s*(?:image:|FROM)\s+(\S+)", re.I | re.M)
+# FROM may carry options (--platform=...) before the image.
+IMAGE_LINE = re.compile(r"^\s*(?:image:|FROM)\s+(?:--\S+\s+)*([^\s-]\S*)", re.I | re.M)
 PACKAGE_REF = re.compile(r"<PackageReference\s+Include=\"([^\"]+)\"", re.I)
 SIGMAHQ_DERIVED = re.compile(r"github\.com/SigmaHQ|\bSigmaHQ\b|^license:\s*DRL", re.I | re.M)
 
@@ -56,6 +58,12 @@ def read_text(path: pathlib.Path) -> str | None:
     if b"\0" in data[:8192]:
         return None  # binary
     return data.decode("utf-8", errors="replace")
+
+
+def yaml_value(text: str, key: str) -> str:
+    """The scalar on a top-level `key:` line, unquoted; empty when absent or blank (a value on the next line is not one)."""
+    m = re.search(rf"^{key}:[ \t]*([^\n#]*)", text, re.M)
+    return m.group(1).strip().strip("'\"").strip() if m else ""
 
 
 def check(root: pathlib.Path, files: list[str]) -> list[str]:
@@ -93,10 +101,12 @@ def check(root: pathlib.Path, files: list[str]) -> list[str]:
 
         if name.startswith("rules/") and name.endswith((".yml", ".yaml")) and SIGMAHQ_DERIVED.search(text):
             derived_rules += 1
-            if not re.search(r"^author:\s*\S", text, re.M):
+            if not yaml_value(text, "author"):
                 errors.append(f"{rel}: SigmaHQ-derived rule without an author line (DRL 1.1 requires attribution)")
-            if not re.search(r"^license:\s*DRL", text, re.I | re.M):
+            if yaml_value(text, "license") != "DRL-1.1":
                 errors.append(f"{rel}: SigmaHQ-derived rule without 'license: DRL-1.1'")
+            if not re.search(r"^references:[ \t]*\r?\n(?:[ \t]*#.*\n)*[ \t]+-[ \t]*\S", text, re.M):
+                errors.append(f"{rel}: SigmaHQ-derived rule without a source rule under 'references' (DRL 1.1)")
 
     if derived_rules:
         notices = read_text(root / "THIRD_PARTY_NOTICES.md") or ""
@@ -112,6 +122,12 @@ def self_test() -> None:
         "src/Spdx.cs": "// SPDX-License-Identifier: GPL-2.0-only\n",
         "src/OrLater.cs": "// SPDX-License-Identifier: GPL-2.0-or-later\n",
         "ruleset/0010-rules.xml": "<group name=\"syslog,\">\n  <rule id=\"1002\" level=\"2\">\n",
+        "ruleset/0020-decoders.xml": "<decoder name=\"custom\"><prematch>example</prematch></decoder>\n",
+        "deploy/Dockerfile": "FROM --platform=linux/amd64 wazuh/wazuh-manager:4.9.0\nFROM mcr.microsoft.com/dotnet/aspnet:8.0\n",
+        "rules/web/no-ref.yml": "title: n\nid: 3\nauthor: Example\nlicense: DRL-1.1\ndescription: from SigmaHQ\n",
+        "rules/web/empty-author.yml": "title: e\nid: 4\nauthor:\nlicense: DRL-1.1\nreferences:\n  - https://github.com/SigmaHQ/sigma\n",
+        "rules/web/bad-license.yml": "title: b\nid: 5\nauthor: Example\nlicense: DRL-invalid\nreferences:\n  - https://github.com/SigmaHQ/sigma\n",
+        "rules/web/quoted.yml": "title: q\nid: 6\nauthor: Example\nlicense: \"DRL-1.1\"\nreferences:\n  - https://github.com/SigmaHQ/sigma\n",
         "app/App.csproj": "<PackageReference Include=\"Wazuh.Client\" Version=\"1.0\" />\n<PackageReference Include=\"Npgsql\" Version=\"8\" />\n",
         "web/package.json": json.dumps({"dependencies": {"react": "19", "wazuh-api": "1"}}),
         "deploy/docker-compose.yml": "services:\n  m:\n    image: wazuh/wazuh-manager:4.9.0\n  c:\n    image: clickhouse/clickhouse-server:24.3\n",
@@ -128,9 +144,12 @@ def self_test() -> None:
         for expected in ["src/Copied.c:1: Wazuh copyright", "src/Copied.c:2: GPLv2-only", "src/Spdx.cs:1: GPL-2.0-only",
                          "ruleset/0010-rules.xml: Wazuh-format", "banned NuGet package Wazuh.Client", "banned npm package wazuh-api",
                          "banned container image wazuh/wazuh-manager", "derived.yml: SigmaHQ-derived rule without an author",
-                         "derived.yml: SigmaHQ-derived rule without 'license", "no Detection Rule License"]:
+                         "derived.yml: SigmaHQ-derived rule without 'license", "no Detection Rule License",
+                         "0020-decoders.xml: Wazuh-format", "deploy/Dockerfile: banned container image wazuh/wazuh-manager",
+                         "no-ref.yml: SigmaHQ-derived rule without a source rule", "empty-author.yml: SigmaHQ-derived rule without an author",
+                         "bad-license.yml: SigmaHQ-derived rule without 'license"]:
             assert expected in joined, f"self-test: missing '{expected}' in:\n{joined}"
-        for clean in ["Ok.cs", "OrLater.cs", "original.yml", "Npgsql", "clickhouse"]:
+        for clean in ["Ok.cs", "OrLater.cs", "original.yml", "Npgsql", "clickhouse", "quoted.yml", "dotnet/aspnet"]:
             assert clean not in joined, f"self-test: false positive on {clean}:\n{joined}"
 
         # A properly attributed derived rule passes once the notice has a DRL section.
