@@ -69,6 +69,9 @@ public sealed class OtProtocolLogDecoderTests
     [InlineData("\"Infinity\"")]
     [InlineData("1e999")]
     [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("false")]   // a boolean is not a reading: never 0
+    [InlineData("true")]
     public void An_Unreadable_Value_Is_Left_Out_Never_Zero(string value)
     {
         var entry = Decode(Record("modbus", "3", "40001", "temp_c", value));
@@ -79,13 +82,16 @@ public sealed class OtProtocolLogDecoderTests
     }
 
     [Fact]
-    public void A_Missing_Value_Is_Null_Without_A_Quality_Flag_And_A_Zero_Stays_Zero()
+    public void An_Absent_Value_Is_Unreadable_And_A_Real_Zero_Stays_Zero()
     {
-        var missing = Decode(Record("modbus", "3", "40001", "temp_c", "null"));
+        string absent = Record("modbus", "3", "40001", "temp_c", "1").Replace(",\"metric_value\":1", string.Empty, StringComparison.Ordinal);
+        var missing = Decode(absent);
         Assert.False(missing.Attributes!.ContainsKey(OtFields.MetricValue));
-        Assert.False(missing.Attributes.ContainsKey(OtFields.MetricQuality));
+        Assert.Equal("unreadable", missing.Attributes[OtFields.MetricQuality]);
 
-        Assert.Equal("0", Decode(Record("modbus", "3", "40001", "temp_c", "\"0\"")).Attributes![OtFields.MetricValue]);
+        var zero = Decode(Record("modbus", "3", "40001", "temp_c", "0"));
+        Assert.Equal("0", zero.Attributes![OtFields.MetricValue]);
+        Assert.False(zero.Attributes.ContainsKey(OtFields.MetricQuality));
     }
 
     [Fact]
@@ -159,7 +165,7 @@ public sealed class OtProtocolLogDecoderTests
             var sigma = new SigmaRuleEngine();
             var pipeline = new EventIngestionPipeline(engine, sigma, new DynamicRiskEngine(), new ThreatAnalyticsEngine(storage, sigma, null, tumOptions),
                 new AlertDispatcher(Array.Empty<AlertChannelConfig>()), Options.Create(new SiemServerOptions { StorageDirectory = dir }),
-                NullLogger<EventIngestionPipeline>.Instance, otTelemetry: store);
+                NullLogger<EventIngestionPipeline>.Instance, otTelemetry: store, piiSanitizer: pii);
             await body(pipeline, dir);
         }
         finally
@@ -189,7 +195,7 @@ public sealed class OtProtocolLogDecoderTests
 
             Assert.Equal("Telemetry", sampled.SeverityBand);
             Assert.Empty(sampled.TamperProofHash);
-            Assert.Same(sample, Assert.Single(store.Samples));
+            Assert.Equal(sample.LogId, Assert.Single(store.Samples).LogId);
             Assert.NotEmpty(sealedWrite.TamperProofHash);
 
             string ledger = LedgerText(dir);
@@ -226,6 +232,16 @@ public sealed class OtProtocolLogDecoderTests
         await WithPipeline(new FakeOtStore { IsEnabled = false }, async (pipeline, _) =>
             Assert.NotEmpty((await pipeline.IngestAsync(Decode(Record("modbus", "3", "40001", "temp_c", "4.2")))).TamperProofHash));
 
+        // A caller-supplied sample name on structured ingest proves nothing: it is sealed like any event.
+        var forged = new FakeOtStore();
+        await WithPipeline(forged, async (pipeline, dir) =>
+        {
+            var entry = new TumLogEntry { EventName = OtEventNames.TelemetrySample, PayloadSanitized = "not from the collector" };
+            Assert.NotEmpty((await pipeline.IngestAsync(entry)).TamperProofHash);
+            Assert.Empty(forged.Samples);
+            Assert.Contains(entry.LogId, LedgerText(dir), StringComparison.Ordinal);
+        });
+
         var full = new FakeOtStore { Full = true };
         await WithPipeline(full, async (pipeline, _) =>
         {
@@ -237,10 +253,24 @@ public sealed class OtProtocolLogDecoderTests
     }
 
     [Fact]
+    public async Task Sample_Text_Is_Pii_Masked_Before_It_Is_Queued()
+    {
+        var store = new FakeOtStore();
+        await WithPipeline(store, async (pipeline, _) =>
+        {
+            await pipeline.IngestAsync(Decode(Record("mqtt", "PUBLISH", "users/alice@example.com/temp", "temp_c", "21.5")));
+
+            var queued = Assert.Single(store.Samples);
+            Assert.DoesNotContain("alice@example.com", queued.Attributes![OtFields.RegisterOrTopic], StringComparison.Ordinal);
+            Assert.Equal("21.5", queued.Attributes[OtFields.MetricValue]);
+        });
+    }
+
+    [Fact]
     public void The_Ot_Table_Is_Partitioned_Daily_With_A_90_Day_Ttl_And_Compression_Codecs()
     {
         string sql = ClickHouseOtTelemetryStore.SchemaSql("tum_siem");
-        foreach (string part in new[] { "tum_siem.ot_telemetry_metrics", "ENGINE = MergeTree", "PARTITION BY toDate(timestamp)", "INTERVAL 90 DAY", "CODEC(Delta, ZSTD)", "metric_value Nullable(Float64)" })
+        foreach (string part in new[] { "tum_siem.ot_telemetry_metrics", "ENGINE = MergeTree", "PARTITION BY toDate(timestamp)", "INTERVAL 90 DAY", "CODEC(Delta, ZSTD)", "metric_value Nullable(Float64)", "non_replicated_deduplication_window" })
         {
             Assert.Contains(part, sql, StringComparison.Ordinal);
         }
@@ -264,12 +294,20 @@ public sealed class OtProtocolLogDecoderTests
         var pending = new List<TumLogEntry>();
         await store.FlushOnceAsync(pending, CancellationToken.None);
         Assert.Equal(2, pending.Count);   // kept for the retry
+        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40003", "late", "1"))));   // arrives between attempts
 
         status = HttpStatusCode.OK;
         await store.FlushOnceAsync(pending, CancellationToken.None);
         Assert.Empty(pending);
 
-        var (url, body) = posted[^1];
+        // The retry is the failed batch, unchanged, with the same token; the late sample follows in its own batch.
+        Assert.Equal(3, posted.Count);
+        Assert.Equal(posted[0], posted[1]);
+        Assert.Contains("insert_deduplication_token=", posted[1].Url, StringComparison.Ordinal);
+        Assert.Contains("\"late\"", posted[2].Body, StringComparison.Ordinal);
+        Assert.NotEqual(posted[1].Url, posted[2].Url);
+
+        var (url, body) = posted[1];
         Assert.Contains("INSERT INTO tum_siem.ot_telemetry_metrics FORMAT JSONEachRow", Uri.UnescapeDataString(url), StringComparison.Ordinal);
         string[] rows = body.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(2, rows.Length);

@@ -240,13 +240,18 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         /// <summary>The configured database (tables beside the log table live here).</summary>
         public string Database => _options.Database;
 
-        /// <summary>Inserts JSONEachRow <paramref name="rows"/> into <paramref name="table"/> of the configured database.</summary>
-        public async Task InsertJsonEachRowAsync(string table, string rows, CancellationToken cancellationToken = default)
+        /// <summary>
+        /// Inserts JSONEachRow <paramref name="rows"/> into <paramref name="table"/> of the configured database. With a
+        /// <paramref name="deduplicationToken"/>, a retry of an insert ClickHouse already committed is dropped (the table
+        /// needs a deduplication window).
+        /// </summary>
+        public async Task InsertJsonEachRowAsync(string table, string rows, CancellationToken cancellationToken = default, string? deduplicationToken = null)
         {
             ValidateIdentifier(table, nameof(table));
             ValidateTransportSecurity(_options);
             string insertQuery = $"INSERT INTO {_options.Database}.{table} FORMAT JSONEachRow";
-            string requestUrl = $"{_options.EndpointUri.TrimEnd('/')}/?query={Uri.EscapeDataString(insertQuery)}";
+            string requestUrl = $"{_options.EndpointUri.TrimEnd('/')}/?query={Uri.EscapeDataString(insertQuery)}" +
+                (deduplicationToken == null ? string.Empty : $"&insert_deduplication_token={Uri.EscapeDataString(deduplicationToken)}");
 
             using var content = new StringContent(rows, Encoding.UTF8, "application/json");
             var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken).ConfigureAwait(false);

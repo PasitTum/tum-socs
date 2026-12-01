@@ -35,6 +35,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly IBehavioralAnalyzer? _behavior;
     private readonly ICanaryTokenService? _canaries;
     private readonly IOtTelemetryStore? _otTelemetry;
+    private readonly Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? _pii;
 
     public EventIngestionPipeline(
         ITumLogEngine engine,
@@ -48,9 +49,11 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         IdentityRiskScorer? identityRisk = null,
         IBehavioralAnalyzer? behavior = null,
         ICanaryTokenService? canaries = null,
-        IOtTelemetryStore? otTelemetry = null)
+        IOtTelemetryStore? otTelemetry = null,
+        Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? piiSanitizer = null)
     {
         _otTelemetry = otTelemetry;
+        _pii = piiSanitizer;
         _identityRisk = identityRisk;
         _behavior = behavior;
         _canaries = canaries;
@@ -196,18 +199,31 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
     /// <summary>
     /// An OT telemetry sample goes to the columnar OT store instead of the ledger when one is configured (writes,
-    /// setpoints and door states are never routed). A full buffer drops the sample and says so, rather than pushing
-    /// a 1-10 Hz stream onto the ledger's fsync. Null when the entry is not routed.
+    /// setpoints and door states are never routed). Only a sample this process decoded from a raw collector record
+    /// qualifies: a caller-supplied event name on structured ingest is sealed as usual. Text fields are PII-masked
+    /// first (the ledger path would have masked them). A full buffer drops the sample and says so, rather than pushing
+    /// a 1-10 Hz stream onto the ledger's fsync. "Telemetry" means queued, not yet persisted. Null when not routed.
     /// </summary>
     private IngestLogResponse? TryRouteTelemetry(TumLogEntry entry)
     {
-        if (_otTelemetry is not { IsEnabled: true } ||
-            !string.Equals(entry.EventName, Tum.Log.Infrastructure.Decoders.OtEventNames.TelemetrySample, StringComparison.Ordinal))
+        if (_otTelemetry is not { IsEnabled: true } || _pii == null || !Tum.Log.Core.Models.OtSampleProvenance.IsDecodedSample(entry))
         {
             return null;
         }
 
-        bool stored = _otTelemetry.TryAppend(entry);
+        var masked = new TumLogEntry
+        {
+            LogId = entry.LogId,
+            TimestampUtc = entry.TimestampUtc,
+            EventName = entry.EventName,
+            ClientIp = entry.ClientIp,
+            // The value is already a validated number; masking applies to the free-text fields (topic, device, zone...).
+            Attributes = entry.Attributes?.ToDictionary(
+                a => a.Key,
+                a => string.Equals(a.Key, Tum.Log.Infrastructure.Decoders.OtFields.MetricValue, StringComparison.OrdinalIgnoreCase) ? a.Value : _pii.SanitizeText(a.Value).SanitizedText,
+                StringComparer.OrdinalIgnoreCase)
+        };
+        bool stored = _otTelemetry.TryAppend(masked);
         return new IngestLogResponse
         {
             LogId = entry.LogId,
