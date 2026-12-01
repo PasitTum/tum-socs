@@ -42,7 +42,7 @@ public sealed class OtBaselinePersistence : BackgroundService
                 _detector.Load(baselines);
             }
         }
-        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or InvalidOperationException)
+        catch (Exception ex) when (ex is not OperationCanceledException)   // incl. ControlPlanePersistenceException: never stops the host
         {
             _logger.LogWarning(ex, "OT drift baselines could not be loaded; devices relearn");
         }
@@ -64,7 +64,7 @@ public sealed class OtBaselinePersistence : BackgroundService
                 File.Move(_file + ".tmp", _file, overwrite: true);
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is not OperationCanceledException)   // a store outage is logged and retried next tick
         {
             _logger.LogWarning(ex, "OT drift baselines could not be saved");
         }

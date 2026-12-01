@@ -104,6 +104,49 @@ public sealed class OtDriftDetectorTests
         Assert.Equal("door-then-drift", Assert.Single(alerts).Kind);
     }
 
+    [Fact]
+    public void A_Changed_Value_Against_A_Constant_Baseline_Is_Drift_On_The_Third_Sample()
+    {
+        var d = Detector();
+        for (int i = 0; i < 30; i++)
+        {
+            d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc-07", "temp_c", 4, OnShift.AddSeconds(i)));
+        }
+
+        Assert.Empty(d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc-07", "temp_c", 4, OnShift.AddMinutes(1))));          // same value: in range
+        Assert.Empty(d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc-07", "temp_c", 9, OnShift.AddMinutes(2))));
+        Assert.Empty(d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc-07", "temp_c", 9, OnShift.AddMinutes(2).AddSeconds(1))));
+        var alert = Assert.Single(d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc-07", "temp_c", 9, OnShift.AddMinutes(2).AddSeconds(2))));
+        Assert.Contains("constant baseline", alert.Summary, StringComparison.Ordinal);
+        Assert.Equal(4, d.Baselines().Single().Mean);   // the changed values did not teach the baseline
+    }
+
+    [Fact]
+    public void Only_The_Door_Opening_Starts_The_Door_Window_And_Outdoor_Temp_Is_Not_A_Door()
+    {
+        var d = Detector();
+        Learn(d, 60, OnShift);
+        d.Observe(Ot("OT.TELEMETRY.SAMPLE", "door-1", "door_open", 1, OnShift.AddMinutes(1)));
+        d.Observe(Ot("OT.TELEMETRY.SAMPLE", "door-1", "door_open", 1, OnShift.AddMinutes(21)));   // still open, not a new opening
+        d.Observe(Ot("OT.TELEMETRY.SAMPLE", "door-1", "door_open", 0, OnShift.AddMinutes(22)));
+        var alerts = Enumerable.Range(0, 3).SelectMany(i => d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc-07", "temp_c", 9, OnShift.AddMinutes(23).AddSeconds(i)))).ToList();
+        Assert.Equal("drift", Assert.Single(alerts).Kind);   // the opening was 22 min earlier, outside the 15 min window
+
+        var e = Detector();
+        Learn(e, 60, OnShift);
+        e.Observe(Ot("OT.TELEMETRY.SAMPLE", "wx-1", "outdoor_temp", 25, OnShift.AddMinutes(1)));   // a temperature, must not open the zone
+        Assert.Single(Enumerable.Range(0, 3).SelectMany(i => e.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc-07", "temp_c", 9, OnShift.AddMinutes(2).AddSeconds(i)))));
+    }
+
+    [Fact]
+    public void Baselines_With_Separators_In_Names_Do_Not_Collide()
+    {
+        var d = Detector();
+        d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc|temp", "c", 1, OnShift));
+        d.Observe(Ot("OT.TELEMETRY.SAMPLE", "plc", "temp|c", 2, OnShift));
+        Assert.Equal(2, d.Baselines().Count);
+    }
+
     [Theory]
     [InlineData("OT.COMMAND.WRITE")]
     [InlineData("OT.SETPOINT.CHANGE")]
