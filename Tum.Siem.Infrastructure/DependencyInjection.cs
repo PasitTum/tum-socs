@@ -269,6 +269,7 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<EndpointDepthService>>(),
             sp.GetService<IEbpfFileTracingService>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IEvidenceCitationVerifier>(sp => new EvidenceCitationVerifier.Service(sp.GetRequiredService<ILogQueryStore>()));
         services.AddSingleton<IThreatHuntingService>(sp => new ThreatHuntingService(
             sp.GetRequiredService<ITamperProofLogStorage>(),
             sp.GetRequiredService<ISigmaRuleEngine>(),
