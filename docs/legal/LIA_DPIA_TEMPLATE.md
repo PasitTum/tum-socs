@@ -49,7 +49,7 @@ Systems monitored, data categories, volume, data flow (collector → SIEM → st
 
 ### B3. Breach readiness
 
-Who decides within 72 hours whether a breach must be reported to the PDPC (section 37(4)), and whether affected people must be told because the risk is high; where the incident record is kept.
+Who decides whether a breach must be reported to the PDPC, and who sends the notification without delay and, where feasible, within 72 hours of becoming aware of it (section 37(4)), and whether affected people must be told because the risk is high; where the incident record is kept.
 
 ### B4. Sign-off
 

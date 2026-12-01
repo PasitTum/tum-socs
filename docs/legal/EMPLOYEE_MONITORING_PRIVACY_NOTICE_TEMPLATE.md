@@ -19,6 +19,8 @@ To protect our systems, data and staff against cyber attacks, fraud and data lea
 - Legitimate interests in securing our systems (PDPA section 24(5)). Our legitimate interest assessment is available on request.
 - Legal obligations (PDPA section 24(6)) where the law requires us to keep or report data.
 
+[Keep if any data is required by law or by your employment contract (PDPA section 23(2)):] You must provide [which data] because [the law or contract term]. If you do not, [the consequence, for example: we cannot give you access to company systems].
+
 We do not use monitoring data to evaluate work performance or for purposes unrelated to security, except where the law requires it.
 
 ### 3. What we collect
@@ -32,7 +34,7 @@ Keep only the rows that match your configuration:
 | Network metadata | IP addresses, ports, domain names queried, connection times | network sensors, firewalls |
 | Application security events | requests to protected applications, AI-assistant prompts flagged as risky (hashes or redacted previews) | application SDKs |
 
-We do not intentionally collect message contents, and the platform redacts known personal data patterns (for example national ID and card numbers) before storage. Sensitive data under PDPA section 26 is not a monitoring target.
+We do not intentionally collect message contents. [Keep only if automatic PII masking is enabled for this deployment; administrators can turn it off, so confirm the setting before issuing this notice:] The platform redacts known personal data patterns (for example national ID and card numbers) before storage. Sensitive data under PDPA section 26 is not a monitoring target.
 
 ### 4. How long we keep it
 

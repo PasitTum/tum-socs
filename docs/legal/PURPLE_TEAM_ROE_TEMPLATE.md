@@ -1,10 +1,10 @@
 # Purple Team Rules of Engagement (RoE) & Written Authorization — Template
 
-> **Template, not legal advice.** Have Thai counsel review the completed document before any exercise. Prepare a Thai-language counterpart for signature where the authorizing organization requires it.
+> **Template, not legal advice.** Have Thai counsel review the completed document before any exercise. Prepare a Thai-language counterpart for signature.
 
 Attack simulation against systems you are not authorized to access can be an offence under the Thai Computer Crime Act B.E. 2550 (2007, as amended B.E. 2560): sections 5–8 (accessing a computer system or data protected by access measures, disclosing those measures, intercepting data), sections 9–10 (damaging or altering data, disrupting a computer system), section 12 (aggravated cases, including systems tied to national security or critical services) and section 13 (distributing tools made for these offences). This RoE is the written authorization that makes each listed activity *authorized*. Anything not listed is out of scope.
 
-No exercise starts until sections 1–8 are complete and section 9 is signed.
+No exercise starts until sections 1–7 and the clean-up plan (8a) are complete and section 9 is signed. The removal confirmation (8b) is completed after the window closes.
 
 ## 1. Parties
 
@@ -56,7 +56,9 @@ Synthetic payloads only: exercise traffic is tagged `[SYNTHETIC]` so it is disti
 
 ## 8. Clean-up
 
-List every account, implant, rule change or file created during the exercise and confirm its removal at the end of the window.
+**8a. Clean-up plan (before the start).** List every account, implant, rule change or file the exercise may create, and who removes each one.
+
+**8b. Removal confirmation (after the window).** Confirm that each item in 8a, and anything else the exercise created, was removed. Signed by the red team lead and the system owner, with the date.
 
 ## 9. Signatures
 
