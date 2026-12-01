@@ -210,6 +210,15 @@ public static class DependencyInjection
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
         services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
             sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
+        services.AddSingleton<IAutonomousHuntService>(sp => new AutonomousHuntService(
+            sp.GetRequiredService<ILogQueryStore>(), sp.GetRequiredService<IContainmentApprovalService>(),
+            Path.Combine(storageDirectory, "hunting", "hunt_runs.jsonl"), logger: sp.GetRequiredService<ILogger<AutonomousHuntService>>()));
+        if (configuration.GetValue("Siem:Hunting:Autonomous:Enabled", true))
+        {
+            var huntInterval = TimeSpan.FromMinutes(Math.Clamp(configuration.GetValue("Siem:Hunting:Autonomous:IntervalMinutes", 15), 1, 1440));
+            services.AddHostedService(sp => new AutonomousHuntWorker(
+                sp.GetRequiredService<IAutonomousHuntService>(), huntInterval, sp.GetRequiredService<ILogger<AutonomousHuntWorker>>()));
+        }
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),

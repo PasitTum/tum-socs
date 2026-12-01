@@ -1,6 +1,6 @@
 # RBAC, Permission Scopes & Tenant Isolation
 
-- **Status:** `IMPLEMENTED` (35 granular permissions, Permission Groups, server/UI gates) · **`PLANNED`** (Multi-Tenant Isolation / `TenantId`)
+- **Status:** `IMPLEMENTED` (36 granular permissions, Permission Groups, server/UI gates) · **`PLANNED`** (Multi-Tenant Isolation / `TenantId`)
 - **Source Reference:** [`Tum.Siem.Domain/Authorization/SiemPermissions.cs`](../../Tum.Siem.Domain/Authorization/SiemPermissions.cs) · `AuthService.cs` · `RbacPermissionsTests.cs`
 
 ---
@@ -11,13 +11,13 @@
 
 | Role | Default Scope & Responsibilities | Default Restrictions (Before Overrides / Groups) |
 | :--- | :--- | :--- |
-| **`Administrator`** | Full grant of all **35** `SiemPermissions` across system configuration, user/group management, OIDC, AI setup, integrations, Sigma rules, and operations. | Protected against self-deletion and deletion/demotion of the last active Administrator (fail-closed `400`). |
-| **`SOCAnalyst`** | Operational monitoring, log ingestion/query, incident triage (`incidents:read/write`), Sigma read/sandbox (`rules:read`), posture scans, agents read, AI analysis (`ai:analyze`). | Default template omits user/group administration, alert channels, system settings, OIDC, AI config, and destructive deletions unless granted via groups/overrides. |
+| **`Administrator`** | Full grant of all **36** `SiemPermissions` across system configuration, user/group management, OIDC, AI setup, integrations, Sigma rules, and operations. | Protected against self-deletion and deletion/demotion of the last active Administrator (fail-closed `400`). |
+| **`SOCAnalyst`** | Operational monitoring, log ingestion/query, incident triage (`incidents:read/write`), Sigma read/sandbox (`rules:read`), posture scans, agents read, AI analysis (`ai:analyze`), autonomous hunts (`hunting:run`). | Default template omits user/group administration, alert channels, system settings, OIDC, AI config, and destructive deletions unless granted via groups/overrides. |
 | **`ComplianceAuditor`** | Read-only radar/logs/incidents/rules/posture + Compliance read (`compliance:read`) + Web Activity Audit read & export (`audit:read`, `audit:export`). | Default template omits log ingestion, settings/rule mutations, infra/connectors, and account management unless an administrator adds explicit overrides or group memberships. |
 
 ---
 
-## 2. Complete 35-Permission Catalog (`SiemPermissions`)
+## 2. Complete 36-Permission Catalog (`SiemPermissions`)
 
 | Module | Permission Code | Default Roles |
 | :--- | :--- | :--- |
@@ -36,6 +36,7 @@
 | | `agents:manage`, `agents:delete` | `Administrator` |
 | **AI Analyzer** | `ai:analyze` | `Administrator`, `SOCAnalyst` |
 | | `ai:configure` | `Administrator` |
+| **Threat Hunting** | `hunting:run` | `Administrator`, `SOCAnalyst` |
 | **Compliance & Audit** | `compliance:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
 | | `compliance:write` | `Administrator` |
 | | `audit:read`, `audit:export` | `Administrator`, `ComplianceAuditor` |
