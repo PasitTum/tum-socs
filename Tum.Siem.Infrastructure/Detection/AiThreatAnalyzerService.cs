@@ -635,7 +635,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             HttpMethod = Check(e.HttpMethod, "httpMethod"),
             RequestPath = Check(e.RequestPath, "requestPath"),
             PayloadSanitized = Check(e.PayloadSanitized, "payloadSanitized")!,
-            TamperProofHash = Check(e.TamperProofHash, "tamperProofHash")
+            TamperProofHash = Check(e.TamperProofHash, "tamperProofHash"),
+            Hostname = Check(e.Hostname, "hostname")
         };
     }
     /// <summary>The event as the model saw it: every field it was sent, for indicator matching.</summary>
@@ -732,7 +733,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         }
 
         string answer = await InvokeProviderAsync(config, HuntQuerySystemPrompt, userPrompt, maxTokensOverride: 400, cancellationToken).ConfigureAwait(false);
-        return huntPseudonyms?.Reidentify(answer) ?? answer;   // the query must search the real values
+        return huntPseudonyms == null ? answer : ReidentifyJsonStrings(answer, huntPseudonyms);   // the query must search the real values
     }
 
     /// <summary>The DSL the model may write and the only output it may give. Nothing here is executed unvalidated.</summary>
@@ -813,6 +814,75 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             RequestPath = e.RequestPath == null ? null : pseudonyms.Text(e.RequestPath),
             PayloadSanitized = pseudonyms.Text(e.PayloadSanitized)
         }).ToList();
+    }
+
+    /// <summary>
+    /// Real values back into a JSON answer's string values, then serialized again, so a restored value with a backslash
+    /// or quote (CORP\alice) is escaped properly. A ```json fence is unwrapped first; an answer that is not JSON is
+    /// returned as it was (the validator rejects it).
+    /// </summary>
+    internal static string ReidentifyJsonStrings(string answer, AiPseudonymizer pseudonyms)
+    {
+        string body = answer.Trim();
+        if (body.StartsWith("```", StringComparison.Ordinal))
+        {
+            int firstNewline = body.IndexOf('\n');
+            int closing = body.LastIndexOf("```", StringComparison.Ordinal);
+            body = firstNewline > 0 && closing > firstNewline ? body[(firstNewline + 1)..closing] : body;
+        }
+
+        System.Text.Json.Nodes.JsonNode? node;
+        try
+        {
+            node = System.Text.Json.Nodes.JsonNode.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return answer;
+        }
+
+        if (node == null)
+        {
+            return answer;
+        }
+
+        Restore(node);
+        return node.ToJsonString();
+
+        void Restore(System.Text.Json.Nodes.JsonNode current)
+        {
+            switch (current)
+            {
+                case System.Text.Json.Nodes.JsonObject obj:
+                    foreach (string key in obj.Select(p => p.Key).ToList())
+                    {
+                        if (obj[key] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue(out string? text))
+                        {
+                            obj[key] = pseudonyms.Reidentify(text);
+                        }
+                        else if (obj[key] is { } child)
+                        {
+                            Restore(child);
+                        }
+                    }
+
+                    break;
+                case System.Text.Json.Nodes.JsonArray array:
+                    for (int i = 0; i < array.Count; i++)
+                    {
+                        if (array[i] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue(out string? text))
+                        {
+                            array[i] = pseudonyms.Reidentify(text);
+                        }
+                        else if (array[i] is { } child)
+                        {
+                            Restore(child);
+                        }
+                    }
+
+                    break;
+            }
+        }
     }
 
     /// <summary>The answer with real values back in place of the tokens (containment targets above all).</summary>
@@ -1954,7 +2024,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private bool IsLocal(string? baseUrl)
         => IsLocalEndpoint(baseUrl) ||
            (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
-            (_networkPolicy.IsAllowlistedHost(uri.DnsSafeHost) || _validatedPrivateHosts.ContainsKey(uri.DnsSafeHost.Trim().TrimEnd('.'))));
+            // Only a name that resolved to private addresses counts (EnsureNetworkAllowed records it): an allowlisted
+            // name that now resolves publicly must pass the https and transfer-basis checks like any public host.
+            _validatedPrivateHosts.ContainsKey(uri.DnsSafeHost.Trim().TrimEnd('.')));
 
     /// <summary>Best-effort locality for a config loaded at start-up (the connection-time policy still decides).</summary>
     private void ClassifySavedDestination(string baseUrl)

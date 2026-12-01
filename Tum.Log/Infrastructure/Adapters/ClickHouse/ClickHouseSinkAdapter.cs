@@ -110,6 +110,13 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             "tamper_proof_hash, previous_entry_hash, merkle_root, correlation_id, standard_action, defense_mode, compliance_flags, attributes";
 
         private const string ClickHouseTimestampFormat = "yyyy-MM-dd HH:mm:ss.fff";
+
+        /// <summary>
+        /// ClickHouse 24.3 ignores skip indexes under FINAL by default. Using them is safe here: rows are a projection of
+        /// the immutable ledger, so the only duplicates FINAL collapses are identical replays, and skipping a granule
+        /// can never hide a newer, different version of a matching row.
+        /// </summary>
+        private const string FinalIndexSettings = "SETTINGS use_skip_indexes_if_final = 1";
         private const string UtcTimestampType = "DateTime64(3, 'UTC')";
 
         private readonly ClickHouseSinkOptions _options;
@@ -310,7 +317,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
     defense_mode LowCardinality(String),
     compliance_flags UInt32,
     attributes Map(String, String),
-    INDEX payload_ngram payload_sanitized TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4
+    INDEX payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (timestamp, log_id);";
@@ -321,12 +328,13 @@ ORDER BY (timestamp, log_id);";
             => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD COLUMN IF NOT EXISTS attributes Map(String, String);";
 
         /// <summary>
-        /// Adds the 3-gram bloom-filter skip index on <c>payload_sanitized</c> to a table created by an earlier version,
+        /// Adds the 3-gram bloom-filter skip index on <c>lowerUTF8(payload_sanitized)</c> (the form payload predicates use,
+        /// so a case-insensitive substring hunt can use it) to a table created by an earlier version,
         /// so hunt queries with substring terms skip granules instead of scanning every payload. It covers parts written
         /// from now on; <c>MATERIALIZE INDEX</c> builds it for older parts and is left to the operator (it rewrites data).
         /// </summary>
         public string GetPayloadIndexMigrationSql()
-            => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD INDEX IF NOT EXISTS payload_ngram payload_sanitized TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4;";
+            => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD INDEX IF NOT EXISTS payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4;";
 
         /// <summary>
         /// Formats a batch of log entries into newline-delimited ClickHouse JSONEachRow format
@@ -419,10 +427,10 @@ ORDER BY (timestamp, log_id);";
             // FINAL: a batch re-sent by the replicator after a crash stays visible twice until ReplacingMergeTree
             // merges it; FINAL collapses rows per (timestamp, log_id) so counts and pages never show duplicates.
             var (countBody, countSummaryRows) = await SendQueryAsync(
-                $"SELECT count() FROM {table} FINAL WHERE {where} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
+                $"SELECT count() FROM {table} FINAL WHERE {where} {FinalIndexSettings} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
             // log_id breaks timestamp ties so pages are stable across separate queries.
             var (rowsBody, _) = await SendQueryAsync(
-                $"SELECT {SelectColumns} FROM {table} FINAL WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} FORMAT JSONEachRow",
+                $"SELECT {SelectColumns} FROM {table} FINAL WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} {FinalIndexSettings} FORMAT JSONEachRow",
                 parameters, cancellationToken).ConfigureAwait(false);
 
             if (!long.TryParse(countBody.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long totalMatched))
