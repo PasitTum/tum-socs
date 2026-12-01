@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Server,
   FileCheck2,
+  Factory,
   Cpu,
   Scale,
   ClipboardList,
@@ -41,6 +42,7 @@ export type ActiveTab =
   | 'posture'
   | 'agents'
   | 'fim'
+  | 'ot'
   | 'ai'
   | 'compliance'
   | 'audit'
@@ -95,6 +97,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'posture', label: t.navPosture, icon: ShieldCheck },
     { id: 'agents', label: t.navAgents, icon: Server },
     { id: 'fim', label: t.navFim, icon: FileCheck2 },
+    { id: 'ot', label: t.navOt, icon: Factory },
     { id: 'ai', label: t.navAi, icon: Cpu },
     { id: 'compliance', label: t.navCompliance, icon: Scale },
     { id: 'audit', label: t.navAudit, icon: ClipboardList },

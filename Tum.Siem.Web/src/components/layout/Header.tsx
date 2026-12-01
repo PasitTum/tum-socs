@@ -105,6 +105,7 @@ export const Header: React.FC<HeaderProps> = ({
     posture: t.postureTitle,
     agents: t.agentsTitle,
     fim: t.fimTitle,
+    ot: t.otTitle,
     ai: t.aiTitle,
     compliance: t.complianceTitle,
     audit: t.auditTitle,

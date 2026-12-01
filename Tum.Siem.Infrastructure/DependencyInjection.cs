@@ -296,6 +296,10 @@ public static class DependencyInjection
             sp.GetService<TimeProvider>()));
         services.AddSingleton<IdentityRiskScorer>();
         services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
+        services.AddSingleton(OtDriftDetector.FromConfiguration(configuration));   // read now: a bad controller IP stops start-up
+        services.AddSingleton<IOtDriftMonitor>(sp => sp.GetRequiredService<OtDriftDetector>());
+        services.AddHostedService(sp => new OtBaselinePersistence(sp.GetRequiredService<OtDriftDetector>(), sp.GetService<IControlPlaneStore>(),
+            Path.Combine(storageDirectory, "ot", "drift_baselines.json"), sp.GetRequiredService<ILogger<OtBaselinePersistence>>()));
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
         services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
