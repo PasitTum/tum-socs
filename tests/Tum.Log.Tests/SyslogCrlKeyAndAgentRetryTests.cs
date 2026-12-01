@@ -175,6 +175,42 @@ public sealed class SyslogCrlKeyAndAgentRetryTests
         Assert.NotNull(ClientCertificateTrust.ParseAndVerify(ca.CrlWithExtension("2.5.29.20", critical: false), roots));   // cRLNumber
     }
 
+    [Fact]
+    public void A_Crl_Loads_When_A_Same_Name_Ca_Of_The_Other_Key_Type_Is_Listed_First()
+    {
+        using var rsaCa = new Ca("Syslog Algorithm Rollover CA");
+        using var ecKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=Syslog Algorithm Rollover CA", ecKey, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        using var ecCa = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        byte[] ecCrl = new CertificateRevocationListBuilder().Build(ecCa, BigInteger.One, DateTimeOffset.UtcNow.AddDays(1), HashAlgorithmName.SHA256, thisUpdate: DateTimeOffset.UtcNow.AddMinutes(-2));
+
+        // RSA -> ECDSA rollover with the old RSA CA first, and the reverse.
+        Assert.Equal(ClientCertificateTrust.KeyId(ecCa),
+            ClientCertificateTrust.ParseAndVerify(ecCrl, new X509Certificate2Collection { rsaCa.Certificate, ecCa }).SignerKeyId);
+        Assert.Equal(ClientCertificateTrust.KeyId(rsaCa.Certificate),
+            ClientCertificateTrust.ParseAndVerify(rsaCa.Crl(), new X509Certificate2Collection { ecCa, rsaCa.Certificate }).SignerKeyId);
+    }
+
+    [Fact]
+    public async Task A_Batch_That_Repeats_An_Event_Id_Is_Rejected_Before_Anything_Seals()
+    {
+        var pipeline = new FlakyPipeline();
+        var request = new AgentEventBatchRequest
+        {
+            Events = new[]
+            {
+                new AgentSubmittedEventDto { EventId = "e1", EventName = "AGENT.LOG_LINE", SourcePath = "first" },
+                new AgentSubmittedEventDto { EventId = " e1 ", EventName = "AGENT.LOG_LINE", SourcePath = "again" },
+                new AgentSubmittedEventDto { EventName = "AGENT.LOG_LINE", SourcePath = "no id" }
+            }
+        };
+
+        Assert.IsType<BadRequestObjectResult>(await ControllerFor(pipeline).IngestEvents("agt-" + Guid.NewGuid().ToString("N"), request));
+        Assert.Empty(pipeline.Sealed);
+    }
+
     [Theory]
     [InlineData("truncated")]   // END line missing
     [InlineData("bad-base64")]

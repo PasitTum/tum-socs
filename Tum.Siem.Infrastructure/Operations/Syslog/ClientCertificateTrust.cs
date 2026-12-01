@@ -311,14 +311,16 @@ public sealed class ClientCertificateTrust
             _ => throw new CryptographicException($"Unsupported CRL signature algorithm {oid} (use RSA PKCS#1 or ECDSA with SHA-256/384/512).")
         };
 
+        // A candidate with the other key type is just not the signer (an RSA-to-ECDSA rollover lists both under one
+        // name), so it does not verify; the caller moves on to the next candidate.
         if (ecdsa)
         {
-            using var key = ca.GetECDsaPublicKey() ?? throw new CryptographicException("CRL is ECDSA-signed but the CA key is not ECDSA.");
-            return key.VerifyData(data, signature, hash, DSASignatureFormat.Rfc3279DerSequence);
+            using var key = ca.GetECDsaPublicKey();
+            return key != null && key.VerifyData(data, signature, hash, DSASignatureFormat.Rfc3279DerSequence);
         }
 
-        using var rsa = ca.GetRSAPublicKey() ?? throw new CryptographicException("CRL is RSA-signed but the CA key is not RSA.");
-        return rsa.VerifyData(data, signature, hash, RSASignaturePadding.Pkcs1);
+        using var rsa = ca.GetRSAPublicKey();
+        return rsa != null && rsa.VerifyData(data, signature, hash, RSASignaturePadding.Pkcs1);
     }
 
     /// <summary>Big-endian hex without leading zero digits, so "00A1" (DER sign byte) and "A1" compare equal.</summary>
