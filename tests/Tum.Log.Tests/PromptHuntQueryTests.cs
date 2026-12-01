@@ -180,7 +180,7 @@ public sealed class PromptHuntQueryTests
     }
 
     private static ThreatHuntingController Controller(IAiThreatAnalyzerService ai, ILogQueryStore? store = null)
-        => new(new NoHunting(), ai, store, new FixedTime(Now));
+        => new(new NoHunting(), ai, store == null ? null : new EvidenceCitationVerifier.Service(store), new FixedTime(Now));
 
     private sealed class NoHunting : IThreatHuntingService
     {
