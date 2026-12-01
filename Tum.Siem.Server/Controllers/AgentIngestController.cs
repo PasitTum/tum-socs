@@ -173,6 +173,19 @@ public sealed class AgentIngestController : ControllerBase
             });
         }
 
+        // Each id is looked up before any event is sealed, so a repeated id in one batch would seal twice. The agent
+        // assigns a fresh id per event, so a repeat is a bug or a forged batch: reject it. Events without an id are fine.
+        var ids = request.Events.Select(e => e?.EventId?.Trim()).Where(id => !string.IsNullOrEmpty(id)).ToList();
+        if (ids.Count != ids.Distinct(StringComparer.Ordinal).Count())
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Agent Event Batch",
+                Detail = "'eventId' values must be unique within a batch.",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
         // One request per agent at a time: a retry that arrives while the first attempt is still sealing waits for it
         // and then finds its events in SealedEvents, instead of submitting them a second time. Released on failure too.
         // ponytail: per-agent, not per-event; agents send one batch at a time, so this costs nothing in practice.
