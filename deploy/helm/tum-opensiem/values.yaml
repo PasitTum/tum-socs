@@ -39,9 +39,31 @@ service:
   httpPort: 5200
   syslogUdpPort: 514
   syslogTcpPort: 514
-  # Non-root container binds unprivileged port 5514; Service maps 514 -> 5514
+  # Non-root container binds unprivileged port 5514; Service maps 514 -> 5514 (only when syslog.plaintextEnabled)
   syslogContainerPort: 5514
   annotations: {}
+
+syslog:
+  # Plaintext syslog (UDP/TCP 514) carries logs in clear text and accepts any sender. Off for production;
+  # enable only on a trusted, isolated segment.
+  plaintextEnabled: false
+  tls:
+    # Syslog over TLS (RFC 5425) on 6514. Enabled when existingSecret names a Secret holding the server certificate.
+    # The Secret is mounted as a directory (not subPath), so a rotated certificate, CA or CRL reaches the pod and the
+    # client CA/CRL are re-read without a restart.
+    existingSecret: ""
+    port: 6514
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+    # Mutual TLS: senders need a client certificate (clientAuth EKU) from this CA bundle. Empty disables mTLS.
+    clientCaKey: "ca.crt"
+    # Optional CRL(s) signed by that CA; with one set, revoked or CRL-less senders are rejected (fail closed).
+    clientCrlKey: ""
+
+networkPolicy:
+  # Ingress to the embedded ClickHouse (8123 HTTP, 9000 native) only from the SIEM pods of this release.
+  # Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...).
+  enabled: true
 
 ingress:
   enabled: true
