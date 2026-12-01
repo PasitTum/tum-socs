@@ -19,7 +19,7 @@ To protect our systems, data and staff against cyber attacks, fraud and data lea
 - Legitimate interests in securing our systems (PDPA section 24(5)). Our legitimate interest assessment is available on request.
 - Legal obligations (PDPA section 24(6)) where the law requires us to keep or report data.
 
-[Keep if any data is required by law or by your employment contract (PDPA section 23(2)):] You must provide [which data] because [the law or contract term]. If you do not, [the consequence, for example: we cannot give you access to company systems].
+[Keep if any data is required by law, by your employment contract, or to enter into a contract with us, such as a system access agreement (PDPA section 23(2)):] You must provide [which data] because [the law, the contract term, or the contract it is needed to enter]. If you do not, [the consequence, for example: we cannot enter into the access agreement or give you access to company systems].
 
 We do not use monitoring data to evaluate work performance or for purposes unrelated to security, except where the law requires it.
 
