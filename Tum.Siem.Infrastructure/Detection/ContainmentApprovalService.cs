@@ -144,8 +144,14 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
                 throw new KeyNotFoundException($"Containment proposal '{id}' was not found.");
             }
 
-            // Fail closed: an OT/ICS target is never approved, also when it became protected after the proposal.
-            if (approve && (current.Status == ContainmentStatuses.OtSafetyLocked || _otLock.Protects(current.Target, recent)))
+            // Fail closed: an OT/ICS target is never approved, also when it became protected after the proposal. Only a
+            // pending proposal changes state; an executed or interrupted one keeps its outcome (the decided check below).
+            if (approve && current.Status == ContainmentStatuses.OtSafetyLocked)
+            {
+                throw new InvalidOperationException(OtActuationLock.HandoffNotice);
+            }
+
+            if (approve && current.Status == ContainmentStatuses.Pending && _otLock.Protects(current.Target, recent))
             {
                 _proposals[id] = current with { Status = ContainmentStatuses.OtSafetyLocked, Outcome = OtActuationLock.HandoffNotice };
                 throw new InvalidOperationException(OtActuationLock.HandoffNotice);

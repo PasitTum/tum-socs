@@ -21,7 +21,7 @@ public sealed class OtActuationLock
         "OT/ICS target: automated containment is disabled (alert only). Hand this to the OT engineer on duty for a manual, plant-safe decision (ISA/IEC 62443).";
 
     private readonly IReadOnlyList<IPNetwork> _networks;
-    private readonly HashSet<string> _hosts;
+    private readonly List<string> _hosts;
 
     public OtActuationLock(IEnumerable<string>? protectedCidrs = null, IEnumerable<string>? protectedHosts = null)
     {
@@ -29,7 +29,7 @@ public sealed class OtActuationLock
             IPNetwork.TryParse(c.Trim(), out var network)
                 ? network
                 : throw new InvalidOperationException($"Siem:Ot:ProtectedCidrs entry '{c}' is not a CIDR (e.g. 10.50.0.0/16).")).ToList();
-        _hosts = new HashSet<string>((protectedHosts ?? []).Where(h => !string.IsNullOrWhiteSpace(h)).Select(h => h.Trim().TrimEnd('.')), StringComparer.OrdinalIgnoreCase);
+        _hosts = (protectedHosts ?? []).Where(h => !string.IsNullOrWhiteSpace(h)).Select(h => h.Trim().TrimEnd('.')).ToList();
     }
 
     /// <summary>Reads <c>Siem:Ot:ProtectedCidrs</c> and <c>Siem:Ot:ProtectedHosts</c> (fails start-up on a malformed CIDR).</summary>
@@ -45,7 +45,7 @@ public sealed class OtActuationLock
             return false;
         }
 
-        if (_hosts.Contains(t) || (IPAddress.TryParse(t, out var ip) && _networks.Any(n => n.Contains(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip))))
+        if (_hosts.Any(h => Same(h, t)) || (Ip(t) is { } ip && _networks.Any(n => n.Contains(ip))))
         {
             return true;
         }
@@ -53,7 +53,14 @@ public sealed class OtActuationLock
         // A device the OT collector reported on (never the source of an OT event: that may be the intruder to block).
         return recent != null && recent.Any(e =>
             e.EventName != null && e.EventName.StartsWith("OT.", StringComparison.Ordinal) && e.Attributes != null &&
-            ((e.Attributes.TryGetValue("device_id", out var device) && string.Equals(device, t, StringComparison.OrdinalIgnoreCase)) ||
-             (e.Attributes.TryGetValue(TumLogAttributes.DestinationIp, out var dst) && string.Equals(dst, t, StringComparison.OrdinalIgnoreCase))));
+            ((e.Attributes.TryGetValue("device_id", out var device) && Same(device, t)) ||
+             (e.Attributes.TryGetValue(TumLogAttributes.DestinationIp, out var dst) && Same(dst, t))));
     }
+
+    /// <summary>Same address (fd00:50::9 = fd00:50:0:0:0:0:0:9, ::ffff:10.0.0.1 = 10.0.0.1) or same name, ignoring case.</summary>
+    private static bool Same(string? a, string b)
+        => a != null && (Ip(a) is { } x && Ip(b) is { } y ? x.Equals(y) : string.Equals(a.Trim().TrimEnd('.'), b, StringComparison.OrdinalIgnoreCase));
+
+    private static IPAddress? Ip(string text)
+        => IPAddress.TryParse(text.Trim(), out var ip) ? (ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip) : null;
 }
