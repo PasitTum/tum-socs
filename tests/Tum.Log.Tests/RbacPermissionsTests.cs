@@ -220,12 +220,13 @@ public sealed class RbacPermissionsTests
         var harness = new InMemoryUsersControlPlaneHarness();
         harness.UpsertUser(Row("old.analyst", analystBefore));
         harness.UpsertUser(Row("raced.analyst", analystBefore));
+        harness.UpsertUser(Row("raced.second", analystBefore));
         var revokedByOtherReplica = analystBefore.Where(c => c != SiemPermissions.AgentsRead).ToArray();
         harness.BeforeConditionalUpdate = name =>
         {
-            if (name == "raced.analyst")
+            if (name is "raced.analyst" or "raced.second")
             {
-                harness.UpsertUser(Row("raced.analyst", revokedByOtherReplica));   // another instance saved a change meanwhile
+                harness.UpsertUser(Row(name, revokedByOtherReplica));   // another instance saved a change meanwhile
             }
         };
 
@@ -237,6 +238,9 @@ public sealed class RbacPermissionsTests
         // ...and this process authorizes from the row as it is now, so the other replica's revocation applies here too.
         var raced = first.Authenticate(new LoginRequest { Username = "raced.analyst", Password = "UpgradePass!2026" });
         Assert.DoesNotContain(SiemPermissions.AgentsRead, raced!.User.Permissions);
+        // A second conflict, changed only after the first was reconciled, is read afresh too.
+        var racedSecond = first.Authenticate(new LoginRequest { Username = "raced.second", Password = "UpgradePass!2026" });
+        Assert.DoesNotContain(SiemPermissions.AgentsRead, racedSecond!.User.Permissions);
         Assert.Equal("3", harness.LoadSettingJson("rbac.templates.version")!.SettingValueJson);
 
         // After the marker, an administrator's revocation of the new code is never undone by a reload.

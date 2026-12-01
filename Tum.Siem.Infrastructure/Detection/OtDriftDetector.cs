@@ -229,7 +229,12 @@ public sealed class OtDriftDetector : IOtDriftMonitor
         {
             foreach (var b in baselines.Where(b => !string.IsNullOrWhiteSpace(b.DeviceId) && !string.IsNullOrWhiteSpace(b.MetricName)))
             {
-                _baselines[Key(b.DeviceId, b.MetricName, b.Shift)] = Copy(b);
+                // Restored after an outage: keep whichever baseline has learned more (stored, or relearned meanwhile).
+                var key = Key(b.DeviceId, b.MetricName, b.Shift);
+                if (!_baselines.TryGetValue(key, out var existing) || existing.Samples < b.Samples)
+                {
+                    _baselines[key] = Copy(b);
+                }
             }
         }
     }

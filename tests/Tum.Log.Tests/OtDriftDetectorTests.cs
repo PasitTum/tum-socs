@@ -185,7 +185,9 @@ public sealed class OtDriftDetectorTests
         string file = Path.Combine(Path.GetTempPath(), "ot_baselines_" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
-            new OtBaselinePersistence(d, null, file, NullLogger<OtBaselinePersistence>.Instance).SaveNow();
+            var saver = new OtBaselinePersistence(d, null, file, NullLogger<OtBaselinePersistence>.Instance);
+            saver.LoadNow();   // nothing stored yet: restored, so saving is allowed
+            saver.SaveNow();
             var reloaded = Detector();
             new OtBaselinePersistence(reloaded, null, file, NullLogger<OtBaselinePersistence>.Instance).LoadNow();
             Assert.Equal(40, reloaded.Baselines().Single().Samples);
@@ -197,6 +199,43 @@ public sealed class OtDriftDetectorTests
 
         Assert.Equal(1, restored.Reset("PLC-07"));
         Assert.Empty(restored.Baselines());
+    }
+
+    [Fact]
+    public void Nothing_Is_Saved_Until_The_Stored_Baselines_Were_Read_And_Restore_Merges_By_Samples()
+    {
+        string file = Path.Combine(Path.GetTempPath(), "ot_restore_" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var learned = Detector();
+            Learn(learned, 60, OnShift);
+            var writer = new OtBaselinePersistence(learned, null, file, NullLogger<OtBaselinePersistence>.Instance);
+            writer.LoadNow();   // empty store: restored
+            writer.SaveNow();
+            string saved = File.ReadAllText(file);
+
+            using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))   // unreadable: the restore fails
+            {
+                var restarted = Detector();
+                Learn(restarted, 5, OnShift);   // partial relearning during the outage
+                var persistence = new OtBaselinePersistence(restarted, null, file, NullLogger<OtBaselinePersistence>.Instance);
+                persistence.LoadNow();
+                Assert.False(persistence.Restored);
+                persistence.SaveNow();   // must not overwrite the 60-sample baseline with the 5-sample one
+            }
+
+            Assert.Equal(saved, File.ReadAllText(file));
+            var recovered = Detector();
+            Learn(recovered, 5, OnShift);
+            var retry = new OtBaselinePersistence(recovered, null, file, NullLogger<OtBaselinePersistence>.Instance);
+            retry.LoadNow();
+            Assert.True(retry.Restored);
+            Assert.Equal(60, recovered.Baselines().Single().Samples);   // the stored baseline learned more: it wins
+        }
+        finally
+        {
+            File.Delete(file);
+        }
     }
 
     [Fact]
