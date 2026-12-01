@@ -133,9 +133,18 @@ namespace Tum.Log.Infrastructure.Decoders
             }
         }
 
-        /// <summary>An offset when the line has one; otherwise the time is taken as UTC.</summary>
+        /// <summary>
+        /// The line's instant when it carries an offset (Boot 3.2+ ISO layout). The Boot 2 layout has none and is the
+        /// JVM's local time, which this decoder cannot know: null, so ingestion time is used rather than a wrong guess.
+        /// </summary>
         private static DateTimeOffset? ParseTimestamp(string text)
         {
+            bool hasOffset = text.EndsWith('Z') || (text.Length > 6 && (text[^6] is '+' or '-' || text[^5] is '+' or '-'));
+            if (!hasOffset)
+            {
+                return null;
+            }
+
             string normalized = text.Replace(',', '.').Replace(' ', 'T');
             return DateTimeOffset.TryParse(normalized, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var ts)
                 ? ts

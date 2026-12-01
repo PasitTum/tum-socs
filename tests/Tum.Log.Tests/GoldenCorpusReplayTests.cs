@@ -42,7 +42,7 @@ namespace Tum.Trust.Security.Tests;
 /// </summary>
 public sealed class GoldenCorpusReplayTests : IAsyncLifetime
 {
-    private sealed record CorpusEntry(string Id, string Kind, string Channel, string? EventName, string ClientIp, string Payload, string? ExpectRuleId, string? ExpectRule, string? RequestPath = null);
+    private sealed record CorpusEntry(string Id, string Kind, string Channel, string? EventName, string ClientIp, string Payload, string? ExpectRuleId, string? ExpectRule, string? RequestPath = null, Dictionary<string, string>? Attributes = null);
 
     private const string AuthFailureRuleId = "f6a7b8c9-d0e1-2345-fabc-456789012345";
     private const string BurstCorrelationRuleId = "02b4861b-318c-45f2-aafb-ed5e2796e45f";
@@ -174,6 +174,7 @@ public sealed class GoldenCorpusReplayTests : IAsyncLifetime
                 EventName = item.EventName ?? "GENERIC.EVENT",
                 ClientIp = item.ClientIp,
                 RequestPath = item.RequestPath,
+                Attributes = item.Attributes,
                 PayloadSanitized = item.Payload
             });
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
