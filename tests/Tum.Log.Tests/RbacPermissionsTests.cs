@@ -60,6 +60,21 @@ public sealed class RbacPermissionsTests
 
         public IReadOnlyList<ControlPlaneUserRecord> LoadUsers() => _users.Values.ToList();
         public void UpsertUser(ControlPlaneUserRecord user) => _users[user.Username] = user;
+
+        /// <summary>Runs just before a conditional permissions update, to simulate another instance's write.</summary>
+        public Action<string>? BeforeConditionalUpdate { get; set; }
+
+        public bool TryUpdatePermissions(string username, IReadOnlyList<string> expected, IReadOnlyList<string> updated, DateTimeOffset updatedAtUtc)
+        {
+            BeforeConditionalUpdate?.Invoke(username);
+            if (!_users.TryGetValue(username, out var row) || !row.Permissions.SequenceEqual(expected))
+            {
+                return false;
+            }
+
+            _users[username] = row with { Permissions = updated.ToArray(), UpdatedAtUtc = updatedAtUtc };
+            return true;
+        }
         public bool DeleteUser(string username) => _users.Remove(username);
 
         public IReadOnlyList<ControlPlaneRevokedTokenRecord> LoadRevokedTokens(DateTimeOffset nowUtc)
@@ -151,6 +166,47 @@ public sealed class RbacPermissionsTests
         Assert.NotNull(payload);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", payload!.Token);
         return payload;
+    }
+
+    [Fact]
+    public void The_Postgres_Template_Upgrade_Runs_Once_And_Never_Overwrites_A_Concurrent_Change()
+    {
+        var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun).ToArray();
+        ControlPlaneUserRecord Row(string name, string[] permissions)
+        {
+            byte[] salt = RandomNumberGenerator.GetBytes(16);
+            return new ControlPlaneUserRecord
+            {
+                Username = name, Salt = salt, PasswordHash = Rfc2898DeriveBytes.Pbkdf2("UpgradePass!2026", salt, 120_000, HashAlgorithmName.SHA256, 32),
+                FullName = name, Role = AdminUserRoles.SocAnalyst, IsActive = true, Permissions = permissions,
+                CreatedAtUtc = DateTimeOffset.UtcNow, UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+
+        var harness = new InMemoryUsersControlPlaneHarness();
+        harness.UpsertUser(Row("old.analyst", analystBefore));
+        harness.UpsertUser(Row("raced.analyst", analystBefore));
+        var revokedByOtherReplica = analystBefore.Where(c => c != SiemPermissions.AgentsRead).ToArray();
+        harness.BeforeConditionalUpdate = name =>
+        {
+            if (name == "raced.analyst")
+            {
+                harness.UpsertUser(Row("raced.analyst", revokedByOtherReplica));   // another instance saved a change meanwhile
+            }
+        };
+
+        var first = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, Array.Empty<AuthBootstrapUser>(), controlPlaneStore: harness);
+        var upgraded = first.Authenticate(new LoginRequest { Username = "old.analyst", Password = "UpgradePass!2026" });
+        Assert.Contains(SiemPermissions.HuntingRun, upgraded!.User.Permissions);
+        Assert.Contains(SiemPermissions.HuntingRun, harness.LoadUsers().Single(u => u.Username == "old.analyst").Permissions);
+        Assert.Equal(revokedByOtherReplica, harness.LoadUsers().Single(u => u.Username == "raced.analyst").Permissions);   // not overwritten
+        Assert.Equal("3", harness.LoadSettingJson("rbac.templates.version")!.SettingValueJson);
+
+        // After the marker, an administrator's revocation of the new code is never undone by a reload.
+        harness.BeforeConditionalUpdate = null;
+        harness.UpsertUser(Row("old.analyst", analystBefore));
+        var second = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, Array.Empty<AuthBootstrapUser>(), controlPlaneStore: harness);
+        Assert.DoesNotContain(SiemPermissions.HuntingRun, second.Authenticate(new LoginRequest { Username = "old.analyst", Password = "UpgradePass!2026" })!.User.Permissions);
     }
 
     [Fact]

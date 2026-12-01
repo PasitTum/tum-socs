@@ -195,6 +195,12 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             updated_at_utc = EXCLUDED.updated_at_utc;
         """;
 
+    private const string SqlUpdatePermissionsIfUnchanged = """
+        UPDATE app_users
+        SET permissions_json = @updated, updated_at_utc = @updated_at_utc
+        WHERE LOWER(username) = LOWER(@username) AND permissions_json = @expected;
+        """;
+
     private const string SqlDeleteUser = """
         DELETE FROM app_users WHERE LOWER(username) = LOWER(@username);
         """;
@@ -546,6 +552,21 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = user.UpdatedAtUtc.ToUniversalTime() });
             cmd.ExecuteNonQuery();
             return 0;
+        });
+    }
+
+    /// <inheritdoc />
+    public bool TryUpdatePermissions(string username, IReadOnlyList<string> expected, IReadOnlyList<string> updated, DateTimeOffset updatedAtUtc)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(username);
+        return ExecuteFailClosed("TryUpdatePermissions", conn =>
+        {
+            using var cmd = CreateCommand(SqlUpdatePermissionsIfUnchanged, conn);
+            cmd.Parameters.Add(new NpgsqlParameter("username", NpgsqlDbType.Varchar) { Value = Truncate(username.Trim(), 64) });
+            cmd.Parameters.Add(new NpgsqlParameter("expected", NpgsqlDbType.Jsonb) { Value = AotJson.Serialize(expected ?? Array.Empty<string>(), JsonOptions) });
+            cmd.Parameters.Add(new NpgsqlParameter("updated", NpgsqlDbType.Jsonb) { Value = AotJson.Serialize(updated ?? Array.Empty<string>(), JsonOptions) });
+            cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = updatedAtUtc.ToUniversalTime() });
+            return cmd.ExecuteNonQuery() == 1;
         });
     }
 

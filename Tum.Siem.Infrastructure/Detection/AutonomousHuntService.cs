@@ -120,7 +120,7 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Any other failure (e.g. registering a proposal) is still audited as a failed run before it propagates.
-            Persist(Record(id, template, trigger, requestedBy, started, fromUtc, toUtc, scan, "failed", ex.Message, findings));
+            Persist(Record(id, template, trigger, requestedBy, started, fromUtc, toUtc, scan, "failed", ex.Message, scan.Findings.ToList()));
             throw;
         }
 
@@ -199,7 +199,7 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
             }
         }
 
-        var findings = new List<HuntFinding>();
+        var findings = scan.Findings;
         foreach (var ((host, dst), g) in groups)
         {
             string summary = $"{host}: oversized POST to {g.Path} followed within {EgressWithin.TotalMinutes:0} min by an allowed outbound connection to rare destination {dst} (seen {seen[dst]}x).";
@@ -332,8 +332,12 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
             foreach (var (windowStart, windowEnd, windowSignals) in MergedWindows(service.OrderBy(s => s.TimestampUtc).ToList()))
             {
                 ct.ThrowIfCancellationRequested();
-                var burstEvents = bursts.Where(b => BucketStart(b.Key, baselineStart) + BurstBucket > windowStart && BucketStart(b.Key, baselineStart) < windowEnd)
-                    .SelectMany(b => b.Value).ToList();
+                // A burst counts only with its failures inside the outage window: a qualifying bucket that merely overlaps
+                // the window edge is re-scored on the events within it.
+                var burstEvents = bursts.Values
+                    .Select(events => events.Where(e => e.TimestampUtc >= windowStart && e.TimestampUtc <= windowEnd).ToList())
+                    .Where(inWindow => inWindow.Count >= BurstMinCount && (inWindow.Count - mean) / Math.Max(std, 1.0) >= BurstZ)
+                    .SelectMany(inWindow => inWindow).ToList();
                 if (burstEvents.Count == 0)
                 {
                     continue;
@@ -387,6 +391,8 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
 
     private sealed class Scan
     {
+        /// <summary>Findings as they are completed: a run that fails part-way still records what it already did.</summary>
+        public readonly List<HuntFinding> Findings = new();
         public long Scanned;
         public bool Truncated;
         public string Backend = string.Empty;
