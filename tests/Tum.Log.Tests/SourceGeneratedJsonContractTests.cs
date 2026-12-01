@@ -83,13 +83,31 @@ public sealed class SourceGeneratedJsonContractTests
     }
 
     /// <summary>
-    /// Reads "{}" with <paramref name="reader"/> and writes it with <paramref name="writer"/>. Initializers that differ on
-    /// every run (UtcNow, NewGuid) are found by reading twice and left out, so only stable defaults are compared.
+    /// Reads "{}" with <paramref name="reader"/> and writes it with <paramref name="writer"/>. Date/time values are reduced
+    /// to whether they were set (a UtcNow initializer) or left at the default, so a clock that has not ticked between
+    /// reads cannot hide anything. Other per-run initializers (NewGuid) never repeat, so reading twice finds them; they
+    /// are left out.
     /// </summary>
     private static string FromEmpty(JsonTypeInfo reader, JsonTypeInfo writer, out HashSet<string> volatileKeys, HashSet<string>? skip = null)
     {
-        var first = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(JsonSerializer.Deserialize("{}", reader), writer))!.AsObject();
-        var second = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(JsonSerializer.Deserialize("{}", reader), writer))!.AsObject();
+        var clockKeys = writer.Properties
+            .Where(p => (Nullable.GetUnderlyingType(p.PropertyType) ?? p.PropertyType) is var t && (t == typeof(DateTime) || t == typeof(DateTimeOffset)))
+            .Select(p => p.Name)
+            .ToHashSet();
+
+        System.Text.Json.Nodes.JsonObject Read()
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(JsonSerializer.Deserialize("{}", reader), writer))!.AsObject();
+            foreach (string key in clockKeys.Where(k => node[k] is not null))
+            {
+                node[key] = node[key]!.GetValue<string>().StartsWith("0001-01-01", StringComparison.Ordinal) ? "default" : "set";
+            }
+
+            return node;
+        }
+
+        var first = Read();
+        var second = Read();
         volatileKeys = skip ?? first.Where(p => !System.Text.Json.Nodes.JsonNode.DeepEquals(p.Value, second[p.Key])).Select(p => p.Key).ToHashSet();
         foreach (string key in volatileKeys) first.Remove(key);
         return first.ToJsonString();
