@@ -240,6 +240,9 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         /// <summary>The configured database (tables beside the log table live here).</summary>
         public string Database => _options.Database;
 
+        /// <summary>Whether this adapter may create and alter tables; false means they are provisioned by the operator.</summary>
+        public bool AutoCreateSchema => _options.AutoCreateSchema;
+
         /// <summary>
         /// Inserts JSONEachRow <paramref name="rows"/> into <paramref name="table"/> of the configured database. With a
         /// <paramref name="deduplicationToken"/>, a retry of an insert ClickHouse already committed is dropped (the table
@@ -260,7 +263,8 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 string errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 _logger.LogError("ClickHouse bulk ingestion into {Table} failed with status {StatusCode}: {ErrorBody}",
                     table, response.StatusCode, errorBody);
-                throw new HttpRequestException($"ClickHouse batch insertion error ({response.StatusCode}): {errorBody}");
+                throw new ClickHouseRequestException(response.StatusCode, ClickHouseRequestException.ErrorCodeOf(response, errorBody),
+                    $"ClickHouse batch insertion error ({response.StatusCode}): {errorBody}");
             }
         }
 
@@ -711,6 +715,38 @@ ORDER BY (timestamp, log_id);";
         {
             Dispose();
             return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>A ClickHouse HTTP error with its status and ClickHouse error code, so callers can tell a retryable failure from a rejection.</summary>
+    public sealed class ClickHouseRequestException : HttpRequestException
+    {
+        // Data or block-shape errors: the same rows fail every time (parse/type errors, too many partitions per block).
+        private static readonly HashSet<int> PermanentCodes = new() { 6, 26, 27, 38, 41, 53, 69, 70, 72, 117, 252 };
+
+        public ClickHouseRequestException(HttpStatusCode status, int? errorCode, string message)
+            : base(message, null, status)
+        {
+            ErrorCode = errorCode;
+        }
+
+        /// <summary>The ClickHouse error code (X-ClickHouse-Exception-Code, else "Code: N" in the body), when known.</summary>
+        public int? ErrorCode { get; }
+
+        /// <summary>True when retrying the same request cannot succeed (a rejected batch must not block newer data).</summary>
+        public bool IsPermanent => ErrorCode is int code && PermanentCodes.Contains(code);
+
+        /// <summary>Reads the error code from the response header or body.</summary>
+        public static int? ErrorCodeOf(HttpResponseMessage response, string body)
+        {
+            if (response.Headers.TryGetValues("X-ClickHouse-Exception-Code", out var values) &&
+                int.TryParse(values.FirstOrDefault(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int header))
+            {
+                return header;
+            }
+
+            var m = System.Text.RegularExpressions.Regex.Match(body ?? string.Empty, @"Code: (\d{1,5})\.", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(100));
+            return m.Success ? int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : null;
         }
     }
 }

@@ -316,6 +316,76 @@ public sealed class OtProtocolLogDecoderTests
         Assert.Contains("\"dst_port\":502", rows[0], StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task A_Permanently_Rejected_Batch_Is_Dropped_And_Newer_Samples_Still_Flow()
+    {
+        var posted = new List<string>();
+        bool reject = true;
+        var handler = new Handler(async req =>
+        {
+            posted.Add(await req.Content!.ReadAsStringAsync());
+            if (!reject)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("Code: 252. DB::Exception: Too many partitions for single INSERT block") };
+            return response;
+        });
+        var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true, CustomHttpMessageHandler = handler });
+        var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance);
+        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40001", "temp_c", "1"))));
+
+        var pending = new List<TumLogEntry>();
+        await store.FlushOnceAsync(pending, CancellationToken.None);
+        Assert.Empty(pending);                     // not retried forever
+        Assert.Equal(1, store.DroppedSamples);
+
+        reject = false;
+        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40002", "rh", "2"))));
+        await store.FlushOnceAsync(pending, CancellationToken.None);
+        Assert.Contains("\"rh\"", posted[^1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Samples_Outside_The_Table_Range_Are_Refused_At_The_Door()
+    {
+        var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true });
+        var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance);
+
+        Assert.False(store.TryAppend(new TumLogEntry { TimestampUtc = DateTimeOffset.UtcNow.AddDays(-200) }));
+        Assert.False(store.TryAppend(new TumLogEntry { TimestampUtc = DateTimeOffset.UtcNow.AddDays(30) }));
+        Assert.True(store.TryAppend(new TumLogEntry { TimestampUtc = DateTimeOffset.UtcNow }));
+        Assert.Equal(2, store.DroppedSamples);
+    }
+
+    [Fact]
+    public async Task Without_Auto_Create_The_Store_Runs_No_Ddl()
+    {
+        var posted = new List<string>();
+        var handler = new Handler(async req =>
+        {
+            posted.Add(Uri.UnescapeDataString(req.RequestUri!.ToString()) + " " + await req.Content!.ReadAsStringAsync());
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true, AutoCreateSchema = false, CustomHttpMessageHandler = handler });
+        var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance);
+        Assert.True(store.TryAppend(Decode(Record("modbus", "3", "40001", "temp_c", "1"))));
+
+        using var cts = new CancellationTokenSource();
+        await store.StartAsync(cts.Token);
+        for (int i = 0; i < 50 && posted.Count == 0; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        await store.StopAsync(CancellationToken.None);
+        Assert.NotEmpty(posted);
+        Assert.All(posted, p => Assert.DoesNotContain("CREATE TABLE", p, StringComparison.Ordinal));
+        Assert.All(posted, p => Assert.DoesNotContain("ALTER TABLE", p, StringComparison.Ordinal));
+        Assert.Contains(posted, p => p.Contains("INSERT INTO tum_siem.ot_telemetry_metrics", StringComparison.Ordinal));
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);
