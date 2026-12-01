@@ -16,8 +16,8 @@ public sealed class ClickHouseHunterIsolationTests
     public void New_And_Existing_Tables_Get_The_Payload_Ngram_Index()
     {
         var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { Database = "tum", TableName = "logs" });
-        Assert.Contains("INDEX payload_ngram payload_sanitized TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4", adapter.GetSchemaDefinitionSql(), StringComparison.Ordinal);
-        Assert.Equal("ALTER TABLE tum.logs ADD INDEX IF NOT EXISTS payload_ngram payload_sanitized TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4;", adapter.GetPayloadIndexMigrationSql());
+        Assert.Contains("INDEX payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4", adapter.GetSchemaDefinitionSql(), StringComparison.Ordinal);
+        Assert.Equal("ALTER TABLE tum.logs ADD INDEX IF NOT EXISTS payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4;", adapter.GetPayloadIndexMigrationSql());
     }
 
     [Fact]

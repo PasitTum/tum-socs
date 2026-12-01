@@ -153,8 +153,15 @@ namespace Tum.Trust.Security.Infrastructure.Query
             private string EmitFreeText(string term)
             {
                 string p = Bind("String", "%" + EscapeLike(term) + "%");
-                return $"(ilike(payload_sanitized, {p}) OR ilike(event_name, {p}) OR ilike(ifNull(request_path, ''), {p}) OR ilike(client_ip, {p}))";
+                return $"({PayloadContains(term)} OR ilike(event_name, {p}) OR ilike(ifNull(request_path, ''), {p}) OR ilike(client_ip, {p}))";
             }
+
+            /// <summary>
+            /// Case-insensitive substring on the payload as like() over lowerUTF8(): the n-gram skip index is built on that
+            /// expression and supports like, not ilike.
+            /// </summary>
+            private string PayloadContains(string term)
+                => $"like(lowerUTF8(payload_sanitized), {Bind("String", "%" + EscapeLike(term.ToLowerInvariant()) + "%")})";
 
             private string EmitField(FieldNode node)
             {
@@ -172,7 +179,9 @@ namespace Tum.Trust.Security.Infrastructure.Query
                         string wildcard = $"ilike({column}, {Bind("String", WildcardToLikePattern(node.Value))})";
                         return node.Value.Length == 0 ? wildcard : $"({column} != '' AND {wildcard})";
                     case MatchKind.Contains:
-                        return $"ilike({column}, {Bind("String", "%" + EscapeLike(node.Value) + "%")})";
+                        return node.Field == QueryField.Payload
+                            ? PayloadContains(node.Value)
+                            : $"ilike({column}, {Bind("String", "%" + EscapeLike(node.Value) + "%")})";
                     case MatchKind.Exact:
                         return $"{column} = {Bind("String", node.Value)}";
                     default:
