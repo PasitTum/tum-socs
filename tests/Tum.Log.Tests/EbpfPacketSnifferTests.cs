@@ -201,13 +201,23 @@ public class EbpfPacketSnifferTests
 
     private const int BoundedTrackerMapCap = 10_000;
 
-    [Fact]
-    public async Task Kernel_Packets_Stream_Only_The_Scan_Alert_Once_Per_Source()
+    /// <summary>Records enqueue calls synchronously, so streaming decisions are checked without a worker thread.</summary>
+    private sealed class RecordingRingBuffer(bool accept = true) : Tum.Trust.Security.Core.Interfaces.Logging.ITumRingBufferIngestor
     {
-        var received = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>();
-        await using var ringBuffer = new TumRingBufferIngestor(
-            new TumRingBufferOptions { Capacity = 100, BatchSize = 1, FlushIntervalMs = 10 },
-            (batch, ct) => { lock (received) { received.AddRange(batch); } return Task.CompletedTask; });
+        public List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry> Enqueued { get; } = new();
+        public bool TryEnqueue(Tum.Trust.Security.Core.Models.Logging.TumLogEntry entry) { Enqueued.Add(entry); return accept; }
+        public ValueTask<bool> EnqueueAsync(Tum.Trust.Security.Core.Models.Logging.TumLogEntry entry, CancellationToken cancellationToken = default) => new(TryEnqueue(entry));
+        public Task FlushAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Tum.Trust.Security.Core.Models.Logging.RingBufferIngestionStats GetStats() => new();
+        public int CurrentQueueDepth => 0;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void Kernel_Packets_Stream_Only_The_Scan_Alert_Once_Per_Source()
+    {
+        var ringBuffer = new RecordingRingBuffer();
         var sniffer = new EbpfPacketSniffer(new EbpfSnifferOptions { AutoStreamToRingBuffer = true }, ringBuffer);
         var t0 = new DateTime(2026, 11, 27, 12, 0, 0, DateTimeKind.Utc);
 
@@ -217,14 +227,18 @@ public class EbpfPacketSnifferTests
             sniffer.IngestPacket(Syn(7, port), t0.AddMilliseconds(port), streamEveryPacket: false);
         }
 
-        await Task.Delay(500);
-        lock (received)
-        {
-            var only = Assert.Single(received);
-            Assert.Equal("Network.eBPF.SynScan", only.EventName);
-        }
-
+        var only = Assert.Single(ringBuffer.Enqueued);
+        Assert.Equal("Network.eBPF.SynScan", only.EventName);
         Assert.True(sniffer.GetStatistics().SynScansDetected >= 20);   // analysis still sees every packet
+    }
+
+    [Fact]
+    public void Refused_RingBuffer_Entries_Are_Counted()
+    {
+        var sniffer = new EbpfPacketSniffer(new EbpfSnifferOptions { AutoStreamToRingBuffer = true }, new RecordingRingBuffer(accept: false));
+        sniffer.IngestPacket(Syn(1), DateTime.UtcNow);
+        sniffer.IngestPacket(Syn(2), DateTime.UtcNow);
+        Assert.Equal(2, sniffer.GetStatistics().RingBufferRejected);
     }
 
     private static byte[] CreateMockTcpPacket(byte[] srcIp, byte[] dstIp, ushort srcPort, ushort dstPort, byte tcpFlags)
