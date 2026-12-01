@@ -139,8 +139,9 @@ def login(base: str, user: str, password: str) -> str:
         return json.load(r)["token"]
 
 
-def ingest_phase(base: str, token: str, seconds: int, eps: int, label: str) -> list[dict]:
-    rows: list[dict] = []
+def ingest_phase(base: str, token: str, seconds: int, eps: int, label: str, rows: list[dict] | None = None) -> list[dict]:
+    """Appends to the caller's list as it goes, so an interrupted phase keeps the samples already taken."""
+    rows = [] if rows is None else rows
     interval = 1.0 / eps
     end = time.monotonic() + seconds
     i = 0
@@ -183,7 +184,11 @@ def ch_query(ch: str, user: str, password: str, sql: str) -> tuple[int, str]:
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except (OSError, http.client.HTTPException):   # a truncated error body must not lose the status
+            body = ""
+        return e.code, body
     except (OSError, http.client.HTTPException) as e:
         return 0, str(e)
 
@@ -207,7 +212,7 @@ def run_ingest(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
     try:
         for w in workers:
             w.start()
-        loaded_rows = ingest_phase(args.siem, token, args.seconds, args.eps, "hunter-load")
+        ingest_phase(args.siem, token, args.seconds, args.eps, "hunter-load", loaded_rows)
     finally:
         stop.set()
         for w in workers:
@@ -293,7 +298,10 @@ def run_detection(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
     for verdict, name in re.findall(r"^\s+(Passed|Failed) [\w.]*\.(\w+)\.\w+", out, re.MULTILINE):
         if name in counts:
             counts[name][verdict] += 1
-    replay = counts["GoldenCorpusReplayTests"]
+    # Precision/recall rests on the corpus replay test itself, not on any other test in its class.
+    replay = {"Passed": 0, "Failed": 0}
+    for verdict in re.findall(r"^\s+(Passed|Failed) [\w.]*\.GoldenCorpusReplayTests\.Golden_Corpus_Attacks_Match_Their_Rules_And_Benign_Traffic_Raises_Nothing\b", out, re.MULTILINE):
+        replay[verdict] += 1
     replay_ok = replay["Passed"] > 0 and replay["Failed"] == 0
     bypass = re.findall(r"([\w-]+): (\d+)/(\d+) bypassed \(([\d.]+)% bypass", out)
     lines = ["## Detection quality (golden corpus + adversarial mutations)", ""]

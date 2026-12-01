@@ -19,11 +19,19 @@
 
 ## Example
 
-One line, so it runs the same in PowerShell, cmd and a POSIX shell:
+Windows (PowerShell or cmd, Python launcher):
 
 ```text
-py -3 tests/benchmarks/ei_vs_rule5_bench.py ingest --siem http://localhost:5200 --clickhouse http://localhost:8123 --eps 200 --seconds 600 --hunters 2 --storage "<disk model>, <filesystem>" --report docs/audits/<date>-ei-vs-rule5-ingest.md
+py -3 tests/benchmarks/ei_vs_rule5_bench.py ingest --siem http://localhost:5200 --clickhouse http://localhost:8123 --eps 200 --seconds 600 --hunters 2 --storage "NVMe SSD, NTFS" --report docs/audits/2026-12-02-ei-vs-rule5-ingest.md
 ```
+
+Linux or macOS:
+
+```text
+python3 tests/benchmarks/ei_vs_rule5_bench.py ingest --siem http://localhost:5200 --clickhouse http://localhost:8123 --eps 200 --seconds 600 --hunters 2 --storage "NVMe SSD, ext4" --report docs/audits/2026-12-02-ei-vs-rule5-ingest.md
+```
+
+Replace the storage description and the date in the report name with your own.
 
 The verdict is **INVALID** when a phase has no acknowledged request or no hunter query succeeded, and **FAIL** when more requests fail under hunter load than in the baseline. Failed requests are counted, never hidden in the latency figures.
 
