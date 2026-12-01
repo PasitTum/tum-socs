@@ -132,6 +132,7 @@ export interface HuntRunRecord {
   status: string;
   error?: string | null;
   findings: HuntFinding[];
+  auditPersisted?: boolean;
 }
 
 function getAuthHeader(): Record<string, string> {

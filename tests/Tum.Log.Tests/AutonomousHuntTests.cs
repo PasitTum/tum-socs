@@ -66,9 +66,16 @@ public sealed class AutonomousHuntTests : IDisposable
     {
         public List<ContainmentProposalDto> Registered { get; } = new();
         public int Decisions { get; private set; }
+        public bool FailNext { get; set; }
 
         public Task<AiThreatAnalysisResponse> RegisterAsync(AiThreatAnalysisResponse analysis, string? requestedBy, CancellationToken cancellationToken = default)
         {
+            if (FailNext)
+            {
+                FailNext = false;
+                throw new IOException("ledger unavailable");
+            }
+
             var withIds = analysis.ContainmentProposals.Select(p => p with { Id = Guid.NewGuid().ToString("N"), Status = ContainmentStatuses.Pending, RequestedBy = requestedBy }).ToList();
             Registered.AddRange(withIds);
             return Task.FromResult(analysis with { ContainmentProposals = withIds });
@@ -98,7 +105,7 @@ public sealed class AutonomousHuntTests : IDisposable
     {
         for (int i = 0; i < count; i++)
         {
-            _events.Add(Allow(T0.AddHours(-5).AddSeconds(i), "web-01", "203.0.113.10"));   // a common destination
+            _events.Add(Allow(T0.AddHours(-5).AddSeconds(i), "web-01", "93.184.216.34"));   // a common destination
         }
     }
 
@@ -107,32 +114,73 @@ public sealed class AutonomousHuntTests : IDisposable
     {
         Noise(2_500);
         _events.Add(Web(T0, "web-01", "/wp-content/uploads/x.php", 4_000_000));
-        _events.Add(Allow(T0.AddMinutes(4), "web-01", "192.0.2.77"));                 // rare, in time: the campaign
-        _events.Add(Allow(T0.AddMinutes(4), "web-01", "203.0.113.10"));               // common destination: not a lead
-        _events.Add(Allow(T0.AddMinutes(30), "web-01", "192.0.2.88"));                // rare but too late
-        _events.Add(Allow(T0.AddMinutes(4), "web-02", "192.0.2.99"));                 // another host
+        _events.Add(Allow(T0.AddMinutes(4), "web-01", "185.220.101.77"));                 // rare, in time: the campaign
+        _events.Add(Allow(T0.AddMinutes(4), "web-01", "93.184.216.34"));               // common destination: not a lead
+        _events.Add(Allow(T0.AddMinutes(30), "web-01", "185.220.101.88"));                // rare but too late
+        _events.Add(Allow(T0.AddMinutes(4), "web-02", "185.220.101.99"));                 // another host
         _events.Add(Web(T0.AddMinutes(1), "web-03", "/upload.php", 2_000));           // small POST: not oversized
-        _events.Add(Allow(T0.AddMinutes(2), "web-03", "192.0.2.55"));
+        _events.Add(Allow(T0.AddMinutes(2), "web-03", "185.220.101.55"));
 
         var run = await Service().RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-6), T0.AddHours(1), "manual", "analyst");
 
         var finding = Assert.Single(run.Findings);
-        Assert.Equal("192.0.2.77", finding.Entity);
+        Assert.Equal("185.220.101.77", finding.Entity);
         Assert.Equal("completed", run.Status);
         Assert.True(run.EventsScanned > 800);                                          // history, not the recent window
         Assert.Contains(2_000, _store.Offsets);                                        // paged through the store
 
         var proposal = Assert.Single(_containment.Registered);
-        Assert.Equal((ContainmentActionKinds.BlockIndicator, "192.0.2.77", ContainmentStatuses.Pending), (proposal.Action, proposal.Target, proposal.Status));
+        Assert.Equal((ContainmentActionKinds.BlockIndicator, "185.220.101.77", ContainmentStatuses.Pending), (proposal.Action, proposal.Target, proposal.Status));
         Assert.Equal(proposal.Id, finding.ProposedContainmentId);
         Assert.Equal(0, _containment.Decisions);                                       // nothing approved or executed
+    }
+
+    [Fact]
+    public async Task H1_Counts_Every_Allow_For_Rarity_In_One_Spelling_And_Ignores_Non_Global_Addresses()
+    {
+        _events.Add(Web(T0, "web-01", "/x.php", 2_000_000));
+        _events.Add(Allow(T0.AddMinutes(1), "web-01", "185.220.101.10"));
+        _events.Add(new TumLogEntry { TimestampUtc = T0.AddMinutes(-30), EventName = "FIREWALL.ALLOW", Attributes = new() { [TumLogAttributes.DestinationIp] = "185.220.101.10" } });   // no host name
+        _events.Add(new TumLogEntry { TimestampUtc = T0.AddMinutes(-20), EventName = "FIREWALL.ALLOW", Attributes = new() { [TumLogAttributes.DestinationIp] = "::ffff:185.220.101.10" } });
+        _events.Add(Allow(T0.AddMinutes(2), "web-01", "100.64.0.1"));        // shared address space (CGNAT): not public egress
+
+        var run = await Service().RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-1), T0.AddHours(1), "manual", null);
+
+        Assert.Empty(run.Findings);   // seen 3x across spellings and hosts: common, not rare
+        Assert.Empty(_containment.Registered);
+    }
+
+    [Fact]
+    public async Task A_Failed_Proposal_Does_Not_Block_The_Next_Run_From_Proposing()
+    {
+        _events.Add(Web(T0, "web-01", "/x.php", 2_000_000));
+        _events.Add(Allow(T0.AddMinutes(2), "web-01", "185.220.101.77"));
+        var service = Service();
+        _containment.FailNext = true;
+
+        await Assert.ThrowsAsync<IOException>(() => service.RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-1), T0.AddHours(1), "schedule", null));
+        var retry = await service.RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-1), T0.AddHours(1), "schedule", null);
+
+        Assert.NotNull(Assert.Single(retry.Findings).ProposedContainmentId);
+    }
+
+    [Fact]
+    public async Task A_Run_That_Cannot_Be_Written_Says_So()
+    {
+        string asDirectory = Path.Combine(_dir, "runs-dir");
+        Directory.CreateDirectory(asDirectory);   // the audit path is a directory: the append fails
+        var run = await new AutonomousHuntService(_store, _containment, asDirectory).RunAsync(HuntTemplates.OutageAuthBurst, T0.AddHours(-1), T0, "manual", null);
+
+        Assert.Equal("completed", run.Status);
+        Assert.False(run.AuditPersisted);
+        Assert.True((await Service().RunAsync(HuntTemplates.OutageAuthBurst, T0.AddHours(-1), T0, "manual", null)).AuditPersisted);
     }
 
     [Fact]
     public async Task H1_Proposes_A_Block_Once_A_Day_Per_Destination()
     {
         _events.Add(Web(T0, "web-01", "/api/upload.jsp", 2_000_000));
-        _events.Add(Allow(T0.AddMinutes(2), "web-01", "192.0.2.77"));
+        _events.Add(Allow(T0.AddMinutes(2), "web-01", "185.220.101.77"));
         var service = Service();
 
         var first = await service.RunAsync(HuntTemplates.WebUploadThenRareEgress, T0.AddHours(-1), T0.AddHours(1), "schedule", null);
@@ -166,6 +214,50 @@ public sealed class AutonomousHuntTests : IDisposable
         Assert.Contains("1 OAuth/phishing", finding.Summary, StringComparison.Ordinal);
         Assert.True(finding.EvidenceLogIds.Count > 10);
         Assert.Empty(_containment.Registered);                                         // H2 only reports
+    }
+
+    [Fact]
+    public async Task H2_Ignores_A_Burst_In_The_Gap_Between_Two_Outages_And_Keeps_Burst_Evidence()
+    {
+        for (int i = 0; i < 288; i++)
+        {
+            _events.Add(new TumLogEntry { TimestampUtc = T0.AddDays(-1).AddMinutes(i * 5), EventName = "AUTH.FAILED" });
+        }
+
+        for (int i = 0; i < 60; i++)
+        {
+            _events.Add(new TumLogEntry { TimestampUtc = T0.AddSeconds(i), EventName = "CLOUD.SERVICE.OUTAGE", ApplicationName = "MicrosoftGraph", PayloadSanitized = "outage" });
+            _events.Add(new TumLogEntry { TimestampUtc = T0.AddHours(8).AddSeconds(i), EventName = "CLOUD.SERVICE.OUTAGE", ApplicationName = "MicrosoftGraph", PayloadSanitized = "outage" });
+        }
+
+        for (int i = 0; i < 40; i++)
+        {
+            _events.Add(new TumLogEntry { TimestampUtc = T0.AddHours(4).AddSeconds(i), EventName = "AUTH.FAILED" });   // noon: in neither window
+        }
+
+        var quiet = await Service().RunAsync(HuntTemplates.OutageAuthBurst, T0.AddHours(-1), T0.AddHours(10), "manual", null);
+        Assert.Empty(quiet.Findings);
+
+        for (int i = 0; i < 40; i++)
+        {
+            _events.Add(new TumLogEntry { TimestampUtc = T0.AddHours(8).AddMinutes(20).AddSeconds(i), EventName = "AUTH.FAILED" });
+        }
+
+        var finding = Assert.Single((await Service().RunAsync(HuntTemplates.OutageAuthBurst, T0.AddHours(-1), T0.AddHours(10), "manual", null)).Findings);
+        var failures = _events.Where(e => e.EventName == "AUTH.FAILED").Select(e => e.LogId).ToHashSet();
+        Assert.Contains(finding.EvidenceLogIds, failures.Contains);   // burst evidence present despite 60 outage signals
+        Assert.True(finding.EvidenceLogIds.Count <= 50);
+    }
+
+    [Fact]
+    public void Scheduled_Windows_Overlap_Per_Template_And_Leave_No_Gap_After_A_Slow_Pass()
+    {
+        var worker = new AutonomousHuntWorker(Service(), TimeSpan.FromMinutes(15), Microsoft.Extensions.Logging.Abstractions.NullLogger<AutonomousHuntWorker>.Instance);
+
+        Assert.Equal(T0.AddMinutes(-25), worker.WindowStart(HuntTemplates.WebUploadThenRareEgress, T0, null));
+        Assert.Equal(T0.AddMinutes(-15).AddHours(-2.5), worker.WindowStart(HuntTemplates.OutageAuthBurst, T0, null));
+        // The previous pass ended 40 minutes ago (it ran long): start from there, minus the overlap.
+        Assert.Equal(T0.AddMinutes(-50), worker.WindowStart(HuntTemplates.WebUploadThenRareEgress, T0, T0.AddMinutes(-40)));
     }
 
     [Fact]

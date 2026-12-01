@@ -66,4 +66,7 @@ public sealed record HuntRunRecord
 
     public string? Error { get; set; }
     public IReadOnlyList<HuntFinding> Findings { get; set; } = Array.Empty<HuntFinding>();
+
+    /// <summary>False when the run could not be written to the audit file (it is lost on restart).</summary>
+    public bool AuditPersisted { get; set; }
 }

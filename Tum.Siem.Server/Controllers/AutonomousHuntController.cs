@@ -43,14 +43,14 @@ public sealed class AutonomousHuntController : ControllerBase
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> Run(string template, [FromQuery] DateTimeOffset? fromUtc, [FromQuery] DateTimeOffset? toUtc, CancellationToken cancellationToken)
     {
-        DateTimeOffset to = toUtc ?? DateTimeOffset.UtcNow;
-        DateTimeOffset from = fromUtc ?? to.AddHours(-24);
         try
         {
+            DateTimeOffset to = toUtc ?? DateTimeOffset.UtcNow;
+            DateTimeOffset from = fromUtc ?? to.AddHours(-24);   // throws for dates near DateTimeOffset.MinValue: 400 below
             var run = await _hunts.RunAsync(template, from, to, "manual", HttpContext?.User?.Identity?.Name, cancellationToken);
             return Ok(run);
         }
-        catch (ArgumentException ex)
+        catch (ArgumentException ex)   // includes ArgumentOutOfRangeException from the default window
         {
             return BadRequest(new ProblemDetails { Title = "Invalid hunt request", Detail = ex.Message, Status = StatusCodes.Status400BadRequest });
         }

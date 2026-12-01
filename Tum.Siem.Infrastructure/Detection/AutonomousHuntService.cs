@@ -145,44 +145,99 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
     {
         var uploads = (await QueryAllAsync(scan, "method:POST", from, to, ct).ConfigureAwait(false))
             .Where(e => HostOf(e) != null && IsAppEndpoint(e.RequestPath) && BodyBytes(e) >= OversizedPostBytes)
+            .OrderBy(e => e.TimestampUtc)
             .ToList();
         if (uploads.Count == 0)
         {
             return Array.Empty<HuntFinding>();
         }
 
+        // Every allow to a globally reachable address counts toward rarity, with or without a host name; one spelling
+        // per address (::ffff:8.8.8.8 = 8.8.8.8).
         var allows = (await QueryAllAsync(scan, "event:FIREWALL.ALLOW", from - Baseline, to + EgressWithin, ct).ConfigureAwait(false))
-            .Where(e => HostOf(e) != null && IsPublic(Destination(e)))
+            .Select(e => (Entry: e, Dst: PublicDestination(e)))
+            .Where(x => x.Dst != null)
             .ToList();
-        var seen = allows.GroupBy(e => Destination(e)!, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+        var seen = allows.GroupBy(x => x.Dst!).ToDictionary(g => g.Key, g => g.Count());
 
-        var pairs = uploads.SelectMany(u => allows
-                .Where(a => a.TimestampUtc >= u.TimestampUtc && a.TimestampUtc <= u.TimestampUtc + EgressWithin &&
-                            string.Equals(HostOf(a), HostOf(u), StringComparison.OrdinalIgnoreCase) &&
-                            seen[Destination(a)!] <= RareDestinationMaxSeen)
-                .Select(a => (Upload: u, Allow: a)))
-            .ToList();
+        // Only rare destinations can pair, indexed per host and sorted by time: each upload looks at a short slice
+        // instead of scanning every allow.
+        var rareByHost = allows
+            .Where(x => seen[x.Dst!] <= RareDestinationMaxSeen && HostOf(x.Entry) != null)
+            .GroupBy(x => HostOf(x.Entry)!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.OrderBy(x => x.Entry.TimestampUtc).ToList(), StringComparer.OrdinalIgnoreCase);
+
+        var groups = new Dictionary<(string Host, string Dst), PairGroup>();
+        foreach (var upload in uploads)
+        {
+            ct.ThrowIfCancellationRequested();
+            string host = HostOf(upload)!;
+            if (!rareByHost.TryGetValue(host, out var candidates))
+            {
+                continue;
+            }
+
+            int i = FirstAtOrAfter(candidates, upload.TimestampUtc);
+            for (; i < candidates.Count && candidates[i].Entry.TimestampUtc <= upload.TimestampUtc + EgressWithin; i++)
+            {
+                var key = (host.ToLowerInvariant(), candidates[i].Dst!);
+                if (!groups.TryGetValue(key, out var g))
+                {
+                    groups[key] = g = new PairGroup { First = upload.TimestampUtc, Last = candidates[i].Entry.TimestampUtc, Path = upload.RequestPath ?? string.Empty };
+                }
+
+                g.Add(upload.TimestampUtc, candidates[i].Entry.TimestampUtc, upload.LogId, candidates[i].Entry.LogId);
+            }
+        }
 
         var findings = new List<HuntFinding>();
-        foreach (var group in pairs.GroupBy(p => (Host: HostOf(p.Upload)!.ToLowerInvariant(), Dst: Destination(p.Allow)!)))
+        foreach (var ((host, dst), g) in groups)
         {
-            var first = group.Min(p => p.Upload.TimestampUtc);
-            var last = group.Max(p => p.Allow.TimestampUtc);
-            string path = group.First().Upload.RequestPath ?? string.Empty;
-            string summary = $"{group.Key.Host}: oversized POST to {path} followed within {EgressWithin.TotalMinutes:0} min by an allowed outbound connection to rare destination {group.Key.Dst} (seen {seen[group.Key.Dst]}x).";
+            string summary = $"{host}: oversized POST to {g.Path} followed within {EgressWithin.TotalMinutes:0} min by an allowed outbound connection to rare destination {dst} (seen {seen[dst]}x).";
             findings.Add(new HuntFinding
             {
                 Template = HuntTemplates.WebUploadThenRareEgress,
                 Summary = summary,
-                Entity = group.Key.Dst,
-                FirstSeenUtc = first,
-                LastSeenUtc = last,
-                EvidenceLogIds = group.SelectMany(p => new[] { p.Upload.LogId, p.Allow.LogId }).Distinct().Take(50).ToList(),
-                ProposedContainmentId = await ProposeBlockAsync(group.Key.Dst, summary, runId, ct).ConfigureAwait(false)
+                Entity = dst,
+                FirstSeenUtc = g.First,
+                LastSeenUtc = g.Last,
+                EvidenceLogIds = g.Ids.Take(50).ToList(),
+                ProposedContainmentId = await ProposeBlockAsync(dst, summary, runId, ct).ConfigureAwait(false)
             });
         }
 
         return findings;
+    }
+
+    /// <summary>Evidence for one (host, destination) pair, capped at 50 log IDs.</summary>
+    private sealed class PairGroup
+    {
+        public DateTimeOffset First;
+        public DateTimeOffset Last;
+        public string Path = string.Empty;
+        public readonly List<string> Ids = new();
+
+        public void Add(DateTimeOffset uploadAt, DateTimeOffset allowAt, string uploadId, string allowId)
+        {
+            if (uploadAt < First) First = uploadAt;
+            if (allowAt > Last) Last = allowAt;
+            foreach (string id in new[] { uploadId, allowId })
+            {
+                if (Ids.Count < 50 && !Ids.Contains(id)) Ids.Add(id);
+            }
+        }
+    }
+
+    private static int FirstAtOrAfter(List<(TumLogEntry Entry, string? Dst)> sorted, DateTimeOffset at)
+    {
+        int lo = 0, hi = sorted.Count;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) / 2;
+            if (sorted[mid].Entry.TimestampUtc < at) lo = mid + 1; else hi = mid;
+        }
+
+        return lo;
     }
 
     /// <summary>A pending block-indicator proposal for the human gate (once a day per destination); never executed here.</summary>
@@ -196,7 +251,7 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
                 return null;
             }
 
-            _proposed[destination] = now;
+            _proposed[destination] = now;   // reserved while registering: a concurrent run does not duplicate it
         }
 
         var analysis = new AiThreatAnalysisResponse
@@ -206,11 +261,34 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
             PromptSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(runId + "|" + destination))).ToLowerInvariant(),
             ContainmentProposals = [new ContainmentProposalDto { Action = ContainmentActionKinds.BlockIndicator, Target = destination, Reason = reason }]
         };
-        var registered = await _containment.RegisterAsync(analysis, "autonomous-hunt", ct).ConfigureAwait(false);
-        return registered.ContainmentProposals.FirstOrDefault()?.Id;
+        try
+        {
+            var registered = await _containment.RegisterAsync(analysis, "autonomous-hunt", ct).ConfigureAwait(false);
+            return registered.ContainmentProposals.FirstOrDefault()?.Id;
+        }
+        catch
+        {
+            // Not accepted (registration throws before it accepts): release the reservation so a later run can propose.
+            lock (_lock)
+            {
+                _proposed.Remove(destination);
+            }
+
+            throw;
+        }
     }
 
     // ---------------- H2 ----------------
+
+    /// <summary>H2 looks this far before an outage signal for a burst.</summary>
+    public static readonly TimeSpan BurstBeforeOutage = TimeSpan.FromMinutes(30);
+
+    /// <summary>H2 looks this far after an outage signal for a burst.</summary>
+    public static readonly TimeSpan BurstAfterOutage = TimeSpan.FromHours(2);
+
+    /// <summary>How far consecutive scheduled windows must overlap for a template to see its whole correlation.</summary>
+    public static TimeSpan OverlapFor(string template)
+        => template == HuntTemplates.OutageAuthBurst ? BurstBeforeOutage + BurstAfterOutage : EgressWithin;
 
     private async Task<IReadOnlyList<HuntFinding>> HuntOutageAuthBurstAsync(Scan scan, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
@@ -240,29 +318,60 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
         var findings = new List<HuntFinding>();
         foreach (var service in signals.GroupBy(s => string.IsNullOrWhiteSpace(s.ApplicationName) ? "cloud-service" : s.ApplicationName, StringComparer.OrdinalIgnoreCase))
         {
-            DateTimeOffset windowStart = service.Min(s => s.TimestampUtc) - TimeSpan.FromMinutes(30);
-            DateTimeOffset windowEnd = service.Max(s => s.TimestampUtc) + TimeSpan.FromHours(2);
-            var burstEvents = bursts.Where(b => BucketStart(b.Key, baselineStart) + BurstBucket > windowStart && BucketStart(b.Key, baselineStart) < windowEnd)
-                .SelectMany(b => b.Value).ToList();
-            if (burstEvents.Count == 0)
+            // One window per outage signal, merged only where they overlap: a burst in the gap between two outages is
+            // not near either of them.
+            foreach (var (windowStart, windowEnd, windowSignals) in MergedWindows(service.OrderBy(s => s.TimestampUtc).ToList()))
             {
-                continue;
-            }
+                ct.ThrowIfCancellationRequested();
+                var burstEvents = bursts.Where(b => BucketStart(b.Key, baselineStart) + BurstBucket > windowStart && BucketStart(b.Key, baselineStart) < windowEnd)
+                    .SelectMany(b => b.Value).ToList();
+                if (burstEvents.Count == 0)
+                {
+                    continue;
+                }
 
-            var related = anomalies.Where(a => a.TimestampUtc >= windowStart && a.TimestampUtc <= windowEnd).ToList();
-            findings.Add(new HuntFinding
-            {
-                Template = HuntTemplates.OutageAuthBurst,
-                Summary = $"{service.Key}: outage signal with an AUTH.FAILED burst ({burstEvents.Count} failures, baseline {mean.ToString("0.0", CultureInfo.InvariantCulture)} per {BurstBucket.TotalMinutes:0} min)" +
-                          (related.Count > 0 ? $" and {related.Count} OAuth/phishing anomalies in the same window." : "."),
-                Entity = service.Key,
-                FirstSeenUtc = new[] { service.Min(s => s.TimestampUtc), burstEvents.Min(e => e.TimestampUtc) }.Min(),
-                LastSeenUtc = new[] { service.Max(s => s.TimestampUtc), burstEvents.Max(e => e.TimestampUtc) }.Max(),
-                EvidenceLogIds = service.Select(s => s.LogId).Concat(related.Select(r => r.LogId)).Concat(burstEvents.Select(e => e.LogId)).Distinct().Take(50).ToList()
-            });
+                var related = anomalies.Where(a => a.TimestampUtc >= windowStart && a.TimestampUtc <= windowEnd).ToList();
+                // Every kind of evidence gets slots within the cap: outage signals, anomalies, then the burst itself.
+                var evidence = windowSignals.Select(s => s.LogId).Take(10)
+                    .Concat(related.Select(r => r.LogId).Take(10))
+                    .ToList();
+                evidence.AddRange(burstEvents.Select(e => e.LogId).Take(50 - evidence.Count));
+                findings.Add(new HuntFinding
+                {
+                    Template = HuntTemplates.OutageAuthBurst,
+                    Summary = $"{service.Key}: outage signal with an AUTH.FAILED burst ({burstEvents.Count} failures, baseline {mean.ToString("0.0", CultureInfo.InvariantCulture)} per {BurstBucket.TotalMinutes:0} min)" +
+                              (related.Count > 0 ? $" and {related.Count} OAuth/phishing anomalies in the same window." : "."),
+                    Entity = service.Key,
+                    FirstSeenUtc = new[] { windowSignals.Min(s => s.TimestampUtc), burstEvents.Min(e => e.TimestampUtc) }.Min(),
+                    LastSeenUtc = new[] { windowSignals.Max(s => s.TimestampUtc), burstEvents.Max(e => e.TimestampUtc) }.Max(),
+                    EvidenceLogIds = evidence.Distinct().ToList()
+                });
+            }
         }
 
         return findings;
+    }
+
+    private static IEnumerable<(DateTimeOffset Start, DateTimeOffset End, List<TumLogEntry> Signals)> MergedWindows(List<TumLogEntry> sorted)
+    {
+        DateTimeOffset start = sorted[0].TimestampUtc - BurstBeforeOutage, end = sorted[0].TimestampUtc + BurstAfterOutage;
+        var members = new List<TumLogEntry> { sorted[0] };
+        foreach (var s in sorted.Skip(1))
+        {
+            if (s.TimestampUtc - BurstBeforeOutage <= end)
+            {
+                end = s.TimestampUtc + BurstAfterOutage > end ? s.TimestampUtc + BurstAfterOutage : end;
+                members.Add(s);
+                continue;
+            }
+
+            yield return (start, end, members);
+            start = s.TimestampUtc - BurstBeforeOutage;
+            end = s.TimestampUtc + BurstAfterOutage;
+            members = new List<TumLogEntry> { s };
+        }
+
+        yield return (start, end, members);
     }
 
     // ---------------- helpers ----------------
@@ -298,12 +407,25 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
         return all;
     }
 
-    /// <summary>The host the event happened on; both sides of H1 need it (agent-ingested logs carry it).</summary>
+    /// <summary>The host the event happened on; both sides of an H1 pair need it (agent-ingested logs carry it).</summary>
     private static string? HostOf(TumLogEntry e)
         => e.Attributes != null && e.Attributes.TryGetValue(TumLogAttributes.Hostname, out var h) && !string.IsNullOrWhiteSpace(h) ? h.Trim() : null;
 
-    private static string? Destination(TumLogEntry e)
-        => e.Attributes != null && e.Attributes.TryGetValue(TumLogAttributes.DestinationIp, out var d) ? d : null;
+    /// <summary>The destination in one canonical spelling when it is globally reachable, else null.</summary>
+    private static string? PublicDestination(TumLogEntry e)
+    {
+        if (e.Attributes == null || !e.Attributes.TryGetValue(TumLogAttributes.DestinationIp, out var d) || !IPAddress.TryParse(d?.Trim(), out var ip))
+        {
+            return null;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        return IsGloballyReachable(ip) ? ip.ToString() : null;
+    }
 
     private static long BodyBytes(TumLogEntry e)
     {
@@ -335,27 +457,19 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
         return AppEndpointSuffixes.Any(s => p.EndsWith(s, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static bool IsPublic(string? address)
-    {
-        if (!IPAddress.TryParse(address, out var ip))
-        {
-            return false;
-        }
+    // IANA special-purpose ranges that are not globally reachable (private, shared/CGNAT, loopback, link-local,
+    // documentation, benchmarking, protocol assignments, multicast, reserved).
+    private static readonly IPNetwork[] NotGlobal =
+    [
+        IPNetwork.Parse("0.0.0.0/8"), IPNetwork.Parse("10.0.0.0/8"), IPNetwork.Parse("100.64.0.0/10"), IPNetwork.Parse("127.0.0.0/8"),
+        IPNetwork.Parse("169.254.0.0/16"), IPNetwork.Parse("172.16.0.0/12"), IPNetwork.Parse("192.0.0.0/24"), IPNetwork.Parse("192.0.2.0/24"),
+        IPNetwork.Parse("192.168.0.0/16"), IPNetwork.Parse("198.18.0.0/15"), IPNetwork.Parse("198.51.100.0/24"), IPNetwork.Parse("203.0.113.0/24"),
+        IPNetwork.Parse("224.0.0.0/4"), IPNetwork.Parse("240.0.0.0/4"),
+        IPNetwork.Parse("::/128"), IPNetwork.Parse("::1/128"), IPNetwork.Parse("fc00::/7"), IPNetwork.Parse("fe80::/10"),
+        IPNetwork.Parse("2001:db8::/32"), IPNetwork.Parse("ff00::/8"), IPNetwork.Parse("64:ff9b:1::/48")
+    ];
 
-        if (ip.IsIPv4MappedToIPv6)
-        {
-            ip = ip.MapToIPv4();
-        }
-
-        if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal)
-        {
-            return false;
-        }
-
-        byte[] b = ip.GetAddressBytes();
-        return ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
-               !(b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || b[0] == 0);
-    }
+    private static bool IsGloballyReachable(IPAddress ip) => !NotGlobal.Any(n => n.Contains(ip));
 
     private static bool ContainsAny(string? text, params string[] needles)
         => !string.IsNullOrEmpty(text) && needles.Any(n => text.Contains(n, StringComparison.OrdinalIgnoreCase));
@@ -366,12 +480,24 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
 
     private void LoadRuns()
     {
-        if (!File.Exists(_runsFile))
+        IEnumerable<string> lines;
+        try
         {
+            if (!File.Exists(_runsFile))
+            {
+                return;
+            }
+
+            lines = File.ReadLines(_runsFile).TakeLast(MaxRunsKept).ToList();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The rest of the SIEM must still start: the history is shown empty and the problem is logged.
+            _logger.LogError(ex, "Could not read the hunt run history {File}; continuing without it", _runsFile);
             return;
         }
 
-        foreach (string line in File.ReadLines(_runsFile).TakeLast(MaxRunsKept))
+        foreach (string line in lines)
         {
             try
             {
@@ -391,25 +517,39 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
     {
         lock (_lock)
         {
-            _runs.Add(record);
-            if (_runs.Count > MaxRunsKept)
-            {
-                _runs.RemoveRange(0, _runs.Count - MaxRunsKept);
-            }
-
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_runsFile))!);
                 bool created = !File.Exists(_runsFile);
-                File.AppendAllText(_runsFile, AotJson.Serialize(record) + "\n");
+                var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
+                if (!OperatingSystem.IsWindows())
+                {
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;   // owner-only from the first byte
+                }
+
+                record.AuditPersisted = true;
+                using (var stream = new FileStream(_runsFile, options))
+                using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+                {
+                    writer.Write(AotJson.Serialize(record) + "\n");
+                }
+
                 if (created)
                 {
                     OutboundHttpSecurity.RestrictUnixFilePermissions(_runsFile);
                 }
             }
-            catch (IOException ex)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                // The detection result stands, but the caller must see it was not durably recorded.
+                record.AuditPersisted = false;
                 _logger.LogError(ex, "Could not persist hunt run {RunId}", record.Id);
+            }
+
+            _runs.Add(record);
+            if (_runs.Count > MaxRunsKept)
+            {
+                _runs.RemoveRange(0, _runs.Count - MaxRunsKept);
             }
         }
     }

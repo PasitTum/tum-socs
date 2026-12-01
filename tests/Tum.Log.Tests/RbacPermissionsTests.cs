@@ -154,6 +154,19 @@ public sealed class RbacPermissionsTests
     }
 
     [Fact]
+    public void Accounts_Saved_With_The_Previous_Role_Template_Gain_Permissions_Added_Since_But_Custom_Lists_Do_Not()
+    {
+        var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun).ToList();
+        Assert.Contains(SiemPermissions.HuntingRun, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore));
+
+        var adminBefore = SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Where(c => c != SiemPermissions.HuntingRun).ToList();
+        Assert.Equal(36, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore).Count);
+
+        var custom = analystBefore.Skip(1).ToList();   // an administrator trimmed this analyst's grants
+        Assert.Equal(custom.OrderBy(c => c), SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, custom).OrderBy(c => c));
+    }
+
+    [Fact]
     public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_36_Canonical_Permissions()
     {
         Assert.Equal(36, SiemPermissions.AllCodes.Count);

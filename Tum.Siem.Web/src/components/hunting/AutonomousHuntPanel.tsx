@@ -9,6 +9,8 @@ import type { Language } from '../../i18n/translations';
 
 interface AutonomousHuntPanelProps {
   lang: Language;
+  /** Bumped by the parent's Refresh button to reload the run trail (never starts a hunt). */
+  refreshKey?: number;
 }
 
 const TEMPLATE_LABELS: Record<string, { en: string; th: string }> = {
@@ -23,7 +25,7 @@ const TEMPLATE_LABELS: Record<string, { en: string; th: string }> = {
 };
 
 /** Built-in hunt hypotheses: run one now, and review the audited run trail with its findings. */
-export const AutonomousHuntPanel: React.FC<AutonomousHuntPanelProps> = ({ lang }) => {
+export const AutonomousHuntPanel: React.FC<AutonomousHuntPanelProps> = ({ lang, refreshKey = 0 }) => {
   const isTh = lang === 'th';
   const [templates, setTemplates] = useState<string[]>([]);
   const [runs, setRuns] = useState<HuntRunRecord[]>([]);
@@ -47,7 +49,7 @@ export const AutonomousHuntPanel: React.FC<AutonomousHuntPanelProps> = ({ lang }
       void load();
     }, 0);
     return () => clearTimeout(timer);
-  }, [load]);
+  }, [load, refreshKey]);
 
   const run = async (template: string) => {
     setBusy(template);
@@ -78,7 +80,7 @@ export const AutonomousHuntPanel: React.FC<AutonomousHuntPanelProps> = ({ lang }
       <section className="dispatch-surface p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-primary)]">
-            {isTh ? 'สมมติฐานการล่า (รันอัตโนมัติทุก 15 นาที)' : 'Hunt hypotheses (run automatically every 15 min)'}
+            {isTh ? 'สมมติฐานการล่า (การรันตามกำหนดเวลาจะแสดงในบันทึกด้านล่าง)' : 'Hunt hypotheses (scheduled runs, when enabled, appear in the trail below)'}
           </h2>
           <label className="text-xs text-[var(--ink-secondary)] inline-flex items-center gap-2">
             {isTh ? 'ช่วงเวลาย้อนหลัง (ชั่วโมง)' : 'Look back (hours)'}
@@ -143,6 +145,9 @@ export const AutonomousHuntPanel: React.FC<AutonomousHuntPanelProps> = ({ lang }
                     <td className="py-1.5 pr-3">
                       <span className={`stamp ${r.status === 'completed' ? 'stamp-verified' : 'stamp-critical'}`}>{r.status}</span>
                       {r.error && <div className="text-[var(--state-critical)] mt-1">{r.error}</div>}
+                      {r.auditPersisted === false && (
+                        <div className="text-[var(--state-warning)] mt-1">{isTh ? 'ไม่ได้บันทึกลงไฟล์ตรวจสอบ' : 'not saved to the audit file'}</div>
+                      )}
                     </td>
                     <td className="py-1.5 pr-3">
                       {r.eventsScanned.toLocaleString()} · {r.backend}
