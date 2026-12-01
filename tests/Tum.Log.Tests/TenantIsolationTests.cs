@@ -19,6 +19,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Application.Contracts.Ingestion;
+using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Server.Controllers;
@@ -184,6 +185,7 @@ public sealed class TenantIsolationTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
         var acme = await LoginAsync("acme.admin", "TenantUser!2026");
         var oldToken = acme.DefaultRequestHeaders.Authorization;
+        string rs256 = LocalRs256AccessToken("acme.admin", "TenantUser!2026");
         await _app!.StopAsync();
         await _app.DisposeAsync();
 
@@ -194,6 +196,32 @@ public sealed class TenantIsolationTests : IAsyncDisposable
 
         anonymous.DefaultRequestHeaders.Authorization = oldToken;
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/logs/live?limit=5")).StatusCode);
+
+        // The RS256 access token is still validly signed after the restart; the account's tenant is what rejects it.
+        Assert.NotNull(_app.Services.GetRequiredService<IOidcProviderService>().ValidateAccessToken(rs256));
+        anonymous.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", rs256);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/logs/live?limit=5")).StatusCode);
+    }
+
+    private string LocalRs256AccessToken(string username, string password)
+    {
+        const string issuer = "http://siem.tum.local", redirect = "http://localhost:5173/auth/callback";
+        var oidc = _app!.Services.GetRequiredService<IOidcProviderService>();
+        string verifier = Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        string challenge = Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(verifier)));
+        var auth = oidc.AuthorizeWithCredentials(new OAuth2AuthorizeRequest
+        {
+            ClientId = "tum-siem-web", RedirectUri = redirect, ResponseType = "code",
+            CodeChallenge = challenge, CodeChallengeMethod = "S256", Username = username, Password = password
+        }, issuer);
+        Assert.True(auth.Succeeded);
+        var tokens = oidc.ExchangeToken(new OAuth2TokenRequest
+        {
+            GrantType = "authorization_code", Code = auth.Value!.Code, ClientId = "tum-siem-web", RedirectUri = redirect, CodeVerifier = verifier
+        }, issuer);
+        Assert.True(tokens.Succeeded);
+        return tokens.Value!.AccessToken;
     }
 
     [Fact]
