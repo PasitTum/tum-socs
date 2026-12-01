@@ -28,10 +28,12 @@ namespace Tum.Siem.Server.Controllers;
 public sealed class AiController : ControllerBase
 {
     private readonly IAiThreatAnalyzerService _aiService;
+    private readonly IContainmentApprovalService? _containment;
 
-    public AiController(IAiThreatAnalyzerService aiService)
+    public AiController(IAiThreatAnalyzerService aiService, IContainmentApprovalService? containment = null)
     {
         _aiService = aiService ?? throw new ArgumentNullException(nameof(aiService));
+        _containment = containment;
     }
 
     /// <summary>
@@ -156,6 +158,12 @@ public sealed class AiController : ControllerBase
         try
         {
             var response = await _aiService.AnalyzeAsync(request, cancellationToken, actor: Actor);
+            if (_containment != null)
+            {
+                // Recommended containment becomes pending proposals awaiting an analyst; nothing is executed here.
+                response = await _containment.RegisterAsync(response, Actor, cancellationToken);
+            }
+
             SetAuditDetail(
                 $"AI analysis: provider={response.Provider} model={response.Model} local={response.IsLocalEndpoint} " +
                 $"events={response.EventsAnalyzedCount} piiSanitized={response.PiiSanitizedBeforeSend} promptSha256={response.PromptSha256}");

@@ -685,6 +685,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             "  \"mitreTechniques\": [\"T1190 - Exploit Public-Facing Application\"],\n" +
             "  \"indicatorsOfCompromise\": [\"185.220.101.5\"],\n" +
             "  \"recommendedActions\": [\"action 1\"],\n" +
+            "  \"containment\": [{\"action\": \"block-indicator|revoke-session|isolate-host\", \"target\": \"IP, user id or host\", \"reason\": \"why\"}],\n" +
             "  \"suggestedRuleYaml\": \"optional Sigma YAML string or null\",\n" +
             "  \"evidenceRefs\": [{\"logId\": \"logId of an event in the evidence\", \"timestampUtc\": \"that event's timestampUtc\", \"claim\": \"the statement it supports\"}]\n" +
             "}\n" +
@@ -713,7 +714,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         sb.AppendLine("<untrusted_telemetry_evidence>");
         sb.AppendLine(evidenceJson);
         sb.AppendLine("</untrusted_telemetry_evidence>");
-        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml, evidenceRefs.");
+        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, containment, suggestedRuleYaml, evidenceRefs.");
         return sb.ToString();
     }
 
@@ -1165,6 +1166,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     MitreTechniques = ReadStringListProperty(root, "mitreTechniques"),
                     IndicatorsOfCompromise = ReadStringListProperty(root, "indicatorsOfCompromise"),
                     RecommendedActions = ReadStringListProperty(root, "recommendedActions"),
+                    ContainmentProposals = ReadContainment(root),
                     SuggestedRuleYaml = ReadOptionalStringProperty(root, "suggestedRuleYaml"),
                     EvidenceRefs = ReadEvidenceRefs(root, out bool refsTruncated),
                     EvidenceRefsTruncated = refsTruncated,
@@ -1356,6 +1358,41 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
         value = default;
         return false;
+    }
+
+    private const int MaxContainmentProposals = 10;
+
+    /// <summary>
+    /// The model's containment suggestions, validated: only the allowlisted actions, a non-empty bounded target, at most
+    /// <see cref="MaxContainmentProposals"/>. They become pending proposals; nothing here executes anything.
+    /// </summary>
+    private static IReadOnlyList<ContainmentProposalDto> ReadContainment(JsonElement root)
+    {
+        if (!TryGetPropertyIgnoreCase(root, "containment", out var items) || items.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<ContainmentProposalDto>();
+        }
+
+        var list = new List<ContainmentProposalDto>();
+        foreach (var item in items.EnumerateArray())
+        {
+            if (list.Count >= MaxContainmentProposals || item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string action = (ReadStringProperty(item, "action") ?? string.Empty).Trim().ToLowerInvariant();
+            string target = (ReadStringProperty(item, "target") ?? string.Empty).Trim();
+            if (!ContainmentActionKinds.All.Contains(action) || target.Length is 0 or > 256 || target.Any(char.IsControl))
+            {
+                continue;
+            }
+
+            string reason = (ReadStringProperty(item, "reason") ?? string.Empty).Trim();
+            list.Add(new ContainmentProposalDto { Action = action, Target = target, Reason = reason.Length > 500 ? reason[..500] : reason });
+        }
+
+        return list;
     }
 
     private static string? ReadStringProperty(JsonElement root, string name)
