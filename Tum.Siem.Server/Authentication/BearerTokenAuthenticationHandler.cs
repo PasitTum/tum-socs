@@ -5,6 +5,7 @@
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tum.Siem.Application.Ports.Identity;
@@ -45,17 +46,20 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
 {
     private readonly IAuthService _authService;
     private readonly IOidcProviderService? _oidcProvider;
+    private readonly bool _tenancyEnabled;
 
     public BearerTokenAuthenticationHandler(
         IOptionsMonitor<AuthenticationSchemeOptions> options,
         ILoggerFactory logger,
         UrlEncoder encoder,
         IAuthService authService,
-        IOidcProviderService? oidcProvider = null)
+        IOidcProviderService? oidcProvider = null,
+        IConfiguration? configuration = null)
         : base(options, logger, encoder)
     {
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
         _oidcProvider = oidcProvider;
+        _tenancyEnabled = bool.TryParse(configuration?["Siem:Tenancy:Enabled"], out bool on) && on;
     }
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
@@ -106,6 +110,12 @@ public sealed class BearerTokenAuthenticationHandler : AuthenticationHandler<Aut
                 if (!string.Equals(oidcPrincipal.AccountId, currentAccount.AccountId, StringComparison.Ordinal))
                 {
                     return Task.FromResult(AuthenticateResult.Fail("Token was issued to an earlier account with this username."));
+                }
+
+                // Same rule as AuthService.ValidateToken: with tenancy off a tenant account would route to default.
+                if (currentAccount.TenantId != TenantIds.Default && !_tenancyEnabled)
+                {
+                    return Task.FromResult(AuthenticateResult.Fail("Tenant accounts cannot sign in while tenancy is disabled."));
                 }
 
                 tenantId = currentAccount.TenantId;
