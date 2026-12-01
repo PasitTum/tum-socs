@@ -23,6 +23,10 @@ public sealed class OtBaselinePersistence : BackgroundService
     private readonly IControlPlaneStore? _store;
     private readonly string _file;
     private readonly ILogger<OtBaselinePersistence> _logger;
+    private bool _restored;
+
+    /// <summary>Whether the saved baselines were read successfully; nothing is saved before that (it would overwrite them).</summary>
+    public bool Restored => _restored;
 
     public OtBaselinePersistence(OtDriftDetector detector, IControlPlaneStore? store, string fallbackFile, ILogger<OtBaselinePersistence> logger)
     {
@@ -34,13 +38,20 @@ public sealed class OtBaselinePersistence : BackgroundService
 
     public void LoadNow()
     {
+        if (_restored)
+        {
+            return;
+        }
+
         try
         {
             string? json = _store != null ? _store.LoadSettingJson(SettingKey)?.SettingValueJson : File.Exists(_file) ? File.ReadAllText(_file) : null;
             if (!string.IsNullOrWhiteSpace(json) && AotJson.Deserialize<List<OtBaseline>>(json) is { } baselines)
             {
-                _detector.Load(baselines);
+                _detector.Load(baselines);   // merged with anything learned meanwhile
             }
+
+            _restored = true;   // read succeeded (an empty store counts)
         }
         catch (Exception ex) when (ex is not OperationCanceledException)   // incl. ControlPlanePersistenceException: never stops the host
         {
@@ -50,6 +61,11 @@ public sealed class OtBaselinePersistence : BackgroundService
 
     public void SaveNow()
     {
+        if (!_restored)
+        {
+            return;   // the stored baselines were never read: saving now would replace them with partial state
+        }
+
         try
         {
             string json = AotJson.Serialize(_detector.Baselines().ToList());
@@ -78,6 +94,7 @@ public sealed class OtBaselinePersistence : BackgroundService
         {
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
+                LoadNow();   // retries a failed start-up restore; a no-op once restored
                 SaveNow();
             }
         }
