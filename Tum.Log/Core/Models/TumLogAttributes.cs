@@ -24,6 +24,12 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public const string ParentProcessId = "ParentProcessId";
         public const string ProcessId = "ProcessId";
 
+        /// <summary>The keys detection and query read: kept first, and under this spelling, whatever the source wrote.</summary>
+        public static readonly IReadOnlyList<string> WellKnown = new[]
+        {
+            ParentImage, Image, DestinationIp, DestinationPort, BytesReceived, SourcePort, Protocol, Hostname, ParentProcessId, ProcessId
+        };
+
         /// <summary>At most this many attributes are kept per entry; the rest are dropped.</summary>
         public const int MaxCount = 64;
 
@@ -34,8 +40,9 @@ namespace Tum.Trust.Security.Core.Models.Logging
         public const int MaxValueLength = 2048;
 
         /// <summary>
-        /// Valid keys (case-insensitive, first spelling wins), values truncated, empty values dropped, capped at
-        /// <see cref="MaxCount"/> in key order. Returns null when nothing is left, so the entry carries no attributes.
+        /// Valid keys (case-insensitive, first spelling wins; well-known keys take their canonical spelling), values
+        /// truncated, empty values dropped, capped at <see cref="MaxCount"/>: the well-known keys first, so a flood of
+        /// other fields cannot evict what rules read, then the rest in key order. Returns null when nothing is left.
         /// </summary>
         public static Dictionary<string, string>? Normalize(IEnumerable<KeyValuePair<string, string>>? source)
         {
@@ -53,6 +60,7 @@ namespace Tum.Trust.Security.Core.Models.Logging
                     continue;
                 }
 
+                k = CanonicalKey(k);
                 result[k] = value.Length > MaxValueLength ? value[..MaxValueLength] : value;
             }
 
@@ -62,6 +70,14 @@ namespace Tum.Trust.Security.Core.Models.Logging
             }
 
             var capped = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in WellKnown)
+            {
+                if (result.TryGetValue(key, out string? value))
+                {
+                    capped[key] = value;
+                }
+            }
+
             foreach (var (key, value) in result)
             {
                 if (capped.Count == MaxCount)
@@ -69,7 +85,7 @@ namespace Tum.Trust.Security.Core.Models.Logging
                     break;
                 }
 
-                capped[key] = value;
+                capped.TryAdd(key, value);
             }
 
             return capped;
@@ -99,6 +115,19 @@ namespace Tum.Trust.Security.Core.Models.Logging
             }
 
             return null;
+        }
+
+        private static string CanonicalKey(string key)
+        {
+            foreach (string known in WellKnown)
+            {
+                if (string.Equals(known, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return known;
+                }
+            }
+
+            return key;
         }
 
         private static bool IsValidKey(string key)
