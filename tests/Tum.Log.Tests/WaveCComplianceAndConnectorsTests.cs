@@ -154,7 +154,8 @@ public sealed class WaveCComplianceAndConnectorsTests
                 ["Siem:RulesDirectory"] = "nonexistent_rules_wave_c",
                 ["Auth:SigningKey"] = "wave-c-integration-test-key-32-bytes-minimum!!",
                 ["Auth:AdminPassword"] = "WaveCAdmin!2026",
-                ["Auth:AuditorPassword"] = "WaveCAuditor!2026"
+                ["Auth:AuditorPassword"] = "WaveCAuditor!2026",
+                ["Siem:NtpCheckEnabled"] = "false"
             });
 
             builder.Services.AddSiemInfrastructure(builder.Configuration);
@@ -178,7 +179,26 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal(HttpStatusCode.OK, fwResp.StatusCode);
             var frameworks = await fwResp.Content.ReadFromJsonAsync<MultiFrameworkComplianceResponse>();
             Assert.NotNull(frameworks);
-            Assert.Equal(10, frameworks!.Frameworks.Count);   // 5 security frameworks + the 5-framework AI readiness pack
+            Assert.Equal(12, frameworks!.Frameworks.Count);   // 5 security frameworks, the 5-framework AI readiness pack, ISO 27001, NIST CSF
+
+            // ISO 27001 / NIST CSF: honest on a fresh install with no rules, no agents and NTP checking off.
+            var iso = frameworks.Frameworks.Single(f => f.FrameworkId == "iso-27001");
+            var csf = frameworks.Frameworks.Single(f => f.FrameworkId == "nist-csf");
+            foreach (var std in new[] { iso, csf })
+            {
+                Assert.Contains("not an ISMS audit, certification or legal assessment", std.Description, StringComparison.Ordinal);
+                Assert.Equal(std.Controls.Count, std.PassedCount + std.WarningCount + std.FailedCount);
+                Assert.Equal(Math.Round((std.PassedCount + std.WarningCount * 0.5) / std.Controls.Count * 100.0, 1), std.ScorePercent);
+                Assert.Equal("Fail", std.OverallStatus);
+            }
+            Assert.Equal(9, iso.Controls.Count);
+            Assert.Equal(8, csf.Controls.Count);
+            Assert.Equal("Fail", iso.Controls.Single(c => c.ControlId == "A.8.17").Status);    // unverified clock is not a pass
+            Assert.Equal("Fail", iso.Controls.Single(c => c.ControlId == "A.8.16").Status);    // zero detection rules
+            Assert.Equal("Fail", csf.Controls.Single(c => c.ControlId == "DE.CM-09").Status);
+            Assert.Equal("Warning", csf.Controls.Single(c => c.ControlId == "ID.RA-01").Status); // no agent scanned yet
+            // The crosswalk: the same live check backs both identifiers.
+            Assert.Equal(iso.Controls.Single(c => c.ControlId == "A.8.15").Evidence, csf.Controls.Single(c => c.ControlId == "PR.PS-04").Evidence);
             foreach (string id in new[] { "th-pdpc-ai", "eu-ai-act", "iso-42001", "nist-ai-600-1", "owasp-llm-top10" })
             {
                 var ai = frameworks.Frameworks.Single(f => f.FrameworkId == id);

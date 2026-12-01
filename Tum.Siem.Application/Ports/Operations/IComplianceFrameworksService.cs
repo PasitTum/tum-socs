@@ -10,7 +10,8 @@ namespace Tum.Siem.Application.Ports.Operations;
 
 /// <summary>
 /// Evaluates runtime SIEM controls and live forensic WORM evidence against
-/// PCI DSS v4.0, GDPR, HIPAA, NIST SP 800-53 Rev 5, and AICPA SOC 2 TSC.
+/// PCI DSS v4.0, GDPR, HIPAA, NIST SP 800-53 Rev 5, AICPA SOC 2 TSC, ISO/IEC 27001:2022 Annex A,
+/// NIST CSF 2.0 and an AI readiness pack.
 /// </summary>
 public interface IComplianceFrameworksService
 {
