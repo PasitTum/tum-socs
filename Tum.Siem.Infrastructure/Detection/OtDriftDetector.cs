@@ -53,48 +53,66 @@ public sealed class OtDriftDetector : IOtDriftMonitor
         c.GetValue("Siem:Ot:ShiftStartHour", 8), c.GetValue("Siem:Ot:ShiftEndHour", 18),
         TimeSpan.FromHours(c.GetValue("Siem:Ot:SiteUtcOffsetHours", 7.0)));
 
+    private enum OtKind { Write, Setpoint, Door, Sample }
+
+    /// <summary>The OT events the engine reads; anything else is not OT telemetry and is passed over.</summary>
+    private static readonly IReadOnlyDictionary<string, OtKind> Kinds = new Dictionary<string, OtKind>(StringComparer.Ordinal)
+    {
+        ["OT.COMMAND.WRITE"] = OtKind.Write,
+        ["OT.SETPOINT.CHANGE"] = OtKind.Setpoint,
+        ["OT.DOOR.STATE"] = OtKind.Door,
+        ["OT.TELEMETRY.SAMPLE"] = OtKind.Sample
+    };
+
     /// <summary>Observes one event; returns the alerts it completes (empty for non-OT events).</summary>
     public IReadOnlyList<OtDriftAlert> Observe(TumLogEntry e)
     {
-        if (e.EventName == null || !e.EventName.StartsWith("OT.", StringComparison.Ordinal) || e.Attributes == null ||
-            !e.Attributes.TryGetValue("device_id", out var device) || string.IsNullOrWhiteSpace(device))
+        // Dispatch by lookup on the four OT event names; the telemetry selects which check runs, never whether one
+        // is skipped for an OT event.
+        var attributes = e.Attributes ?? new Dictionary<string, string>();
+        string device = attributes.TryGetValue("device_id", out var id) ? id?.Trim() ?? string.Empty : string.Empty;
+        if (!Kinds.TryGetValue(e.EventName ?? string.Empty, out var kind) || device.Length == 0)
         {
             return Array.Empty<OtDriftAlert>();
         }
 
-        e.Attributes.TryGetValue("metric_name", out var metric);
-        string zone = e.Attributes.TryGetValue("facility_zone", out var z) && !string.IsNullOrWhiteSpace(z) ? z : device;
+        attributes.TryGetValue("metric_name", out var metric);
+        string zone = attributes.TryGetValue("facility_zone", out var z) && !string.IsNullOrWhiteSpace(z) ? z : device;
         bool offShift = IsOffShift(e.TimestampUtc);
         var found = new List<OtDriftAlert>();
 
         lock (_lock)
         {
-            if (e.EventName is "OT.COMMAND.WRITE" or "OT.SETPOINT.CHANGE")
+            switch (kind)
             {
-                if (!IsAuthorized(e.ClientIp))
-                {
-                    found.Add(new("unauthorized-write", "Critical", device, metric,
-                        $"{e.EventName} on {device} from {e.ClientIp ?? "unknown"}, which is not an authorized controller", e.TimestampUtc, e.LogId));
-                }
+                case OtKind.Write:
+                case OtKind.Setpoint:
+                    if (!IsAuthorized(e.ClientIp))
+                    {
+                        found.Add(new("unauthorized-write", "Critical", device, metric,
+                            $"{e.EventName} on {device} from {e.ClientIp ?? "unknown"}, which is not an authorized controller", e.TimestampUtc, e.LogId));
+                    }
 
-                if (e.EventName == "OT.SETPOINT.CHANGE" && offShift)
-                {
-                    found.Add(new("off-shift-setpoint", "High", device, metric,
-                        $"Setpoint change on {device} ({metric}) outside the {_shiftStartHour:00}:00–{_shiftEndHour:00}:00 shift", e.TimestampUtc, e.LogId));
-                }
-            }
-            else if (IsDoorMetric(metric) || e.EventName == "OT.DOOR.STATE")
-            {
-                if (Value(e) is double v)
-                {
-                    bool open = v >= 0.5;
-                    var prior = _doors.TryGetValue(zone, out var d) ? d : (Open: false, LastOpenedUtc: DateTimeOffset.MinValue);
-                    _doors[zone] = (open, open ? e.TimestampUtc : prior.LastOpenedUtc);
-                }
-            }
-            else if (e.EventName == "OT.TELEMETRY.SAMPLE" && !string.IsNullOrWhiteSpace(metric) && Value(e) is double x)
-            {
-                found.AddRange(ObserveSample(device, metric, zone, offShift ? "off-shift" : "on-shift", x, e));
+                    if (kind == OtKind.Setpoint && offShift)
+                    {
+                        found.Add(new("off-shift-setpoint", "High", device, metric,
+                            $"Setpoint change on {device} ({metric}) outside the {_shiftStartHour:00}:00–{_shiftEndHour:00}:00 shift", e.TimestampUtc, e.LogId));
+                    }
+
+                    break;
+                case OtKind.Door:
+                    ObserveDoor(zone, e);
+                    break;
+                case OtKind.Sample when IsDoorMetric(metric):
+                    ObserveDoor(zone, e);
+                    break;
+                case OtKind.Sample:
+                    if (!string.IsNullOrWhiteSpace(metric) && Value(e) is double x)
+                    {
+                        found.AddRange(ObserveSample(device, metric, zone, offShift ? "off-shift" : "on-shift", x, e));
+                    }
+
+                    break;
             }
 
             _alerts.AddRange(found);
@@ -105,6 +123,16 @@ public sealed class OtDriftDetector : IOtDriftMonitor
         }
 
         return found;
+    }
+
+    private void ObserveDoor(string zone, TumLogEntry e)
+    {
+        if (Value(e) is double v)
+        {
+            bool open = v >= 0.5;
+            var prior = _doors.TryGetValue(zone, out var d) ? d : (Open: false, LastOpenedUtc: DateTimeOffset.MinValue);
+            _doors[zone] = (open, open ? e.TimestampUtc : prior.LastOpenedUtc);
+        }
     }
 
     private IEnumerable<OtDriftAlert> ObserveSample(string device, string metric, string zone, string shift, double x, TumLogEntry e)
