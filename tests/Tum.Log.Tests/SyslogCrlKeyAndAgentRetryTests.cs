@@ -175,6 +175,39 @@ public sealed class SyslogCrlKeyAndAgentRetryTests
         Assert.NotNull(ClientCertificateTrust.ParseAndVerify(ca.CrlWithExtension("2.5.29.20", critical: false), roots));   // cRLNumber
     }
 
+    [Theory]
+    [InlineData("truncated")]   // END line missing
+    [InlineData("bad-base64")]
+    public void A_Damaged_Crl_Block_Fails_The_Load_Instead_Of_Being_Skipped(string damage)
+    {
+        using var ca = new Ca("Syslog Damaged CRL CA");
+        using var revoked = ca.Issue("forwarder-revoked");
+        string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "crl-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            string caPath = System.IO.Path.Combine(dir, "ca.pem");
+            string crlPath = System.IO.Path.Combine(dir, "crl.pem");
+            System.IO.File.WriteAllText(caPath, ca.Certificate.ExportCertificatePem());
+            string older = new string(PemEncoding.Write("X509 CRL", ca.Crl()));
+            string newer = new string(PemEncoding.Write("X509 CRL", ca.Crl(revoked)));
+
+            // A valid two-CRL bundle loads.
+            System.IO.File.WriteAllText(crlPath, older + "\n" + newer + "\n");
+            Assert.Null(new ClientCertificateTrust(caPath, crlPath, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance).Current().Failure);
+
+            string damaged = damage == "truncated"
+                ? newer[..newer.IndexOf("-----END", StringComparison.Ordinal)]
+                : newer.Replace("-----BEGIN X509 CRL-----\n", "-----BEGIN X509 CRL-----\n!!!!", StringComparison.Ordinal);
+            System.IO.File.WriteAllText(crlPath, older + "\n" + damaged);
+            Assert.ThrowsAny<CryptographicException>(() => new ClientCertificateTrust(caPath, crlPath, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));
+        }
+        finally
+        {
+            System.IO.Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private sealed class OneAgentFleet : IAgentFleetService
     {
         public AgentFleetSummaryResponse GetFleetSummary() => throw new NotSupportedException();
@@ -238,9 +271,17 @@ public sealed class SyslogCrlKeyAndAgentRetryTests
                 await Release.Task;
             }
 
-            return entries.Select((e, i) => new IngestBatchResult(
-                new IngestLogResponse { LogId = Guid.NewGuid().ToString("N") },
-                first && !Hold && i == 0 ? new InvalidOperationException("canary report failed") : null)).ToList();
+            return entries.Select((e, i) => first && !Hold && i == 0
+                ? new IngestBatchResult(null, new InvalidOperationException("canary report failed")) { SealedEntry = e }
+                : new IngestBatchResult(new IngestLogResponse { LogId = Guid.NewGuid().ToString("N") }, null)).ToList();
+        }
+
+        public List<string> Resumed { get; } = new();
+
+        public Task<IngestLogResponse> ResumeSealedAsync(TumLogEntry raw, TumLogEntry sealedEntry, CancellationToken cancellationToken = default)
+        {
+            Resumed.Add(sealedEntry.RequestPath!);
+            return Task.FromResult(new IngestLogResponse { LogId = Guid.NewGuid().ToString("N") });
         }
     }
 
@@ -262,14 +303,20 @@ public sealed class SyslogCrlKeyAndAgentRetryTests
     };
 
     [Fact]
-    public async Task An_Event_Whose_Evaluation_Failed_After_Sealing_Is_Not_Sealed_Again_On_Retry()
+    public async Task An_Event_Whose_Processing_Failed_After_Sealing_Is_Finished_Not_Sealed_Again_On_Retry()
     {
         var pipeline = new SealThenFailPipeline();
         string agentId = "agt-" + Guid.NewGuid().ToString("N");
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => ControllerFor(pipeline).IngestEvents(agentId, ThreeEvents()));
+        Assert.Empty(pipeline.Resumed);
+
         Assert.IsType<OkObjectResult>(await ControllerFor(pipeline).IngestEvents(agentId, ThreeEvents()));
-        Assert.Equal(new[] { "first", "second", "third" }, pipeline.Sealed);
+        Assert.Equal(new[] { "first", "second", "third" }, pipeline.Sealed);   // nothing appended twice
+        Assert.Equal(new[] { "first" }, pipeline.Resumed);                     // its processing finished on the retry
+
+        Assert.IsType<OkObjectResult>(await ControllerFor(pipeline).IngestEvents(agentId, ThreeEvents()));
+        Assert.Equal(new[] { "first" }, pipeline.Resumed);                     // and only once
     }
 
     [Fact]

@@ -185,6 +185,20 @@ public sealed class ClientCertificateTrust
             rest = rest[fields.Location.End..];
         }
 
+        // TryFind skips a block it cannot decode (bad Base64, missing END line) and moves on. A damaged CRL dropped
+        // that way would leave an older CRL in charge and silently un-revoke certificates, so every block must parse.
+        const string begin = "-----BEGIN X509 CRL-----";
+        int declared = 0;
+        for (int at = text.IndexOf(begin, StringComparison.Ordinal); at >= 0; at = text.IndexOf(begin, at + begin.Length, StringComparison.Ordinal))
+        {
+            declared++;
+        }
+
+        if (declared != result.Count)
+        {
+            throw new CryptographicException($"CRL file has {declared} X509 CRL block(s) but only {result.Count} could be read; refusing a partial load.");
+        }
+
         return result;
     }
 
