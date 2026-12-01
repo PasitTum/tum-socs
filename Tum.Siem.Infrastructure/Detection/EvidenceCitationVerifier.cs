@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Text.RegularExpressions;
+using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Query;
@@ -17,6 +18,13 @@ namespace Tum.Siem.Infrastructure.Detection;
 /// </summary>
 public static partial class EvidenceCitationVerifier
 {
+    /// <summary>The <see cref="IEvidenceCitationVerifier"/> port over the registered log store.</summary>
+    public sealed class Service(ILogQueryStore store) : IEvidenceCitationVerifier
+    {
+        public Task<EvidenceCitationVerification> VerifyAsync(IReadOnlyList<EvidenceCitation> citations, CancellationToken cancellationToken = default)
+            => EvidenceCitationVerifier.VerifyAsync(citations, store, cancellationToken);
+    }
+
     public const int MaxCitations = 50;
     private static readonly TimeSpan TimestampTolerance = TimeSpan.FromSeconds(1);
 

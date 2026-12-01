@@ -12,9 +12,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Detection;
-using Tum.Siem.Infrastructure.Detection;
 using Tum.Siem.Server.Extensions;
-using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Infrastructure.Query;
 
 namespace Tum.Siem.Server.Controllers;
@@ -30,18 +28,18 @@ public sealed class ThreatHuntingController : ControllerBase
 {
     private readonly IThreatHuntingService _service;
     private readonly IAiThreatAnalyzerService? _ai;
-    private readonly ILogQueryStore? _logStore;
+    private readonly IEvidenceCitationVerifier? _citations;
     private readonly TimeProvider _time;
 
     public ThreatHuntingController(
         IThreatHuntingService service,
         IAiThreatAnalyzerService? ai = null,
-        ILogQueryStore? logStore = null,
+        IEvidenceCitationVerifier? citations = null,
         TimeProvider? time = null)
     {
         _service = service ?? throw new ArgumentNullException(nameof(service));
         _ai = ai;
-        _logStore = logStore;
+        _citations = citations;
         _time = time ?? TimeProvider.System;
     }
 
@@ -114,12 +112,12 @@ public sealed class ThreatHuntingController : ControllerBase
             return Problem(StatusCodes.Status400BadRequest, "No Citations", "Send at least one citation.");
         }
 
-        if (_logStore == null)
+        if (_citations == null)
         {
-            return Problem(StatusCodes.Status503ServiceUnavailable, "Log Store Unavailable", "No log store is registered.");
+            return Problem(StatusCodes.Status503ServiceUnavailable, "Log Store Unavailable", "No citation verifier is registered.");
         }
 
-        return Ok(await EvidenceCitationVerifier.VerifyAsync(citations, _logStore, cancellationToken).ConfigureAwait(false));
+        return Ok(await _citations.VerifyAsync(citations, cancellationToken).ConfigureAwait(false));
     }
 
     private ObjectResult Problem(int status, string title, string detail)
