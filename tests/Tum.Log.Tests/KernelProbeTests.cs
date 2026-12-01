@@ -11,6 +11,18 @@ using Xunit;
 
 namespace Tum.Trust.Security.Tests;
 
+/// <summary>A live kernel test: reported as skipped (not passed) unless TUM_TEST_EBPF=1.</summary>
+public sealed class LiveEbpfFactAttribute : FactAttribute
+{
+    public LiveEbpfFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("TUM_TEST_EBPF") != "1")
+        {
+            Skip = "Live kernel probes: set TUM_TEST_EBPF=1 in a privileged Linux container (tests/ebpf/run-live.sh).";
+        }
+    }
+}
+
 /// <summary>
 /// Kernel eBPF probes. Parser and fallback tests run everywhere. The live tests attach real probes and need Linux,
 /// bpftrace >= 0.20 and root/CAP_BPF: set TUM_TEST_EBPF=1 (e.g. in a privileged container, see docs/development/TESTING.md).
@@ -18,7 +30,6 @@ namespace Tum.Trust.Security.Tests;
 [Trait("Category", "KernelEbpf")]
 public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output)
 {
-    private static readonly bool Live = Environment.GetEnvironmentVariable("TUM_TEST_EBPF") == "1";
 
     [Fact]
     public void File_Lines_Map_To_Syscalls_And_A_Crafted_Process_Name_Cannot_Move_The_Path()
@@ -107,14 +118,9 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         Assert.Equal("disabled", new EbpfPacketSniffer().GetStatistics().KernelProbeStatus);
     }
 
-    [Fact]
+    [LiveEbpfFact]
     public async Task Live_File_Probes_Catch_Ransomware_Renames_And_SetUid_From_Another_Process()
     {
-        if (!Live)
-        {
-            return;
-        }
-
         var monitor = new EbpfFileHookMonitor(new EbpfFileHookOptions { EnableKernelProbes = true });
         await monitor.StartAsync();
         try
@@ -141,14 +147,9 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         }
     }
 
-    [Fact]
+    [LiveEbpfFact]
     public async Task Live_Packet_Probe_Sees_Udp_And_Dns_On_Loopback()
     {
-        if (!Live)
-        {
-            return;
-        }
-
         var sniffer = new EbpfPacketSniffer(new EbpfSnifferOptions { EnableKernelProbes = true });
         await sniffer.StartAsync();
         try
@@ -171,14 +172,9 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         }
     }
 
-    [Fact]
+    [LiveEbpfFact]
     public async Task Live_Benchmark_Reports_Throughput_And_Kernel_Drops()
     {
-        if (!Live)
-        {
-            return;
-        }
-
         var monitor = new EbpfFileHookMonitor(new EbpfFileHookOptions { EnableKernelProbes = true, DetectRansomwarePatterns = false });
         await monitor.StartAsync();
         try
