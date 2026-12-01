@@ -120,6 +120,16 @@ public sealed class OtActuationLockTests : IDisposable
     }
 
     [Fact]
+    public void A_Mapped_Cidr_Protects_Mapped_And_Plain_Targets()
+    {
+        var mapped = new OtActuationLock(["::ffff:10.50.0.0/112"]);
+        Assert.True(mapped.Protects("::ffff:10.50.3.7"));
+        Assert.True(mapped.Protects("10.50.3.7"));
+        Assert.False(mapped.Protects("10.51.0.1"));
+        Assert.True(new OtActuationLock(["10.50.0.0/16"]).Protects("::ffff:10.50.3.7"));   // the existing direction
+    }
+
+    [Fact]
     public async Task An_Executed_Proposal_Keeps_Its_Outcome_When_Its_Target_Is_Later_Seen_As_Ot()
     {
         var service = Service(new OtActuationLock());
