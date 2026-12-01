@@ -64,6 +64,7 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
     private readonly object _lock = new();
     private readonly List<HuntRunRecord> _runs = new();
     private readonly Dictionary<string, DateTimeOffset> _proposed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Func<Scan, DateTimeOffset, DateTimeOffset, string, CancellationToken, Task<IReadOnlyList<HuntFinding>>>> _hunts;
 
     public AutonomousHuntService(ILogQueryStore store, IContainmentApprovalService containment, string runsFilePath, TimeProvider? timeProvider = null, ILogger<AutonomousHuntService>? logger = null)
     {
@@ -72,6 +73,11 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
         _runsFile = runsFilePath ?? throw new ArgumentNullException(nameof(runsFilePath));
         _time = timeProvider ?? TimeProvider.System;
         _logger = logger ?? NullLogger<AutonomousHuntService>.Instance;
+        _hunts = new Dictionary<string, Func<Scan, DateTimeOffset, DateTimeOffset, string, CancellationToken, Task<IReadOnlyList<HuntFinding>>>>(StringComparer.Ordinal)
+        {
+            [HuntTemplates.WebUploadThenRareEgress] = HuntWebUploadThenRareEgressAsync,
+            [HuntTemplates.OutageAuthBurst] = (scan, from, to, _, ct) => HuntOutageAuthBurstAsync(scan, from, to, ct)
+        };
         LoadRuns();
     }
 
@@ -85,7 +91,8 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
 
     public async Task<HuntRunRecord> RunAsync(string template, DateTimeOffset fromUtc, DateTimeOffset toUtc, string trigger, string? requestedBy, CancellationToken cancellationToken = default)
     {
-        if (!HuntTemplates.All.Contains(template))
+        // Dispatch by lookup: the name only selects one of the built-in hunts (the API is behind hunting:run).
+        if (template == null || !_hunts.TryGetValue(template, out var hunt))
         {
             throw new ArgumentException($"Unknown hunt template '{template}'. Known: {string.Join(", ", HuntTemplates.All)}.");
         }
@@ -103,9 +110,7 @@ public sealed class AutonomousHuntService : IAutonomousHuntService
         string? error = null;
         try
         {
-            findings = template == HuntTemplates.WebUploadThenRareEgress
-                ? await HuntWebUploadThenRareEgressAsync(scan, fromUtc, toUtc, id, cancellationToken).ConfigureAwait(false)
-                : await HuntOutageAuthBurstAsync(scan, fromUtc, toUtc, cancellationToken).ConfigureAwait(false);
+            findings = await hunt(scan, fromUtc, toUtc, id, cancellationToken).ConfigureAwait(false);
         }
         catch (LogStoreUnavailableException ex)
         {
