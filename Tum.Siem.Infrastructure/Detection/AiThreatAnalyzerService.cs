@@ -714,7 +714,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         sb.AppendLine("<untrusted_telemetry_evidence>");
         sb.AppendLine(evidenceJson);
         sb.AppendLine("</untrusted_telemetry_evidence>");
-        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, suggestedRuleYaml, evidenceRefs.");
+        sb.AppendLine("Return strictly valid JSON with keys: summary, attackClassification, severityAssessment, confidence, mitreTechniques, indicatorsOfCompromise, recommendedActions, containment, suggestedRuleYaml, evidenceRefs.");
         return sb.ToString();
     }
 
