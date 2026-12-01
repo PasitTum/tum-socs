@@ -765,16 +765,16 @@ namespace Tum.Trust.Security.Tests
             var roots = new X509Certificate2Collection { ca.Certificate };
 
             var parsed = ClientCertificateTrust.ParseAndVerify(crl, roots);
-            var snapshot = new ClientCertificateTrust.Snapshot(roots, new Dictionary<string, ClientCertificateTrust.Crl> { [parsed.IssuerHex] = parsed }, null);
-            Assert.False(snapshot.IsAllowed(revoked, DateTimeOffset.UtcNow, out string why));
+            var snapshot = new ClientCertificateTrust.Snapshot(roots, new Dictionary<string, ClientCertificateTrust.Crl> { [parsed.SignerKeyId] = parsed }, null);
+            Assert.False(snapshot.IsAllowed(revoked, ca.Certificate, DateTimeOffset.UtcNow, out string why));
             Assert.Contains("revoked", why, StringComparison.Ordinal);
-            Assert.True(snapshot.IsAllowed(good, DateTimeOffset.UtcNow, out _));
+            Assert.True(snapshot.IsAllowed(good, ca.Certificate, DateTimeOffset.UtcNow, out _));
 
             // Past nextUpdate: fail closed. A leaf from an issuer without a CRL: fail closed.
-            Assert.False(snapshot.IsAllowed(good, DateTimeOffset.UtcNow.AddDays(2), out why));
+            Assert.False(snapshot.IsAllowed(good, ca.Certificate, DateTimeOffset.UtcNow.AddDays(2), out why));
             Assert.Contains("expired", why, StringComparison.Ordinal);
             using var foreign = other.Issue("foreign");
-            Assert.False(snapshot.IsAllowed(foreign, DateTimeOffset.UtcNow, out why));
+            Assert.False(snapshot.IsAllowed(foreign, other.Certificate, DateTimeOffset.UtcNow, out why));
             Assert.Contains("no CRL", why, StringComparison.Ordinal);
 
             // A tampered CRL, or one signed by a CA that is not configured, does not load.

@@ -20,8 +20,12 @@ public sealed class ClientCertificateTrust
     /// <summary>One consistent view of the trust files, used for a whole handshake.</summary>
     public sealed record Snapshot(X509Certificate2Collection Roots, IReadOnlyDictionary<string, Crl>? Crls, string? Failure)
     {
-        /// <summary>Revocation decision for a leaf whose chain to <see cref="Roots"/> already built.</summary>
-        public bool IsAllowed(X509Certificate2 leaf, DateTimeOffset now, out string reason)
+        /// <summary>
+        /// Revocation decision for a leaf whose chain to <see cref="Roots"/> already built. <paramref name="issuer"/> is
+        /// the certificate that chain used to verify the leaf: the CRL must be signed by that key, not just that name,
+        /// so during a CA key rollover the old key's CRL never vouches for the new key's clients.
+        /// </summary>
+        public bool IsAllowed(X509Certificate2 leaf, X509Certificate2 issuer, DateTimeOffset now, out string reason)
         {
             if (Failure != null)
             {
@@ -35,9 +39,9 @@ public sealed class ClientCertificateTrust
                 return true;
             }
 
-            if (!Crls.TryGetValue(Convert.ToHexString(leaf.IssuerName.RawData), out var crl))
+            if (!Crls.TryGetValue(KeyId(issuer), out var crl))
             {
-                reason = $"no CRL for issuer '{leaf.Issuer}'";
+                reason = $"no CRL signed by the key of issuer '{leaf.Issuer}'";
                 return false;
             }
 
@@ -59,7 +63,8 @@ public sealed class ClientCertificateTrust
     }
 
     /// <summary>A parsed CRL whose signature verified against one of the configured roots.</summary>
-    public sealed record Crl(string IssuerHex, DateTimeOffset ThisUpdate, DateTimeOffset? NextUpdate, IReadOnlySet<string> RevokedSerials);
+    /// <param name="SignerKeyId">The verifying CA's key (<see cref="KeyId"/>).</param>
+    public sealed record Crl(string SignerKeyId, DateTimeOffset ThisUpdate, DateTimeOffset? NextUpdate, IReadOnlySet<string> RevokedSerials);
 
     private readonly string _caPath;
     private readonly string? _crlPath;
@@ -143,9 +148,9 @@ public sealed class ClientCertificateTrust
         foreach (byte[] der in ReadCrlFile(crlPath))
         {
             var crl = ParseAndVerify(der, roots);
-            if (!crls.TryGetValue(crl.IssuerHex, out var existing) || crl.ThisUpdate > existing.ThisUpdate)
+            if (!crls.TryGetValue(crl.SignerKeyId, out var existing) || crl.ThisUpdate > existing.ThisUpdate)
             {
-                crls[crl.IssuerHex] = crl;   // newest CRL per issuer
+                crls[crl.SignerKeyId] = crl;   // newest CRL per signing key
             }
         }
 
@@ -213,18 +218,61 @@ public sealed class ClientCertificateTrust
             var entries = tbs.ReadSequence();
             while (entries.HasData)
             {
-                revoked.Add(NormalizeSerial(Convert.ToHexString(entries.ReadSequence().ReadIntegerBytes().Span)));
+                var entry = entries.ReadSequence();
+                revoked.Add(NormalizeSerial(Convert.ToHexString(entry.ReadIntegerBytes().Span)));
+                ReadTime(entry);   // revocationDate
+                if (entry.HasData)
+                {
+                    RejectUnsupportedExtensions(entry.ReadSequence(), "CRL entry");   // e.g. certificateIssuer (indirect CRL)
+                }
             }
         }
 
-        var ca = roots.FirstOrDefault(r => r.SubjectName.RawData.AsSpan().SequenceEqual(issuer))
-            ?? throw new CryptographicException("CRL issuer is not one of the configured client CA certificates.");
-        if (!VerifySignature(ca, signatureOid, tbsRaw.Span, signature))
+        if (tbs.HasData)
         {
-            throw new CryptographicException($"CRL signature does not verify with '{ca.Subject}'.");
+            RejectUnsupportedExtensions(tbs.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)).ReadSequence(), "CRL");
         }
 
-        return new Crl(Convert.ToHexString(issuer), thisUpdate, nextUpdate, revoked);
+        tbs.ThrowIfNotEmpty();
+
+        // A rolled-over CA can appear twice with the same name and different keys: the signer is whichever verifies.
+        var candidates = roots.Where(r => r.SubjectName.RawData.AsSpan().SequenceEqual(issuer)).ToList();
+        if (candidates.Count == 0)
+        {
+            throw new CryptographicException("CRL issuer is not one of the configured client CA certificates.");
+        }
+
+        var ca = candidates.FirstOrDefault(c => VerifySignature(c, signatureOid, tbsRaw.Span, signature))
+            ?? throw new CryptographicException($"CRL signature does not verify with any configured '{candidates[0].Subject}' key.");
+        return new Crl(KeyId(ca), thisUpdate, nextUpdate, revoked);
+    }
+
+    /// <summary>SHA-256 of the certificate's SubjectPublicKeyInfo: identifies the key, whatever the name.</summary>
+    public static string KeyId(X509Certificate2 certificate)
+        => Convert.ToHexString(SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo()));
+
+    /// <summary>
+    /// RFC 5280 5.2/5.3: a CRL with an unrecognized critical extension must not be used for status. Delta CRLs are
+    /// refused even if marked non-critical, since they list only changes: taken alone they would un-revoke certificates.
+    /// Issuing-distribution-point scoping (a partitioned CRL) is critical and refused the same way.
+    /// </summary>
+    private static void RejectUnsupportedExtensions(AsnReader extensions, string where)
+    {
+        while (extensions.HasData)
+        {
+            var extension = extensions.ReadSequence();
+            string oid = extension.ReadObjectIdentifier();
+            bool critical = extension.HasData && extension.PeekTag().HasSameClassAndValue(Asn1Tag.Boolean) && extension.ReadBoolean();
+            if (oid == "2.5.29.27")
+            {
+                throw new CryptographicException("Delta CRLs are not supported; configure the complete CRL.");
+            }
+
+            if (critical)
+            {
+                throw new CryptographicException($"{where} has an unsupported critical extension {oid}.");
+            }
+        }
     }
 
     private static bool IsTime(Asn1Tag tag) => tag.HasSameClassAndValue(Asn1Tag.UtcTime) || tag.HasSameClassAndValue(Asn1Tag.GeneralizedTime);
