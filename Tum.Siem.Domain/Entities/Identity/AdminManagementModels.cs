@@ -55,6 +55,7 @@ public sealed record ManagedUserDto
     public string FullName { get; init; } = string.Empty;
     public string Role { get; init; } = string.Empty;
     public string Department { get; init; } = string.Empty;
+    public string TenantId { get; init; } = TenantIds.Default;
     public bool IsActive { get; init; } = true;
     public IReadOnlyList<string> Permissions { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> DirectPermissions { get; init; } = Array.Empty<string>();
@@ -80,6 +81,9 @@ public sealed record CreateUserRequest
     public string FullName { get; init; } = string.Empty;
     public string Role { get; init; } = AdminUserRoles.SocAnalyst;
     public string Department { get; init; } = string.Empty;
+
+    /// <summary>Only default-tenant admins may set another tenant; others always create in their own tenant.</summary>
+    public string? TenantId { get; init; }
     public bool IsActive { get; init; } = true;
     public IReadOnlyList<string>? Permissions { get; init; }
     public IReadOnlyList<string>? GroupIds { get; init; }

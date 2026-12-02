@@ -51,6 +51,7 @@ public sealed partial class AiThreatAnalyzerTests
     {
         private readonly Func<HttpRequestMessage, string, CancellationToken, Task<HttpResponseMessage>> _responder;
         public List<CapturedRequest> Requests { get; } = new();
+        public List<string> ClientNames { get; } = new();
 
         public StubHttpMessageHandler(Func<HttpRequestMessage, string, CancellationToken, Task<HttpResponseMessage>> responder)
         {
@@ -90,7 +91,11 @@ public sealed partial class AiThreatAnalyzerTests
             _handler = handler;
         }
 
-        public HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+        public HttpClient CreateClient(string name)
+        {
+            (_handler as StubHttpMessageHandler)?.ClientNames.Add(name);
+            return new(_handler, disposeHandler: false);
+        }
     }
 
     private sealed class InMemoryLogStorageStub : ITamperProofLogStorage
@@ -204,6 +209,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "anthropic",
                 BaseUrl = "https://api.anthropic.com",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "claude-3-5-sonnet-20241022"
             });
             Assert.False(cloudNoKey.IsLocalEndpoint);
@@ -236,6 +242,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "OpenAI-Compatible",
                 BaseUrl = "https://api.openai.com/v1/",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "gpt-4o-mini",
                 ApiKey = "sk-proj-secretkey99991234",
                 TimeoutSeconds = 45,
@@ -259,6 +266,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "openai-compatible",
                 BaseUrl = "https://api.openai.com/v1",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "gpt-4o",
                 ApiKey = null,
                 ClearApiKey = false
@@ -283,6 +291,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "gemini",
                 BaseUrl = "https://generativelanguage.googleapis.com",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "gemini-2.5-flash",
                 ApiKey = "short123"
             });
@@ -294,6 +303,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "gemini",
                 BaseUrl = "https://generativelanguage.googleapis.com",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "gemini-2.5-flash",
                 ClearApiKey = true
             });
@@ -652,6 +662,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "gemini",
                 BaseUrl = "https://generativelanguage.googleapis.com",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "gemini-2.5-flash",
                 ApiKey = "AIzaSyTestKey123456"
             });
@@ -680,6 +691,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "anthropic",
                 BaseUrl = "https://api.anthropic.com",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "claude-3-5-sonnet-20241022",
                 ApiKey = "sk-ant-testkey123456"
             });
@@ -760,6 +772,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = false,
                 Provider = "openai-compatible",
                 BaseUrl = "https://openrouter.ai/api/v1",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "meta-llama/llama-3.1-8b-instruct",
                 ApiKey = "sk-or-test12345678"
             });
@@ -784,6 +797,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "openai-compatible",
                 BaseUrl = "https://api.openai.com/v1",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "gpt-4o-mini",
                 ApiKey = "sk-invalid-123456"
             });
@@ -1383,6 +1397,7 @@ public sealed partial class AiThreatAnalyzerTests
             Enabled = true,
             Provider = "openai-compatible",
             BaseUrl = "https://llm.example.com",
+            CrossBorderBasis = "PDPA s.29 contract clauses (test)",
             Model = model,
             ApiKey = apiKey
         });
@@ -1453,6 +1468,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = false,
                 Provider = "openai-compatible",
                 BaseUrl = "https://llm.example.com",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "other-model",
                 ClearApiKey = true
             });
@@ -1495,6 +1511,7 @@ public sealed partial class AiThreatAnalyzerTests
                 Enabled = true,
                 Provider = "openai-compatible",
                 BaseUrl = "https://attacker.example.net",
+                CrossBorderBasis = "PDPA s.29 contract clauses (test)",
                 Model = "m"
             }));
             Assert.Contains("bound to the provider and endpoint", moved.Message, StringComparison.Ordinal);
