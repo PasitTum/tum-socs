@@ -614,7 +614,7 @@ export const App: React.FC = () => {
 
               {activeTab === 'hunting' && <ThreatHuntingView lang={lang} user={user} />}
 
-              {activeTab === 'mitre' && <MitreMatrixView lang={lang} user={user} />}
+              {activeTab === 'mitre' && <MitreMatrixView lang={lang} user={user} onOpenRules={() => handleTabChange('rules')} />}
 
               {activeTab === 'incidents' && (
                 <IncidentsView
