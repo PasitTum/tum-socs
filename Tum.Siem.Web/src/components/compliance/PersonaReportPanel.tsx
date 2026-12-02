@@ -8,9 +8,9 @@ import { complianceApi, type PersonaReport } from '../../api/complianceApi';
 type Persona = 'executive' | 'itops' | 'technical';
 
 const LIGHT: Record<string, string> = {
-  green: 'var(--state-ok, #2e7d32)',
-  amber: 'var(--state-warning, #b26a00)',
-  red: 'var(--state-critical, #c62828)',
+  green: 'var(--state-verified)',
+  amber: 'var(--state-warning)',
+  red: 'var(--state-critical)',
 };
 
 /** One telemetry set, three audiences: a 1-page board brief, an IT impact checklist, and the SOC/auditor appendix. */
