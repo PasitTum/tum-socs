@@ -18,6 +18,7 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Endpoint;
+using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Domain.Entities.Operations;
 
 namespace Tum.Siem.Server.Controllers;
@@ -68,6 +69,8 @@ public sealed class EndpointDepthController : ControllerBase
             });
         }
 
+        // Anonymous agent request: run in the tenant that enrolled the agent, so its store, ledger and alerts are that tenant's.
+        using var tenantScope = TenantScope.Use(agent.TenantId);
         var previous = _depthService.GetInventory(agent.AgentId);
         var snapshot = _depthService.SaveInventory(agent.AgentId, agent.Hostname, request);
         await ReportNewAiRuntimesAsync(previous, snapshot, cancellationToken);
@@ -153,6 +156,7 @@ public sealed class EndpointDepthController : ControllerBase
             });
         }
 
+        using var tenantScope = TenantScope.Use(agent.TenantId);
         return Ok(_depthService.SaveFimSnapshot(agent.AgentId, request));
     }
 

@@ -20,6 +20,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Tum.Siem.Application.Contracts.Identity;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Identity;
+using Tum.Siem.Domain.Entities.Endpoint;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Server.Controllers;
@@ -282,6 +283,55 @@ public sealed class TenantIsolationTests : IAsyncLifetime
         Assert.Equal([acmeAgent.Agent.AgentId], acmeFleet.Agents.Select(a => a.AgentId).ToArray());
         Assert.Equal(2, (await platform.GetFromJsonAsync<AgentFleetSummaryResponse>("/api/agents"))!.TotalAgents);
         Assert.Equal(HttpStatusCode.NotFound, (await acme.DeleteAsync($"/api/agents/{platformAgent.Agent.AgentId}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Agent_Inventory_And_Fim_Uploads_Stay_In_The_Agents_Tenant()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+        var acmeAgent = (await (await acme.PostAsJsonAsync("/api/agents/enroll", new EnrollAgentRequest { Hostname = "acme-gpu-01" })).Content.ReadFromJsonAsync<EnrollAgentResponse>())!;
+        var platformAgent = (await (await platform.PostAsJsonAsync("/api/agents/enroll", new EnrollAgentRequest { Hostname = "core-02" })).Content.ReadFromJsonAsync<EnrollAgentResponse>())!;
+
+        async Task Upload(EnrollAgentResponse agent, string path, object body)
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(_app!.Urls.First()) };
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/agents/{agent.Agent.AgentId}/{path}") { Content = JsonContent.Create(body) };
+            request.Headers.Add(AgentsController.AgentTokenHeaderName, agent.EnrollmentToken);
+            (await client.SendAsync(request)).EnsureSuccessStatusCode();
+        }
+
+        // An Ollama bound to every interface: an exposed AI runtime finding, sealed as telemetry and alerted.
+        await Upload(acmeAgent, "inventory", new AgentInventoryReportRequest
+        {
+            Hostname = "acme-gpu-01",
+            ListeningPorts = [new InventoryPortDto { Protocol = "TCP", LocalAddress = "0.0.0.0", LocalPort = 11434 }]
+        });
+        await Upload(acmeAgent, "fim-snapshot", new AgentFimSnapshotRequest { MonitoredPaths = ["/etc/acme"], TotalIndexedFiles = 0, Files = [] });
+        await Upload(platformAgent, "inventory", new AgentInventoryReportRequest { Hostname = "core-02" });
+
+        // The finding's event lands in acme's ledger, not the platform's.
+        Assert.Contains(await Live(acme), e => e.EventName == "AI.SHADOW_IT.EXPOSED");
+        Assert.DoesNotContain(await Live(platform), e => e.EventName == "AI.SHADOW_IT.EXPOSED");
+
+        // Each tenant reads only its own agents' inventory, FIM snapshot and AI-runtime findings.
+        Assert.Equal(HttpStatusCode.OK, (await acme.GetAsync($"/api/agents/{acmeAgent.Agent.AgentId}/inventory")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await acme.GetAsync($"/api/agents/{acmeAgent.Agent.AgentId}/fim-inventory")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await platform.GetAsync($"/api/agents/{acmeAgent.Agent.AgentId}/inventory")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await platform.GetAsync($"/api/agents/{acmeAgent.Agent.AgentId}/fim-inventory")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await acme.GetAsync($"/api/agents/{platformAgent.Agent.AgentId}/inventory")).StatusCode);
+        Assert.Contains("acme-gpu-01", await acme.GetStringAsync("/api/agents/ai-runtimes"), StringComparison.Ordinal);
+        Assert.DoesNotContain("acme-gpu-01", await platform.GetStringAsync("/api/agents/ai-runtimes"), StringComparison.Ordinal);
+
+        // On disk the acme data sits in its own tenant directory.
+        Assert.Contains(Directory.GetFiles(Path.Combine(_dir, "tenants", "acme")), f => File.ReadAllText(f).Contains("acme-gpu-01", StringComparison.Ordinal));
+        foreach (string store in new[] { "endpoint_inventory_store.json", "agent_fim_snapshots.json" })   // the agent registry itself is shared by design
+        {
+            string platformStore = Path.Combine(_dir, store);
+            Assert.False(File.Exists(platformStore) && File.ReadAllText(platformStore).Contains(acmeAgent.Agent.AgentId, StringComparison.Ordinal), store);
+            Assert.Contains(acmeAgent.Agent.AgentId, File.ReadAllText(Path.Combine(_dir, "tenants", "acme", store)), StringComparison.Ordinal);
+        }
     }
 
     [Fact]
