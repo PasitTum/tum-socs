@@ -21,9 +21,13 @@ lit() {
   printf "'%s'" "$1"
 }
 
+# max_threads and os_thread_priority keep a hunt off the cores and disk the SIEM ingests with on a shared host: at most
+# two threads per query, at the lowest OS scheduling priority (nice 19), so sealed ingest keeps its latency (EI-VS Rule 5).
 # use_skip_indexes_if_final lets FINAL hunts use the payload n-gram index (duplicates are identical ledger replays,
 # so skipping a granule never hides a newer row). It must be here: readonly=1 rejects a per-query SETTINGS change.
 HUNTER_SETTINGS="readonly = 1,
+     max_threads = 2,
+     os_thread_priority = 19,
      max_execution_time = 15,
      max_rows_to_read = 5000000,
      max_memory_usage = 2147483648,
