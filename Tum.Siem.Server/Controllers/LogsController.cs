@@ -60,6 +60,48 @@ public sealed class LogsController : ControllerBase
         return Ok(result);
     }
 
+    /// <summary>Events per batch request.</summary>
+    public const int MaxBatchSize = 500;
+
+    /// <summary>
+    /// Ingests up to <see cref="MaxBatchSize"/> events in one request. They are sealed into the WORM ledger in list
+    /// order with shared (group-commit) fsyncs, so a batch costs about one disk flush instead of one per event; each
+    /// event is then evaluated in order, as on the single-event path. The answer lists every event: <c>sealed</c>
+    /// events are durable and must not be sent again; resend only the ones that did not seal.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.LogsIngest)]
+    [HttpPost("ingest/batch")]
+    [RequestSizeLimit(8 * 1024 * 1024)]
+    [ProducesResponseType(typeof(IngestBatchHttpResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<IActionResult> IngestBatch([FromBody] List<TumLogEntry?>? entries, CancellationToken cancellationToken)
+    {
+        if (entries is not { Count: > 0 } || entries.Count > MaxBatchSize || entries.Any(e => e == null))
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Batch",
+                Detail = $"Send a JSON array of 1 to {MaxBatchSize} log entries (no nulls).",
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var results = await _pipeline.IngestBatchAsync(entries!, cancellationToken);
+        var items = results.Select((r, i) => new IngestBatchHttpItem
+        {
+            Index = i,
+            LogId = r.Response?.LogId ?? r.SealedEntry?.LogId,
+            Sealed = r.Response != null || r.SealedEntry != null,
+            RiskScore = r.Response?.RiskScore,
+            Error = r.Error == null ? null : r.SealedEntry != null ? "Sealed, but evaluation failed." : "Not sealed; send it again."
+        }).ToList();
+
+        var response = new IngestBatchHttpResponse { Received = entries.Count, Sealed = items.Count(i => i.Sealed), Items = items };
+        // Nothing durable at all: the ledger refused the batch, so ask the client to retry it as a whole.
+        return response.Sealed == 0 ? StatusCode(StatusCodes.Status503ServiceUnavailable, response) : Ok(response);
+    }
+
     /// <summary>
     /// Executes a Lucene-style query. Runs in ClickHouse over the full history when the columnar store
     /// is configured; otherwise over the recent in-memory ledger window. <c>backend</c> in the result says which.
@@ -118,4 +160,25 @@ public sealed class LogsController : ControllerBase
         var entries = await _storage.GetRecentEntriesAsync(cappedLimit);
         return Ok(entries);
     }
+}
+
+/// <summary>Answer to <c>POST /api/logs/ingest/batch</c>.</summary>
+public sealed record IngestBatchHttpResponse
+{
+    public int Received { get; init; }
+    public int Sealed { get; init; }
+    public IReadOnlyList<IngestBatchHttpItem> Items { get; init; } = Array.Empty<IngestBatchHttpItem>();
+}
+
+/// <summary>One event of a batch, by its position in the request.</summary>
+public sealed record IngestBatchHttpItem
+{
+    public int Index { get; init; }
+    public string? LogId { get; init; }
+
+    /// <summary>Durable in the WORM ledger: do not send it again.</summary>
+    public bool Sealed { get; init; }
+
+    public double? RiskScore { get; init; }
+    public string? Error { get; init; }
 }
