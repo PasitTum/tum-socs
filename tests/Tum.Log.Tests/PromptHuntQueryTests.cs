@@ -185,7 +185,8 @@ public sealed class PromptHuntQueryTests
     private sealed class NoHunting : IThreatHuntingService
     {
         public Task<ThreatHuntingSummaryResponse> GetThreatHuntingSummaryAsync(string? q, string? severity, string? technique, string? agent, int limit, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<MitreMatrixResponse> GetMitreMatrixAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<MitreMatrixResponse> GetMitreMatrixAsync(int? hours = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<MitreTechniqueHitDto>> GetMitreTechniqueHitsAsync(string techniqueId, int? hours = null, int limit = 50, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<MalwareDetectionSummaryResponse> GetMalwareSummaryAsync(int limit, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
