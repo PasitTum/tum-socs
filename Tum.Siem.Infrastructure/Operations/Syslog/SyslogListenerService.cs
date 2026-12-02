@@ -105,6 +105,24 @@ public sealed class SyslogListenerService : BackgroundService
         return parsed.OrderByDescending(s => s.Range.PrefixLength).ToList();   // most specific first
     }
 
+    /// <summary>Indexes 0..count-1 split into runs of consecutive items with the same tenant, in order.</summary>
+    public static List<(string Tenant, List<int> Indexes)> TenantRuns(int count, Func<int, string> tenantOf)
+    {
+        var runs = new List<(string Tenant, List<int> Indexes)>();
+        for (int i = 0; i < count; i++)
+        {
+            string tenant = tenantOf(i);
+            if (runs.Count == 0 || runs[^1].Tenant != tenant)
+            {
+                runs.Add((tenant, new List<int>()));
+            }
+
+            runs[^1].Indexes.Add(i);
+        }
+
+        return runs;
+    }
+
     /// <summary>The tenant a sender belongs to (most specific matching range), or the default tenant.</summary>
     public string TenantFor(IPAddress peer)
     {
@@ -493,12 +511,18 @@ public sealed class SyslogListenerService : BackgroundService
                 }
             }
 
-            // One batch call per tenant: each tenant's ledger seals its part with a single fsync (group commit), in
-            // arrival order. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
-            foreach (var group in Enumerable.Range(0, entries.Count).GroupBy(i => TenantFor(peers[i])))
+            // One batch call per run of consecutive same-tenant messages: each run seals with a single fsync (group
+            // commit), and runs go in arrival order, so the order is kept even when tenancy is off and every run lands in
+            // the default ledger. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
+            // ponytail: interleaved tenants mean more, smaller batches; group per tenant only if that cost shows up.
+            foreach (var (tenant, indexes) in TenantRuns(entries.Count, i => TenantFor(peers[i])))
             {
-                var indexes = group.ToList();
-                using var tenantScope = TenantScope.Use(group.Key);
+                if (drainToken.IsCancellationRequested)
+                {
+                    break;   // past the drain deadline: no new submissions; the rest is aborted like the queued messages
+                }
+
+                using var tenantScope = TenantScope.Use(tenant);
                 var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
                 for (int r = 0; r < results.Count; r++)
                 {
