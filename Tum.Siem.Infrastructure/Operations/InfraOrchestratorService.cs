@@ -115,6 +115,19 @@ public sealed class InfraOrchestratorService : IInfraOrchestratorService
                 ProviderAttribution = "[AWS_EC2_ERROR]"
             };
         }
+        catch (Exception ex) when (ex is Amazon.Runtime.AmazonClientException or HttpRequestException or IOException
+            || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            // EC2 never answered (DNS, refused connection, SDK timeout). The caller's own cancellation still propagates.
+            return new CloudScaleResult
+            {
+                Success = false,
+                Provider = CloudProviderType.AwsEc2,
+                TargetName = request.TargetDeploymentName,
+                Message = $"AWS EC2 could not be reached: {ex.GetType().Name}: {ex.Message}",
+                ProviderAttribution = "[AWS_EC2_ERROR]"
+            };
+        }
     }
 
     public Task<HostCommandResult> ExecuteHostCommandAsync(HostCommandRequest request, CancellationToken cancellationToken = default)
