@@ -22,13 +22,17 @@ public sealed class TenantOtDrift : IOtDriftMonitor, IOtDriftObserver
     private readonly OtDriftDetector _platform;
     private readonly Func<OtDriftDetector> _factory;
     private readonly ITenantContext? _tenants;
+    private readonly Action<string, OtDriftDetector>? _restore;
     private readonly ConcurrentDictionary<string, Lazy<OtDriftDetector>> _byTenant = new(StringComparer.Ordinal);
 
-    public TenantOtDrift(OtDriftDetector platform, Func<OtDriftDetector> factory, ITenantContext? tenants)
+    /// <param name="restore">Loads a tenant's saved baselines into its new detector. It runs before the detector is
+    /// handed out, so no read, sample or reset ever sees an unrestored detector (concurrent first callers wait).</param>
+    public TenantOtDrift(OtDriftDetector platform, Func<OtDriftDetector> factory, ITenantContext? tenants, Action<string, OtDriftDetector>? restore = null)
     {
         _platform = platform ?? throw new ArgumentNullException(nameof(platform));
         _factory = factory ?? throw new ArgumentNullException(nameof(factory));
         _tenants = tenants;
+        _restore = restore;
     }
 
     public OtDriftDetector For(string tenantId)
@@ -43,12 +47,17 @@ public sealed class TenantOtDrift : IOtDriftMonitor, IOtDriftObserver
             throw new InvalidOperationException($"Invalid tenant id '{tenantId}'.");
         }
 
-        return _byTenant.GetOrAdd(tenantId, _ => new Lazy<OtDriftDetector>(_factory)).Value;
+        return _byTenant.GetOrAdd(tenantId, t => new Lazy<OtDriftDetector>(() =>
+        {
+            var detector = _factory();
+            _restore?.Invoke(t, detector);
+            return detector;
+        })).Value;
     }
 
     /// <summary>Every detector created so far, the default tenant first (for persistence).</summary>
     public IReadOnlyList<(string Tenant, OtDriftDetector Detector)> All()
-        => [(TenantIds.Default, _platform), .. _byTenant.Select(kv => (kv.Key, kv.Value.Value))];
+        => [(TenantIds.Default, _platform), .. _byTenant.Where(kv => kv.Value.IsValueCreated).Select(kv => (kv.Key, kv.Value.Value))];
 
     private OtDriftDetector Current => For(_tenants?.TenantId ?? TenantIds.Default);
 
