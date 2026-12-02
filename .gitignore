@@ -52,3 +52,5 @@ tests/staging-e2e/evidence/
 **/allure-results/
 **/allure-report/
 qa-evidence/
+**/__pycache__/
+*.pyc
