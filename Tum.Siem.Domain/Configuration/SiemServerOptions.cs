@@ -20,6 +20,12 @@ public sealed class SiemServerOptions
     public string StorageDirectory { get; set; } = "tum_logs";
     public int RecentEntryCacheSize { get; set; } = 10_000;
     public string RulesDirectory { get; set; } = "rules";
+
+    /// <summary>
+    /// HMAC-SHA256 key (at least 32 characters) that signs SOAR automation webhooks and verifies the automation's
+    /// callbacks (<c>Siem:SoarWebhookSigningKey</c>). Unset: webhooks are sent unsigned and callbacks are refused.
+    /// </summary>
+    public string? SoarWebhookSigningKey { get; set; }
     public double AlertRiskThreshold { get; set; } = 70.0;
     public string NtpServerHost { get; set; } = "time.navy.mi.th";
     public string[] CorsOrigins { get; set; } = ["http://localhost:5173", "http://localhost:5200"];

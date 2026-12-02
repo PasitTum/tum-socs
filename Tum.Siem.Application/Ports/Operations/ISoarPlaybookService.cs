@@ -25,4 +25,15 @@ public interface ISoarPlaybookService
 
     /// <inheritdoc cref="ApproveAsync"/>
     Task<SoarRunDto> RejectAsync(string runId, string actor, string justification, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Records the automation's signed report of a webhook step (<paramref name="body"/> is the raw request body that
+    /// <paramref name="signature"/> covers, with <paramref name="timestamp"/>). Written to the WORM ledger first; a
+    /// redelivered identical report changes nothing.
+    /// </summary>
+    /// <exception cref="UnauthorizedAccessException">No signing key, a stale timestamp or a wrong signature.</exception>
+    /// <exception cref="KeyNotFoundException">No such run or delivery.</exception>
+    /// <exception cref="InvalidOperationException">The delivery already reported a different status.</exception>
+    /// <exception cref="ArgumentException">Malformed body.</exception>
+    Task<SoarRunDto> RecordCallbackAsync(string runId, string? timestamp, string? signature, string body, CancellationToken cancellationToken = default);
 }
