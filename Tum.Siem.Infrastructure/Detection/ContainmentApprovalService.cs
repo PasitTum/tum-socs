@@ -10,6 +10,7 @@ using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Detection;
 
@@ -21,6 +22,9 @@ namespace Tum.Siem.Infrastructure.Detection;
 /// </summary>
 public sealed class ContainmentApprovalService : IContainmentApprovalService
 {
+    /// <summary>Default serializer settings, as the digest has always used (a stored digest must keep matching).</summary>
+    private static readonly System.Text.Json.JsonSerializerOptions DigestJson = new();
+
     public const int MaxProposals = 2_000;
     public const int MinJustificationLength = 10;
     public const int MaxJustificationLength = 1_000;
@@ -65,7 +69,7 @@ public sealed class ContainmentApprovalService : IContainmentApprovalService
                 ProposedAtUtc = now,
                 AnalysisPromptSha256 = analysis.PromptSha256,
                 // Structured (JSON) input, so field boundaries are unambiguous ("ops|svc" + "review" != "ops" + "svc|review").
-                RecommendationDigest = Sha256(JsonSerializer.Serialize(new[] { p.Action, p.Target, p.Reason, analysis.PromptSha256 })),
+                RecommendationDigest = Sha256(AotJson.Serialize(new[] { p.Action, p.Target, p.Reason, analysis.PromptSha256 }, DigestJson)),
                 BlastRadiusEventCount = touched,
                 BlastRadius = p.Action switch
                 {

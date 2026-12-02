@@ -10,6 +10,7 @@ using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Detection;
 
@@ -159,7 +160,7 @@ public sealed class AiEvalService : IAiEvalService
                 var baselines = Baselines();
                 baselines[Key(last.Provider, last.Model)] = last.AccuracyPercent;
                 string tmp = _baselinePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(baselines, Json));
+                File.WriteAllText(tmp, AotJson.Serialize(baselines, Json));
                 File.Move(tmp, _baselinePath, overwrite: true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -189,7 +190,7 @@ public sealed class AiEvalService : IAiEvalService
     }
 
     private Dictionary<string, double> Baselines()
-        => File.Exists(_baselinePath) ? JsonSerializer.Deserialize<Dictionary<string, double>>(File.ReadAllText(_baselinePath), Json) ?? new() : new();
+        => File.Exists(_baselinePath) ? AotJson.Deserialize<Dictionary<string, double>>(File.ReadAllText(_baselinePath), Json) ?? new() : new();
 
     private static string Key(string provider, string model) => $"{provider}|{model}";
 

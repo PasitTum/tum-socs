@@ -48,10 +48,10 @@ public static class SoarRunStatuses
 public sealed record SoarTriggerDto
 {
     /// <summary>Fires when the alert came from one of these Sigma rule ids (correlation rules included).</summary>
-    public IReadOnlyList<string> RuleIds { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> RuleIds { get; set; } = Array.Empty<string>();
 
     /// <summary>Fires when the alert's standard action is one of these (e.g. IDENTITY_RBA, BEHAVIORAL_LOTL_INTENT_CHAIN).</summary>
-    public IReadOnlyList<string> StandardActions { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> StandardActions { get; set; } = Array.Empty<string>();
 
     /// <summary>Minimum severity band name (Low, Medium, High, Critical). Empty: any.</summary>
     public string? MinSeverity { get; init; }
@@ -59,24 +59,26 @@ public sealed record SoarTriggerDto
 
 public sealed record SoarStepDto
 {
-    public string Action { get; init; } = SoarActionKinds.Notify;
-    public string Target { get; init; } = SoarTargets.ClientIp;
+    public string Action { get; set; } = SoarActionKinds.Notify;
+    public string Target { get; set; } = SoarTargets.ClientIp;
 }
 
 /// <summary>A containment playbook: trigger, ordered steps, approval policy and acknowledgement SLA.</summary>
+/// <remarks>Settable (not init) so source-generated JSON keeps the defaults of omitted properties: a stored playbook without
+/// RequiresApproval must still require approval.</remarks>
 public sealed record SoarPlaybookDto
 {
-    public string Id { get; init; } = string.Empty;
-    public string Name { get; init; } = string.Empty;
-    public bool Enabled { get; init; } = true;
-    public SoarTriggerDto Trigger { get; init; } = new();
-    public IReadOnlyList<SoarStepDto> Steps { get; init; } = Array.Empty<SoarStepDto>();
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public bool Enabled { get; set; } = true;
+    public SoarTriggerDto Trigger { get; set; } = new();
+    public IReadOnlyList<SoarStepDto> Steps { get; set; } = Array.Empty<SoarStepDto>();
 
     /// <summary>Containment steps wait for an analyst (default). False runs immediately: only for low-blast playbooks.</summary>
-    public bool RequiresApproval { get; init; } = true;
+    public bool RequiresApproval { get; set; } = true;
 
     /// <summary>Minutes an awaiting run may wait before it is escalated.</summary>
-    public int SlaMinutes { get; init; } = 15;
+    public int SlaMinutes { get; set; } = 15;
 
     /// <summary>HTTPS endpoint of the automation (EDR, firewall, IdP) that performs isolate/revoke/block steps.</summary>
     public string? WebhookUrl { get; init; }
