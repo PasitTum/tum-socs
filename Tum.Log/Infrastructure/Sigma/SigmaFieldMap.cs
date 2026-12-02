@@ -30,6 +30,8 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 "destinationip" or "destination_ip" or "dst_ip" or "dest_ip" => AttributePrefix + TumLogAttributes.DestinationIp,
                 "destinationport" or "destination_port" or "dst_port" or "dest_port" => AttributePrefix + TumLogAttributes.DestinationPort,
                 "bytesreceived" or "bytes_received" or "bytes_in" => AttributePrefix + TumLogAttributes.BytesReceived,
+                "hostname" or "host" or "computer" => AttributePrefix + TumLogAttributes.Hostname,
+                "processid" or "process_id" or "pid" => AttributePrefix + TumLogAttributes.ProcessId,
                 "eventname" or "event_name" => nameof(TumLogEntry.EventName),
                 "payload" or "payloadsanitized" or "commandline" or "message" => nameof(TumLogEntry.PayloadSanitized),
                 "clientip" or "client_ip" or "ip" or "src_ip" => nameof(TumLogEntry.ClientIp),

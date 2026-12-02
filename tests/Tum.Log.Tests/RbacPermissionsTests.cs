@@ -172,7 +172,7 @@ public sealed class RbacPermissionsTests
     public void A_Name_Recreated_During_The_Upgrade_Gets_A_New_Identity_And_Old_Tokens_Stop_Validating()
     {
         byte[] key = RandomNumberGenerator.GetBytes(32);
-        var before = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun).ToArray();
+        var before = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun && c != SiemPermissions.OtRead).ToArray();
         ControlPlaneUserRecord Row(DateTimeOffset created, string[] permissions)
         {
             byte[] salt = RandomNumberGenerator.GetBytes(16);
@@ -205,7 +205,7 @@ public sealed class RbacPermissionsTests
     [Fact]
     public void The_Postgres_Template_Upgrade_Runs_Once_And_Never_Overwrites_A_Concurrent_Change()
     {
-        var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun).ToArray();
+        var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun && c != SiemPermissions.OtRead).ToArray();
         ControlPlaneUserRecord Row(string name, string[] permissions)
         {
             byte[] salt = RandomNumberGenerator.GetBytes(16);
@@ -234,6 +234,8 @@ public sealed class RbacPermissionsTests
         var upgraded = first.Authenticate(new LoginRequest { Username = "old.analyst", Password = "UpgradePass!2026" });
         Assert.Contains(SiemPermissions.HuntingRun, upgraded!.User.Permissions);
         Assert.Contains(SiemPermissions.HuntingRun, harness.LoadUsers().Single(u => u.Username == "old.analyst").Permissions);
+        Assert.Contains(SiemPermissions.OtRead, upgraded!.User.Permissions);
+        Assert.Contains(SiemPermissions.OtRead, harness.LoadUsers().Single(u => u.Username == "old.analyst").Permissions);
         Assert.Equal(revokedByOtherReplica, harness.LoadUsers().Single(u => u.Username == "raced.analyst").Permissions);   // not overwritten
         // ...and this process authorizes from the row as it is now, so the other replica's revocation applies here too.
         var raced = first.Authenticate(new LoginRequest { Username = "raced.analyst", Password = "UpgradePass!2026" });
@@ -248,33 +250,37 @@ public sealed class RbacPermissionsTests
         harness.UpsertUser(Row("old.analyst", analystBefore));
         var second = AuthService.CreateWithUsers(NullLogger<AuthService>.Instance, Array.Empty<AuthBootstrapUser>(), controlPlaneStore: harness);
         Assert.DoesNotContain(SiemPermissions.HuntingRun, second.Authenticate(new LoginRequest { Username = "old.analyst", Password = "UpgradePass!2026" })!.User.Permissions);
+        Assert.DoesNotContain(SiemPermissions.OtRead, second.Authenticate(new LoginRequest { Username = "old.analyst", Password = "UpgradePass!2026" })!.User.Permissions);
     }
 
     [Fact]
     public void Accounts_Saved_With_The_Previous_Role_Template_Gain_Permissions_Added_Since_But_Custom_Lists_Do_Not()
     {
-        var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun).ToList();
-        Assert.Contains(SiemPermissions.HuntingRun, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore, promotePreviousTemplate: true));
+        var analystBefore = SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Where(c => c != SiemPermissions.HuntingRun && c != SiemPermissions.OtRead).ToList();
+        var promoted = SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore, promotePreviousTemplate: true);
+        Assert.Contains(SiemPermissions.HuntingRun, promoted);
+        Assert.Contains(SiemPermissions.OtRead, promoted);
 
-        var adminBefore = SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Where(c => c != SiemPermissions.HuntingRun).ToList();
-        Assert.Equal(36, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore, promotePreviousTemplate: true).Count);
+        var adminBefore = SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Where(c => c != SiemPermissions.HuntingRun && c != SiemPermissions.OtRead && c != SiemPermissions.OtManage).ToList();
+        Assert.Equal(38, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore, promotePreviousTemplate: true).Count);
 
         var custom = analystBefore.Skip(1).ToList();   // an administrator trimmed this analyst's grants
         Assert.Equal(custom.OrderBy(c => c), SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, custom, promotePreviousTemplate: true).OrderBy(c => c));
 
-        // Saved by this release (no promotion): an administrator's revocation of hunting:run survives every reload.
+        // Saved by this release (no promotion): an administrator's revocation of hunting:run or ot:read survives every reload.
         Assert.DoesNotContain(SiemPermissions.HuntingRun, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore));
+        Assert.DoesNotContain(SiemPermissions.OtRead, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, analystBefore));
     }
 
     [Fact]
-    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_36_Canonical_Permissions()
+    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_38_Canonical_Permissions()
     {
-        Assert.Equal(36, SiemPermissions.AllCodes.Count);
-        Assert.Equal(36, SiemPermissions.Catalog.Count);
-        Assert.Equal(36, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(38, SiemPermissions.AllCodes.Count);
+        Assert.Equal(38, SiemPermissions.Catalog.Count);
+        Assert.Equal(38, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
 
-        Assert.Equal(36, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
-        Assert.Equal(13, SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Count);
+        Assert.Equal(38, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
+        Assert.Equal(14, SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Count);
         Assert.Equal(8, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor].Count);
 
         string[] expectedAuditor =
@@ -386,7 +392,7 @@ public sealed class RbacPermissionsTests
 
             var pgLegacyLogin = pgAuth.Authenticate(new LoginRequest { Username = "pg.legacy.admin", Password = "LegacyPass!2026" });
             Assert.NotNull(pgLegacyLogin);
-            Assert.Equal(36, pgLegacyLogin!.User.Permissions.Count);
+            Assert.Equal(38, pgLegacyLogin!.User.Permissions.Count);
 
             var (_, pgCreateErr) = pgAuth.CreateUser(new CreateUserRequest
             {
@@ -495,7 +501,7 @@ public sealed class RbacPermissionsTests
                 // 2. SOCAnalyst: operational read/triage; 403 on users/settings/alerts/rules:write/agents:manage/deployment/infra
                 // =============================================================
                 var analystLogin = await LoginAsAsync(client, "analyst", "RbacAnalyst!2026");
-                Assert.Equal(13, analystLogin.User.Permissions.Count);
+                Assert.Equal(14, analystLogin.User.Permissions.Count);
 
                 // Allowed
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dashboard/summary")).StatusCode);
@@ -556,14 +562,14 @@ public sealed class RbacPermissionsTests
             using (client)
             {
                 var adminLogin = await LoginAsAsync(client, "admin", "RbacAdmin!2026");
-                Assert.Equal(36, adminLogin.User.Permissions.Count);
+                Assert.Equal(38, adminLogin.User.Permissions.Count);
 
                 // 1. GET /api/users/permissions returns catalog + role templates
                 var catalogResp = await client.GetAsync("/api/users/permissions");
                 Assert.Equal(HttpStatusCode.OK, catalogResp.StatusCode);
                 var catalog = await catalogResp.Content.ReadFromJsonAsync<PermissionCatalogResponse>();
                 Assert.NotNull(catalog);
-                Assert.Equal(36, catalog!.Permissions.Count);
+                Assert.Equal(38, catalog!.Permissions.Count);
                 Assert.Equal(3, catalog.RoleTemplates.Count);
 
                 // 2. Creating a user with an invalid permission code fails closed with 400 Bad Request

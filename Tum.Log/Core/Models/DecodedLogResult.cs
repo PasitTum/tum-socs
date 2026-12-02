@@ -162,7 +162,7 @@ namespace Tum.Log.Core.Models
 
             string payload = !string.IsNullOrWhiteSpace(Message) ? Message : RawLog;
 
-            return new TumLogEntry
+            var entry = new TumLogEntry
             {
                 TimestampUtc = TimestampUtc ?? DateTimeOffset.UtcNow,
                 EventName = normalizedEventName,
@@ -178,6 +178,8 @@ namespace Tum.Log.Core.Models
                 PayloadSanitized = payload,
                 Attributes = BuildAttributes()
             };
+            OtSampleProvenance.MarkIfSample(this, entry);
+            return entry;
         }
 
         /// <summary>

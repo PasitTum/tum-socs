@@ -20,7 +20,7 @@ public sealed record PermissionDefinition(
     IReadOnlyList<string> DefaultRoles);
 
 /// <summary>
-/// Canonical 36-permission granular RBAC catalog, claim type, default role templates,
+/// Canonical 38-permission granular RBAC catalog, claim type, default role templates,
 /// and strict fail-closed permission validation utilities.
 /// </summary>
 public static class SiemPermissions
@@ -45,6 +45,8 @@ public static class SiemPermissions
     public const string AiAnalyze = "ai:analyze";
     public const string AiConfigure = "ai:configure";
     public const string HuntingRun = "hunting:run";
+    public const string OtRead = "ot:read";
+    public const string OtManage = "ot:manage";
     public const string ComplianceRead = "compliance:read";
     public const string ComplianceWrite = "compliance:write";
     public const string AuditRead = "audit:read";
@@ -124,6 +126,10 @@ public static class SiemPermissions
             "View masked AI provider status and invoke AI-assisted threat triage.", AdminAndAnalystRoles),
         new(HuntingRun, "Threat Hunting", "Run & Review Autonomous Hunts",
             "Run the built-in hunt hypotheses (H1 upload-then-egress, H2 outage + auth burst) and review the hunt run audit trail.", AdminAndAnalystRoles),
+        new(OtRead, "OT Hygiene & Drift", "View OT Baselines & Alerts",
+            "View deterministic OT drift baselines (learning/active) and OT hygiene alerts (unauthorized writes, off-shift setpoints, drift).", AdminAndAnalystRoles),
+        new(OtManage, "OT Hygiene & Drift", "Reset OT Baselines",
+            "Reset a device's drift baselines after maintenance or recalibration so it relearns.", AdminOnlyRoles),
         new(AiConfigure, "AI Analyzer", "Configure & Test AI Providers",
             "Configure BYOM AI provider settings, credentials, and run live connectivity tests.", AdminOnlyRoles),
         new(ComplianceRead, "Compliance", "View Compliance, PDPA & WORM Verification",
@@ -254,7 +260,7 @@ public static class SiemPermissions
     public const int TemplateVersion = 3;
 
     /// <summary>Codes added to role templates after release 2.0; stored lists from before them are upgraded once.</summary>
-    private static readonly HashSet<string> AddedAfterRelease2 = new(StringComparer.Ordinal) { HuntingRun };
+    private static readonly HashSet<string> AddedAfterRelease2 = new(StringComparer.Ordinal) { HuntingRun, OtRead, OtManage };
 
     private static readonly HashSet<string> Legacy22AdminCodes = new(new[]
     {
