@@ -436,9 +436,22 @@ public static class DependencyInjection
         services.AddSingleton<IdentityRiskScorer>();
         services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
         services.AddSingleton(OtDriftDetector.FromConfiguration(configuration));   // read now: a bad controller IP stops start-up
-        services.AddSingleton<IOtDriftMonitor>(sp => sp.GetRequiredService<OtDriftDetector>());
-        services.AddHostedService(sp => new OtBaselinePersistence(sp.GetRequiredService<OtDriftDetector>(), sp.GetService<IControlPlaneStore>(),
-            Path.Combine(storageDirectory, "ot", "drift_baselines.json"), sp.GetRequiredService<ILogger<OtBaselinePersistence>>()));
+        // One OT drift detector per tenant (baselines, door state and alerts never mix); with tenancy off only the platform one.
+        services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantOtDrift(
+            sp.GetRequiredService<OtDriftDetector>(), () => OtDriftDetector.FromConfiguration(configuration), sp.GetService<ITenantContext>(),
+            (tenant, detector) => sp.GetRequiredService<OtBaselinePersistence>().Restore(tenant, detector)));
+        services.AddSingleton<IOtDriftMonitor>(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantOtDrift>());
+        services.AddSingleton<IOtDriftObserver>(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantOtDrift>());
+        // One control-plane store per tenant for the process lifetime (each owns a connection pool).
+        var otBaselineStores = new System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<IControlPlaneStore?>>(StringComparer.Ordinal);
+        services.AddSingleton(sp => new OtBaselinePersistence(
+            () => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantOtDrift>().All(),
+            tenant => tenant == Tum.Siem.Domain.Entities.Identity.TenantIds.Default
+                ? sp.GetService<IControlPlaneStore>()
+                : otBaselineStores.GetOrAdd(tenant, t => new Lazy<IControlPlaneStore?>(() => TenantStore(sp, t))).Value,
+            tenant => Path.Combine(tenant == Tum.Siem.Domain.Entities.Identity.TenantIds.Default ? storageDirectory : TenantDir(tenant), "ot", "drift_baselines.json"),
+            sp.GetRequiredService<ILogger<OtBaselinePersistence>>()));
+        services.AddHostedService(sp => sp.GetRequiredService<OtBaselinePersistence>());
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
         services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
