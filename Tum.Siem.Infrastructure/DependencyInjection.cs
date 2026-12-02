@@ -394,14 +394,18 @@ public static class DependencyInjection
             sp.GetService<ITamperProofLogStorage>(),
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
-        services.AddSingleton<IEndpointDepthService>(sp => new EndpointDepthService(
-            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+        // Agent inventory, FIM snapshots, groups and CVE scans per tenant (files under tenants/{id}/).
+        EndpointDepthService DepthStore(IServiceProvider sp, IOptions<SiemServerOptions> options) => new(
+            options,
             sp.GetRequiredService<IAgentFleetService>(),
             sp.GetRequiredService<IPostureAndCveService>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
             sp.GetRequiredService<ILogger<EndpointDepthService>>(),
             sp.GetService<IEbpfFileTracingService>(),
-            sp.GetService<TimeProvider>()));
+            sp.GetService<TimeProvider>());
+        services.AddSingleton<IEndpointDepthService>(sp => Tenanted<IEndpointDepthService>(sp,
+            DepthStore(sp, sp.GetRequiredService<IOptions<SiemServerOptions>>()),
+            tenant => DepthStore(sp, Options.Create(new SiemServerOptions { StorageDirectory = TenantDir(tenant) }))));
         services.AddSingleton<IEvidenceCitationVerifier>(sp => new EvidenceCitationVerifier.Service(sp.GetRequiredService<ILogQueryStore>()));
         services.AddSingleton<IThreatHuntingService>(sp => new ThreatHuntingService(
             sp.GetRequiredService<ITamperProofLogStorage>(),
