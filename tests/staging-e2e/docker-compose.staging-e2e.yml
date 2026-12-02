@@ -48,6 +48,28 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  # One-shot: applies the least-privilege roles (tum_hunter_ro, tum_ingestor) on every start. The image's initdb hook
+  # runs only on a fresh data volume, so an existing volume, or a password changed in .env.qa, would otherwise leave
+  # the hunter user missing or stale (HTTP 403 for ei_vs_rule5_bench.py --hunter-user tum_hunter_ro).
+  clickhouse-roles:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    networks:
+      - tum-staging-e2e
+    entrypoint: ["sh", "/roles/10-tum-roles.sh"]
+    environment:
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_DB=tum_siem_qa
+      - CLICKHOUSE_USER=${QA_CLICKHOUSE_USER:-tum_qa_admin}
+      - CLICKHOUSE_PASSWORD=${QA_CLICKHOUSE_PASSWORD:?Set QA_CLICKHOUSE_PASSWORD in .env.qa}
+      - CLICKHOUSE_HUNTER_PASSWORD=${QA_CLICKHOUSE_HUNTER_PASSWORD:?Set QA_CLICKHOUSE_HUNTER_PASSWORD in .env.qa}
+      - CLICKHOUSE_INGESTOR_PASSWORD=${QA_CLICKHOUSE_INGESTOR_PASSWORD:?Set QA_CLICKHOUSE_INGESTOR_PASSWORD in .env.qa}
+    volumes:
+      - ../../deploy/helm/tum-opensiem/files/clickhouse-initdb:/roles:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    restart: "no"
+
   postgres:
     image: postgres:16-alpine
     container_name: tum-qa-postgres
@@ -123,6 +145,8 @@ services:
         condition: service_completed_successfully
       clickhouse:
         condition: service_healthy
+      clickhouse-roles:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
     healthcheck:
