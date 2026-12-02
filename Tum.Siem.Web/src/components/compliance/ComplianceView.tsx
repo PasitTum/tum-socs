@@ -24,6 +24,7 @@ import {
   type RedactedEventSummary,
   type UpdateCompliancePolicyPayload,
 } from '../../api/complianceApi';
+import { PersonaReportPanel } from './PersonaReportPanel';
 import {
   waveCApi,
   type MultiFrameworkComplianceResponse,
@@ -328,6 +329,8 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
           <span>DEGRADED: {error}</span>
         </div>
       )}
+
+      <PersonaReportPanel isTh={isTh} />
 
       {/* Top Header + Sub-Tab Navigation */}
       <section data-tour="compliance-summary" className="dispatch-surface overflow-hidden">
