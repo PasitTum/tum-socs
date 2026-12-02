@@ -97,6 +97,10 @@ public static class DependencyInjection
             });
             services.AddHostedService<ColumnarReplicationService>();
 
+            // OT telemetry samples go to ot_telemetry_metrics instead of the ledger (TS-78).
+            services.AddSingleton<ClickHouseOtTelemetryStore>();
+            services.AddSingleton<IOtTelemetryStore>(sp => sp.GetRequiredService<ClickHouseOtTelemetryStore>());
+            services.AddHostedService(sp => sp.GetRequiredService<ClickHouseOtTelemetryStore>());
             // Store per tenant: each tenant ledger replicates into its own ClickHouse table.
             if (bool.TryParse(configuration["Siem:Tenancy:Enabled"], out bool tenantTables) && tenantTables)
             {

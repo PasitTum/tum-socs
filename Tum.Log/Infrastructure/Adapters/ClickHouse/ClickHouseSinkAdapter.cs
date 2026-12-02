@@ -238,24 +238,48 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 return 0;
             }
 
+            await InsertJsonEachRowAsync(_options.TableName, FormatJsonEachRowPayload(batch), cancellationToken).ConfigureAwait(false);
+            return batch.Count;
+        }
+
+        /// <summary>The configured database (tables beside the log table live here).</summary>
+        public string Database => _options.Database;
+
+        /// <summary>Whether this adapter may create and alter tables; false means they are provisioned by the operator.</summary>
+        public bool AutoCreateSchema => _options.AutoCreateSchema;
+
+        /// <summary>
+        /// Inserts JSONEachRow <paramref name="rows"/> into <paramref name="table"/> of the configured database. With a
+        /// <paramref name="deduplicationToken"/>, a retry of an insert ClickHouse already committed is dropped (the table
+        /// needs a deduplication window).
+        /// </summary>
+        public async Task InsertJsonEachRowAsync(string table, string rows, CancellationToken cancellationToken = default, string? deduplicationToken = null)
+        {
+            ValidateIdentifier(table, nameof(table));
             ValidateTransportSecurity(_options);
-            string payload = FormatJsonEachRowPayload(batch);
-            string endpoint = _options.EndpointUri.TrimEnd('/');
-            string insertQuery = $"INSERT INTO {_options.Database}.{_options.TableName} FORMAT JSONEachRow";
-            string requestUrl = $"{endpoint}/?query={Uri.EscapeDataString(insertQuery)}";
+            string insertQuery = $"INSERT INTO {_options.Database}.{table} FORMAT JSONEachRow";
+            string requestUrl = $"{_options.EndpointUri.TrimEnd('/')}/?query={Uri.EscapeDataString(insertQuery)}" +
+                (deduplicationToken == null ? string.Empty : $"&insert_deduplication_token={Uri.EscapeDataString(deduplicationToken)}");
 
-            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var content = new StringContent(rows, Encoding.UTF8, "application/json");
             var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken).ConfigureAwait(false);
-
             if (!response.IsSuccessStatusCode)
             {
                 string errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                _logger.LogError("ClickHouse bulk ingestion failed with status {StatusCode}: {ErrorBody}",
-                    response.StatusCode, errorBody);
-                throw new HttpRequestException($"ClickHouse batch insertion error ({response.StatusCode}): {errorBody}");
+                _logger.LogError("ClickHouse bulk ingestion into {Table} failed with status {StatusCode}: {ErrorBody}",
+                    table, response.StatusCode, errorBody);
+                throw new ClickHouseRequestException(response.StatusCode, ClickHouseRequestException.ErrorCodeOf(response, errorBody),
+                    $"ClickHouse batch insertion error ({response.StatusCode}): {errorBody}");
             }
+        }
 
-            return batch.Count;
+        /// <summary>Runs one statement (DDL from code, never user input) against the configured endpoint.</summary>
+        public async Task ExecuteAsync(string sql, CancellationToken cancellationToken = default)
+        {
+            ValidateTransportSecurity(_options);
+            using var content = new StringContent(sql, Encoding.UTF8, "text/plain");
+            var response = await _httpClient.PostAsync($"{_options.EndpointUri.TrimEnd('/')}/", content, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
         }
 
         /// <inheritdoc />
@@ -708,6 +732,46 @@ ORDER BY (timestamp, log_id);";
         {
             Dispose();
             return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>A ClickHouse HTTP error with its status and ClickHouse error code, so callers can tell a retryable failure from a rejection.</summary>
+    public sealed class ClickHouseRequestException : HttpRequestException
+    {
+        // Data errors: the same rows fail every time (parse and type errors).
+        private static readonly HashSet<int> PermanentCodes = new() { 6, 26, 27, 38, 41, 53, 69, 70, 72, 117 };
+
+        // Code 252 is both "too many partitions for single INSERT block" (the batch's shape: permanent) and "too many
+        // parts" (merges lagging: transient, must be retried). Only the first message makes it permanent.
+        private const int TooManyPartsOrPartitions = 252;
+        private const string PartitionsPerBlockMessage = "partitions for single INSERT block";
+
+        private readonly bool _blockShapeRejected;
+
+        public ClickHouseRequestException(HttpStatusCode status, int? errorCode, string message)
+            : base(message, null, status)
+        {
+            ErrorCode = errorCode;
+            _blockShapeRejected = errorCode == TooManyPartsOrPartitions && message.Contains(PartitionsPerBlockMessage, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The ClickHouse error code (X-ClickHouse-Exception-Code, else "Code: N" in the body), when known.</summary>
+        public int? ErrorCode { get; }
+
+        /// <summary>True when retrying the same request cannot succeed (a rejected batch must not block newer data).</summary>
+        public bool IsPermanent => _blockShapeRejected || (ErrorCode is int code && PermanentCodes.Contains(code));
+
+        /// <summary>Reads the error code from the response header or body.</summary>
+        public static int? ErrorCodeOf(HttpResponseMessage response, string body)
+        {
+            if (response.Headers.TryGetValues("X-ClickHouse-Exception-Code", out var values) &&
+                int.TryParse(values.FirstOrDefault(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int header))
+            {
+                return header;
+            }
+
+            var m = System.Text.RegularExpressions.Regex.Match(body ?? string.Empty, @"Code: (\d{1,5})\.", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(100));
+            return m.Success ? int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : null;
         }
     }
 }
