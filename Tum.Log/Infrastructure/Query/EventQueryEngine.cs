@@ -138,9 +138,14 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 QueryField.StandardAction => e => e.StandardAction,
                 QueryField.ApplicationName => e => e.ApplicationName,
                 QueryField.Environment => e => e.Environment,
+                QueryField.LogId => e => e.LogId,
                 QueryField.Payload => e => e.PayloadSanitized,
                 QueryField.StatusCode => _ => null,
-                QueryField.LogId => e => e.LogId,
+                QueryField.ParentImage => e => TumLogAttributes.Get(e, TumLogAttributes.ParentImage),
+                QueryField.Image => e => TumLogAttributes.Get(e, TumLogAttributes.Image),
+                QueryField.DestinationIp => e => TumLogAttributes.Get(e, TumLogAttributes.DestinationIp),
+                QueryField.DestinationPort => e => TumLogAttributes.Get(e, TumLogAttributes.DestinationPort),
+                QueryField.BytesReceived => e => TumLogAttributes.Get(e, TumLogAttributes.BytesReceived),
                 _ => throw new ArgumentOutOfRangeException(nameof(node))
             };
 
@@ -155,6 +160,8 @@ namespace Tum.Trust.Security.Infrastructure.Query
                     return e => MatchWildcard(getter(e) ?? string.Empty, value);
                 case MatchKind.Contains:
                     return e => Contains(getter(e), value);
+                case MatchKind.Exact:
+                    return e => string.Equals(getter(e), value, StringComparison.Ordinal);
                 default:
                     return e => (getter(e) ?? string.Empty).Equals(value, StringComparison.OrdinalIgnoreCase);
             }
