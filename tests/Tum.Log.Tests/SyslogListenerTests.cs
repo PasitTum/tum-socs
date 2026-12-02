@@ -163,6 +163,58 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public void Interleaved_Tenants_Are_Submitted_As_Runs_In_Arrival_Order()
+        {
+            string[] tenants = ["acme", "beta", "acme", "acme", "beta"];
+
+            var runs = SyslogListenerService.TenantRuns(tenants.Length, i => tenants[i]);
+
+            // A1,B1,A2 stays A1,B1,A2: with tenancy off every run lands in one ledger, so regrouping would reorder it.
+            Assert.Equal(new[] { "acme", "beta", "acme", "beta" }, runs.Select(r => r.Tenant));
+            Assert.Equal(new[] { 0, 1, 2, 3, 4 }, runs.SelectMany(r => r.Indexes));
+            Assert.Equal(new[] { 2, 3 }, runs[2].Indexes);
+        }
+
+        [Fact]
+        public async Task Senders_In_A_Tenant_Range_Are_Ingested_As_That_Tenant()
+        {
+            var (service, pipeline) = Create(o =>
+            {
+                o.TcpPort = null;
+                o.TenantSources = [new SyslogTenantSource { Cidr = "127.0.0.0/8", TenantId = "acme" }, new SyslogTenantSource { Cidr = "127.0.0.2/32", TenantId = "beta" },
+                                   new SyslogTenantSource { Cidr = "::ffff:127.0.0.3/128", TenantId = "gamma" }];   // IPv4-mapped range
+            });
+
+            Assert.Equal("acme", service.TenantFor(IPAddress.Parse("127.0.0.1")));
+            Assert.Equal("beta", service.TenantFor(IPAddress.Parse("127.0.0.2")));                   // most specific range wins
+            Assert.Equal("acme", service.TenantFor(IPAddress.Parse("::ffff:127.0.0.1")));            // dual-mode sockets
+            Assert.Equal("default", service.TenantFor(IPAddress.Parse("203.0.113.9")));
+            Assert.Equal("gamma", service.TenantFor(IPAddress.Parse("127.0.0.3")));
+            Assert.Equal("gamma", service.TenantFor(IPAddress.Parse("::ffff:127.0.0.3")));
+
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var udp = new UdpClient();
+                byte[] payload = Encoding.UTF8.GetBytes(SshdWithIp);
+                await udp.SendAsync(payload, payload.Length, service.UdpEndpoint!);
+
+                await pipeline.WaitForAsync(1);
+                Assert.Equal(["acme"], pipeline.Tenants);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Theory]
+        [InlineData("not-a-cidr", "acme")]
+        [InlineData("10.0.0.0/8", "../etc")]
+        public void Bad_Tenant_Sources_Stop_Startup(string cidr, string tenant)
+            => Assert.Throws<InvalidOperationException>(() => Create(o => o.TenantSources = [new SyslogTenantSource { Cidr = cidr, TenantId = tenant }]));
+
+        [Fact]
         public async Task Udp_Message_Is_Decoded_And_Ingested_With_Its_Own_Client_Ip()
         {
             var (service, pipeline) = Create(o => o.TcpPort = null);
@@ -950,6 +1002,10 @@ namespace Tum.Trust.Security.Tests
         private sealed class RecordingPipeline : IEventIngestionPipeline
         {
             private readonly ConcurrentQueue<TumLogEntry> _entries = new();
+            private readonly ConcurrentQueue<string> _tenants = new();
+
+            /// <summary>The tenant scope each entry was ingested under, in order.</summary>
+            public IReadOnlyList<string> Tenants => _tenants.ToList();
             private readonly SemaphoreSlim _signal = new(0);
             private volatile TaskCompletionSource _gate = CompletedGate();
 
@@ -962,6 +1018,7 @@ namespace Tum.Trust.Security.Tests
             public async Task<IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
             {
                 await _gate.Task;
+                _tenants.Enqueue(Tum.Siem.Domain.Entities.Identity.TenantScope.Current ?? "default");
                 _entries.Enqueue(entry);
                 _signal.Release();
                 return new IngestLogResponse();

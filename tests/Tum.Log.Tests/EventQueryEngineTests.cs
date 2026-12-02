@@ -90,7 +90,8 @@ namespace Tum.Trust.Security.Tests
 
             Assert.Equal(1, res.TotalMatched);
             Assert.Equal("log-002", res.Items[0].LogId);
-            Assert.Contains("ilike(payload_sanitized, '%UNION SELECT%')", res.TranslatedSqlWhere);
+            // Lower-cased like() over lowerUTF8(): the form the payload n-gram skip index can serve.
+            Assert.Contains("like(lowerUTF8(payload_sanitized), '%union select%')", res.TranslatedSqlWhere);
         }
 
         [Fact]
