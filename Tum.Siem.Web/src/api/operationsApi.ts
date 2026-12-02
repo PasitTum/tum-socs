@@ -359,6 +359,29 @@ export interface UpdateIncidentRequest {
   appendNote?: string;
 }
 
+/** Pre-filled Thai notification draft (GET /incidents/{id}/notification-draft). The SIEM never sends it. */
+export type NotificationForm = 'pdpa' | 'csa';
+
+export interface NotificationDraft {
+  form: NotificationForm;
+  authority: string;
+  legalBasis: string;
+  incidentId: string;
+  title: string;
+  severity: string;
+  status: string;
+  proposedCsaLevel: string;
+  caseOpenedAtUtc: string;
+  notifyByUtc?: string | null;
+  deadline: string;
+  sourceIp?: string | null;
+  mitreTechniques: string[];
+  relatedLogIds: string[];
+  timeline: string[];
+  fieldsToComplete: string[];
+  disclaimer: string;
+}
+
 // ============================================================================
 // Normalization Helpers (Aligned with Tum.Siem.Server.Models)
 // ============================================================================
@@ -903,5 +926,13 @@ export const operationsApi = {
       headers: { ...getAuthHeader() },
     });
     await handleResponse<unknown>(res);
+  },
+
+  async getNotificationDraft(incidentId: string, form: NotificationForm): Promise<NotificationDraft> {
+    const res = await fetch(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/notification-draft?form=${form}`,
+      { headers: { ...getAuthHeader() } }
+    );
+    return handleResponse<NotificationDraft>(res);
   },
 };
