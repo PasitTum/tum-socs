@@ -34,7 +34,8 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly IdentityRiskScorer? _identityRisk;
     private readonly IBehavioralAnalyzer? _behavior;
     private readonly ICanaryTokenService? _canaries;
-    private readonly OtDriftDetector? _otDrift;
+    private readonly IOtDriftObserver? _otDrift;
+    private readonly Tum.Siem.Application.Ports.Identity.ITenantContext? _tenants;
     private readonly IOtTelemetryStore? _otTelemetry;
     private readonly Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? _pii;
 
@@ -50,10 +51,12 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         IdentityRiskScorer? identityRisk = null,
         IBehavioralAnalyzer? behavior = null,
         ICanaryTokenService? canaries = null,
-        OtDriftDetector? otDrift = null,
+        IOtDriftObserver? otDrift = null,
         IOtTelemetryStore? otTelemetry = null,
-        Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? piiSanitizer = null)
+        Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? piiSanitizer = null,
+        Tum.Siem.Application.Ports.Identity.ITenantContext? tenants = null)
     {
+        _tenants = tenants;
         _otDrift = otDrift;
         _otTelemetry = otTelemetry;
         _pii = piiSanitizer;
@@ -190,7 +193,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 TimestampUtc = processed.TimestampUtc,   // the event's time, so a backfilled event lands right on the timeline
                 LogEntry = processed
             };
-            _ = Task.Run(async () =>
+            _ = InCallerTenant(async () =>
             {
                 try
                 {
@@ -200,7 +203,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 {
                     _logger.LogError(ex, "Failed to dispatch behavioral alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
                 }
-            }, CancellationToken.None);
+            });
         }
 
         return response with { BehavioralFindings = findings };
@@ -230,7 +233,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 TimestampUtc = a.AtUtc,
                 LogEntry = entry
             };
-            _ = Task.Run(async () =>
+            _ = InCallerTenant(async () =>
             {
                 try
                 {
@@ -240,7 +243,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 {
                     _logger.LogError(ex, "Failed to dispatch OT alert for EventId: {EventId}", LogText.Sanitize(entry.LogId));
                 }
-            }, CancellationToken.None);
+            });
         }
     }
 
@@ -323,7 +326,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 StandardAction = "IDENTITY_RBA",
                 LogEntry = processed
             };
-            _ = Task.Run(async () =>
+            _ = InCallerTenant(async () =>
             {
                 int delivered = 0;
                 try
@@ -340,7 +343,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                     // No channel took it: don't let the window's suppression swallow the identity's next alert.
                     _identityRisk.ReleaseAlert(identityRisk);
                 }
-            }, CancellationToken.None);
+            });
         }
 
         // 5. If risk exceeds alert threshold, dispatch real-time alerts asynchronously
@@ -361,7 +364,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 LogEntry = processed
             };
 
-            _ = Task.Run(async () =>
+            _ = InCallerTenant(async () =>
             {
                 try
                 {
@@ -371,7 +374,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 {
                     _logger.LogError(ex, "Failed to dispatch alert for EventId: {EventId}", LogText.Sanitize(processed.LogId));
                 }
-            }, CancellationToken.None);
+            });
         }
 
         return new IngestLogResponse
@@ -387,5 +390,19 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
             SampledOut = false,
             SampleWeight = sampling.SampleWeight
         };
+    }
+
+    /// <summary>
+    /// Runs a background alert dispatch in the tenant of the event that raised it. The tenant is read now: once the
+    /// request has finished, its tenant claim is gone, and the alert would otherwise go to the default tenant's channels.
+    /// </summary>
+    private Task InCallerTenant(Func<Task> work)
+    {
+        string? tenant = _tenants?.TenantId;
+        return Task.Run(async () =>
+        {
+            using var scope = tenant != null ? Tum.Siem.Domain.Entities.Identity.TenantScope.Use(tenant) : null;
+            await work().ConfigureAwait(false);
+        }, CancellationToken.None);
     }
 }

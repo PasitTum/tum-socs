@@ -72,6 +72,7 @@ Built (`TenantIsolationTests.cs`):
 7. **AI provider configuration:** each tenant has its own provider settings and analysis history (`TenantRouter<IAiThreatAnalyzerService>`).
 8. **Syslog by sender range:** `Siem:Syslog:TenantSources` (a list of `{ Cidr, TenantId }`) assigns senders to tenants, most specific range first; unmatched senders go to `default`. Invalid ranges or tenant ids stop startup.
 9. **ClickHouse table per tenant:** each tenant ledger replicates into `{table}_t_{tenant_id}`, again with `-` as `_` (checkpoint in the tenant directory, picked up while running), and a tenant's `/api/logs/query` reads only its own table.
+10. **OT drift and OT telemetry:** each tenant has its own OT drift detector (`TenantOtDrift`): baselines, door state and drift alerts never mix, and `/api/ot/drift` reads and resets only the caller's devices. Baselines persist per tenant (`tenants/{tenant_id}/ot/drift_baselines.json`, or the tenant's Postgres schema). Decoded OT samples go to `ot_telemetry_metrics_t_{tenant_id}` (a batch never mixes tenants). Alerts raised in the background keep the tenant of the event that raised them.
 
 Known limits (Level 2 review before enabling for untrusted tenants):
 1. **Other background ingestion:** listeners other than syslog and agents (no tenant credential) write to `default`.

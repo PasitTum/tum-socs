@@ -54,6 +54,7 @@ Verify services:
 - **Mosquitto MQTT (OT):** `127.0.0.1:1883`
 - **Toxiproxy (Chaos API):** `http://127.0.0.1:8474`
 - **Local Webhook Receiver:** `http://127.0.0.1:8099/health` (`GET /_captured`, `DELETE /_captured`)
+- **ClickHouse roles:** the one-shot `clickhouse-roles` service applies `tum_hunter_ro` and `tum_ingestor` on every start (also on an existing volume, and after a password change in `.env.qa`). Benchmarks against this stack pass `--clickhouse http://127.0.0.1:8123 --database tum_siem_qa --hunter-user tum_hunter_ro` with `BENCH_HUNTER_PASSWORD` set to `QA_CLICKHOUSE_HUNTER_PASSWORD`.
 
 ### Step 4: Pull Lightweight Local LLM Model (for `UC-16` / `UC-17`)
 ```powershell

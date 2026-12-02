@@ -36,6 +36,26 @@ public sealed class ClickHouseHunterIsolationTests
         Assert.All(hunterGrants, g => Assert.Equal("SELECT", g.Groups[1].Value.Trim()));   // nothing but SELECT
         Assert.Contains("ALTER QUOTA tum_hunter_ro_quota TO tum_hunter_ro;", script, StringComparison.Ordinal);
         Assert.Contains("ALTER SETTINGS PROFILE tum_hunter_ro_profile SETTINGS ${HUNTER_SETTINGS};", script, StringComparison.Ordinal);   // existing volumes
+        Assert.Contains("ALTER USER tum_hunter_ro IDENTIFIED WITH sha256_password BY", script, StringComparison.Ordinal);   // a changed password applies on re-run
+        Assert.Contains("--host \"${CLICKHOUSE_HOST:-localhost}\"", script, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_Staging_Stack_Applies_The_Roles_On_Every_Start_Before_The_Siem()
+    {
+        string compose = File.ReadAllText(Find("tests", "staging-e2e", "docker-compose.staging-e2e.yml")).Replace("\r\n", "\n", StringComparison.Ordinal);
+
+        int roles = compose.IndexOf("\n  clickhouse-roles:\n", StringComparison.Ordinal);
+        Assert.True(roles > 0, "a one-shot clickhouse-roles service");
+        string service = compose[roles..compose.IndexOf("\n\n", roles + 1, StringComparison.Ordinal)];
+        Assert.Contains("entrypoint: [\"sh\", \"/roles/10-tum-roles.sh\"]", service, StringComparison.Ordinal);
+        Assert.Contains("CLICKHOUSE_HOST=clickhouse", service, StringComparison.Ordinal);
+        Assert.Contains("CLICKHOUSE_HUNTER_PASSWORD=", service, StringComparison.Ordinal);
+        Assert.Contains("condition: service_healthy", service, StringComparison.Ordinal);
+
+        int siem = compose.IndexOf("\n  tum-siem-staging:\n", StringComparison.Ordinal);
+        Assert.True(siem > 0);
+        Assert.Contains("clickhouse-roles:\n        condition: service_completed_successfully", compose[siem..], StringComparison.Ordinal);
     }
 
     private static string Find(params string[] parts)

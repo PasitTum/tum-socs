@@ -77,11 +77,26 @@ export interface MitreTacticColumn {
 }
 
 export interface MitreMatrixResponse {
+  /** The hit window asked for, or null for every scanned entry. */
+  windowHours?: number | null;
+  /** Newest ledger entries evaluated for hits. */
+  entriesScanned?: number;
   totalRulesMapped: number;
   distinctTechniquesCovered: number;
   tacticsCovered: number;
   totalObservedHits: number;
   tactics: MitreTacticColumn[];
+}
+
+/** One recent event behind a technique's live hits (drill-down). */
+export interface MitreTechniqueHit {
+  logId: string;
+  timestampUtc: string;
+  eventName: string;
+  clientIp: string;
+  severity: string;
+  ruleId: string;
+  ruleTitle: string;
 }
 
 export interface MalwareDetectionFinding {
@@ -162,7 +177,13 @@ export const waveBApi = {
     return fetchJson<ThreatHuntingSummaryResponse>(`/api/threat-hunting/summary${qs ? `?${qs}` : ''}`);
   },
 
-  getMitreMatrix: () => fetchJson<MitreMatrixResponse>('/api/mitre/matrix'),
+  getMitreMatrix: (hours?: number) =>
+    fetchJson<MitreMatrixResponse>(`/api/mitre/matrix${hours ? `?hours=${hours}` : ''}`),
+
+  getMitreTechniqueHits: (techniqueId: string, hours?: number, limit = 50) =>
+    fetchJson<MitreTechniqueHit[]>(
+      `/api/mitre/techniques/${encodeURIComponent(techniqueId)}/hits?limit=${limit}${hours ? `&hours=${hours}` : ''}`
+    ),
 
   getMalwareSummary: (limit = 100) =>
     fetchJson<MalwareDetectionSummaryResponse>(`/api/malware/summary?limit=${limit}`),

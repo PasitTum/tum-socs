@@ -14,6 +14,7 @@ export interface SystemStatus {
   activeSigmaRules: number;
   ntpSynchronizedWith: string;
   wormRetentionDays: number;
+  demoToolsEnabled?: boolean;
   timestampUtc: string;
 }
 

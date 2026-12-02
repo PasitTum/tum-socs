@@ -100,6 +100,7 @@ public sealed class StatusController : ControllerBase
             NtpCheckedAtUtc = time?.CheckedAtUtc,
             NtpError = time?.Error,
             WormRetentionDays = _tumLogOptions.WormRetentionDays,
+            DemoToolsEnabled = _options.EnableDemoTools,
             TimestampUtc = DateTimeOffset.UtcNow
         };
 
