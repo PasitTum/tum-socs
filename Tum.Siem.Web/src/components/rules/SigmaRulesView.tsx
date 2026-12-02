@@ -919,6 +919,7 @@ export const SigmaRulesView: React.FC<SigmaRulesViewProps> = ({ user = null, lan
               )}
 
               <textarea
+                aria-label="Sigma rule YAML"
                 value={yamlInput}
                 onChange={(e) => setYamlInput(e.target.value)}
                 rows={15}

@@ -30,21 +30,21 @@
     --accent-dispatch-border: rgba(217, 155, 38, 0.36);
 
     /* Operational Semantic States */
-    --state-critical: #f0685c;
-    --state-critical-tint: rgba(240, 104, 92, 0.13);
-    --state-critical-border: rgba(240, 104, 92, 0.36);
+    --state-critical: #f38278;
+    --state-critical-tint: rgba(243, 130, 120, 0.13);
+    --state-critical-border: rgba(243, 130, 120, 0.36);
 
     --state-warning: #d99b26;
     --state-warning-tint: rgba(217, 155, 38, 0.13);
     --state-warning-border: rgba(217, 155, 38, 0.36);
 
-    --state-verified: #3ea87a;
-    --state-verified-tint: rgba(62, 168, 122, 0.13);
-    --state-verified-border: rgba(62, 168, 122, 0.36);
+    --state-verified: #5bb58e;
+    --state-verified-tint: rgba(91, 181, 142, 0.13);
+    --state-verified-border: rgba(91, 181, 142, 0.36);
 
-    --state-info: #5b9bd5;
-    --state-info-tint: rgba(91, 155, 213, 0.13);
-    --state-info-border: rgba(91, 155, 213, 0.36);
+    --state-info: #74aadb;
+    --state-info-tint: rgba(116, 170, 219, 0.13);
+    --state-info-border: rgba(116, 170, 219, 0.36);
 
     /* Overlays (guided tour scrim) */
     --overlay-scrim: rgba(10, 12, 15, 0.72);
@@ -119,9 +119,9 @@
     --accent-dispatch-tint: rgba(255, 211, 77, 0.18);
     --accent-dispatch-border: #ffd34d;
 
-    --state-critical: #ff9d94;
-    --state-critical-tint: rgba(255, 157, 148, 0.16);
-    --state-critical-border: #ff9d94;
+    --state-critical: #ffb7b1;
+    --state-critical-tint: rgba(255, 183, 177, 0.16);
+    --state-critical-border: #ffb7b1;
 
     --state-warning: #ffd34d;
     --state-warning-tint: rgba(255, 211, 77, 0.16);

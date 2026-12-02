@@ -250,7 +250,7 @@ export const AttackGraphView: React.FC<AttackGraphViewProps> = ({
         ) : (
           <svg
             ref={svgRef}
-            role="img"
+            role="group"
             aria-label={t.graphTitle}
             className={`w-full h-full touch-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
             viewBox={`0 0 ${layout.width} ${layout.height}`}
@@ -348,7 +348,7 @@ export const AttackGraphView: React.FC<AttackGraphViewProps> = ({
                     data-node
                     role="button"
                     tabIndex={0}
-                    aria-label={`${node.label}, ${node.type}, ${node.value}/100 ${node.riskLevel}`}
+                    aria-label={`${shortLabel(node.label)} ${node.value}/100 ${node.riskLevel}, ${node.label}, ${node.type}`}
                     transform={`translate(${pos.x}, ${pos.y})`}
                     opacity={dimmed ? 0.2 : 1}
                     onClick={() => setSelectedId(node.id)}
@@ -365,6 +365,8 @@ export const AttackGraphView: React.FC<AttackGraphViewProps> = ({
                     <text y="29" style={{ fill: 'var(--ink-primary)' }} fontSize="10" fontWeight="600" textAnchor="middle" fontFamily="JetBrains Mono, monospace" className="select-none">
                       {shortLabel(node.label)}
                     </text>
+                    {/* Keeps the two lines apart in the visible text, so it matches the aria-label. */}
+                    {' '}
                     <text y="41" style={{ fill: color }} fontSize="8.5" textAnchor="middle" fontFamily="JetBrains Mono, monospace" className="select-none">
                       {node.value}/100 {node.riskLevel}
                     </text>
