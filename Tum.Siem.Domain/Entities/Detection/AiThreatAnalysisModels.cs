@@ -135,9 +135,20 @@ public sealed record AiThreatAnalysisResponse
     public IReadOnlyList<string> MitreTechniques { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> IndicatorsOfCompromise { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> RecommendedActions { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Structured containment the model recommends, as pending proposals. Never executed from model output: an analyst
+    /// approves each one (POST /api/containment/proposals/{id}/approve) before anything is dispatched.
+    /// </summary>
+    public IReadOnlyList<ContainmentProposalDto> ContainmentProposals { get; init; } = Array.Empty<ContainmentProposalDto>();
     public string? SuggestedRuleYaml { get; init; }
     public string RawModelOutput { get; init; } = string.Empty;
 
+    /// <summary>
+    /// Telemetry fields withheld from the model as possible indirect prompt injection, as "logId:field (rules)".
+    /// Only the prompt copy is replaced; the sealed WORM/ClickHouse record is unchanged.
+    /// </summary>
+    public IReadOnlyList<string> QuarantinedFields { get; init; } = Array.Empty<string>();
     /// <summary>Events the model cited for its claims, each checked against the evidence actually sent.</summary>
     public IReadOnlyList<AiEvidenceReference> EvidenceRefs { get; init; } = Array.Empty<AiEvidenceReference>();
 

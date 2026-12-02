@@ -178,7 +178,15 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal(HttpStatusCode.OK, fwResp.StatusCode);
             var frameworks = await fwResp.Content.ReadFromJsonAsync<MultiFrameworkComplianceResponse>();
             Assert.NotNull(frameworks);
-            Assert.Equal(10, frameworks!.Frameworks.Count);   // 5 security frameworks + the 5-framework AI readiness pack
+            Assert.Equal(11, frameworks!.Frameworks.Count);   // 6 security frameworks (incl. ISO/IEC 27001) + the 5-framework AI readiness pack
+            var iso = frameworks.Frameworks.Single(f => f.FrameworkId == "iso-27001");
+            Assert.Contains("not a certification", iso.Description, StringComparison.Ordinal);
+            Assert.Equal(new[] { "A.5.15", "A.5.33", "A.8.12", "A.8.15", "A.8.16", "A.8.17", "A.8.24", "A.8.8" }, iso.Controls.Select(c => c.ControlId));
+            var clockControl = iso.Controls.Single(c => c.ControlId == "A.8.17");
+            // Network-independent: unsynchronized or unconfigured time is never reported as a Pass.
+            Assert.Contains("NTP", clockControl.Evidence, StringComparison.Ordinal);
+            Assert.True(clockControl.Status != "Pass" || clockControl.Evidence.Contains("synchronized=True", StringComparison.Ordinal));
+            Assert.Contains("HSM key custody: not integrated", iso.Controls.Single(c => c.ControlId == "A.8.24").Evidence, StringComparison.Ordinal);
             foreach (string id in new[] { "th-pdpc-ai", "eu-ai-act", "iso-42001", "nist-ai-600-1", "owasp-llm-top10" })
             {
                 var ai = frameworks.Frameworks.Single(f => f.FrameworkId == id);
@@ -248,4 +256,18 @@ public sealed class WaveCComplianceAndConnectorsTests
     [InlineData("attack.reconnaissance", false)]
     public void Ai_Coverage_Tags_Exclude_Provenance(string tag, bool expected)
         => Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.ComplianceFrameworksService.IsAiTag(tag));
+
+    [Theory]
+    [InlineData("1\n", true)]
+    [InlineData("0\n", false)]
+    [InlineData(null, null)]
+    public void Linux_Fips_Mode_Is_Read_From_The_Kernel_Flag(string? flag, bool? expected)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;   // the kernel flag only exists on Linux; Windows reads the registry policy
+        }
+
+        Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.CryptoPosture.OsFipsModeEnabled(_ => flag));
+    }
 }
