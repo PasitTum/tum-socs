@@ -348,7 +348,7 @@ export const MitreMatrixView: React.FC<MitreMatrixViewProps> = ({ lang, user, on
 
                 {tactic.techniques.length === 0 ? (
                   <div className="text-[11px] font-tabular text-[var(--ink-muted)] py-3 text-center flex flex-col items-center gap-2">
-                    <span className="opacity-70">— No mapped rules —</span>
+                    <span>— No mapped rules —</span>
                     {canWriteRules && onOpenRules && (
                       <button
                         type="button"

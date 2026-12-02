@@ -314,6 +314,7 @@ export const ThreatHuntingView: React.FC<ThreatHuntingViewProps> = ({ lang, user
               </div>
 
               <select
+                aria-label={isTh ? 'กรองตามความรุนแรง' : 'Filter by severity'}
                 value={severityFilter}
                 onChange={(e) => setSeverityFilter(e.target.value)}
                 className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)]"
@@ -334,7 +335,7 @@ export const ThreatHuntingView: React.FC<ThreatHuntingViewProps> = ({ lang, user
               />
             </div>
 
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={0}>
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
                   <tr>
@@ -405,7 +406,7 @@ export const ThreatHuntingView: React.FC<ThreatHuntingViewProps> = ({ lang, user
                 : 'Permission agents:read is required to inspect endpoint process & malware findings.'}
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={0}>
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
                   <tr>

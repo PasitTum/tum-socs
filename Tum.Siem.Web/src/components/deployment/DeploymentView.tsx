@@ -454,6 +454,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = nul
             <div>
               <label className="text-[11px] font-mono text-[var(--ink-secondary)] block mb-1">Domain Name</label>
               <input
+                aria-label="Domain Name"
                 type="text"
                 value={config.domainName}
                 onChange={(e) => setConfig({ ...config, domainName: e.target.value })}
@@ -473,6 +474,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = nul
             <div>
               <label className="text-[11px] font-mono text-[var(--ink-secondary)] block mb-1">WORM Retention (Days)</label>
               <input
+                aria-label="WORM Retention (Days)"
                 type="number"
                 min={90}
                 value={config.wormRetentionDays}
@@ -539,7 +541,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = nul
                     : 'bg-[var(--bg-surface)] border-[var(--border-strong)] hover:border-[var(--ink-secondary)]/50'
                 }`}
               >
-                <div className="absolute top-0 right-0 bg-[var(--state-warning)] text-black font-bold text-[9px] px-2 py-0.5 rounded-bl">
+                <div className="absolute top-0 right-0 bg-[var(--state-warning)] text-[var(--bg-ground)] font-bold text-[9px] px-2 py-0.5 rounded-bl">
                   {lang === 'th' ? 'OCSC / ก.พ. READY' : 'OCSC / CIVIL SERVICE READY'}
                 </div>
                 <div className="flex items-center justify-between mb-2">
