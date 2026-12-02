@@ -47,6 +47,13 @@ namespace Tum.Siem.Infrastructure.Detection;
 public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 {
     public const string HttpClientName = "AiThreatAnalyzer";
+
+    /// <summary>
+    /// The client for requests that must stay local (no https + transfer basis). It has its own connection pool, so a
+    /// connection opened for a public-eligible request is never reused for a local-only one, and every connection in
+    /// it was checked against a local-only request when it opened.
+    /// </summary>
+    public const string LocalOnlyHttpClientName = "AiThreatAnalyzer.LocalOnly";
     private const string ConfigFileName = "ai_provider_config.json";
     private const string AnthropicApiVersion = "2023-06-01";
     private const int DefaultTimeoutSeconds = 60;
@@ -95,6 +102,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         public double Temperature { get; set; } = DefaultTemperature;
         public int MaxTokens { get; set; } = DefaultMaxTokens;
         public DateTimeOffset? UpdatedAtUtc { get; init; }
+        public bool PseudonymizeIdentifiers { get; set; } = true;
+        public string? CrossBorderBasis { get; set; }
+        public string? CrossBorderAttestedBy { get; set; }
+        public DateTimeOffset? CrossBorderAttestedAtUtc { get; set; }
     }
 
     internal sealed record SanitizedTelemetryEvent
@@ -109,6 +120,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         public string? RequestPath { get; init; }
         public string PayloadSanitized { get; set; } = string.Empty;
         public string? TamperProofHash { get; init; }
+        public string? Hostname { get; init; }
     }
 
     private readonly IHttpClientFactory _httpClientFactory;
@@ -135,6 +147,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
 
     /// <summary>Upstream calls in flight at once (<c>Ai:MaxConcurrentRequests</c>, default 4); extra calls get 503.</summary>
     private readonly SemaphoreSlim _providerSlots;
+
+    // Tokens only need to be stable within one analysis (and one process), so the key never leaves memory.
+    private readonly byte[] _pseudonymKey = RandomNumberGenerator.GetBytes(32);
     private readonly int _maxConcurrentRequests;
 
     /// <summary>Largest provider response read into memory (<c>Ai:MaxResponseBytes</c>, default 2 MiB); larger is a 502.</summary>
@@ -218,7 +233,7 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             EnsureStoreLoadedLocked();
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            var next = BuildValidatedConfig(request, _currentConfig, now);
+            var next = ApplyEgressPolicy(request, _currentConfig, BuildValidatedConfig(request, _currentConfig, now), actor, now);
             // A host that does not resolve yet is saved anyway; it is remembered (after the write) so locality is
             // classified once it does.
             bool nextResolved = EnsureNetworkAllowed(next.BaseUrl);
@@ -249,7 +264,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                     Temperature = next.Temperature,
                     MaxTokens = next.MaxTokens,
                     UpdatedBy = string.IsNullOrWhiteSpace(actor) ? "unknown" : actor,
-                    UpdatedAtUtc = now
+                    UpdatedAtUtc = now,
+                    PseudonymizeIdentifiers = next.PseudonymizeIdentifiers,
+                    CrossBorderBasis = next.CrossBorderBasis,
+                    CrossBorderAttestedBy = next.CrossBorderAttestedBy,
+                    CrossBorderAttestedAtUtc = next.CrossBorderAttestedAtUtc
                 });
             }
             else
@@ -287,7 +306,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         {
             EnsureStoreLoadedLocked();
             effectiveConfig = overrideRequest != null
-                ? BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc)
+                ? ApplyEgressPolicy(overrideRequest, _currentConfig,
+                    BuildValidatedConfig(overrideRequest, _currentConfig, _currentConfig.UpdatedAtUtc), actor: null, DateTimeOffset.UtcNow)
                 : _currentConfig;
 
             // Checked with the config it belongs to: a key replaced right after capture must not let a stale,
@@ -403,6 +423,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 "AI Threat Analyzer is not configured or disabled. Configure an enabled AI provider via PUT /api/ai/config before requesting analysis.");
         }
 
+        EnsureEgressAllowed(config);
+
         string mode = string.IsNullOrWhiteSpace(request.Mode)
             ? "batch"
             : request.Mode.Trim().ToLowerInvariant();
@@ -437,6 +459,14 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             ? null
             : SanitizeUntrustedText(request.CustomQuestion.Trim());
 
+        var pseudonyms = config.PseudonymizeIdentifiers ? new AiPseudonymizer(_pseudonymKey) : null;
+        var evidenceAsStored = sanitizedEvents;   // grounding checks the restored answer against the real values
+        if (pseudonyms != null)
+        {
+            sanitizedEvents = Pseudonymize(sanitizedEvents, pseudonyms);
+            sanitizedQuestion = sanitizedQuestion == null ? null : pseudonyms.Text(sanitizedQuestion);
+        }
+
         string systemPrompt = BuildSystemPrompt(language);
         string userPrompt = BuildUserPrompt(sanitizedEvents, sanitizedQuestion, language);
 
@@ -464,8 +494,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             sw.ElapsedMilliseconds,
             piiSanitizedBeforeSend) with { QuarantinedFields = quarantinedFields };
         var grounded = AiEvidenceGrounding.Apply(
-            parsed,
-            sanitizedEvents.Select(ToGroundingEvidence).ToList());
+            Reidentify(parsed, pseudonyms),
+            evidenceAsStored.Select(ToGroundingEvidence).ToList());
         var analysis = grounded with
         {
             PromptSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(systemPrompt + "\n" + userPrompt))).ToLowerInvariant()
@@ -613,7 +643,8 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             HttpMethod = Check(e.HttpMethod, "httpMethod"),
             RequestPath = Check(e.RequestPath, "requestPath"),
             PayloadSanitized = Check(e.PayloadSanitized, "payloadSanitized")!,
-            TamperProofHash = Check(e.TamperProofHash, "tamperProofHash")
+            TamperProofHash = Check(e.TamperProofHash, "tamperProofHash"),
+            Hostname = Check(e.Hostname, "hostname")
         };
     }
     /// <summary>The event as the model saw it: every field it was sent, for indicator matching.</summary>
@@ -647,8 +678,15 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         HttpMethod = string.IsNullOrWhiteSpace(entry.HttpMethod) ? null : SanitizeUntrustedText(entry.HttpMethod),
         RequestPath = string.IsNullOrWhiteSpace(entry.RequestPath) ? null : SanitizeUntrustedText(entry.RequestPath),
         PayloadSanitized = SanitizeUntrustedText(entry.PayloadSanitized),
-        TamperProofHash = string.IsNullOrWhiteSpace(entry.TamperProofHash) ? null : SanitizeUntrustedText(entry.TamperProofHash)
+        TamperProofHash = string.IsNullOrWhiteSpace(entry.TamperProofHash) ? null : SanitizeUntrustedText(entry.TamperProofHash),
+        Hostname = HostOf(entry) is { } host ? SanitizeUntrustedText(host) : null
     };
+
+    /// <summary>The host an entry came from: its Hostname attribute, or the agent in "agent:host".</summary>
+    private static string? HostOf(TumLogEntry entry)
+        => TumLogAttributes.Get(entry, TumLogAttributes.Hostname) is { Length: > 0 } host ? host
+            : entry.ApplicationName.StartsWith("agent:", StringComparison.Ordinal) && entry.ApplicationName.Length > 6 ? entry.ApplicationName[6..]
+            : null;
 
     private string SanitizeUntrustedText(string? input)
     {
@@ -692,13 +730,18 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 "AI Threat Analyzer is not configured or disabled. Configure an enabled AI provider via PUT /api/ai/config first.");
         }
 
-        string userPrompt = BuildHuntQueryUserPrompt(SanitizeUntrustedText(question.Trim()), nowUtc);
+        EnsureEgressAllowed(config);
+        var huntPseudonyms = config.PseudonymizeIdentifiers ? new AiPseudonymizer(_pseudonymKey) : null;
+
+        string sanitizedHuntQuestion = SanitizeUntrustedText(question.Trim());
+        string userPrompt = BuildHuntQueryUserPrompt(huntPseudonyms?.Text(sanitizedHuntQuestion) ?? sanitizedHuntQuestion, nowUtc);
         if (AiEgressRedactor.ContainsSecret(userPrompt))
         {
             throw new AiProviderValidationException("Translation aborted: the question still contained a credential pattern after redaction.");
         }
 
-        return await InvokeProviderAsync(config, HuntQuerySystemPrompt, userPrompt, maxTokensOverride: 400, cancellationToken).ConfigureAwait(false);
+        string answer = await InvokeProviderAsync(config, HuntQuerySystemPrompt, userPrompt, maxTokensOverride: 400, cancellationToken).ConfigureAwait(false);
+        return huntPseudonyms == null ? answer : ReidentifyJsonStrings(answer, huntPseudonyms);   // the query must search the real values
     }
 
     /// <summary>The DSL the model may write and the only output it may give. Nothing here is executed unvalidated.</summary>
@@ -715,6 +758,192 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         // Invariant culture: on a th-TH server the default would write the Buddhist-era year.
         => "Current time (UTC): " + nowUtc.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) + "\n" +
            "<untrusted_analyst_question>\n" + sanitizedQuestion + "\n</untrusted_analyst_question>";
+
+    /// <summary>
+    /// A provider outside loopback and private networks must be reached over https, and data may only go to it once a
+    /// PDPA section 28/29 basis is recorded for the transfer (fail closed: 400 for http, 503 without a basis).
+    /// </summary>
+    /// <summary>
+    /// Set on a provider request whose configuration does not permit public egress (no https, or no recorded transfer
+    /// basis): the connection must reach a loopback or private address, whatever the name resolves to at that moment.
+    /// </summary>
+    public static readonly HttpRequestOptionsKey<bool> LocalOnlyOption = new("tum.ai.local-only");
+
+    /// <summary>
+    /// Connection-time check (the SSRF handler calls it for each resolved address): a local-only request may not reach a
+    /// public address. This binds the egress gate to the address actually connected, not to an earlier DNS answer.
+    /// </summary>
+    public static bool AllowsConnection(HttpRequestMessage? request, IPAddress address)
+    {
+        if (request == null || !request.Options.TryGetValue(LocalOnlyOption, out bool localOnly) || !localOnly)
+        {
+            return true;
+        }
+
+        var a = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        return IPAddress.IsLoopback(a) || AiNetworkPolicy.IsPrivate(a);
+    }
+
+    /// <summary>Whether this configuration may send data to a public address: https and a recorded transfer basis.</summary>
+    private static bool PermitsPublicEgress(PersistedAiConfig config)
+        => config.BaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(config.CrossBorderBasis);
+
+    private void EnsureEgressAllowed(PersistedAiConfig config)
+    {
+        if (IsLocal(config.BaseUrl))
+        {
+            return;
+        }
+
+        if (!config.BaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new AiProviderValidationException("A provider outside loopback and private networks must use https://.");
+        }
+
+        if (string.IsNullOrWhiteSpace(config.CrossBorderBasis))
+        {
+            throw new AiProviderUnconfiguredException(
+                "This provider is outside the local network. Record the PDPA section 28/29 basis for the transfer (crossBorderBasis in PUT /api/ai/config) before sending data to it.");
+        }
+    }
+
+    /// <summary>The pseudonymization switch and the cross-border basis, with who recorded the basis and when.</summary>
+    private static PersistedAiConfig ApplyEgressPolicy(UpdateAiProviderConfigRequest request, PersistedAiConfig existing, PersistedAiConfig next, string? actor, DateTimeOffset now)
+    {
+        next.PseudonymizeIdentifiers = request.PseudonymizeIdentifiers ?? existing.PseudonymizeIdentifiers;
+        if (request.CrossBorderBasis == null)
+        {
+            next.CrossBorderBasis = existing.CrossBorderBasis;
+            next.CrossBorderAttestedBy = existing.CrossBorderAttestedBy;
+            next.CrossBorderAttestedAtUtc = existing.CrossBorderAttestedAtUtc;
+            return next;
+        }
+
+        string basis = request.CrossBorderBasis.Trim();
+        if (basis.Length > 1000 || basis.Any(char.IsControl))
+        {
+            throw new AiProviderValidationException("CrossBorderBasis must be at most 1000 characters of plain text.");
+        }
+
+        bool changed = !string.Equals(basis, existing.CrossBorderBasis, StringComparison.Ordinal);
+        next.CrossBorderBasis = basis.Length == 0 ? null : basis;
+        next.CrossBorderAttestedBy = basis.Length == 0 ? null : changed ? (string.IsNullOrWhiteSpace(actor) ? "unknown" : actor) : existing.CrossBorderAttestedBy;
+        next.CrossBorderAttestedAtUtc = basis.Length == 0 ? null : changed ? now : existing.CrossBorderAttestedAtUtc;
+        return next;
+    }
+
+    /// <summary>Every event with its identifiers tokenized; host names are collected first so any event's text loses them.</summary>
+    private static List<SanitizedTelemetryEvent> Pseudonymize(List<SanitizedTelemetryEvent> events, AiPseudonymizer pseudonyms)
+    {
+        foreach (var e in events)
+        {
+            pseudonyms.AddKnown("host", e.Hostname);
+        }
+
+        return events.Select(e => e with
+        {
+            ClientIp = pseudonyms.Field(e.ClientIp),
+            Hostname = string.IsNullOrWhiteSpace(e.Hostname) ? e.Hostname : pseudonyms.Token("host", e.Hostname),
+            RequestPath = e.RequestPath == null ? null : pseudonyms.Text(e.RequestPath),
+            EventName = pseudonyms.Text(e.EventName),   // agent-supplied names can carry hosts or DOMAIN\user
+            // An inline event's category, severity and method are free text too, and reach the prompt as typed.
+            Category = pseudonyms.Text(e.Category),
+            Severity = pseudonyms.Text(e.Severity),
+            HttpMethod = e.HttpMethod == null ? null : pseudonyms.Text(e.HttpMethod),
+            PayloadSanitized = pseudonyms.Text(e.PayloadSanitized)
+        }).ToList();
+    }
+
+    /// <summary>
+    /// Real values back into a JSON answer's string values, then serialized again, so a restored value with a backslash
+    /// or quote (CORP\alice) is escaped properly. A ```json fence is unwrapped first; an answer that is not JSON is
+    /// returned as it was (the validator rejects it).
+    /// </summary>
+    internal static string ReidentifyJsonStrings(string answer, AiPseudonymizer pseudonyms)
+    {
+        string body = answer.Trim();
+        if (body.StartsWith("```", StringComparison.Ordinal))
+        {
+            int firstNewline = body.IndexOf('\n');
+            int closing = body.LastIndexOf("```", StringComparison.Ordinal);
+            body = firstNewline > 0 && closing > firstNewline ? body[(firstNewline + 1)..closing] : body;
+        }
+
+        System.Text.Json.Nodes.JsonNode? node;
+        try
+        {
+            node = System.Text.Json.Nodes.JsonNode.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return answer;
+        }
+
+        if (node == null)
+        {
+            return answer;
+        }
+
+        Restore(node);
+        return node.ToJsonString();
+
+        void Restore(System.Text.Json.Nodes.JsonNode current)
+        {
+            switch (current)
+            {
+                case System.Text.Json.Nodes.JsonObject obj:
+                    foreach (string key in obj.Select(p => p.Key).ToList())
+                    {
+                        if (obj[key] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue(out string? text))
+                        {
+                            obj[key] = pseudonyms.Reidentify(text);
+                        }
+                        else if (obj[key] is { } child)
+                        {
+                            Restore(child);
+                        }
+                    }
+
+                    break;
+                case System.Text.Json.Nodes.JsonArray array:
+                    for (int i = 0; i < array.Count; i++)
+                    {
+                        if (array[i] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue(out string? text))
+                        {
+                            array[i] = pseudonyms.Reidentify(text);
+                        }
+                        else if (array[i] is { } child)
+                        {
+                            Restore(child);
+                        }
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The answer with real values back in place of the tokens (containment targets above all).</summary>
+    private static AiThreatAnalysisResponse Reidentify(AiThreatAnalysisResponse analysis, AiPseudonymizer? pseudonyms)
+    {
+        if (pseudonyms == null || pseudonyms.Map.Count == 0)
+        {
+            return analysis;
+        }
+
+        return analysis with
+        {
+            Summary = pseudonyms.Reidentify(analysis.Summary),
+            AttackClassification = pseudonyms.Reidentify(analysis.AttackClassification),
+            IndicatorsOfCompromise = analysis.IndicatorsOfCompromise.Select(pseudonyms.Reidentify).ToList(),
+            UngroundedIndicators = analysis.UngroundedIndicators.Select(pseudonyms.Reidentify).ToList(),
+            RecommendedActions = analysis.RecommendedActions.Select(pseudonyms.Reidentify).ToList(),
+            ContainmentProposals = analysis.ContainmentProposals.Select(c => c with { Target = pseudonyms.Reidentify(c.Target), Reason = pseudonyms.Reidentify(c.Reason) }).ToList(),
+            EvidenceRefs = analysis.EvidenceRefs.Select(r => r with { Claim = pseudonyms.Reidentify(r.Claim) }).ToList(),
+            SuggestedRuleYaml = analysis.SuggestedRuleYaml == null ? null : pseudonyms.Reidentify(analysis.SuggestedRuleYaml),
+            PseudonymizedIdentifierCount = pseudonyms.Map.Count
+        };
+    }
 
     private static string BuildSystemPrompt(string language)
     {
@@ -810,7 +1039,13 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
         CancellationToken cancellationToken)
     {
         using var request = BuildProviderHttpRequest(config, endpoint, systemPrompt, userPrompt, maxTokens);
-        var client = _httpClientFactory.CreateClient(HttpClientName);
+        bool localOnly = !PermitsPublicEgress(config);
+        if (localOnly)
+        {
+            request.Options.Set(LocalOnlyOption, true);   // enforced at connect time against the address actually used
+        }
+
+        var client = _httpClientFactory.CreateClient(localOnly ? LocalOnlyHttpClientName : HttpClientName);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(config.TimeoutSeconds));
@@ -1516,7 +1751,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
                 TimeoutSeconds = Math.Clamp(persisted.TimeoutSeconds, MinTimeoutSeconds, MaxTimeoutSeconds),
                 Temperature = Math.Clamp(persisted.Temperature, MinTemperature, MaxTemperature),
                 MaxTokens = Math.Clamp(persisted.MaxTokens, MinMaxTokens, MaxMaxTokens),
-                UpdatedAtUtc = persisted.UpdatedAtUtc
+                UpdatedAtUtc = persisted.UpdatedAtUtc,
+                PseudonymizeIdentifiers = persisted.PseudonymizeIdentifiers,
+                CrossBorderBasis = persisted.CrossBorderBasis,
+                CrossBorderAttestedBy = persisted.CrossBorderAttestedBy,
+                CrossBorderAttestedAtUtc = persisted.CrossBorderAttestedAtUtc
             };
         }
         else
@@ -1829,7 +2068,9 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
     private bool IsLocal(string? baseUrl)
         => IsLocalEndpoint(baseUrl) ||
            (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
-            (_networkPolicy.IsAllowlistedHost(uri.DnsSafeHost) || _validatedPrivateHosts.ContainsKey(uri.DnsSafeHost.Trim().TrimEnd('.'))));
+            // Only a name that resolved to private addresses counts (EnsureNetworkAllowed records it): an allowlisted
+            // name that now resolves publicly must pass the https and transfer-basis checks like any public host.
+            _validatedPrivateHosts.ContainsKey(uri.DnsSafeHost.Trim().TrimEnd('.')));
 
     /// <summary>Best-effort locality for a config loaded at start-up (the connection-time policy still decides).</summary>
     private void ClassifySavedDestination(string baseUrl)
@@ -2029,7 +2270,11 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             MaxTokens = config.MaxTokens,
             IsConfigured = isConfigured,
             IsLocalEndpoint = isLocal,
-            UpdatedAtUtc = config.UpdatedAtUtc
+            UpdatedAtUtc = config.UpdatedAtUtc,
+            PseudonymizeIdentifiers = config.PseudonymizeIdentifiers,
+            CrossBorderBasis = config.CrossBorderBasis,
+            CrossBorderAttestedBy = config.CrossBorderAttestedBy,
+            CrossBorderAttestedAtUtc = config.CrossBorderAttestedAtUtc
         };
     }
 

@@ -29,9 +29,13 @@ services:
       - CLICKHOUSE_USER=${CLICKHOUSE_USER:-tum_admin}
       - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env or environment}
       - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
+      # Optional least-privilege users (deploy/helm/tum-opensiem/files/clickhouse-initdb/10-tum-roles.sh); unset = not created.
+      - CLICKHOUSE_HUNTER_PASSWORD=${CLICKHOUSE_HUNTER_PASSWORD:-}
+      - CLICKHOUSE_INGESTOR_PASSWORD=${CLICKHOUSE_INGESTOR_PASSWORD:-}
     volumes:
       - clickhouse_data:/var/lib/clickhouse
       - clickhouse_logs:/var/log/clickhouse-server
+      - ./deploy/helm/tum-opensiem/files/clickhouse-initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
       interval: 5s

@@ -132,6 +132,12 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
 
     public async Task<DatasetOperationResult> PurgeAllDataAsync(CancellationToken cancellationToken = default)
     {
+        // Purge wipes the default ledger and every columnar projection: a platform operation, never a tenant's.
+        if (_storage is Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger { CurrentIsDefault: false })
+        {
+            return new DatasetOperationResult { Success = false, Message = "Purge is a platform (default-tenant) operation.", TimestampUtc = DateTimeOffset.UtcNow };
+        }
+
         _logger.LogWarning("Executing complete purge of test telemetry. Preparing clean state for customer delivery.");
 
         // Hold every columnar replicator for the whole purge: no in-flight or new batch can re-insert purged rows.
@@ -184,7 +190,7 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
                 }
             }
 
-            if (_storage is Tum.Trust.Security.Infrastructure.Logging.TamperProofLogChain logChain)
+            if (((_storage as Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger)?.Current ?? _storage as Tum.Trust.Security.Infrastructure.Logging.TamperProofLogChain) is { } logChain)
             {
                 await logChain.ResetGenesisForAdminPurgeAsync(cancellationToken);
             }
