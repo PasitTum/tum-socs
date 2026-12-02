@@ -1,0 +1,127 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Core.Models.Query;
+using Tum.Trust.Security.Infrastructure.Query;
+using Xunit;
+
+namespace Tum.Trust.Security.Tests;
+
+/// <summary>A query right after an acknowledged ingest finds the event even before it reaches the columnar store.</summary>
+public sealed class ReplicationTailLogQueryStoreTests
+{
+    private static readonly DateTimeOffset Now = new(2026, 12, 3, 9, 0, 0, TimeSpan.Zero);
+    private static readonly EventQueryEngine Engine = new();
+
+    /// <summary>The columnar store: only the replicated entries, newest first, like ClickHouse.</summary>
+    private sealed class Columnar(List<TumLogEntry> replicated, bool down = false) : ILogQueryStore
+    {
+        public int Calls { get; private set; }
+
+        public Task<EventQueryResult> QueryAsync(EventQueryRequest request, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            if (down)
+            {
+                throw new LogStoreUnavailableException("columnar store down");
+            }
+
+            var ordered = replicated.OrderByDescending(e => e.TimestampUtc).ThenByDescending(e => e.LogId, StringComparer.Ordinal).ToList();
+            var result = Engine.ExecuteQuery(ordered, request);
+            result.Backend = LogQueryBackends.ClickHouse;
+            return Task.FromResult(result);
+        }
+    }
+
+    /// <summary>The ledger: answers GetRecentEntriesAsync with fixed entries.</summary>
+    public class Ledger : DispatchProxy
+    {
+        public IReadOnlyList<TumLogEntry> Entries { get; set; } = [];
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+            => targetMethod!.Name == nameof(ITamperProofLogStorage.GetRecentEntriesAsync)
+                ? Task.FromResult(Entries.Take((int)args![0]!).ToList() as IReadOnlyList<TumLogEntry>)
+                : throw new NotSupportedException(targetMethod.Name);
+    }
+
+    private static ITamperProofLogStorage LedgerOf(params TumLogEntry[] newestFirst)
+    {
+        var proxy = DispatchProxy.Create<ITamperProofLogStorage, Ledger>();
+        ((Ledger)(object)proxy).Entries = newestFirst;
+        return proxy;
+    }
+
+    private static TumLogEntry Event(string id, int secondsAgo, string name = "AUTH.FAILED")
+        => new() { LogId = id, EventName = name, TimestampUtc = Now.AddSeconds(-secondsAgo) };
+
+    private static EventQueryRequest Query(string q = "event:AUTH.FAILED", int limit = 100, int offset = 0)
+        => new() { Query = q, FromUtc = Now.AddHours(-1), ToUtc = Now, Limit = limit, Offset = offset };
+
+    [Fact]
+    public async Task An_Event_Sealed_But_Not_Yet_Replicated_Is_On_The_First_Page()
+    {
+        var old = Event("a-old", 60);
+        var fresh = Event("b-fresh", 1);
+        var store = new ReplicationTailLogQueryStore(new Columnar([old]), LedgerOf(fresh, old), Engine);
+
+        var result = await store.QueryAsync(Query());
+
+        Assert.Equal(["b-fresh", "a-old"], result.Items.Select(e => e.LogId).ToArray());   // newest first
+        Assert.Equal(2, result.TotalMatched);
+        Assert.Equal(LogQueryBackends.ClickHouse, result.Backend);
+    }
+
+    [Fact]
+    public async Task A_Replicated_Event_On_Another_Page_Is_Not_Added_Twice()
+    {
+        var e1 = Event("e1", 3);
+        var e2 = Event("e2", 2);
+        var e3 = Event("e3", 1);
+        var store = new ReplicationTailLogQueryStore(new Columnar([e1, e2, e3]), LedgerOf(e3, e2, e1), Engine);
+
+        var result = await store.QueryAsync(Query(limit: 1));
+
+        Assert.Equal(["e3"], result.Items.Select(e => e.LogId).ToArray());
+        Assert.Equal(3, result.TotalMatched);
+    }
+
+    [Fact]
+    public async Task Later_Pages_Keep_The_Columnar_Page_And_Count_The_Missing_Events()
+    {
+        var e1 = Event("e1", 3);
+        var e2 = Event("e2", 2);
+        var fresh = Event("e9-fresh", 1);
+        var store = new ReplicationTailLogQueryStore(new Columnar([e1, e2]), LedgerOf(fresh, e2, e1), Engine);
+
+        var result = await store.QueryAsync(Query(limit: 1, offset: 1));
+
+        Assert.Equal(["e1"], result.Items.Select(e => e.LogId).ToArray());
+        Assert.Equal(3, result.TotalMatched);
+    }
+
+    [Fact]
+    public async Task Non_Matching_Fresh_Events_Are_Not_Added_And_Cost_No_Extra_Query()
+    {
+        var columnar = new Columnar([Event("a", 60)]);
+        var store = new ReplicationTailLogQueryStore(columnar, LedgerOf(Event("b", 1, "HTTP.REQUEST"), Event("a", 60)), Engine);
+
+        var result = await store.QueryAsync(Query());
+
+        Assert.Equal(["a"], result.Items.Select(e => e.LogId).ToArray());
+        Assert.Equal(1, columnar.Calls);
+    }
+
+    [Fact]
+    public async Task An_Unreachable_Columnar_Store_Is_Still_Reported_Not_Hidden_By_The_Tail()
+        => await Assert.ThrowsAsync<LogStoreUnavailableException>(() =>
+            new ReplicationTailLogQueryStore(new Columnar([], down: true), LedgerOf(Event("b", 1)), Engine).QueryAsync(Query()));
+}

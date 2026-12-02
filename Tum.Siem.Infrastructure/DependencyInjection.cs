@@ -195,9 +195,14 @@ public static class DependencyInjection
         if (clickHouseOptions.IsConfigured)
         {
             // Each tenant queries its own ClickHouse table (full history); the default tenant the configured one.
-            services.AddSingleton<ILogQueryStore>(sp => Tenanted<ILogQueryStore>(sp,
-                sp.GetRequiredService<ClickHouseSinkAdapter>(),
-                tenant => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantClickHouse>().For(tenant)));
+            // Events sealed but not yet replicated are added from the ledger tail, so a query right after an
+            // acknowledged ingest finds them (the ledger is routed to the caller's tenant as well).
+            services.AddSingleton<ILogQueryStore>(sp => new ReplicationTailLogQueryStore(
+                Tenanted<ILogQueryStore>(sp,
+                    sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                    tenant => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantClickHouse>().For(tenant)),
+                sp.GetRequiredService<ITamperProofLogStorage>(),
+                sp.GetRequiredService<IEventQueryEngine>()));
         }
         else
         {
