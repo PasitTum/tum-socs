@@ -5,6 +5,7 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Tum.Siem.Application.Ports.Persistence;
+using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Infrastructure.Serialization;
 
@@ -19,70 +20,87 @@ public sealed class OtBaselinePersistence : BackgroundService
 {
     public const string SettingKey = "ot.drift.baselines";
 
-    private readonly OtDriftDetector _detector;
-    private readonly IControlPlaneStore? _store;
-    private readonly string _file;
+    private readonly Func<IReadOnlyList<(string Tenant, OtDriftDetector Detector)>> _detectors;
+    private readonly Func<string, IControlPlaneStore?> _storeFor;
+    private readonly Func<string, string> _fileFor;
     private readonly ILogger<OtBaselinePersistence> _logger;
-    private bool _restored;
+    private readonly HashSet<string> _restored = new(StringComparer.Ordinal);
 
-    /// <summary>Whether the saved baselines were read successfully; nothing is saved before that (it would overwrite them).</summary>
-    public bool Restored => _restored;
+    /// <summary>Whether the default tenant's saved baselines were read; nothing is saved before that (it would overwrite them).</summary>
+    public bool Restored => _restored.Contains(TenantIds.Default);
 
     public OtBaselinePersistence(OtDriftDetector detector, IControlPlaneStore? store, string fallbackFile, ILogger<OtBaselinePersistence> logger)
+        : this(() => [(TenantIds.Default, detector)], _ => store, _ => fallbackFile, logger)
     {
-        _detector = detector;
-        _store = store;
-        _file = fallbackFile;
+    }
+
+    /// <summary>One store (or file) per tenant detector: <paramref name="storeFor"/> and <paramref name="fileFor"/> name each tenant's.</summary>
+    public OtBaselinePersistence(Func<IReadOnlyList<(string Tenant, OtDriftDetector Detector)>> detectors,
+        Func<string, IControlPlaneStore?> storeFor, Func<string, string> fileFor, ILogger<OtBaselinePersistence> logger)
+    {
+        _detectors = detectors;
+        _storeFor = storeFor;
+        _fileFor = fileFor;
         _logger = logger;
     }
 
+    /// <summary>Reads each tenant's saved baselines once (a tenant seen for the first time is read on the next call).</summary>
     public void LoadNow()
     {
-        if (_restored)
+        foreach (var (tenant, detector) in _detectors())
         {
-            return;
-        }
-
-        try
-        {
-            string? json = _store != null ? _store.LoadSettingJson(SettingKey)?.SettingValueJson : File.Exists(_file) ? File.ReadAllText(_file) : null;
-            if (!string.IsNullOrWhiteSpace(json) && AotJson.Deserialize<List<OtBaseline>>(json) is { } baselines)
+            if (_restored.Contains(tenant))
             {
-                _detector.Load(baselines);   // merged with anything learned meanwhile
+                continue;
             }
 
-            _restored = true;   // read succeeded (an empty store counts)
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)   // incl. ControlPlanePersistenceException: never stops the host
-        {
-            _logger.LogWarning(ex, "OT drift baselines could not be loaded; devices relearn");
+            try
+            {
+                var store = _storeFor(tenant);
+                string file = _fileFor(tenant);
+                string? json = store != null ? store.LoadSettingJson(SettingKey)?.SettingValueJson : File.Exists(file) ? File.ReadAllText(file) : null;
+                if (!string.IsNullOrWhiteSpace(json) && AotJson.Deserialize<List<OtBaseline>>(json) is { } baselines)
+                {
+                    detector.Load(baselines);   // merged with anything learned meanwhile
+                }
+
+                _restored.Add(tenant);   // read succeeded (an empty store counts)
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)   // incl. ControlPlanePersistenceException: never stops the host
+            {
+                _logger.LogWarning(ex, "OT drift baselines of tenant {Tenant} could not be loaded; devices relearn", tenant);
+            }
         }
     }
 
     public void SaveNow()
     {
-        if (!_restored)
+        foreach (var (tenant, detector) in _detectors())
         {
-            return;   // the stored baselines were never read: saving now would replace them with partial state
-        }
+            if (!_restored.Contains(tenant))
+            {
+                continue;   // the stored baselines were never read: saving now would replace them with partial state
+            }
 
-        try
-        {
-            string json = AotJson.Serialize(_detector.Baselines().ToList());
-            if (_store != null)
+            try
             {
-                _store.UpsertSettingJson(SettingKey, json, "ot-drift", DateTimeOffset.UtcNow);
+                string json = AotJson.Serialize(detector.Baselines().ToList());
+                if (_storeFor(tenant) is { } store)
+                {
+                    store.UpsertSettingJson(SettingKey, json, "ot-drift", DateTimeOffset.UtcNow);
+                }
+                else
+                {
+                    string file = _fileFor(tenant);
+                    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file))!);
+                    File.WriteAllText(file + ".tmp", json);
+                    File.Move(file + ".tmp", file, overwrite: true);
+                }
             }
-            else
+            catch (Exception ex) when (ex is not OperationCanceledException)   // a store outage is logged and retried next tick
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_file))!);
-                File.WriteAllText(_file + ".tmp", json);
-                File.Move(_file + ".tmp", _file, overwrite: true);
+                _logger.LogWarning(ex, "OT drift baselines of tenant {Tenant} could not be saved", tenant);
             }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)   // a store outage is logged and retried next tick
-        {
-            _logger.LogWarning(ex, "OT drift baselines could not be saved");
         }
     }
 

@@ -11,6 +11,12 @@ using Tum.Trust.Security.Core.Models.Logging;
 
 namespace Tum.Siem.Infrastructure.Detection;
 
+/// <summary>Write side of the OT drift engine: the ingestion pipeline feeds each event in.</summary>
+public interface IOtDriftObserver
+{
+    IReadOnlyList<OtDriftAlert> Observe(TumLogEntry e);
+}
+
 /// <summary>
 /// Deterministic statistical baseline for OT telemetry (no machine learning): an exponentially weighted mean and
 /// variance per (device, metric, shift). It stays silent while learning (fewer than <see cref="MinSamples"/> samples),
@@ -19,7 +25,7 @@ namespace Tum.Siem.Infrastructure.Detection;
 /// door-then-drift. Writes and setpoint changes from a host outside <c>Siem:Ot:AuthorizedControllerIps</c> are
 /// Critical (an empty list authorizes nobody: fail closed); setpoint changes outside the shift are High.
 /// </summary>
-public sealed class OtDriftDetector : IOtDriftMonitor
+public sealed class OtDriftDetector : IOtDriftMonitor, IOtDriftObserver
 {
     public const int MinSamples = OtBaseline.MinSamples;
     public const double ZThreshold = 3.5;
