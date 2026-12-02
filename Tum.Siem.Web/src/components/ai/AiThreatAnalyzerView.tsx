@@ -231,6 +231,8 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
 
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+  // The single event the last analysis looked at: the lab capture the suggested rule must detect.
+  const [analyzedEvent, setAnalyzedEvent] = useState<AnalyzeAttackEventInput | null>(null);
   const [analysisResult, setAnalysisResult] = useState<AiThreatAnalysisResult | null>(null);
   const [checkedActions, setCheckedActions] = useState<Record<number, boolean>>({});
   const [showRawOutput, setShowRawOutput] = useState<boolean>(false);
@@ -430,6 +432,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
       }
 
       const res = await siemApi.analyzeThreatsWithAi(request);
+      setAnalyzedEvent(request.event ?? null);
       setAnalysisResult(res);
     } catch (err) {
       setAnalyzeError(err instanceof Error ? err.message : 'Analysis request failed');
@@ -444,13 +447,14 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
     setRegisteringRule(true);
     setRuleStatus(null);
     try {
-      // Server-side AI gate: sandbox dry-run, wildcard rejection and an ai-suggested provenance tag.
-      const reg = await siemApi.registerSigmaRule(yaml, 'ai-suggested');
+      // Server-side AI gate: it must detect the analysed event, survive evasion and benign replay, and is staged
+      // disabled. A batch analysis has no single event to prove it against, so the gate refuses it (fail closed).
+      const reg = await siemApi.registerSigmaRule(yaml, 'ai-suggested', analyzedEvent ? [analyzedEvent] : []);
       setRuleStatus({
         type: 'success',
         text: isTh
-          ? `ลงทะเบียนกฎสำเร็จ: ${reg.title} (${reg.ruleId})`
-          : `Rule registered: ${reg.title} (${reg.ruleId})`,
+          ? `กฎผ่านการตรวจและถูกพักไว้แบบปิดใช้งาน: ${reg.title} (${reg.ruleId}) ผู้ดูแลระบบต้องเปิดใช้งานเอง`
+          : `Rule passed the gate and is staged disabled: ${reg.title} (${reg.ruleId}). An Administrator must enable it.`,
       });
       onRuleRegistered?.();
     } catch (err) {

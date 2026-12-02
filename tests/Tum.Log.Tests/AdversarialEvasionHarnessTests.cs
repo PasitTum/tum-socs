@@ -81,7 +81,21 @@ public sealed class AdversarialEvasionHarnessTests
 
     // ---- Targets --------------------------------------------------------------------------------------------------
 
-    private sealed record CorpusAttack(string Id, string Kind, string Channel, string? EventName, string ClientIp, string Payload, string ExpectRuleId);
+    /// <summary>
+    /// A golden-corpus attack. <c>Mutable</c> is the part of the record the attacker controls (null: all of it). A
+    /// record written by the kernel or a runtime (auditd, a JVM log layout) is only mutated where attacker text lands;
+    /// an empty <c>Mutable</c> means no attacker text reaches the rule, so only the identity case applies.
+    /// </summary>
+    private sealed record CorpusAttack(string Id, string Kind, string Channel, string? EventName, string ClientIp, string Payload, string ExpectRuleId, string? RequestPath = null, string? Mutable = null, Dictionary<string, string>? Attributes = null)
+    {
+        public string Mutate(string text, string mutatorName, Func<string, string> apply)
+            => Mutable == null ? apply(text)
+                : Mutable.Length == 0 ? text
+                : text.Replace(Mutable, apply(Mutable), StringComparison.Ordinal);
+
+        /// <summary>False when the mutation cannot change anything the attacker controls (skip it rather than count it).</summary>
+        public bool Applies(string mutatorName) => Mutable is not { Length: 0 } || mutatorName == "identity";
+    }
 
     /// <summary>Attack rows of the golden corpus, filtered on the parsed kind (any JSON spacing).</summary>
     private static List<CorpusAttack> CorpusAttacks()
@@ -124,10 +138,22 @@ public sealed class AdversarialEvasionHarnessTests
         {
             foreach (var (name, apply) in TextMutators)
             {
-                string payload = apply(attack.Payload);
+                if (!attack.Applies(name))
+                {
+                    continue;
+                }
+
+                string payload = attack.Mutate(attack.Payload, name, apply);
                 TumLogEntry entry = attack.Channel == "syslog"
                     ? decoder.DecodeToEntry($"<13>1 2026-11-30T00:00:00.000Z {attack.ClientIp} replay - - - {payload}")
-                    : new TumLogEntry { EventName = attack.EventName ?? "GENERIC.EVENT", ClientIp = attack.ClientIp, PayloadSanitized = payload };
+                    : new TumLogEntry
+                    {
+                        EventName = attack.EventName ?? "GENERIC.EVENT",
+                        ClientIp = attack.ClientIp,
+                        RequestPath = attack.RequestPath == null ? null : attack.Mutate(attack.RequestPath, name, apply),
+                        Attributes = attack.Attributes == null ? null : new Dictionary<string, string>(attack.Attributes),
+                        PayloadSanitized = payload
+                    };
                 if (!engine.Evaluate(entry).Any(m => m.RuleId == attack.ExpectRuleId))
                 {
                     yield return $"sigma|{attack.Id}|{name}";
