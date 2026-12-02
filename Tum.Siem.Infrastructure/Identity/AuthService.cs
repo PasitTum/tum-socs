@@ -77,6 +77,9 @@ public sealed class AuthService : IAuthService, IDisposable
     private readonly string? _registryFilePath;
     private readonly string? _groupsFilePath;
     private readonly IControlPlaneStore? _controlPlaneStore;
+
+    /// <summary>Control-plane setting recording that role templates were upgraded to <see cref="SiemPermissions.TemplateVersion"/>.</summary>
+    internal const string TemplateVersionSettingKey = "rbac.templates.version";
     private readonly List<AuthBootstrapUser> _pendingBootstrapUsers = new();
     private readonly object _usersLock = new();
     private bool _storeLoaded;
@@ -567,6 +570,12 @@ public sealed class AuthService : IAuthService, IDisposable
         var persistedUsers = _controlPlaneStore.LoadUsers();
         var persistedRevoked = _controlPlaneStore.LoadRevokedTokens(_timeProvider.GetUtcNow());
 
+        // Rows carry no schema version, so the template upgrade runs once per database, marked by a setting; after it,
+        // a revocation an administrator saves is never undone by a reload.
+        string templateVersion = SiemPermissions.TemplateVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        bool promoteTemplates = _controlPlaneStore.LoadSettingJson(TemplateVersionSettingKey)?.SettingValueJson?.Trim() != templateVersion;
+        var upgraded = new List<(UserRecord User, IReadOnlyList<string> Loaded)>();
+
         _users.Clear();
         foreach (var entry in persistedUsers)
         {
@@ -596,10 +605,55 @@ public sealed class AuthService : IAuthService, IDisposable
                 Role: role,
                 Department: (entry.Department ?? string.Empty).Trim(),
                 IsActive: entry.IsActive,
-                Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions),
+                Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, promotePreviousTemplate: promoteTemplates),
                 CreatedAtUtc: entry.CreatedAtUtc,
                 UpdatedAtUtc: entry.UpdatedAtUtc,
                 TenantId: TenantIds.Normalize(entry.TenantId));
+            if (promoteTemplates && !_users[username].Permissions.OrderBy(c => c, StringComparer.Ordinal).SequenceEqual(entry.Permissions.OrderBy(c => c, StringComparer.Ordinal)))
+            {
+                upgraded.Add((_users[username], entry.Permissions));
+            }
+        }
+
+        if (promoteTemplates)
+        {
+            foreach (var (user, _loaded) in upgraded)
+            {
+                // Permissions only, and only if nobody changed them since this load: another instance's newer change
+                // (a revocation, a password reset, a deactivation) is never overwritten.
+                if (_controlPlaneStore.TryUpdatePermissions(user.Username, _loaded, user.Permissions, _timeProvider.GetUtcNow()))
+                {
+                    continue;
+                }
+
+                // The row changed meanwhile: this process must authorize from what the database says now, not from the
+                // list it loaded before that change (a revocation must take effect here too). Gone means not cached.
+                // Read again for every conflict: a snapshot taken for an earlier conflict can predate this account's change.
+                var fresh = _controlPlaneStore.LoadUsers().FirstOrDefault(u => string.Equals(u.Username?.Trim(), user.Username, StringComparison.OrdinalIgnoreCase));
+                if (fresh == null || fresh.Salt.Length == 0 || fresh.PasswordHash.Length == 0)
+                {
+                    _users.Remove(user.Username);
+                    continue;
+                }
+
+                string freshRole = AdminUserRoles.TryNormalize(fresh.Role, out var normalizedFreshRole) ? normalizedFreshRole : AdminUserRoles.SocAnalyst;
+                // The whole record comes from the row, identity included: if the name was deleted and recreated, the
+                // account id (derived from CreatedAtUtc) changes, so the deleted account's tokens stop validating.
+                _users[user.Username] = new UserRecord(
+                    Username: user.Username,
+                    Salt: fresh.Salt.ToArray(),
+                    PasswordHash: fresh.PasswordHash.ToArray(),
+                    FullName: string.IsNullOrWhiteSpace(fresh.FullName) ? user.Username : fresh.FullName.Trim(),
+                    Role: freshRole,
+                    Department: (fresh.Department ?? string.Empty).Trim(),
+                    IsActive: fresh.IsActive,
+                    Permissions: SiemPermissions.ResolveEffectivePermissions(freshRole, fresh.Permissions),
+                    CreatedAtUtc: fresh.CreatedAtUtc,
+                    UpdatedAtUtc: fresh.UpdatedAtUtc,
+                    TenantId: TenantIds.Normalize(fresh.TenantId));
+            }
+
+            _controlPlaneStore.UpsertSettingJson(TemplateVersionSettingKey, templateVersion, "rbac-template-upgrade", _timeProvider.GetUtcNow());
         }
 
         _revokedTokens.Clear();
@@ -773,7 +827,8 @@ public sealed class AuthService : IAuthService, IDisposable
                     Role: role,
                     Department: (entry.Department ?? string.Empty).Trim(),
                     IsActive: entry.IsActive,
-                    Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2),
+                    Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2,
+                        promotePreviousTemplate: entry.SchemaVersion < SiemPermissions.TemplateVersion),
                     CreatedAtUtc: created,
                     UpdatedAtUtc: updated,
                     TenantId: TenantIds.Normalize(entry.TenantId)));
@@ -934,7 +989,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private static PersistedUserRecord ToPersisted(UserRecord u) => new()
         {
-            SchemaVersion = 2,
+            SchemaVersion = SiemPermissions.TemplateVersion,
             Username = u.Username,
             SaltBase64 = Convert.ToBase64String(u.Salt),
             PasswordHashBase64 = Convert.ToBase64String(u.PasswordHash),
