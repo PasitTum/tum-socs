@@ -335,6 +335,29 @@ public sealed class TenantIsolationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Ot_Drift_Baselines_Through_The_Api_Stay_In_The_Ingesting_Tenant()
+    {
+        var platform = await StartAsync(tenancyEnabled: true);
+        Assert.Equal(HttpStatusCode.Created, (await CreateUser(platform, "acme.admin", "acme")).StatusCode);
+        var acme = await LoginAsync("acme.admin", "TenantUser!2026");
+
+        static string Record(string device) => $$"""{"ts":"{{DateTimeOffset.UtcNow:O}}","ot_protocol":"modbus","facility_zone":"cold-room-a","device_id":"{{device}}","src_ip":"10.20.0.5","dst_ip":"10.20.1.7","dst_port":502,"function_code":"3","register_or_topic":"40001","metric_name":"temp_c","metric_value":4.1}""";
+        Assert.Equal(HttpStatusCode.OK, (await acme.PostAsJsonAsync("/api/decoders/ingest", new IngestRawLogsRequest { RawLog = Record("acme-plc-01") })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await platform.PostAsJsonAsync("/api/decoders/ingest", new IngestRawLogsRequest { RawLog = Record("core-plc-01") })).StatusCode);
+
+        string acmeBaselines = await acme.GetStringAsync("/api/ot/drift/baselines");
+        string platformBaselines = await platform.GetStringAsync("/api/ot/drift/baselines");
+        Assert.Contains("acme-plc-01", acmeBaselines, StringComparison.Ordinal);
+        Assert.DoesNotContain("core-plc-01", acmeBaselines, StringComparison.Ordinal);
+        Assert.Contains("core-plc-01", platformBaselines, StringComparison.Ordinal);
+        Assert.DoesNotContain("acme-plc-01", platformBaselines, StringComparison.Ordinal);
+
+        // A tenant's reset never touches another tenant's device of the same name.
+        Assert.Contains("\"removed\":0", await (await acme.PostAsync("/api/ot/drift/baselines/core-plc-01/reset", null)).Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Contains("core-plc-01", await platform.GetStringAsync("/api/ot/drift/baselines"), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Incidents_And_Alert_Channels_Are_Kept_Per_Tenant_In_Postgres_Schemas()
     {
         // Runs in CI's PostgreSQL job (TUM_TEST_POSTGRES_CONN); each tenant's rows live in its own tenant_{id} schema.
