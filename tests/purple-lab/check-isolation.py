@@ -17,6 +17,8 @@ PRODUCTION_NAMES = ("tum_siem_worm_storage", "tum_siem_clickhouse_data", "tum_si
 PRODUCTION_DB = "tum_siem"
 LAB_DB = "tum_siem_purple_lab"
 ALLOWED_BIND = "./exercise.mjs:/lab/exercise.mjs:ro"
+# Keys that hand a container host access or pull in configuration this check never reads.
+HOST_ACCESS_KEYS = ("privileged", "pid", "ipc", "userns_mode", "cap_add", "devices", "volumes_from", "extends", "extra_hosts", "security_opt", "cgroup_parent")
 
 
 def problems(compose: dict) -> list[str]:
@@ -38,6 +40,9 @@ def problems(compose: dict) -> list[str]:
             out.append(f"{name} publishes ports")
         if svc.get("network_mode"):
             out.append(f"{name} sets network_mode")
+        for key in HOST_ACCESS_KEYS:
+            if svc.get(key):
+                out.append(f"{name} sets {key}")
         if set(svc.get("networks") or []) - set(networks):
             out.append(f"{name} joins a network outside the lab")
         if not svc.get("networks"):
@@ -82,8 +87,10 @@ def demo() -> None:
     bad["services"]["siem"]["environment"]["Siem__Storage__ClickHouse__Database"] = PRODUCTION_DB
     bad["services"]["siem"]["volumes"] = ["tum_siem_worm_storage:/app/tum_logs"]
     bad["networks"]["lab"]["internal"] = False
+    bad["services"]["siem"]["privileged"] = True
+    bad["services"]["siem"]["pid"] = "host"
     found = " | ".join(problems(bad))
-    for needle in ("publishes ports", "must be tum_siem_purple_lab", "mounts", "not internal", "production volume"):
+    for needle in ("publishes ports", "must be tum_siem_purple_lab", "mounts", "not internal", "production volume", "sets privileged", "sets pid"):
         assert needle in found, (needle, found)
 
 

@@ -11,6 +11,10 @@ cd "$(dirname "$0")"
 
 python3 check-isolation.py docker-compose.yml
 
+# Pin the file and project so the run uses exactly the checked file: no override file, COMPOSE_FILE or .env can add to it.
+unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES
+dc() { docker compose --project-name tum-purple-lab --file docker-compose.yml --env-file /dev/null "$@"; }
+
 # Lab-only secrets, generated per run and never written to disk.
 rand() { head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c "$1"; }
 export LAB_CLICKHOUSE_PASSWORD="$(rand 32)"
@@ -22,7 +26,7 @@ export PURPLE_EXERCISE_ID="purple-$(date -u +%Y%m%dT%H%M%SZ)-$(rand 6 | tr 'A-Z'
 
 teardown() {
   rc=$?
-  docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+  dc down --volumes --remove-orphans >/dev/null 2>&1 || true
   left="$(docker ps -aq --filter label=com.docker.compose.project=tum-purple-lab)$(docker volume ls -q --filter label=com.docker.compose.project=tum-purple-lab)$(docker network ls -q --filter label=com.docker.compose.project=tum-purple-lab)"
   if [ -n "$left" ]; then
     echo "TEARDOWN FAILED: lab resources remain" >&2
@@ -34,11 +38,11 @@ teardown() {
 trap teardown EXIT
 
 echo "Exercise $PURPLE_EXERCISE_ID"
-docker compose up --build --detach --wait clickhouse siem
-docker compose run --rm exercise
+dc up --build --detach --wait clickhouse siem
+dc run --rm exercise
 
 # The synthetic events must be in the lab's own (tmpfs) ledger.
-count="$(docker compose exec -T siem sh -c 'cat /app/tum_logs/*.jsonl' | grep -c -- "\[SYNTHETIC\] exercise=$PURPLE_EXERCISE_ID" || true)"
+count="$(dc exec -T siem sh -c 'cat /app/tum_logs/*.jsonl' | grep -c -- "\[SYNTHETIC\] exercise=$PURPLE_EXERCISE_ID" || true)"
 if [ "${count:-0}" -lt 1 ]; then
   echo "Lab ledger holds no records for $PURPLE_EXERCISE_ID" >&2
   exit 1
