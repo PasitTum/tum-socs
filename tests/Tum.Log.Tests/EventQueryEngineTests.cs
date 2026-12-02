@@ -69,6 +69,16 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public void ExecuteQuery_Finds_One_Event_By_LogId()
+        {
+            var res = _engine.ExecuteQuery(_sampleEntries, new EventQueryRequest { Query = "logid:log-003" });
+
+            Assert.Equal("log-003", Assert.Single(res.Items).LogId);
+            Assert.Contains("log_id = 'log-003'", res.TranslatedSqlWhere);
+            Assert.Empty(_engine.ExecuteQuery(_sampleEntries, new EventQueryRequest { Query = "logid:LOG-003" }).Items);   // ids are exact
+        }
+
+        [Fact]
         public void ExecuteQuery_SupportsWildcardAndFreeTextSearch()
         {
             var req = new EventQueryRequest

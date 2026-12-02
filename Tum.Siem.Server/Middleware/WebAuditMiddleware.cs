@@ -495,7 +495,7 @@ public sealed class WebAuditMiddleware
 
         if (path.StartsWith("/api/mitre", StringComparison.OrdinalIgnoreCase))
         {
-            return ("Viewed MITRE ATT&CK 14-tactic coverage matrix", "mitre:matrix");
+            return ("Viewed MITRE ATT&CK 15-tactic coverage matrix", "mitre:matrix");
         }
 
         if (path.StartsWith("/api/malware", StringComparison.OrdinalIgnoreCase))

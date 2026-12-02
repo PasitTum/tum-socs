@@ -157,8 +157,8 @@ export const MitreMatrixView: React.FC<MitreMatrixViewProps> = ({ lang }) => {
             <ShieldAlert className="w-4 h-4 text-[var(--accent-dispatch)] shrink-0" />
             <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
               {isTh
-                ? 'ตารางครอบคลุม MITRE ATT&CK Enterprise Matrix (14 Tactics)'
-                : 'MITRE ATT&CK Enterprise Framework Coverage (14 Tactics)'}
+                ? 'ตารางครอบคลุม MITRE ATT&CK Enterprise Matrix (15 Tactics)'
+                : 'MITRE ATT&CK Enterprise Framework Coverage (15 Tactics)'}
             </h2>
           </div>
 
@@ -172,7 +172,7 @@ export const MitreMatrixView: React.FC<MitreMatrixViewProps> = ({ lang }) => {
                   : 'bg-[var(--bg-well)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
               }`}
             >
-              {onlyCoveredTactics ? 'Showing Covered Only' : 'Show All 14 Tactics'}
+              {onlyCoveredTactics ? 'Showing Covered Only' : 'Show All 15 Tactics'}
             </button>
             <button
               type="button"
