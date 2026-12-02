@@ -30,10 +30,10 @@ const TYPE_LABELS: Record<string, { th: string; en: string }> = {
 };
 
 const getNodeColor = (type: string, risk: string) => {
-  if (risk === 'Critical' || type === 'AttackerIp') return '#e05246';
-  if (type === 'MitreTechnique') return '#d99b26';
-  if (type === 'TargetAsset') return '#5b9bd5';
-  return '#3ea87a';
+  if (risk === 'Critical' || type === 'AttackerIp') return 'var(--state-critical)';
+  if (type === 'MitreTechnique') return 'var(--accent-dispatch)';
+  if (type === 'TargetAsset') return 'var(--state-info)';
+  return 'var(--state-verified)';
 };
 
 const MIN_SCALE = 0.3;
@@ -279,10 +279,10 @@ export const AttackGraphView: React.FC<AttackGraphViewProps> = ({
           >
             <defs>
               <marker id="arrow-crit" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-                <path d="M 0 0 L 10 5 L 0 10 z" fill="#e05246" />
+                <path d="M 0 0 L 10 5 L 0 10 z" style={{ fill: 'var(--state-critical)' }} />
               </marker>
               <marker id="arrow-norm" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-                <path d="M 0 0 L 10 5 L 0 10 z" fill="#6b7380" />
+                <path d="M 0 0 L 10 5 L 0 10 z" style={{ fill: 'var(--ink-muted)' }} />
               </marker>
             </defs>
 
@@ -309,7 +309,7 @@ export const AttackGraphView: React.FC<AttackGraphViewProps> = ({
                     <path
                       d={path}
                       fill="none"
-                      stroke={isCrit ? '#e05246' : '#6b7380'}
+                      style={{ stroke: isCrit ? 'var(--state-critical)' : 'var(--ink-muted)' }}
                       strokeWidth={inFocus ? 2 : isCrit ? 1.5 : 1}
                       strokeOpacity={inFocus ? 1 : 0.65}
                       markerEnd={isCrit ? 'url(#arrow-crit)' : 'url(#arrow-norm)'}
@@ -320,12 +320,11 @@ export const AttackGraphView: React.FC<AttackGraphViewProps> = ({
                       <text
                         x={(s.x + d.x) / 2}
                         y={(s.y + d.y) / 2 - 6}
-                        fill={isCrit ? '#e05246' : '#c9ced6'}
+                        style={{ fill: isCrit ? 'var(--state-critical)' : 'var(--ink-secondary)', stroke: 'var(--bg-well)' }}
                         fontSize="10"
                         fontFamily="JetBrains Mono, monospace"
                         textAnchor="middle"
                         paintOrder="stroke"
-                        stroke="#14171c"
                         strokeWidth="3"
                         className="select-none pointer-events-none"
                       >
@@ -361,12 +360,12 @@ export const AttackGraphView: React.FC<AttackGraphViewProps> = ({
                     className="cursor-pointer"
                   >
                     <title>{node.label}</title>
-                    <rect x="-17" y="-17" width="34" height="34" rx="3" fill="#1d2127" stroke={isSelected ? '#d99b26' : color} strokeWidth={isSelected ? 2.5 : 1.25} />
-                    <rect x="-4" y="-4" width="8" height="8" rx="1" fill={color} />
-                    <text y="29" fill="#edeae2" fontSize="10" fontWeight="600" textAnchor="middle" fontFamily="JetBrains Mono, monospace" className="select-none">
+                    <rect x="-17" y="-17" width="34" height="34" rx="3" strokeWidth={isSelected ? 2.5 : 1.25} style={{ fill: 'var(--bg-surface)', stroke: isSelected ? 'var(--accent-dispatch)' : color }} />
+                    <rect x="-4" y="-4" width="8" height="8" rx="1" style={{ fill: color }} />
+                    <text y="29" style={{ fill: 'var(--ink-primary)' }} fontSize="10" fontWeight="600" textAnchor="middle" fontFamily="JetBrains Mono, monospace" className="select-none">
                       {shortLabel(node.label)}
                     </text>
-                    <text y="41" fill={color} fontSize="8.5" textAnchor="middle" fontFamily="JetBrains Mono, monospace" className="select-none">
+                    <text y="41" style={{ fill: color }} fontSize="8.5" textAnchor="middle" fontFamily="JetBrains Mono, monospace" className="select-none">
                       {node.value}/100 {node.riskLevel}
                     </text>
                   </g>

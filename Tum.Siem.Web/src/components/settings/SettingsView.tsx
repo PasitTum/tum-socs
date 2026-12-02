@@ -23,7 +23,9 @@ import {
   ChevronDown,
   ChevronRight,
   FolderLock,
+  Palette,
 } from 'lucide-react';
+import { ThemeSwitcher } from '../../theme/ThemeSwitcher';
 import {
   operationsApi,
   ApiError,
@@ -684,6 +686,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="space-y-5">
+      {/* Appearance: every user, whatever their permissions */}
+      <section className="dispatch-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
+          <Palette className="w-4 h-4 text-[var(--accent-dispatch)]" />
+          {isTh ? 'ธีมการแสดงผล' : 'Appearance'}
+          <span className="text-xs font-normal text-[var(--ink-muted)]">
+            {isTh ? 'บันทึกในเบราว์เซอร์นี้' : 'Saved in this browser'}
+          </span>
+        </div>
+        <ThemeSwitcher lang={lang} />
+      </section>
+
       {/* Sub-navigation bar */}
       <section className="dispatch-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div
