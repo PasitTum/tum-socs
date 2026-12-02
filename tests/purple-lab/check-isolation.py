@@ -1,0 +1,99 @@
+# Copyright (c) 2026 TUM Trust Security. All rights reserved.
+# Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
+"""Static isolation check for the purple lab compose file. Runs in CI (no Docker needed) and before every lab run.
+
+Fails when the lab could reach or write production state: a published port, a non-internal network, a named or
+host volume other than the read-only exercise script, the production ClickHouse database or volume names, a
+ledger that is not tmpfs, or threat defense switched to blocking.
+"""
+
+import sys
+
+import yaml
+
+PRODUCTION_NAMES = ("tum_siem_worm_storage", "tum_siem_clickhouse_data", "tum_siem_clickhouse_logs", "tum-enterprise-mesh")
+PRODUCTION_DB = "tum_siem"
+LAB_DB = "tum_siem_purple_lab"
+ALLOWED_BIND = "./exercise.mjs:/lab/exercise.mjs:ro"
+
+
+def problems(compose: dict) -> list[str]:
+    out = []
+    networks = compose.get("networks") or {}
+    if not networks:
+        out.append("no lab network declared (services would join the default bridge, which has egress)")
+    for name, net in networks.items():
+        if not (net or {}).get("internal"):
+            out.append(f"network {name} is not internal")
+        if (net or {}).get("external"):
+            out.append(f"network {name} is external")
+    if compose.get("volumes"):
+        out.append("top-level named volumes are not allowed (lab state must be tmpfs)")
+
+    services = compose.get("services") or {}
+    for name, svc in services.items():
+        if svc.get("ports"):
+            out.append(f"{name} publishes ports")
+        if svc.get("network_mode"):
+            out.append(f"{name} sets network_mode")
+        if set(svc.get("networks") or []) - set(networks):
+            out.append(f"{name} joins a network outside the lab")
+        if not svc.get("networks"):
+            out.append(f"{name} has no lab network")
+        for vol in svc.get("volumes") or []:
+            if vol != ALLOWED_BIND:
+                out.append(f"{name} mounts {vol!r}")
+        env = svc.get("environment") or {}
+        if isinstance(env, list):
+            env = dict(e.split("=", 1) for e in env)
+        for key, value in env.items():
+            text = str(value)
+            if key.endswith("ClickHouse__Database") or key == "CLICKHOUSE_DB":
+                if text != LAB_DB:
+                    out.append(f"{name}: {key}={text} (must be {LAB_DB})")
+            if "DefenseMode" in key or key == "TUM_DEFENSE_MODE":
+                if text != "AuditOnly":
+                    out.append(f"{name}: {key}={text} (lab must stay AuditOnly)")
+        if any(n in str(svc) for n in PRODUCTION_NAMES):
+            out.append(f"{name} references a production volume or network name")
+
+    siem = services.get("siem") or {}
+    if not any(str(t).startswith("/app/tum_logs") for t in siem.get("tmpfs") or []):
+        out.append("siem ledger (/app/tum_logs) is not tmpfs")
+    clickhouse = services.get("clickhouse") or {}
+    if "/var/lib/clickhouse" not in (clickhouse.get("tmpfs") or []):
+        out.append("clickhouse data is not tmpfs")
+    return out
+
+
+def demo() -> None:
+    good = {
+        "networks": {"lab": {"internal": True}},
+        "services": {
+            "clickhouse": {"networks": ["lab"], "tmpfs": ["/var/lib/clickhouse"], "environment": {"CLICKHOUSE_DB": LAB_DB}},
+            "siem": {"networks": ["lab"], "tmpfs": ["/app/tum_logs:uid=1000"], "environment": {"Siem__Storage__ClickHouse__Database": LAB_DB}},
+        },
+    }
+    assert problems(good) == [], problems(good)
+    bad = yaml.safe_load(yaml.safe_dump(good))
+    bad["services"]["siem"]["ports"] = ["5200:5200"]
+    bad["services"]["siem"]["environment"]["Siem__Storage__ClickHouse__Database"] = PRODUCTION_DB
+    bad["services"]["siem"]["volumes"] = ["tum_siem_worm_storage:/app/tum_logs"]
+    bad["networks"]["lab"]["internal"] = False
+    found = " | ".join(problems(bad))
+    for needle in ("publishes ports", "must be tum_siem_purple_lab", "mounts", "not internal", "production volume"):
+        assert needle in found, (needle, found)
+
+
+if __name__ == "__main__":
+    demo()
+    path = sys.argv[1] if len(sys.argv) > 1 else "docker-compose.yml"
+    with open(path, encoding="utf-8") as f:
+        issues = problems(yaml.safe_load(f))
+    for issue in issues:
+        print(f"ISOLATION: {issue}", file=sys.stderr)
+    if issues:
+        sys.exit(1)
+    print(f"Purple lab isolation check passed ({path}).")
