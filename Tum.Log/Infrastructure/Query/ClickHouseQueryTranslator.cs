@@ -158,10 +158,17 @@ namespace Tum.Trust.Security.Infrastructure.Query
 
             /// <summary>
             /// Case-insensitive substring on the payload as like() over lowerUTF8(): the n-gram skip index is built on that
-            /// expression and supports like, not ilike.
+            /// expression and supports like, not ilike. .NET's invariant lowering and ClickHouse's lowerUTF8 agree on ASCII
+            /// but not on every other letter (the Kelvin sign becomes k in .NET only), so a non-ASCII term also tries
+            /// ilike() on the term as typed; that OR gives up the index for such terms only.
             /// </summary>
             private string PayloadContains(string term)
-                => $"like(lowerUTF8(payload_sanitized), {Bind("String", "%" + EscapeLike(term.ToLowerInvariant()) + "%")})";
+            {
+                string indexed = $"like(lowerUTF8(payload_sanitized), {Bind("String", "%" + EscapeLike(term.ToLowerInvariant()) + "%")})";
+                return System.Text.Ascii.IsValid(term)
+                    ? indexed
+                    : $"({indexed} OR ilike(payload_sanitized, {Bind("String", "%" + EscapeLike(term) + "%")}))";
+            }
 
             private string EmitField(FieldNode node)
             {
