@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Siem.Application.Contracts.Operations;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Application.Contracts.Operations;
@@ -29,7 +30,6 @@ namespace Tum.Siem.Infrastructure.Operations;
 /// </summary>
 public sealed class ComplianceFrameworksService : IComplianceFrameworksService
 {
-    private readonly ITimeSyncStatus? _timeSync;
     private readonly TumLogOptions _tumLogOptions;
     private readonly ITamperProofLogStorage _wormStorage;
     private readonly ISigmaRuleEngine _sigmaEngine;
@@ -38,6 +38,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
     private readonly IEndpointDepthService _depthService;
     private readonly TimeProvider _timeProvider;
     private readonly IControlPlaneStore? _controlPlaneStore;
+    private readonly ITimeSyncStatus? _timeSync;
+    private readonly IIncidentManagementService? _incidents;
 
     public ComplianceFrameworksService(
         TumLogOptions tumLogOptions,
@@ -48,9 +50,9 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         IEndpointDepthService depthService,
         TimeProvider? timeProvider = null,
         IControlPlaneStore? controlPlaneStore = null,
-        ITimeSyncStatus? timeSync = null)
+        ITimeSyncStatus? timeSync = null,
+        IIncidentManagementService? incidents = null)
     {
-        _timeSync = timeSync;
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _wormStorage = wormStorage ?? throw new ArgumentNullException(nameof(wormStorage));
         _sigmaEngine = sigmaEngine ?? throw new ArgumentNullException(nameof(sigmaEngine));
@@ -59,6 +61,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         _depthService = depthService ?? throw new ArgumentNullException(nameof(depthService));
         _timeProvider = timeProvider ?? TimeProvider.System;
         _controlPlaneStore = controlPlaneStore;
+        _timeSync = timeSync;
+        _incidents = incidents;
     }
 
     /// <summary>
@@ -613,7 +617,217 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ],
             mappedEvents);
 
-        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, iso27001, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm];
+        // ===== ISO/IEC 27001:2022 Annex A and NIST CSF 2.0 =====
+        // One set of live checks, each reported under both standards' identifiers (a crosswalk), so laws that reference
+        // either standard can reuse the same evidence. Covers this SIEM's own technical controls only.
+        const string StandardsNote = " Evidence for this SIEM's technical controls only: not an ISMS audit, certification or legal assessment.";
+
+        ComplianceControlCheckDto StdAccess(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Access granted per permission, not per account type",
+            Status = "Pass",
+            Evidence = $"{SiemPermissions.AllCodes.Count} permissions enforced by named authorization policies on every controller; role templates are starting points only."
+        };
+
+        ComplianceControlCheckDto StdAuthentication(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Signed tokens whose revocation survives a restart",
+            Status = bothRevocationsPersistent ? "Pass" : "Warning",
+            Evidence = $"Session revocation: {sessionRevocationMode}; OIDC revocation: {oidcRevocationMode}."
+        };
+
+        ComplianceControlCheckDto StdLogging(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Security events logged append-only and kept at least 90 days",
+            Status = merkleOn && retentionDays >= 90 ? "Pass" : merkleOn ? "Warning" : "Fail",
+            Evidence = $"Merkle chaining={_tumLogOptions.EnableMerkleChaining}, chain intact={chainIntact}, retention={retentionDays} days (target >= 90)."
+        };
+
+        ComplianceControlCheckDto StdEvidence(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Incident evidence and operator actions are tamper-evident",
+            Status = merkleOn && auditChainOk ? "Pass" : "Fail",
+            Evidence = $"WORM chain verified={merkleOn}; web audit hash chain valid={auditChainOk} ({auditSummary.Summary.TotalEvents} events)."
+        };
+
+        ComplianceControlCheckDto StdMonitoring(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Detection rules and file integrity monitoring are running",
+            // Threat detection off, or no active rule, means nothing is being detected: a gap, not a partial pass.
+            Status = !_tumLogOptions.EnableThreatDetection || activeSigma == 0 ? "Fail" : fimSummary.TotalMonitoredFiles > 0 ? "Pass" : "Warning",
+            Evidence = $"Threat detection enabled={_tumLogOptions.EnableThreatDetection}; {activeSigma} active Sigma rule(s); {fimSummary.TotalMonitoredFiles} FIM-baselined file(s) on {fimSummary.TotalAgentsReporting} agent(s)."
+        };
+
+        ComplianceControlCheckDto StdVulnerabilities(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Endpoint software is checked against known vulnerabilities",
+            Status = fleetVuln.TotalAgentsScanned > 0 ? "Pass" : "Warning",
+            Evidence = $"{fleetVuln.TotalAgentsScanned} agent(s) scanned, {fleetVuln.TotalFindings} finding(s) (OSV.dev)."
+        };
+
+        ComplianceControlCheckDto StdMasking(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Personal data masked before it is stored",
+            Status = piiMaskingOn ? "Pass" : "Fail",
+            Evidence = piiMaskingOn
+                ? $"Auto-PII masking on ({recentEntries.Count(e => e.PiiRedactedCount > 0)} redacted entries in the latest {recentEntries.Count})."
+                : "EnableAutoPiiMasking is disabled."
+        };
+
+        ComplianceControlCheckDto StdConfiguration(string id, string requirement) => new()
+        {
+            ControlId = id,
+            Requirement = requirement,
+            Title = "Runtime configuration meets the hardening baseline",
+            Status = sca.FailedCount > 0 ? "Fail" : sca.WarningCount > 0 ? "Warning" : "Pass",
+            Evidence = $"SCA baseline: {sca.PassedCount} pass, {sca.WarningCount} warning, {sca.FailedCount} fail of {sca.TotalControls} ({sca.ComplianceScorePercent:F1}%)."
+        };
+
+        var clockCheck = new ComplianceControlCheckDto
+        {
+            ControlId = "A.8.17",
+            Requirement = "Clock synchronization",
+            Title = "Server clock verified against an NTP source",
+            Status = clock is null ? (_timeSync is null ? "Fail" : "Warning") : clock.Synchronized ? "Pass" : "Fail",
+            Evidence = _timeSync is null
+                ? "NTP checking is disabled (Siem:NtpServerHost empty or Siem:NtpCheckEnabled=false): log timestamps are unverified."
+                : clock is null
+                    ? "NTP check configured; no measurement yet."
+                    : clock.Synchronized
+                        ? $"{clock.Server}: offset {clock.Offset?.TotalMilliseconds:F0} ms, stratum {clock.Stratum}, checked {clock.CheckedAtUtc:u}."
+                        : $"{clock.Server}: not synchronized ({clock.Error ?? $"offset {clock.Offset?.TotalMilliseconds:F0} ms"})."
+        };
+
+        var nistCsf = BuildReport(
+            "nist-csf",
+            "NIST Cybersecurity Framework",
+            "2.0",
+            "CSF 2.0 subcategories (Identify, Protect, Detect, Respond) that the SIEM itself evidences." + StandardsNote,
+            [
+                StdVulnerabilities("ID.RA-01", "Identify: vulnerabilities in assets are identified"),
+                StdAuthentication("PR.AA-03", "Protect: users and services are authenticated"),
+                StdAccess("PR.AA-05", "Protect: access permissions are managed (least privilege)"),
+                StdMasking("PR.DS-01", "Protect: data-at-rest is protected"),
+                StdConfiguration("PR.PS-01", "Protect: configuration management is applied"),
+                StdLogging("PR.PS-04", "Protect: log records are generated for continuous monitoring"),
+                StdMonitoring("DE.CM-09", "Detect: computing hardware, software and runtime are monitored"),
+                StdEvidence("RS.AN-07", "Respond: incident data is collected with integrity and provenance preserved")
+            ],
+            mappedEvents);
+
+        // ===== Thai statutory readiness pack (reuses the standards checks above) =====
+        const string ThaiNote = " Technical readiness evidence only: not a legal opinion or regulator approval; have Thai counsel confirm obligations.";
+
+        var cca26Clock = new ComplianceControlCheckDto
+        {
+            ControlId = "CCA26-NTP",
+            Requirement = "Traffic-data timestamps synchronized to a reference clock",
+            Title = "Clock synchronized to a Stratum-1 NTP source",
+            // Synchronized to a lower-stratum server is still unverified against the reference clock the notification expects.
+            Status = clock is { Synchronized: true, Stratum: 1 } ? "Pass"
+                : clock is { Synchronized: true } || (_timeSync is not null && clock is null) ? "Warning"
+                : "Fail",
+            Evidence = clockCheck.Evidence + (clock is { Synchronized: true } && clock.Stratum != 1 ? $" Stratum {clock.Stratum}, not 1." : string.Empty)
+        };
+
+        var cca26 = BuildReport(
+            "th-cca-26",
+            "Thailand Computer Crime Act s.26",
+            "B.E. 2550 (amended B.E. 2560)",
+            "Service-provider traffic-data retention: at least 90 days, unaltered, with trustworthy timestamps." + ThaiNote,
+            [
+                new()
+                {
+                    ControlId = "CCA26-RET",
+                    Requirement = "Retain computer traffic data at least 90 days",
+                    Title = "WORM retention of at least 90 days",
+                    Status = retentionDays >= 90 ? "Pass" : "Fail",
+                    Evidence = $"WormRetentionDays={retentionDays} (an official order can require up to 2 years)."
+                },
+                StdLogging("CCA26-INT", "Traffic data kept intact and attributable"),
+                cca26Clock,
+                new()
+                {
+                    ControlId = "CCA26-IMM",
+                    Requirement = "Retained data cannot be altered or deleted",
+                    Title = "Storage-level immutability (beyond tamper detection)",
+                    // ponytail: no OS/storage immutability probe exists; report the gap until the S3 Object Lock sink ships.
+                    Status = "Warning",
+                    Evidence = "The hash chain detects tampering but the SIEM cannot verify the OS or storage prevents deletion; the S3 Object Lock sink is not implemented. Use an append-only or object-locked volume and keep its evidence."
+                },
+                StdAccess("CCA26-ACC", "Access to retained data restricted to authorized staff")
+            ],
+            mappedEvents);
+
+        IReadOnlyList<SecurityIncidentDto> unresolved = _incidents?.ListIncidents().Items.Where(ThaiBreachNotification.IsUnresolved).ToList()
+            ?? (IReadOnlyList<SecurityIncidentDto>)Array.Empty<SecurityIncidentDto>();
+        var overdue = unresolved
+            .Where(i => ThaiBreachNotification.IsPastPdpaDeadline(i, now))
+            .ToList();
+
+        var pdpaBreach = BuildReport(
+            "th-pdpa-breach",
+            "Thailand PDPA breach notification",
+            "B.E. 2562 s.37(1), s.37(4)",
+            "Security measures for personal data and the 72-hour breach notification to the PDPC Office." + ThaiNote,
+            [
+                StdMasking("PDPA-37(1)", "Appropriate security measures"),
+                StdMonitoring("PDPA-37(4)-D", "Breaches can be detected"),
+                StdEvidence("PDPA-37(4)-E", "Breach timeline can be evidenced"),
+                new()
+                {
+                    ControlId = "PDPA-37(4)-72H",
+                    Requirement = "Notify the PDPC Office within 72 hours of becoming aware",
+                    Title = "No High/Critical case open past 72 hours without a notification decision",
+                    Status = _incidents is null ? "Warning" : overdue.Count == 0 ? "Pass" : "Warning",
+                    Evidence = _incidents is null
+                        ? "Incident management unavailable: the 72-hour clock cannot be tracked."
+                        : overdue.Count == 0
+                            ? $"{unresolved.Count} unresolved case(s); none High/Critical and older than 72 h."
+                            : $"{overdue.Count} High/Critical case(s) open over 72 h ({string.Join(", ", overdue.Take(5).Select(i => i.IncidentId))}): if personal data is involved, confirm the PDPC notification. Draft: GET /api/incidents/{{id}}/notification-draft?form=pdpa. The SIEM does not record whether a notification was made."
+                }
+            ],
+            mappedEvents);
+
+        var serious = unresolved.Where(ThaiBreachNotification.IsHighOrCritical).ToList();
+        var csaCii = BuildReport(
+            "th-csa-cii",
+            "Thailand Cybersecurity Act (CII)",
+            "B.E. 2562 s.57-60",
+            "Threat monitoring, evidence and threat-level classification for Critical Information Infrastructure operators reporting to the regulator and NCSA." + ThaiNote,
+            [
+                StdMonitoring("CSA-57-MON", "Monitor threats to CII systems"),
+                StdEvidence("CSA-58-EVD", "Keep evidence for the threat report"),
+                new()
+                {
+                    ControlId = "CSA-60-LVL",
+                    Requirement = "Classify threats as non-serious, serious or critical",
+                    Title = "Unresolved serious/critical cases have a report draft",
+                    Status = _incidents is null ? "Warning" : serious.Count == 0 ? "Pass" : "Warning",
+                    Evidence = _incidents is null
+                        ? "Incident management unavailable: threat levels cannot be proposed."
+                        : serious.Count == 0
+                            ? $"{unresolved.Count} unresolved case(s), none at a proposed serious/critical level."
+                            : $"{serious.Count} unresolved case(s) at a proposed serious/critical level ({string.Join(", ", serious.Take(5).Select(i => $"{i.IncidentId}={ThaiBreachNotification.ProposedCsaLevel(i.Severity)}"))}): report without delay if the system is CII. Draft: GET /api/incidents/{{id}}/notification-draft?form=csa."
+                }
+            ],
+            mappedEvents);
+
+        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm, iso27001, nistCsf, cca26, pdpaBreach, csaCii];
         return new MultiFrameworkComplianceResponse
         {
             EvaluatedAtUtc = now,

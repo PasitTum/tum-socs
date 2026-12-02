@@ -153,4 +153,28 @@ public sealed class PostgresLiveIntegrationTests : IAsyncLifetime
         Assert.True(_store.DeleteIncident(id));
         Assert.DoesNotContain(_store.LoadIncidents(), i => i.IncidentId == id);
     }
+
+    [Fact]
+    public async Task A_Tenant_Schema_Holds_Its_Own_Rows_And_Tenant_Ids_Round_Trip()
+    {
+        if (!Enabled) return;
+        string tenant = "it" + _suffix;
+        await using var tenantStore = new PostgresControlPlaneStore(Connection!, schema: Tum.Siem.Infrastructure.Tenancy.TenantStores.SchemaName(tenant));
+        await tenantStore.EnsureSchemaAsync();
+
+        string id = "inc-" + _suffix;
+        tenantStore.UpsertIncident(new ControlPlaneIncidentRecord { IncidentId = id, Title = "tenant incident", Severity = "High", Status = "open", CreatedAtUtc = Now, UpdatedAtUtc = Now });
+        Assert.Contains(tenantStore.LoadIncidents(), i => i.IncidentId == id);
+        Assert.DoesNotContain(_store!.LoadIncidents(), i => i.IncidentId == id);      // the default schema never sees it
+
+        string agentId = "agt-" + _suffix;
+        _store.UpsertAgent(new ControlPlaneAgentRecord { AgentId = agentId, Hostname = "h", TokenHash = new byte[32], EnrolledAtUtc = Now, TenantId = tenant });
+        Assert.Equal(tenant, _store.LoadAgents().Single(a => a.AgentId == agentId).TenantId);
+        _store.DeleteAgent(agentId);
+
+        string user = "it_tenant_" + _suffix;
+        _store.UpsertUser(new ControlPlaneUserRecord { Username = user, Salt = new byte[] { 1 }, PasswordHash = new byte[] { 2 }, Role = AdminUserRoles.SocAnalyst, TenantId = tenant, CreatedAtUtc = Now, UpdatedAtUtc = Now });
+        Assert.Equal(tenant, _store.LoadUsers().Single(u => u.Username == user).TenantId);
+        _store.DeleteUser(user);
+    }
 }
