@@ -33,6 +33,12 @@ public sealed class AgentOptions
     public int FimDebounceMilliseconds { get; set; } = DefaultFimDebounceMilliseconds;
     public bool FimIncludeSubdirectories { get; set; } = true;
     public List<string> FimPaths { get; set; } = new();
+
+    /// <summary>Also watch the upload/media/cache/temp directories found under the web roots (default on).</summary>
+    public bool FimWebUploadDefaults { get; set; } = true;
+
+    /// <summary>Web roots searched for those directories; empty means the platform defaults.</summary>
+    public List<string> FimWebRoots { get; set; } = new();
     public List<string> LogFiles { get; set; } = new();
     public int LogTailMaxLinesPerPoll { get; set; } = DefaultLogTailMaxLinesPerPoll;
     public int HttpTimeoutSeconds { get; set; } = DefaultHttpTimeoutSeconds;
@@ -105,6 +111,18 @@ public sealed class AgentOptions
         if (!string.IsNullOrWhiteSpace(fimPaths))
         {
             options.FimPaths = SplitPathList(fimPaths);
+        }
+
+        string? webUploads = Environment.GetEnvironmentVariable("TUM_FIM_WEB_UPLOADS");
+        if (!string.IsNullOrWhiteSpace(webUploads) && bool.TryParse(webUploads.Trim(), out bool parsedWebUploads))
+        {
+            options.FimWebUploadDefaults = parsedWebUploads;
+        }
+
+        string? webRoots = Environment.GetEnvironmentVariable("TUM_FIM_WEB_ROOTS");
+        if (!string.IsNullOrWhiteSpace(webRoots))
+        {
+            options.FimWebRoots = SplitPathList(webRoots);
         }
 
         string? logFiles = Environment.GetEnvironmentVariable("TUM_LOG_FILES");
@@ -198,5 +216,27 @@ public sealed class AgentOptions
         options.MaxRetryAttempts = Math.Clamp(options.MaxRetryAttempts, 0, 10);
         options.FimPaths ??= new List<string>();
         options.LogFiles ??= new List<string>();
+        options.FimWebRoots ??= new List<string>();
+        ApplyWebUploadPolicy(options);
+    }
+
+    /// <summary>Adds the web upload directories that exist to <see cref="FimPaths"/> when the default policy is on.</summary>
+    public static void ApplyWebUploadPolicy(AgentOptions options)
+    {
+        if (!options.FimWebUploadDefaults)
+        {
+            return;
+        }
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var known = new HashSet<string>(options.FimPaths.Select(p => Path.GetFullPath(p)), comparer);
+        var roots = options.FimWebRoots.Count > 0 ? options.FimWebRoots : WebUploadFimPolicy.DefaultWebRoots;
+        foreach (string dir in WebUploadFimPolicy.Discover(roots))
+        {
+            if (known.Add(dir))
+            {
+                options.FimPaths.Add(dir);
+            }
+        }
     }
 }
