@@ -53,7 +53,7 @@ Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormaliz
 
 API: `GET /api/soar/playbooks` (`alerts:read`), `PUT|DELETE /api/soar/playbooks/{id}` (`alerts:manage`), `GET /api/soar/runs`, `POST /api/soar/runs/{id}/approve|reject` (`incidents:write`, `{ "justification": "..." }`). Playbooks persist to `soar_playbooks.json` (a change goes live only after the file is written); runs are kept in memory, at most 2,000 live runs (only finished runs are evicted; when the backlog is full new runs are dropped and audited as `SOAR.RUN_DROPPED`), with the ledger as the durable record. A refused decision record puts the run back to awaiting approval; an escalation counts only once a channel accepted it. Webhooks go through the SSRF-hardened client (https only, http on loopback).
 
-### Signed webhooks, idempotency and callbacks (`IMPLEMENTED`; n8n community node `PLANNED`)
+### Signed webhooks, idempotency and callbacks (`IMPLEMENTED`; n8n community node `IMPLEMENTED`)
 
 Approval, the OT actuation lock and the WORM audit stay inside TUM-OpenSIEM; the action itself runs in your automation (n8n, a SOAR, a script). With `Siem:SoarWebhookSigningKey` set (32+ characters, from a secret store), every webhook carries:
 
@@ -66,6 +66,8 @@ Approval, the OT actuation lock and the WORM audit stay inside TUM-OpenSIEM; the
 The body adds `deliveryId` and `callbackPath` (`/api/soar/runs/{runId}/callback`). Without a key, webhooks are sent unsigned (still with the idempotency key) and callbacks are refused.
 
 The automation reports the outcome with `POST {callbackPath}`, body `{"deliveryId":"…","status":"succeeded|failed","detail":"…"}`, signed the same way. No user token is needed: the server checks the signature (constant-time) and that the timestamp is within 300 s, writes a `SOAR.CALLBACK` WORM entry, then records it on the step; a reported failure turns a finished run to `failed`. A redelivered identical report changes nothing; a contradicting one is refused (409). Answers: 401 bad/missing signature or stale timestamp, 404 unknown run or delivery, 400 malformed body.
+
+**n8n nodes:** [`integrations/n8n-nodes-tum-opensiem`](../../integrations/n8n-nodes-tum-opensiem/README.md) ships a **TUM-OpenSIEM Trigger** (verifies the signature and timestamp, `401` otherwise) and a **Report Outcome** node (signed callback, only to `/api/soar/runs/{id}/callback`), plus an importable starter workflow. Without installing them, the same checks fit in a Code node:
 
 Signing and verifying in an n8n **Code** node (allow the built-in: `NODE_FUNCTION_ALLOW_BUILTIN=crypto`; keep the key in an n8n credential or environment variable, here `TUM_SOAR_KEY`):
 
