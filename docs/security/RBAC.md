@@ -1,6 +1,6 @@
 # RBAC, Permission Scopes & Tenant Isolation
 
-- **Status:** `IMPLEMENTED` (38 granular permissions, Permission Groups, server/UI gates) · **`PLANNED`** (Multi-Tenant Isolation / `TenantId`)
+- **Status:** `IMPLEMENTED` (39 granular permissions, Permission Groups, server/UI gates) · **`PLANNED`** (Multi-Tenant Isolation / `TenantId`)
 - **Source Reference:** [`Tum.Siem.Domain/Authorization/SiemPermissions.cs`](../../Tum.Siem.Domain/Authorization/SiemPermissions.cs) · `AuthService.cs` · `RbacPermissionsTests.cs`
 
 ---
@@ -11,13 +11,13 @@
 
 | Role | Default Scope & Responsibilities | Default Restrictions (Before Overrides / Groups) |
 | :--- | :--- | :--- |
-| **`Administrator`** | Full grant of all **38** `SiemPermissions` across system configuration, user/group management, OIDC, AI setup, integrations, Sigma rules, and operations. | Protected against self-deletion and deletion/demotion of the last active Administrator (fail-closed `400`). |
+| **`Administrator`** | Full grant of all **39** `SiemPermissions` across system configuration, user/group management, OIDC, AI setup, integrations, Sigma rules, and operations. | Protected against self-deletion and deletion/demotion of the last active Administrator (fail-closed `400`). |
 | **`SOCAnalyst`** | Operational monitoring, log ingestion/query, incident triage (`incidents:read/write`), Sigma read/sandbox (`rules:read`), posture scans, agents read, AI analysis (`ai:analyze`), autonomous hunts (`hunting:run`), OT baselines and alerts (`ot:read`). | Default template omits user/group administration, alert channels, system settings, OIDC, AI config, and destructive deletions unless granted via groups/overrides. |
 | **`ComplianceAuditor`** | Read-only radar/logs/incidents/rules/posture + Compliance read (`compliance:read`) + Web Activity Audit read & export (`audit:read`, `audit:export`). | Default template omits log ingestion, settings/rule mutations, infra/connectors, and account management unless an administrator adds explicit overrides or group memberships. |
 
 ---
 
-## 2. Complete 38-Permission Catalog (`SiemPermissions`)
+## 2. Complete 39-Permission Catalog (`SiemPermissions`)
 
 | Module | Permission Code | Default Roles |
 | :--- | :--- | :--- |
@@ -29,6 +29,7 @@
 | | `incidents:delete` | `Administrator` |
 | **Detection Rules** | `rules:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
 | | `rules:write`, `rules:delete` | `Administrator` |
+| | `purple:operate` (enable AI-suggested and purple-synthesized rules) | `Administrator` |
 | **Log Decoders** | `decoders:read` | `Administrator`, `SOCAnalyst` |
 | **Posture & CVE** | `posture:read` | `Administrator`, `SOCAnalyst`, `ComplianceAuditor` |
 | | `posture:scan` | `Administrator`, `SOCAnalyst` |

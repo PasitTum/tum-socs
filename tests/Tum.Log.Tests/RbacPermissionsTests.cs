@@ -243,7 +243,7 @@ public sealed class RbacPermissionsTests
         // A second conflict, changed only after the first was reconciled, is read afresh too.
         var racedSecond = first.Authenticate(new LoginRequest { Username = "raced.second", Password = "UpgradePass!2026" });
         Assert.DoesNotContain(SiemPermissions.AgentsRead, racedSecond!.User.Permissions);
-        Assert.Equal("3", harness.LoadSettingJson("rbac.templates.version")!.SettingValueJson);
+        Assert.Equal("4", harness.LoadSettingJson("rbac.templates.version")!.SettingValueJson);
 
         // After the marker, an administrator's revocation of the new code is never undone by a reload.
         harness.BeforeConditionalUpdate = null;
@@ -261,8 +261,15 @@ public sealed class RbacPermissionsTests
         Assert.Contains(SiemPermissions.HuntingRun, promoted);
         Assert.Contains(SiemPermissions.OtRead, promoted);
 
-        var adminBefore = SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Where(c => c != SiemPermissions.HuntingRun && c != SiemPermissions.OtRead && c != SiemPermissions.OtManage).ToList();
-        Assert.Equal(38, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore, promotePreviousTemplate: true).Count);
+        var adminBefore = SiemPermissions.RoleTemplates[AdminUserRoles.Administrator]
+            .Where(c => c != SiemPermissions.HuntingRun && c != SiemPermissions.OtRead && c != SiemPermissions.OtManage && c != SiemPermissions.PurpleOperate).ToList();
+        Assert.Equal(39, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore, promotePreviousTemplate: true).Count);
+
+        // Saved at template version 3: only purple:operate (version 4) is added, and a v3 list missing an older code is custom.
+        var adminAtV3 = SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Where(c => c != SiemPermissions.PurpleOperate).ToList();
+        Assert.Contains(SiemPermissions.PurpleOperate, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminAtV3, promotePreviousTemplate: true, savedTemplateVersion: 3));
+        Assert.DoesNotContain(SiemPermissions.PurpleOperate, SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.Administrator, adminBefore, promotePreviousTemplate: true, savedTemplateVersion: 3));
+        Assert.DoesNotContain(SiemPermissions.PurpleOperate, SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst]);   // Administrator template only
 
         var custom = analystBefore.Skip(1).ToList();   // an administrator trimmed this analyst's grants
         Assert.Equal(custom.OrderBy(c => c), SiemPermissions.ResolveEffectivePermissions(AdminUserRoles.SocAnalyst, custom, promotePreviousTemplate: true).OrderBy(c => c));
@@ -273,13 +280,13 @@ public sealed class RbacPermissionsTests
     }
 
     [Fact]
-    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_38_Canonical_Permissions()
+    public void SiemPermissions_Catalog_And_RoleTemplates_Should_Match_39_Canonical_Permissions()
     {
-        Assert.Equal(38, SiemPermissions.AllCodes.Count);
-        Assert.Equal(38, SiemPermissions.Catalog.Count);
-        Assert.Equal(38, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(39, SiemPermissions.AllCodes.Count);
+        Assert.Equal(39, SiemPermissions.Catalog.Count);
+        Assert.Equal(39, SiemPermissions.AllCodes.Distinct(StringComparer.Ordinal).Count());
 
-        Assert.Equal(38, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
+        Assert.Equal(39, SiemPermissions.RoleTemplates[AdminUserRoles.Administrator].Count);
         Assert.Equal(14, SiemPermissions.RoleTemplates[AdminUserRoles.SocAnalyst].Count);
         Assert.Equal(8, SiemPermissions.RoleTemplates[AdminUserRoles.ComplianceAuditor].Count);
 
@@ -392,7 +399,7 @@ public sealed class RbacPermissionsTests
 
             var pgLegacyLogin = pgAuth.Authenticate(new LoginRequest { Username = "pg.legacy.admin", Password = "LegacyPass!2026" });
             Assert.NotNull(pgLegacyLogin);
-            Assert.Equal(38, pgLegacyLogin!.User.Permissions.Count);
+            Assert.Equal(39, pgLegacyLogin!.User.Permissions.Count);
 
             var (_, pgCreateErr) = pgAuth.CreateUser(new CreateUserRequest
             {
@@ -562,14 +569,14 @@ public sealed class RbacPermissionsTests
             using (client)
             {
                 var adminLogin = await LoginAsAsync(client, "admin", "RbacAdmin!2026");
-                Assert.Equal(38, adminLogin.User.Permissions.Count);
+                Assert.Equal(39, adminLogin.User.Permissions.Count);
 
                 // 1. GET /api/users/permissions returns catalog + role templates
                 var catalogResp = await client.GetAsync("/api/users/permissions");
                 Assert.Equal(HttpStatusCode.OK, catalogResp.StatusCode);
                 var catalog = await catalogResp.Content.ReadFromJsonAsync<PermissionCatalogResponse>();
                 Assert.NotNull(catalog);
-                Assert.Equal(38, catalog!.Permissions.Count);
+                Assert.Equal(39, catalog!.Permissions.Count);
                 Assert.Equal(3, catalog.RoleTemplates.Count);
 
                 // 2. Creating a user with an invalid permission code fails closed with 400 Bad Request
