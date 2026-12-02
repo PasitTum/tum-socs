@@ -179,23 +179,20 @@ public sealed class WaveCComplianceAndConnectorsTests
             Assert.Equal(HttpStatusCode.OK, fwResp.StatusCode);
             var frameworks = await fwResp.Content.ReadFromJsonAsync<MultiFrameworkComplianceResponse>();
             Assert.NotNull(frameworks);
-            Assert.Equal(15, frameworks!.Frameworks.Count);   // 5 security, 5 AI readiness, ISO 27001, NIST CSF, 3 Thai statutory
+            Assert.Equal(15, frameworks!.Frameworks.Count);   // 6 security (incl. ISO 27001), 5 AI readiness, NIST CSF, 3 Thai statutory
 
-            // ISO 27001 / NIST CSF: honest on a fresh install with no rules, no agents and NTP checking off.
+            // NIST CSF: honest on a fresh install with no rules, no agents and NTP checking off.
             var iso = frameworks.Frameworks.Single(f => f.FrameworkId == "iso-27001");
             var csf = frameworks.Frameworks.Single(f => f.FrameworkId == "nist-csf");
-            foreach (var std in new[] { iso, csf })
+            foreach (var std in new[] { csf })
             {
                 Assert.Contains("not an ISMS audit, certification or legal assessment", std.Description, StringComparison.Ordinal);
                 Assert.Equal(std.Controls.Count, std.PassedCount + std.WarningCount + std.FailedCount);
                 Assert.Equal(Math.Round((std.PassedCount + std.WarningCount * 0.5) / std.Controls.Count * 100.0, 1), std.ScorePercent);
                 Assert.Equal("Fail", std.OverallStatus);
             }
-            Assert.Equal(9, iso.Controls.Count);
             Assert.Equal(8, csf.Controls.Count);
-            Assert.Equal("Fail", iso.Controls.Single(c => c.ControlId == "A.8.17").Status);    // unverified clock is not a pass
             Assert.Equal("Fail", iso.Controls.Single(c => c.ControlId == "A.8.16").Status);    // zero detection rules
-            Assert.StartsWith("Threat detection enabled=True;", iso.Controls.Single(c => c.ControlId == "A.8.16").Evidence, StringComparison.Ordinal);
             Assert.Equal("Fail", csf.Controls.Single(c => c.ControlId == "DE.CM-09").Status);
             Assert.Equal("Warning", csf.Controls.Single(c => c.ControlId == "ID.RA-01").Status); // no agent scanned yet
             // Thai pack: default 90-day retention passes; unverified clock and unprovable immutability never do.
@@ -208,8 +205,14 @@ public sealed class WaveCComplianceAndConnectorsTests
                 Assert.Contains("not a legal opinion or regulator approval", frameworks.Frameworks.Single(f => f.FrameworkId == id).Description, StringComparison.Ordinal);
             }
             Assert.Equal("Pass", frameworks.Frameworks.Single(f => f.FrameworkId == "th-pdpa-breach").Controls.Single(c => c.ControlId == "PDPA-37(4)-72H").Status);
-            // The crosswalk: the same live check backs both identifiers.
-            Assert.Equal(iso.Controls.Single(c => c.ControlId == "A.8.15").Evidence, csf.Controls.Single(c => c.ControlId == "PR.PS-04").Evidence);
+            // ISO 27001 (develop's Annex A readiness checks).
+            Assert.Contains("not a certification", iso.Description, StringComparison.Ordinal);
+            Assert.Equal(new[] { "A.5.15", "A.5.33", "A.8.12", "A.8.15", "A.8.16", "A.8.17", "A.8.24", "A.8.8" }, iso.Controls.Select(c => c.ControlId));
+            var clockControl = iso.Controls.Single(c => c.ControlId == "A.8.17");
+            // Network-independent: unsynchronized or unconfigured time is never reported as a Pass.
+            Assert.Contains("NTP", clockControl.Evidence, StringComparison.Ordinal);
+            Assert.True(clockControl.Status != "Pass" || clockControl.Evidence.Contains("synchronized=True", StringComparison.Ordinal));
+            Assert.Contains("HSM key custody: not integrated", iso.Controls.Single(c => c.ControlId == "A.8.24").Evidence, StringComparison.Ordinal);
             foreach (string id in new[] { "th-pdpc-ai", "eu-ai-act", "iso-42001", "nist-ai-600-1", "owasp-llm-top10" })
             {
                 var ai = frameworks.Frameworks.Single(f => f.FrameworkId == id);
@@ -336,4 +339,18 @@ public sealed class WaveCComplianceAndConnectorsTests
     [InlineData("attack.reconnaissance", false)]
     public void Ai_Coverage_Tags_Exclude_Provenance(string tag, bool expected)
         => Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.ComplianceFrameworksService.IsAiTag(tag));
+
+    [Theory]
+    [InlineData("1\n", true)]
+    [InlineData("0\n", false)]
+    [InlineData(null, null)]
+    public void Linux_Fips_Mode_Is_Read_From_The_Kernel_Flag(string? flag, bool? expected)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;   // the kernel flag only exists on Linux; Windows reads the registry policy
+        }
+
+        Assert.Equal(expected, Tum.Siem.Infrastructure.Operations.CryptoPosture.OsFipsModeEnabled(_ => flag));
+    }
 }

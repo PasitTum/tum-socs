@@ -39,6 +39,7 @@ import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
 import { hasPermission, PERMISSIONS } from '../../utils/permissions';
+import { ContainmentProposalCards } from './ContainmentProposalCards';
 
 interface AiThreatAnalyzerViewProps {
   lang: Language;
@@ -175,6 +176,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
   const isTh = lang === 'th';
   const canConfigureAi = hasPermission(user, PERMISSIONS.AI_CONFIGURE);
   const canWriteRules = hasPermission(user, PERMISSIONS.RULES_WRITE);
+  const canDecideContainment = hasPermission(user, PERMISSIONS.INCIDENTS_WRITE);
 
   const [subMode, setSubMode] = useState<SubMode>(() => {
     if (preselectedEvent || !canConfigureAi) return 'analyze';
@@ -1253,6 +1255,21 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                     )}
                   </div>
                 </div>
+
+                {(analysisResult.containmentProposals?.length ?? 0) > 0 && (
+                  <ContainmentProposalCards
+                    proposals={analysisResult.containmentProposals!}
+                    canDecide={canDecideContainment}
+                    isTh={isTh}
+                    onDecided={(updated) =>
+                      setAnalysisResult((prev) =>
+                        prev
+                          ? { ...prev, containmentProposals: prev.containmentProposals?.map((p) => (p.id === updated.id ? updated : p)) }
+                          : prev,
+                      )
+                    }
+                  />
+                )}
 
                 {/* Suggested Detection Rule YAML */}
                 {analysisResult.suggestedRuleYaml && analysisResult.suggestedRuleYaml.trim() !== '' && (

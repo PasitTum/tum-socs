@@ -6,6 +6,7 @@ import type {
   AiConnectionTestResult,
   AiProviderConfig,
   AiThreatAnalysisResult,
+  ContainmentProposal,
   AnalyzeAttackRequest,
   AttackGraphData,
   ComplianceAuditSummary,
@@ -379,5 +380,14 @@ export const siemApi = {
       body: JSON.stringify(request),
     });
     return handleResponse<AiThreatAnalysisResult>(res);
+  },
+
+  async decideContainmentProposal(id: string, decision: 'approve' | 'reject', justification: string): Promise<ContainmentProposal> {
+    const res = await fetch(`${API_BASE}/containment/proposals/${encodeURIComponent(id)}/${decision}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify({ justification }),
+    });
+    return handleResponse<ContainmentProposal>(res);
   },
 };

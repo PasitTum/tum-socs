@@ -21,6 +21,7 @@ using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Application.Contracts.Persistence;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Persistence;
 
@@ -539,7 +540,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             cmd.Parameters.Add(new NpgsqlParameter("is_active", NpgsqlDbType.Boolean) { Value = user.IsActive });
             cmd.Parameters.Add(new NpgsqlParameter("permissions_json", NpgsqlDbType.Jsonb)
             {
-                Value = JsonSerializer.Serialize(user.Permissions ?? Array.Empty<string>(), JsonOptions)
+                Value = AotJson.Serialize(user.Permissions ?? Array.Empty<string>(), JsonOptions)
             });
             cmd.Parameters.Add(new NpgsqlParameter("created_at_utc", NpgsqlDbType.TimestampTz) { Value = user.CreatedAtUtc.ToUniversalTime() });
             cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = user.UpdatedAtUtc.ToUniversalTime() });
@@ -774,11 +775,11 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             cmd.Parameters.Add(new NpgsqlParameter("summary", NpgsqlDbType.Text) { Value = entry.Summary ?? string.Empty });
             cmd.Parameters.Add(new NpgsqlParameter("mitre_techniques", NpgsqlDbType.Jsonb)
             {
-                Value = JsonSerializer.Serialize(entry.MitreTechniques ?? Array.Empty<string>(), JsonOptions)
+                Value = AotJson.Serialize(entry.MitreTechniques ?? Array.Empty<string>(), JsonOptions)
             });
             cmd.Parameters.Add(new NpgsqlParameter("recommended_actions", NpgsqlDbType.Jsonb)
             {
-                Value = JsonSerializer.Serialize(entry.RecommendedActions ?? Array.Empty<string>(), JsonOptions)
+                Value = AotJson.Serialize(entry.RecommendedActions ?? Array.Empty<string>(), JsonOptions)
             });
             cmd.Parameters.Add(new NpgsqlParameter("suggested_rule_yaml", NpgsqlDbType.Text)
             {
@@ -1087,16 +1088,16 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             });
             cmd.Parameters.Add(new NpgsqlParameter("related_log_ids", NpgsqlDbType.Jsonb)
             {
-                Value = JsonSerializer.Serialize(incident.RelatedLogIds ?? Array.Empty<string>(), JsonOptions)
+                Value = AotJson.Serialize(incident.RelatedLogIds ?? Array.Empty<string>(), JsonOptions)
             });
             cmd.Parameters.Add(new NpgsqlParameter("mitre_tags", NpgsqlDbType.Jsonb)
             {
-                Value = JsonSerializer.Serialize(incident.MitreTechniques ?? Array.Empty<string>(), JsonOptions)
+                Value = AotJson.Serialize(incident.MitreTechniques ?? Array.Empty<string>(), JsonOptions)
             });
             cmd.Parameters.Add(new NpgsqlParameter("notes", NpgsqlDbType.Text) { Value = plainNotes });
             cmd.Parameters.Add(new NpgsqlParameter("notes_json", NpgsqlDbType.Jsonb)
             {
-                Value = JsonSerializer.Serialize(notes, JsonOptions)
+                Value = AotJson.Serialize(notes, JsonOptions)
             });
             cmd.Parameters.Add(new NpgsqlParameter("created_at_utc", NpgsqlDbType.TimestampTz) { Value = incident.CreatedAtUtc.ToUniversalTime() });
             cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = incident.UpdatedAtUtc.ToUniversalTime() });
@@ -1283,7 +1284,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
 
         try
         {
-            return JsonSerializer.Deserialize<List<string>>(json, JsonOptions) ?? new List<string>();
+            return AotJson.Deserialize<List<string>>(json, JsonOptions) ?? new List<string>();
         }
         catch (JsonException)
         {
@@ -1300,7 +1301,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
 
         try
         {
-            return JsonSerializer.Deserialize<List<IncidentNoteDto>>(json, JsonOptions) ?? new List<IncidentNoteDto>();
+            return AotJson.Deserialize<List<IncidentNoteDto>>(json, JsonOptions) ?? new List<IncidentNoteDto>();
         }
         catch (JsonException)
         {

@@ -11,12 +11,16 @@ using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Infrastructure;
 using Tum.Siem.Server.Authentication;
+using Tum.Siem.Server.Serialization;
 
 namespace Tum.Siem.Server.Extensions;
 
 public static class ServiceCollectionExtensions
 {
     public const string AuthRateLimitPolicyName = "auth-endpoint-limit";
+
+    // ASP.NET Core's web defaults, which WriteAsJsonAsync used when given no options.
+    private static readonly System.Text.Json.JsonSerializerOptions WebJsonOptions = new(System.Text.Json.JsonSerializerDefaults.Web);
     public const string StatusRateLimitPolicyName = "status-endpoint-limit";
     public const string AiRateLimitPolicyName = "ai-endpoint-limit";
 
@@ -138,7 +142,7 @@ public static class ServiceCollectionExtensions
                 };
                 await context.HttpContext.Response.WriteAsJsonAsync(
                     problem,
-                    options: null,
+                    ServerAotJson.Info<ProblemDetails>(WebJsonOptions),
                     contentType: "application/problem+json",
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             };

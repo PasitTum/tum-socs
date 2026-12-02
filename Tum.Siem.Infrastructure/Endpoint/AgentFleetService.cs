@@ -12,6 +12,7 @@ using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Application.Contracts.Persistence;
+using Tum.Siem.Infrastructure.Serialization;
 
 using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Endpoint;
@@ -31,7 +32,7 @@ public sealed class AgentFleetService : IAgentFleetService
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
-    private sealed class PersistedAgentRecord
+    internal sealed class PersistedAgentRecord
     {
         public string AgentId { get; set; } = string.Empty;
         public string Hostname { get; set; } = string.Empty;
@@ -430,7 +431,7 @@ public sealed class AgentFleetService : IAgentFleetService
         try
         {
             string json = File.ReadAllText(_registryFilePath, Encoding.UTF8);
-            var loaded = JsonSerializer.Deserialize<List<PersistedAgentRecord>>(json, JsonOptions);
+            var loaded = AotJson.Deserialize<List<PersistedAgentRecord>>(json, JsonOptions);
             if (loaded != null)
             {
                 _agents.Clear();
@@ -452,7 +453,7 @@ public sealed class AgentFleetService : IAgentFleetService
         }
 
         string tempPath = $"{_registryFilePath}.{Guid.NewGuid():N}.tmp";
-        string json = JsonSerializer.Serialize(_agents, JsonOptions);
+        string json = AotJson.Serialize(_agents, JsonOptions);
         File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         File.Move(tempPath, _registryFilePath, overwrite: true);
     }

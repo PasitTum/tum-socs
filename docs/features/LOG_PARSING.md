@@ -10,18 +10,22 @@ Raw logs arriving via HTTP batch endpoints (`DecodersController`) or Syslog (`Sy
 
 | Decoder | Format Coverage | Cascading Behavior | Status |
 | :--- | :--- | :--- | :--- |
-| `WindowsEventXmlDecoder` | Windows Event Log XML | Normalizes EventID, channel, provider, host | `IMPLEMENTED` |
+| `WindowsEventXmlDecoder` | Windows Event Log XML | Normalizes EventID, channel, provider, host; 4688 adds `Image`, `ParentImage`, `ProcessId`, `ParentProcessId` (4688's `ProcessId` is the creator, so it becomes `ParentProcessId`) | `IMPLEMENTED` |
 | `OcsfAiTelemetryDecoder` | OCSF JSON from LLM gateways / AI agents (direct or in syslog) | Normalizes to `AI.TOOL_CALL` / `AI.EGRESS` / `AI.PROMPT` with a `key=value` summary (tool, `authorized`, `bytes_out`, `egress_volume`) that the ATT&CK v20 AI rules (T1698, T1700) match | `IMPLEMENTED` |
-| `NginxAccessLogDecoder` | Nginx / Apache combined access logs | Extracts IP, method, path, HTTP status, user-agent | `IMPLEMENTED` |
+| `NginxAccessLogDecoder` | Nginx / Apache combined access logs | Extracts IP, method, path, HTTP status, user-agent; `BytesReceived` when a custom `log_format` appends `request_length=$request_length` (the combined format has no request size) | `IMPLEMENTED` |
 | `OpenSshAuthLogDecoder` | `sshd` & `sudo` auth syslog messages | Normalizes failed/accepted auth & source IP | `IMPLEMENTED` |
 | `FirewallLogDecoder` | UFW, iptables, pf kernel drop/allow logs | Extracts src/dst IP, ports, protocol, action | `IMPLEMENTED` |
 | `SyslogRfcDecoder` | RFC 5424 & RFC 3164 headers | Parses facility/severity/host and cascades inner message to specialized decoders above | `IMPLEMENTED` |
+
+### Structured attributes (`TumLogEntry.Attributes`)
+
+`DecodedLogResult.ToTumLogEntry` keeps what a decoder extracted that has no `TumLogEntry` column: every `ExtractedFields` entry plus `DestinationIp`, `DestinationPort`, `SourcePort`, `Protocol` and `Hostname`, as text. Before sealing, `TumLogAttributes.Normalize` keeps at most 64 keys (`[A-Za-z0-9_.-]`, up to 64 characters), truncates values to 2,048 characters and drops empty ones. Attributes are sealed into the v2 ledger hash only when present, so entries without them (including every entry written earlier) keep their hash. ClickHouse stores them in an `attributes Map(String, String)` column, added to existing tables on start-up. Sigma rules and event queries read `ParentImage`, `Image`, `DestinationIp`, `DestinationPort` and `BytesReceived` from them (see [Sigma Integration](SIGMA_INTEGRATION.md)). The agent reports each process's parent pid and name on Linux (`/proc/<pid>/stat`); on Windows, lineage comes from Security 4688.
 
 ---
 
 ## 2. PII Redaction & Outbound Leak Shield (`TumPiiSanitizer`)
 
-When `TumLogOptions.EnableAutoPiiMasking` is `true` (default), `TumLogEngine.LogAsync` invokes `TumPiiSanitizer` across `PayloadSanitized`, `RequestPath` (path + query parameters), and `UserId` before sealing into `TamperProofLogChain` or forwarding to external AI providers *(if `EnableAutoPiiMasking` is disabled, `TumLogEngine.LogAsync` skips inbound sanitization and writes payloads unmasked)*:
+When `TumLogOptions.EnableAutoPiiMasking` is `true` (default), `TumLogEngine.LogAsync` invokes `TumPiiSanitizer` across `PayloadSanitized`, `RequestPath` (path + query parameters), `UserId`, and every `Attributes` value before sealing into `TamperProofLogChain` or forwarding to external AI providers *(if `EnableAutoPiiMasking` is disabled, `TumLogEngine.LogAsync` skips inbound sanitization and writes payloads unmasked)*:
 
 | Data Category | Option Toggle | Validation / Pattern |
 | :--- | :--- | :--- |
