@@ -44,4 +44,12 @@ public interface IAiThreatAnalyzerService
         AnalyzeAttackRequest request,
         CancellationToken cancellationToken = default,
         string? actor = null);
+
+    /// <summary>
+    /// Asks the configured model to turn an analyst's hunt question into event-query DSL, answered as JSON
+    /// (<c>dslQuery</c>, <c>fromUtc</c>, <c>toUtc</c>, <c>category</c>, <c>limit</c>). Returns the model's raw text:
+    /// the caller must validate it (PromptQueryValidator) before running anything.
+    /// </summary>
+    Task<string> ProposeHuntQueryAsync(string question, DateTimeOffset nowUtc, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("This analyzer cannot translate hunt questions.");
 }

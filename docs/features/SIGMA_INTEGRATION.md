@@ -14,6 +14,10 @@ The repository ships **22 baseline YAML rules** under `rules/` (including 2 Sigm
 - `rules/ransomware/` — Windows Security Event Log tampering/clearing (`wevtutil` / `vssadmin`)
 - `rules/exfiltration/` — DNS tunneling, AI prompt injection / credential exfiltration probes
 
+### Field names
+
+Besides the `TumLogEntry` columns (`EventName`, `CommandLine`/`payload`, `ClientIp`, `RequestPath`, `HttpMethod`, `StatusCode`, `UserId`, ...), `SigmaFieldMap` resolves five fields from `TumLogEntry.Attributes`: `ParentImage` (`parent_image`, `ParentProcessName`), `Image` (`process_name`, `NewProcessName`), `DestinationIp` (`dst_ip`), `DestinationPort` (`dst_port`) and `BytesReceived` (`bytes_received`). They compare as text and are null when the entry lacks them. The event query language accepts the same fields as `parent:`, `image:`, `dstip:`, `dstport:` and `bytesreceived:`.
+
 ---
 
 ## 2. Dynamic Custom Rules & Sandbox Testing (`SigmaController`)

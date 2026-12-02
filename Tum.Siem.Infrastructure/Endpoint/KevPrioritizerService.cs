@@ -12,6 +12,7 @@ using Microsoft.Extensions.Options;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Endpoint;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Endpoint;
 
@@ -39,7 +40,7 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
 
     private sealed record Catalog(string Version, DateTimeOffset? SyncedAtUtc, IReadOnlyDictionary<string, KevEntry> Entries);
 
-    private sealed record StoredCatalog(string Version, DateTimeOffset? SyncedAtUtc, List<KevEntry> Entries);
+    internal sealed record StoredCatalog(string Version, DateTimeOffset? SyncedAtUtc, List<KevEntry> Entries);
 
     public KevPrioritizerService(
         IEndpointDepthService depth,
@@ -120,7 +121,7 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
             string temp = _storePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllText(temp, JsonSerializer.Serialize(stored));
+                File.WriteAllText(temp, AotJson.Serialize(stored));
                 File.Move(temp, _storePath, overwrite: true);
             }
             catch (IOException ex)
@@ -256,7 +257,7 @@ public sealed class KevPrioritizerService : IKevPrioritizerService
     {
         try
         {
-            if (File.Exists(_storePath) && JsonSerializer.Deserialize<StoredCatalog>(File.ReadAllText(_storePath)) is { } stored)
+            if (File.Exists(_storePath) && AotJson.Deserialize<StoredCatalog>(File.ReadAllText(_storePath)) is { } stored)
             {
                 return new Catalog(stored.Version, stored.SyncedAtUtc,
                     stored.Entries.ToDictionary(e => e.CveId, StringComparer.OrdinalIgnoreCase));
