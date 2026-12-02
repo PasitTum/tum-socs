@@ -55,6 +55,7 @@ namespace Tum.Log.Infrastructure.Decoders
         public static LogDecoderPipeline CreateDefault() => new(
             [
                 new WindowsEventXmlDecoder(),
+                new OtProtocolLogDecoder(),
                 new OcsfAiTelemetryDecoder(),
                 new NginxAccessLogDecoder(),
                 new JavaSpringLogDecoder(),
