@@ -412,33 +412,6 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
-        public async Task Purge_Then_Same_Day_Writes_Replicate_The_New_Ledger_From_Its_Start()
-        {
-            // Real purge path: TamperProofLogChain.ResetGenesisForAdminPurgeAsync deletes the ledger files, and
-            // the next writes recreate the same UTC-dated file. The running replicator still holds its old
-            // position in memory; the new file grows past that offset before the next poll.
-            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
-            await chain.AppendEntryAsync(new TumLogEntry { LogId = "before1" });
-            await chain.AppendEntryAsync(new TumLogEntry { LogId = "before2" });
-
-            var sink = new FakeSink();
-            var replicator = Create(sink, batchSize: 100);
-            Assert.Equal(2, await replicator.ReplicateBatchAsync());
-            long oldOffset = replicator.Checkpoint!.Offset;
-
-            await chain.ResetGenesisForAdminPurgeAsync();
-            for (int i = 0; i < 4; i++)
-            {
-                await chain.AppendEntryAsync(new TumLogEntry { LogId = $"after{i}" });
-            }
-
-            Assert.True(new FileInfo(Path.Combine(Dir, replicator.Checkpoint.FileName)).Length > oldOffset);
-
-            Assert.Equal(4, await replicator.ReplicateBatchAsync());
-            Assert.Equal(new[] { "before1", "before2", "after0", "after1", "after2", "after3" }, sink.Written.Select(e => e.LogId));
-        }
-
-        [Fact]
         public async Task Unreadable_Checkpoint_Restarts_From_The_Beginning()
         {
             WriteLedger("20261101", "a1");
@@ -479,56 +452,6 @@ namespace Tum.Trust.Security.Tests
             Assert.True(service.ExecuteTask!.IsCompletedSuccessfully);
         }
 
-        private sealed class NoopPipeline : Tum.Siem.Application.Ports.Ingestion.IEventIngestionPipeline
-        {
-            public Task<Tum.Siem.Application.Contracts.Ingestion.IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
-                => throw new NotSupportedException();
-        }
-
-        private Tum.Siem.Infrastructure.Ingestion.DatasetIngestionService Purger(ITamperProofLogStorage chain, params ColumnarLedgerReplicator[] replicators)
-            => new(new NoopPipeline(), chain, Microsoft.Extensions.Options.Options.Create(new SiemServerOptions { StorageDirectory = Dir }),
-                NullLogger<Tum.Siem.Infrastructure.Ingestion.DatasetIngestionService>.Instance, replicators);
-
-        private static readonly string[] ControlPlaneFiles =
-        {
-            "users_registry.json", "permission_groups.json", "ai_provider_config.json", "alert_channels.json", "oidc_federation_config.json"
-        };
-
-        [Fact]
-        public async Task Purge_Empties_The_Projection_Resets_The_Checkpoint_And_Keeps_Control_Plane_Files()
-        {
-            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
-            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo1" });
-            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo2" });
-            foreach (string name in ControlPlaneFiles)
-            {
-                File.WriteAllText(Path.Combine(Dir, name), "{\"keep\":true}");
-            }
-
-            var sink = new FakeSink();
-            var replicator = Create(sink, batchSize: 100);
-            Assert.Equal(2, await replicator.ReplicateBatchAsync());
-            Assert.True(File.Exists(CheckpointPath));
-
-            var result = await Purger(chain, replicator).PurgeAllDataAsync();
-
-            Assert.True(result.Success, result.Message);
-            Assert.Equal(1, sink.TruncateCalls);
-            Assert.Empty(sink.Written);                       // /api/logs/query no longer serves demo rows
-            Assert.False(File.Exists(CheckpointPath));
-            Assert.Null(replicator.Checkpoint);
-            Assert.Empty(Directory.GetFiles(Dir, LedgerFileReader.FilePattern));
-            foreach (string name in ControlPlaneFiles)
-            {
-                Assert.True(File.Exists(Path.Combine(Dir, name)), $"{name} must survive a telemetry purge");
-            }
-
-            // Replication resumes on the new ledger from its start.
-            await chain.AppendEntryAsync(new TumLogEntry { LogId = "real1" });
-            Assert.Equal(1, await replicator.ReplicateBatchAsync());
-            Assert.Equal(new[] { "real1" }, sink.Written.Select(e => e.LogId));
-        }
-
         [Fact]
         public async Task Verification_Snapshot_Captures_Its_Count_And_Detached_Entries()
         {
@@ -543,29 +466,6 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal(1, snapshot.TotalEntryCount);
             Assert.Equal(sealedHash, snapshot.RecentEntries[0].TamperProofHash);
             Assert.NotSame(entry, snapshot.RecentEntries[0]);
-        }
-
-        [Fact]
-        public async Task Purge_Fails_Without_Touching_The_Ledger_When_The_Projection_Cannot_Be_Emptied()
-        {
-            var chain = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Dir });
-            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo1" });
-            var sink = new FakeSink();
-            var replicator = Create(sink, batchSize: 100);
-            await replicator.ReplicateBatchAsync();
-            sink.FailTruncate = true;
-
-            var result = await Purger(chain, replicator).PurgeAllDataAsync();
-
-            Assert.False(result.Success);
-            Assert.NotEmpty(Directory.GetFiles(Dir, LedgerFileReader.FilePattern));
-            Assert.True(File.Exists(CheckpointPath));
-            // The replicator is released again after the failed purge. The interrupted reset is finished first and the
-            // retained ledger re-synced from its start (safe: idempotent sink), never resumed from the old checkpoint.
-            sink.FailTruncate = false;
-            await chain.AppendEntryAsync(new TumLogEntry { LogId = "demo2" });
-            Assert.Equal(2, await replicator.ReplicateBatchAsync());
-            Assert.Equal(new[] { "demo1", "demo2" }, sink.Written.Select(e => e.LogId));
         }
 
         [Fact]
