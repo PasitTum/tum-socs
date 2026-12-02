@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Globalization;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
@@ -35,8 +36,23 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
     public const int MaxRuns = 2_000;
     public const int MinJustificationLength = 10;
     private static readonly Regex IdPattern = new("^[a-z0-9][a-z0-9-]{1,62}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
-    /// <summary>The body posted to a playbook's automation webhook (camelCase on the wire).</summary>
-    internal sealed record WebhookPayload(string RunId, string PlaybookId, string Action, string Target, string? ApprovedBy, string Alert, string Severity);
+    /// <summary>
+    /// The body posted to a playbook's automation webhook (camelCase on the wire). <see cref="DeliveryId"/> is the
+    /// idempotency key (also in the Idempotency-Key header); <see cref="CallbackPath"/> is where the automation reports
+    /// the outcome, signed like the webhook.
+    /// </summary>
+    internal sealed record WebhookPayload(string RunId, string PlaybookId, string Action, string Target, string? ApprovedBy, string Alert, string Severity,
+        string DeliveryId, string CallbackPath);
+
+    /// <summary>Headers of a signed webhook or callback: unix seconds, and "sha256=" + hex HMAC of "{timestamp}.{body}".</summary>
+    public const string TimestampHeader = SoarHeaders.Timestamp;
+    public const string SignatureHeader = SoarHeaders.Signature;
+    public const string DeliveryHeader = SoarHeaders.Delivery;
+
+    /// <summary>A callback whose timestamp is further than this from now is refused (replay window).</summary>
+    public const int CallbackMaxAgeSeconds = 300;
+
+    public const int MinSigningKeyLength = 32;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private static readonly JsonSerializerOptions WebhookJson = new(JsonSerializerDefaults.Web);
@@ -52,6 +68,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
     private readonly ILogger<SoarPlaybookService> _logger;
     private readonly TimeProvider _time;
     private IAlertDispatcher? _notifier;
+    private readonly string? _signingKey;
 
     public SoarPlaybookService(ITamperProofLogStorage ledger, IHttpClientFactory http, IOptions<SiemServerOptions> options,
         ILogger<SoarPlaybookService> logger, TimeProvider? timeProvider = null)
@@ -61,6 +78,12 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _time = timeProvider ?? TimeProvider.System;
         var opts = options?.Value ?? new SiemServerOptions();
+        _signingKey = string.IsNullOrWhiteSpace(opts.SoarWebhookSigningKey) ? null : opts.SoarWebhookSigningKey;
+        if (_signingKey is { Length: < MinSigningKeyLength })
+        {
+            throw new ArgumentException($"Siem:SoarWebhookSigningKey must be at least {MinSigningKeyLength} characters.", nameof(options));
+        }
+
         string dir = Path.IsPathRooted(opts.StorageDirectory) ? opts.StorageDirectory : Path.Combine(AppContext.BaseDirectory, opts.StorageDirectory);
         Directory.CreateDirectory(dir);
         _storePath = Path.Combine(dir, "soar_playbooks.json");
@@ -268,8 +291,9 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
     private async Task<SoarRunDto> ExecuteAsync(SoarRunDto run, SoarPlaybookDto playbook, CancellationToken cancellationToken)
     {
         var results = new List<SoarStepResultDto>();
-        foreach (var step in playbook.Steps)
+        for (int stepIndex = 0; stepIndex < playbook.Steps.Count; stepIndex++)
         {
+            var step = playbook.Steps[stepIndex];
             // isolate-host always acts on the agent host, whatever target the step names.
             string? target = step.Action == SoarActionKinds.IsolateHost ? run.Host : step.Target switch
             {
@@ -296,7 +320,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
             }
             else
             {
-                result = await CallWebhookAsync(playbook, run, step.Action, target, cancellationToken).ConfigureAwait(false);
+                result = await CallWebhookAsync(playbook, run, stepIndex, step.Action, target, cancellationToken).ConfigureAwait(false);
             }
 
             results.Add(result);
@@ -318,22 +342,43 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         return run;
     }
 
-    private async Task<SoarStepResultDto> CallWebhookAsync(SoarPlaybookDto playbook, SoarRunDto run, string action, string target, CancellationToken cancellationToken)
+    /// <summary>"sha256=" + lowercase hex HMAC-SHA256 of "{timestamp}.{body}" under <paramref name="key"/>.</summary>
+    public static string Sign(string key, long timestamp, string body)
+        => "sha256=" + Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes($"{timestamp}.{body}"))).ToLowerInvariant();
+
+    private async Task<SoarStepResultDto> CallWebhookAsync(SoarPlaybookDto playbook, SoarRunDto run, int stepIndex, string action, string target, CancellationToken cancellationToken)
     {
+        // Same key for every attempt of this step, so the automation can drop a repeat (Idempotency-Key).
+        string deliveryId = $"{run.Id}.{stepIndex}";
         if (string.IsNullOrWhiteSpace(playbook.WebhookUrl))
         {
-            return new SoarStepResultDto { Action = action, Target = target, Detail = "No automation webhook is configured for this playbook." };
+            return new SoarStepResultDto { Action = action, Target = target, DeliveryId = deliveryId, Detail = "No automation webhook is configured for this playbook." };
         }
 
         try
         {
-            var payload = new WebhookPayload(run.Id, playbook.Id, action, target, run.DecidedBy, run.AlertTitle, run.AlertSeverity);
-            using var response = await _http.CreateClient(HttpClientName)
-                .PostAsync(playbook.WebhookUrl, JsonContent.Create(payload, AotJson.Info<WebhookPayload>(WebhookJson)), cancellationToken).ConfigureAwait(false);
+            var payload = new WebhookPayload(run.Id, playbook.Id, action, target, run.DecidedBy, run.AlertTitle, run.AlertSeverity,
+                deliveryId, $"/api/soar/runs/{run.Id}/callback");
+            string body = AotJson.Serialize(payload, WebhookJson);
+            using var request = new HttpRequestMessage(HttpMethod.Post, playbook.WebhookUrl)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+            request.Headers.TryAddWithoutValidation("Idempotency-Key", deliveryId);
+            request.Headers.TryAddWithoutValidation(DeliveryHeader, deliveryId);
+            if (_signingKey != null)
+            {
+                long timestamp = _time.GetUtcNow().ToUnixTimeSeconds();
+                request.Headers.TryAddWithoutValidation(TimestampHeader, timestamp.ToString(CultureInfo.InvariantCulture));
+                request.Headers.TryAddWithoutValidation(SignatureHeader, Sign(_signingKey, timestamp, body));
+            }
+
+            using var response = await _http.CreateClient(HttpClientName).SendAsync(request, cancellationToken).ConfigureAwait(false);
             return new SoarStepResultDto
             {
                 Action = action,
                 Target = target,
+                DeliveryId = deliveryId,
                 Succeeded = response.IsSuccessStatusCode,
                 Detail = $"Automation answered HTTP {(int)response.StatusCode}."
             };
@@ -341,8 +386,101 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
             _logger.LogWarning(ex, "SOAR webhook for playbook {Playbook} failed.", LogText.Sanitize(playbook.Id));
-            return new SoarStepResultDto { Action = action, Target = target, Detail = $"Automation unreachable: {LogText.Sanitize(ex.Message)}" };
+            return new SoarStepResultDto { Action = action, Target = target, DeliveryId = deliveryId, Detail = $"Automation unreachable: {LogText.Sanitize(ex.Message)}" };
         }
+    }
+
+    public async Task<SoarRunDto> RecordCallbackAsync(string runId, string? timestamp, string? signature, string body, CancellationToken cancellationToken = default)
+    {
+        if (_signingKey == null)
+        {
+            throw new UnauthorizedAccessException("SOAR callbacks need Siem:SoarWebhookSigningKey; none is configured.");
+        }
+
+        if (!long.TryParse(timestamp, NumberStyles.None, CultureInfo.InvariantCulture, out long ts) ||
+            Math.Abs(_time.GetUtcNow().ToUnixTimeSeconds() - ts) > CallbackMaxAgeSeconds)
+        {
+            throw new UnauthorizedAccessException($"Missing or stale {TimestampHeader} (allowed skew {CallbackMaxAgeSeconds} s).");
+        }
+
+        byte[] expected = Encoding.ASCII.GetBytes(Sign(_signingKey, ts, body ?? string.Empty));
+        if (signature == null || !CryptographicOperations.FixedTimeEquals(expected, Encoding.ASCII.GetBytes(signature.Trim())))
+        {
+            throw new UnauthorizedAccessException($"Invalid {SignatureHeader}.");
+        }
+
+        SoarCallbackRequest? report;
+        try
+        {
+            report = AotJson.Deserialize<SoarCallbackRequest>(body ?? string.Empty, WebhookJson);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("The callback body is not valid JSON.", ex);
+        }
+
+        if (report?.DeliveryId is not { Length: > 0 } deliveryId || report.Status is not ("succeeded" or "failed"))
+        {
+            throw new ArgumentException("A callback needs deliveryId and status (succeeded or failed).");
+        }
+
+        string status = report.Status;
+        string detail = LogText.Sanitize((report.Detail ?? string.Empty).Trim());
+        if (detail.Length > 500)
+        {
+            detail = detail[..500];
+        }
+
+        lock (_lock)
+        {
+            var step = FindDelivery(runId, deliveryId, out var run);
+            if (step.CallbackStatus == status)
+            {
+                return run;   // a redelivered report: already recorded, nothing to do
+            }
+
+            if (step.CallbackStatus != null)
+            {
+                throw new InvalidOperationException($"Delivery '{deliveryId}' already reported {step.CallbackStatus}.");
+            }
+        }
+
+        // Durable before it changes the run, like every other SOAR decision.
+        await _ledger.AppendEntryAsync(AuditEntry("SOAR.CALLBACK", "automation",
+            $"run={LogText.Sanitize(runId)} delivery={LogText.Sanitize(deliveryId)} status={status} detail=\"{detail}\""), CancellationToken.None).ConfigureAwait(false);
+
+        lock (_lock)
+        {
+            var step = FindDelivery(runId, deliveryId, out var current);
+            if (step.CallbackStatus != null)
+            {
+                return step.CallbackStatus == status ? current : throw new InvalidOperationException($"Delivery '{deliveryId}' already reported {step.CallbackStatus}.");
+            }
+
+            var results = current.Results.Select(r => r.DeliveryId == deliveryId
+                ? r with { CallbackStatus = status, CallbackDetail = detail, Succeeded = status == "succeeded" }
+                : r).ToList();
+            bool finished = current.Status is SoarRunStatuses.Completed or SoarRunStatuses.Failed;
+            var updated = current with
+            {
+                Results = results,
+                Status = finished ? (results.All(r => r.Succeeded) ? SoarRunStatuses.Completed : SoarRunStatuses.Failed) : current.Status
+            };
+            _runs[runId] = updated;
+            return updated;
+        }
+    }
+
+    /// <summary>The run's step for a delivery id. Caller holds <see cref="_lock"/>.</summary>
+    private SoarStepResultDto FindDelivery(string runId, string deliveryId, out SoarRunDto run)
+    {
+        if (!_runs.TryGetValue(runId, out run!))
+        {
+            throw new KeyNotFoundException($"SOAR run '{runId}' was not found.");
+        }
+
+        return run.Results.FirstOrDefault(r => r.DeliveryId == deliveryId)
+            ?? throw new KeyNotFoundException($"SOAR run '{runId}' has no delivery '{deliveryId}'.");
     }
 
     /// <summary>Escalates runs still awaiting approval past their SLA, once each; returns how many were escalated.</summary>

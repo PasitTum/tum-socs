@@ -45,10 +45,12 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
     private sealed class Webhook : HttpMessageHandler
     {
         public List<string> Bodies { get; } = new();
+        public List<Dictionary<string, string>> Headers { get; } = new();
         public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Bodies.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
+            Headers.Add(request.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value), StringComparer.OrdinalIgnoreCase));
             return new HttpResponseMessage(Status);
         }
     }
@@ -151,12 +153,12 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         }
     }
 
-    private (SoarPlaybookService Soar, SoarTriggerDispatcher Dispatcher, Recorder Channels, Webhook Hook, Clock Clock) Build(string? dir = null, ITamperProofLogStorage? ledger = null)
+    private (SoarPlaybookService Soar, SoarTriggerDispatcher Dispatcher, Recorder Channels, Webhook Hook, Clock Clock) Build(string? dir = null, ITamperProofLogStorage? ledger = null, string? signingKey = null)
     {
         var hook = new Webhook();
         var clock = new Clock(T0);
         var soar = new SoarPlaybookService(ledger ?? _app!.Services.GetRequiredService<ITamperProofLogStorage>(), new Factory(hook),
-            Options.Create(new SiemServerOptions { StorageDirectory = dir ?? Path.Combine(_dir, Guid.NewGuid().ToString("N")) }), NullLogger<SoarPlaybookService>.Instance, clock);
+            Options.Create(new SiemServerOptions { StorageDirectory = dir ?? Path.Combine(_dir, Guid.NewGuid().ToString("N")), SoarWebhookSigningKey = signingKey }), NullLogger<SoarPlaybookService>.Instance, clock);
         var channels = new Recorder();
         return (soar, new SoarTriggerDispatcher(channels, soar, NullLogger<SoarTriggerDispatcher>.Instance), channels, hook, clock);
     }
@@ -425,5 +427,124 @@ public sealed class SoarPlaybookTests : IAsyncLifetime
         Assert.Equal(SoarRunStatuses.Completed, done.Status);
         Assert.True(done.Escalated);
         Assert.True(soar.GetRuns()[0].Escalated);
+    }
+
+    private const string Key = "soar-webhook-signing-key-0123456789abcdef";
+
+    private async Task<(SoarPlaybookService Soar, SoarRunDto Run, Webhook Hook, Clock Clock)> ApprovedRunAsync(string? signingKey = Key)
+    {
+        var (soar, dispatcher, _, hook, clock) = Build(signingKey: signingKey);
+        soar.UpsertPlaybook(Containment, "admin");
+        await dispatcher.DispatchAlertAsync(SqliAlert());
+        var run = await soar.ApproveAsync(soar.GetRuns()[0].Id, "analyst", "Confirmed SQLi in WAF logs");
+        return (soar, run, hook, clock);
+    }
+
+    private static (string Timestamp, string Signature, string Body) Report(Clock clock, string deliveryId, string status, string key = Key, int skewSeconds = 0)
+    {
+        long ts = clock.Now.AddSeconds(skewSeconds).ToUnixTimeSeconds();
+        string body = $"{{\"deliveryId\":\"{deliveryId}\",\"status\":\"{status}\",\"detail\":\"EDR ticket 42\"}}";
+        return (ts.ToString(System.Globalization.CultureInfo.InvariantCulture), SoarPlaybookService.Sign(key, ts, body), body);
+    }
+
+    [Fact]
+    public async Task Signed_Webhooks_Carry_A_Verifiable_Signature_And_A_Stable_Idempotency_Key()
+    {
+        var (_, run, hook, clock) = await ApprovedRunAsync();
+
+        Assert.Equal(2, hook.Bodies.Count);
+        for (int i = 0; i < 2; i++)
+        {
+            var headers = hook.Headers[i];
+            Assert.Equal($"{run.Id}.{i}", headers["Idempotency-Key"]);
+            Assert.Equal($"{run.Id}.{i}", headers[SoarHeaders.Delivery]);
+            Assert.Equal(clock.Now.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture), headers[SoarHeaders.Timestamp]);
+            // The receiver recomputes the HMAC over exactly the bytes it received.
+            Assert.Equal(SoarPlaybookService.Sign(Key, clock.Now.ToUnixTimeSeconds(), hook.Bodies[i]), headers[SoarHeaders.Signature]);
+            Assert.Contains($"\"deliveryId\":\"{run.Id}.{i}\"", hook.Bodies[i], StringComparison.Ordinal);
+            Assert.Contains($"\"callbackPath\":\"/api/soar/runs/{run.Id}/callback\"", hook.Bodies[i], StringComparison.Ordinal);
+        }
+
+        Assert.Equal([$"{run.Id}.0", $"{run.Id}.1"], run.Results.Select(r => r.DeliveryId!).ToArray());
+    }
+
+    [Fact]
+    public void The_Signature_Wire_Format_Matches_The_Documented_Node_And_Python_Recipe()
+        // Same vector as docs/features/INCIDENT_MANAGEMENT.md: HMAC-SHA256(key, "{timestamp}.{body}"), lowercase hex.
+        => Assert.Equal("sha256=87ec9fabc48ba6199a9dba81b4c29e0524825710ba232817eeab02cd5cbff85c",
+            SoarPlaybookService.Sign(Key, 1796220000, "{\"deliveryId\":\"r1.0\",\"status\":\"succeeded\"}"));
+
+    [Fact]
+    public async Task Without_A_Key_Webhooks_Are_Unsigned_And_Callbacks_Are_Refused()
+    {
+        var (soar, run, hook, clock) = await ApprovedRunAsync(signingKey: null);
+        Assert.False(hook.Headers[0].ContainsKey(SoarHeaders.Signature));
+        Assert.Equal($"{run.Id}.0", hook.Headers[0]["Idempotency-Key"]);   // still idempotent
+
+        var (ts, sig, body) = Report(clock, $"{run.Id}.0", "succeeded");
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => soar.RecordCallbackAsync(run.Id, ts, sig, body));
+        Assert.Throws<ArgumentException>(() => Build(signingKey: "too-short"));
+    }
+
+    [Fact]
+    public async Task A_Signed_Callback_Is_Recorded_In_Worm_Once_And_A_Reported_Failure_Fails_The_Run()
+    {
+        var (soar, run, _, clock) = await ApprovedRunAsync();
+        Assert.Equal(SoarRunStatuses.Completed, run.Status);
+
+        var ok = Report(clock, $"{run.Id}.0", "succeeded");
+        var after = await soar.RecordCallbackAsync(run.Id, ok.Timestamp, ok.Signature, ok.Body);
+        Assert.Equal("succeeded", after.Results[0].CallbackStatus);
+        Assert.Equal("EDR ticket 42", after.Results[0].CallbackDetail);
+        Assert.Equal(SoarRunStatuses.Completed, after.Status);
+
+        await soar.RecordCallbackAsync(run.Id, ok.Timestamp, ok.Signature, ok.Body);   // redelivered: no second record
+        var ledger = await _app!.Services.GetRequiredService<ITamperProofLogStorage>().GetRecentEntriesAsync(200);
+        Assert.Single(ledger, e => e.EventName == "SOAR.CALLBACK" && e.PayloadSanitized.Contains($"delivery={run.Id}.0", StringComparison.Ordinal));
+
+        var contradiction = Report(clock, $"{run.Id}.0", "failed");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => soar.RecordCallbackAsync(run.Id, contradiction.Timestamp, contradiction.Signature, contradiction.Body));
+
+        // The automation later reports that the second action failed: the run is no longer a success.
+        var failed = Report(clock, $"{run.Id}.1", "failed");
+        var final = await soar.RecordCallbackAsync(run.Id, failed.Timestamp, failed.Signature, failed.Body);
+        Assert.False(final.Results[1].Succeeded);
+        Assert.Equal(SoarRunStatuses.Failed, final.Status);
+    }
+
+    [Fact]
+    public async Task Forged_Stale_Malformed_Or_Unknown_Callbacks_Are_Rejected_Without_A_Record()
+    {
+        var (soar, run, _, clock) = await ApprovedRunAsync();
+        var good = Report(clock, $"{run.Id}.0", "succeeded");
+
+        var forged = Report(clock, $"{run.Id}.0", "succeeded", key: "another-key-that-is-long-enough-0123456789");
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => soar.RecordCallbackAsync(run.Id, forged.Timestamp, forged.Signature, forged.Body));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => soar.RecordCallbackAsync(run.Id, good.Timestamp, good.Signature, good.Body.Replace("succeeded", "failed")));   // body changed after signing
+        var stale = Report(clock, $"{run.Id}.0", "succeeded", skewSeconds: -(SoarPlaybookService.CallbackMaxAgeSeconds + 1));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => soar.RecordCallbackAsync(run.Id, stale.Timestamp, stale.Signature, stale.Body));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => soar.RecordCallbackAsync(run.Id, null, good.Signature, good.Body));
+
+        var unknown = Report(clock, $"{run.Id}.9", "succeeded");
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => soar.RecordCallbackAsync(run.Id, unknown.Timestamp, unknown.Signature, unknown.Body));
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => soar.RecordCallbackAsync("no-such-run", good.Timestamp, good.Signature, good.Body));
+        var badStatus = Report(clock, $"{run.Id}.0", "maybe");
+        await Assert.ThrowsAsync<ArgumentException>(() => soar.RecordCallbackAsync(run.Id, badStatus.Timestamp, badStatus.Signature, badStatus.Body));
+
+        var ledger = await _app!.Services.GetRequiredService<ITamperProofLogStorage>().GetRecentEntriesAsync(200);
+        Assert.DoesNotContain(ledger, e => e.EventName == "SOAR.CALLBACK" && e.PayloadSanitized.Contains(run.Id, StringComparison.Ordinal));
+        Assert.Null(soar.GetRuns().Single(r => r.Id == run.Id).Results[0].CallbackStatus);
+    }
+
+    [Fact]
+    public async Task The_Callback_Endpoint_Takes_No_User_Token_But_Refuses_An_Unsigned_Request()
+    {
+        using var client = new HttpClient { BaseAddress = new Uri(_app!.Urls.First()) };
+        var response = await client.PostAsync("/api/soar/runs/run-1/callback",
+            new StringContent("{\"deliveryId\":\"run-1.0\",\"status\":\"succeeded\"}", System.Text.Encoding.UTF8, "application/json"));
+
+        // 401 from the signature check (this host has no signing key), not from the bearer-token policy.
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Contains("SoarWebhookSigningKey", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
     }
 }
