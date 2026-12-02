@@ -8,11 +8,13 @@
 #   tum_ingestor   INSERT/SELECT on the SIEM database only (for the ingestion path).
 #   tum_hunter_ro  read-only hunting: readonly=1, 15 s per query, 5M rows read, 2 GiB, 2 concurrent queries, and a
 #                  per-minute quota, so a runaway or hostile hunt cannot starve ingestion or replication.
-# A user is created only when its password variable is set.
+# A user is created only when its password variable is set. Re-running it is safe and brings an existing volume up
+# to date: passwords and profiles follow the current variables. CLICKHOUSE_HOST (default localhost) lets a one-shot
+# container run it against the server, so it is applied on every start, not only on a fresh volume.
 set -eu
 
 DB="${CLICKHOUSE_DB:-tum_siem}"
-q() { clickhouse client --user "${CLICKHOUSE_USER:-default}" --password "${CLICKHOUSE_PASSWORD:-}" --multiquery --query "$1"; }
+q() { clickhouse client --host "${CLICKHOUSE_HOST:-localhost}" --user "${CLICKHOUSE_USER:-default}" --password "${CLICKHOUSE_PASSWORD:-}" --multiquery --query "$1"; }
 # A password goes into a single-quoted SQL literal: refuse the two characters that could end or escape it.
 lit() {
   case "$1" in
@@ -36,11 +38,13 @@ q "CREATE QUOTA IF NOT EXISTS tum_hunter_ro_quota FOR INTERVAL 1 minute MAX quer
 
 if [ -n "${CLICKHOUSE_HUNTER_PASSWORD:-}" ]; then
   q "CREATE USER IF NOT EXISTS tum_hunter_ro IDENTIFIED WITH sha256_password BY $(lit "$CLICKHOUSE_HUNTER_PASSWORD") SETTINGS PROFILE 'tum_hunter_ro_profile';"
+  q "ALTER USER tum_hunter_ro IDENTIFIED WITH sha256_password BY $(lit "$CLICKHOUSE_HUNTER_PASSWORD") SETTINGS PROFILE 'tum_hunter_ro_profile';"   # a changed password applies
   q "GRANT SELECT ON ${DB}.* TO tum_hunter_ro;"
   q "ALTER QUOTA tum_hunter_ro_quota TO tum_hunter_ro;"
 fi
 
 if [ -n "${CLICKHOUSE_INGESTOR_PASSWORD:-}" ]; then
   q "CREATE USER IF NOT EXISTS tum_ingestor IDENTIFIED WITH sha256_password BY $(lit "$CLICKHOUSE_INGESTOR_PASSWORD");"
+  q "ALTER USER tum_ingestor IDENTIFIED WITH sha256_password BY $(lit "$CLICKHOUSE_INGESTOR_PASSWORD");"
   q "GRANT INSERT, SELECT ON ${DB}.* TO tum_ingestor;"
 fi
