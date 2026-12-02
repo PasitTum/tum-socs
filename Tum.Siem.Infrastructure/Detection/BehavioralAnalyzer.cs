@@ -67,7 +67,13 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
     private readonly object _lock = new();
     private readonly TimeProvider _time;
 
-    public BehavioralAnalyzer(TimeProvider? timeProvider = null) => _time = timeProvider ?? TimeProvider.System;
+    private readonly ProcessLineageTracker? _lineage;
+
+    public BehavioralAnalyzer(TimeProvider? timeProvider = null, ProcessLineageTracker? lineage = null)
+    {
+        _time = timeProvider ?? TimeProvider.System;
+        _lineage = lineage;
+    }
 
     public IReadOnlyList<BehavioralFinding> Observe(TumLogEntry entry)
     {
@@ -104,7 +110,7 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
         lock (_lock)
         {
             var state = StateFor(source, at);
-            state.LastSeen = at;
+            state.LastSeen = now;   // observation time: a backfilled event must not make an active source look idle to eviction
 
             state.Recent.Enqueue(at);
             while (state.Recent.Count > CadenceWindow)
@@ -135,6 +141,11 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
             {
                 findings.Add(slow);
             }
+        }
+
+        if (_lineage?.Observe(entry) is { } chain)
+        {
+            findings.Add(chain);
         }
 
         return findings;

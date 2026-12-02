@@ -50,7 +50,7 @@ public sealed class SyslogListenerService : BackgroundService
     private X509Certificate2? _tlsCertificate;
     private X509Certificate2Collection? _tlsIntermediates;
     private SslStreamCertificateContext? _tlsContext;
-    private X509Certificate2Collection? _clientCaRoots;
+    private ClientCertificateTrust? _clientTrust;
     private long _droppedMessages;
     private long _ingestedMessages;
 
@@ -164,17 +164,12 @@ public sealed class SyslogListenerService : BackgroundService
             _tlsContext = SslStreamCertificateContext.Create(_tlsCertificate, _tlsIntermediates, offline: true);
             if (!string.IsNullOrWhiteSpace(_options.TlsClientCaPath))
             {
-                if (!File.Exists(_options.TlsClientCaPath))
-                {
-                    throw new InvalidOperationException("Siem:Syslog:TlsClientCaPath does not point to an existing CA file.");
-                }
-
-                _clientCaRoots = new X509Certificate2Collection();
-                _clientCaRoots.ImportFromPemFile(_options.TlsClientCaPath);
-                if (_clientCaRoots.Count == 0)
-                {
-                    throw new InvalidOperationException("Siem:Syslog:TlsClientCaPath contains no certificates.");
-                }
+                // Throws on a missing or invalid CA/CRL file: start-up fails rather than accepting unchecked senders.
+                _clientTrust = new ClientCertificateTrust(_options.TlsClientCaPath, _options.TlsClientCrlPath, _logger);
+            }
+            else if (!string.IsNullOrWhiteSpace(_options.TlsClientCrlPath))
+            {
+                throw new InvalidOperationException("Siem:Syslog:TlsClientCrlPath requires Siem:Syslog:TlsClientCaPath (mutual TLS).");
             }
             _tls = new TcpListener(address, tlsPort);
             _tls.Start();
@@ -360,6 +355,7 @@ public sealed class SyslogListenerService : BackgroundService
             // RFC 5425: TLS 1.2+ wrapping the same octet-counted framing. The handshake gets the idle budget, so a
             // client that connects and never completes it cannot hold a connection slot.
             tls = new SslStream(network, leaveInnerStreamOpen: false);
+            var trust = _clientTrust?.Current();   // one view of the CA/CRL files for this whole handshake
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             handshake.CancelAfter(idleTimeout);
             try
@@ -369,10 +365,10 @@ public sealed class SyslogListenerService : BackgroundService
                     ServerCertificateContext = tlsContext,
                     // SslStream builds the peer chain itself before our callback: never let that fetch issuers named in an
                     // unauthenticated client's certificate (AIA caIssuers URIs would be an SSRF primitive).
-                    CertificateChainPolicy = _clientCaRoots == null ? null : ClientChainPolicy(),
+                    CertificateChainPolicy = trust == null ? null : ClientChainPolicy(trust.Roots),
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                    ClientCertificateRequired = _clientCaRoots != null,
-                    RemoteCertificateValidationCallback = _clientCaRoots == null ? null : ValidateClientCertificate
+                    ClientCertificateRequired = trust != null,
+                    RemoteCertificateValidationCallback = trust == null ? null : (_, certificate, chain, _) => ValidateClientCertificate(trust, peer, certificate, chain)
                 }, handshake.Token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is AuthenticationException or IOException or OperationCanceledException)
@@ -522,15 +518,17 @@ public sealed class SyslogListenerService : BackgroundService
     private const string ClientAuthEku = "1.3.6.1.5.5.7.3.2";
 
     /// <summary>Configured CA roots only, offline: no issuer downloads, no machine trust store.</summary>
-    private X509ChainPolicy ClientChainPolicy()
+    private static X509ChainPolicy ClientChainPolicy(X509Certificate2Collection roots)
     {
         var policy = new X509ChainPolicy
         {
             TrustMode = X509ChainTrustMode.CustomRootTrust,
-            RevocationMode = X509RevocationMode.NoCheck, // ponytail: no CRL/OCSP; add when a CA publishes one
+            // Platform revocation stays off: it would fetch CRL/OCSP URLs named in an unauthenticated client's certificate.
+            // Revocation is checked offline against Siem:Syslog:TlsClientCrlPath (ClientCertificateTrust) instead.
+            RevocationMode = X509RevocationMode.NoCheck,
             DisableCertificateDownloads = true
         };
-        policy.CustomTrustStore.AddRange(_clientCaRoots!);
+        policy.CustomTrustStore.AddRange(roots);
         policy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid(ClientAuthEku));
         return policy;
     }
@@ -539,9 +537,9 @@ public sealed class SyslogListenerService : BackgroundService
     /// Mutual TLS: the sender's certificate must chain to a configured CA (not the machine trust store) and carry an
     /// explicit clientAuth EKU. Intermediates the sender presented are used for path building but never trusted as roots.
     /// </summary>
-    private bool ValidateClientCertificate(object sender, X509Certificate? certificate, X509Chain? presentedChain, SslPolicyErrors errors)
+    private bool ValidateClientCertificate(ClientCertificateTrust.Snapshot trust, IPAddress peer, X509Certificate? certificate, X509Chain? presentedChain)
     {
-        if (certificate == null || _clientCaRoots == null)
+        if (certificate == null)
         {
             return false;
         }
@@ -552,7 +550,7 @@ public sealed class SyslogListenerService : BackgroundService
             return false;
         }
 
-        using var chain = new X509Chain { ChainPolicy = ClientChainPolicy() };
+        using var chain = new X509Chain { ChainPolicy = ClientChainPolicy(trust.Roots) };
         if (presentedChain != null)
         {
             chain.ChainPolicy.ExtraStore.AddRange(presentedChain.ChainPolicy.ExtraStore);
@@ -565,7 +563,20 @@ public sealed class SyslogListenerService : BackgroundService
             }
         }
 
-        return chain.Build(client);
+        if (!chain.Build(client))
+        {
+            return false;
+        }
+
+        // ChainElements[1] is the certificate whose key verified the leaf (a root, or an intermediate the client sent).
+        var issuer = chain.ChainElements.Count > 1 ? chain.ChainElements[1].Certificate : client;
+        if (!trust.IsAllowed(client, issuer, DateTimeOffset.UtcNow, out string reason))
+        {
+            _logger.LogWarning("Syslog TLS client {Peer} ({Subject}) rejected: {Reason}", peer, client.Subject, reason);
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>A certificate without an EKU extension is "unrestricted" to chain policy; require clientAuth explicitly.</summary>

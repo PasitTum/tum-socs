@@ -16,6 +16,7 @@ using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Authorization;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Application.Contracts.Persistence;
+using Tum.Siem.Infrastructure.Serialization;
 
 using Tum.Trust.Security.Infrastructure.Logging;
 namespace Tum.Siem.Infrastructure.Identity;
@@ -25,11 +26,11 @@ namespace Tum.Siem.Infrastructure.Identity;
 /// </summary>
 public sealed record AuthBootstrapUser
 {
-    public string Username { get; init; } = string.Empty;
-    public string Password { get; init; } = string.Empty;
-    public string FullName { get; init; } = string.Empty;
-    public string Role { get; init; } = string.Empty;
-    public string Department { get; init; } = string.Empty;
+    public string Username { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+    public string FullName { get; set; } = string.Empty;
+    public string Role { get; set; } = string.Empty;
+    public string Department { get; set; } = string.Empty;
     public IReadOnlyList<string>? Permissions { get; init; }
 }
 
@@ -93,23 +94,23 @@ public sealed class AuthService : IAuthService, IDisposable
         DateTimeOffset UpdatedAtUtc,
         string TenantId = TenantIds.Default);
 
-    private sealed record PersistedUserRecord
+    internal sealed record PersistedUserRecord
     {
         public int SchemaVersion { get; init; }
-        public string Username { get; init; } = string.Empty;
-        public string SaltBase64 { get; init; } = string.Empty;
-        public string PasswordHashBase64 { get; init; } = string.Empty;
-        public string FullName { get; init; } = string.Empty;
-        public string Role { get; init; } = string.Empty;
-        public string Department { get; init; } = string.Empty;
-        public string? TenantId { get; init; }
-        public bool IsActive { get; init; } = true;
+        public string Username { get; set; } = string.Empty;
+        public string SaltBase64 { get; set; } = string.Empty;
+        public string PasswordHashBase64 { get; set; } = string.Empty;
+        public string FullName { get; set; } = string.Empty;
+        public string Role { get; set; } = string.Empty;
+        public string Department { get; set; } = string.Empty;
+        public string? TenantId { get; set; }
+        public bool IsActive { get; set; } = true;
         public List<string>? Permissions { get; init; }
         public DateTimeOffset CreatedAtUtc { get; init; }
         public DateTimeOffset UpdatedAtUtc { get; init; }
     }
 
-    private sealed record TokenPayload(
+    internal sealed record TokenPayload(
         string Username,
         string FullName,
         string Role,
@@ -136,11 +137,11 @@ public sealed class AuthService : IAuthService, IDisposable
         DateTimeOffset CreatedAtUtc,
         DateTimeOffset UpdatedAtUtc);
 
-    private sealed record PersistedGroupRecord
+    internal sealed record PersistedGroupRecord
     {
-        public string GroupId { get; init; } = string.Empty;
-        public string Name { get; init; } = string.Empty;
-        public string Description { get; init; } = string.Empty;
+        public string GroupId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Description { get; set; } = string.Empty;
         public List<string>? Permissions { get; init; }
         public List<string>? MemberUsernames { get; init; }
         public DateTimeOffset CreatedAtUtc { get; init; }
@@ -715,7 +716,7 @@ public sealed class AuthService : IAuthService, IDisposable
         try
         {
             string json = File.ReadAllText(_registryFilePath, Encoding.UTF8);
-            var persisted = JsonSerializer.Deserialize<List<PersistedUserRecord>>(json, RegistryJsonOptions);
+            var persisted = AotJson.Deserialize<List<PersistedUserRecord>>(json, RegistryJsonOptions);
             if (persisted == null)
             {
                 loadFailed = true;
@@ -788,7 +789,7 @@ public sealed class AuthService : IAuthService, IDisposable
         return records;
     }
 
-    private string Fingerprint(UserRecord user) => JsonSerializer.Serialize(ToPersisted(user), RegistryJsonOptions);
+    private string Fingerprint(UserRecord user) => AotJson.Serialize(ToPersisted(user), RegistryJsonOptions);
 
     private void RememberSyncedUsersLocked(IEnumerable<UserRecord> users)
     {
@@ -971,7 +972,7 @@ public sealed class AuthService : IAuthService, IDisposable
         string tempPath = $"{_registryFilePath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(snapshot, RegistryJsonOptions));
+            byte[] bytes = Encoding.UTF8.GetBytes(AotJson.Serialize(snapshot, RegistryJsonOptions));
             WriteTempFileDurably(tempPath, bytes);
             File.Move(tempPath, _registryFilePath, overwrite: true);
             RememberSyncedUsersLocked(_users.Values);
@@ -1011,8 +1012,8 @@ public sealed class AuthService : IAuthService, IDisposable
 
         using FileStream? registryLock = _registryLockHeld ? null : AcquireRegistryLock();
         MergeRegistryChangesLocked();
-        byte[] usersBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(BuildUsersSnapshotLocked(), RegistryJsonOptions));
-        byte[] groupsBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(BuildGroupsSnapshotLocked(), RegistryJsonOptions));
+        byte[] usersBytes = Encoding.UTF8.GetBytes(AotJson.Serialize(BuildUsersSnapshotLocked(), RegistryJsonOptions));
+        byte[] groupsBytes = Encoding.UTF8.GetBytes(AotJson.Serialize(BuildGroupsSnapshotLocked(), RegistryJsonOptions));
         string writtenGroupsHash = Convert.ToHexString(SHA256.HashData(groupsBytes)).ToLowerInvariant();
 
         string usersTemp = $"{_registryFilePath}.{Guid.NewGuid():N}.tmp";
@@ -2741,7 +2742,7 @@ public sealed class AuthService : IAuthService, IDisposable
             return;
         }
 
-        var persisted = JsonSerializer.Deserialize<List<PersistedGroupRecord>>(json, RegistryJsonOptions);
+        var persisted = AotJson.Deserialize<List<PersistedGroupRecord>>(json, RegistryJsonOptions);
         if (persisted == null)
         {
             return;
@@ -2806,7 +2807,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
     private void PersistGroupsLocked(string? actorUsername)
     {
-        string json = JsonSerializer.Serialize(BuildGroupsSnapshotLocked(), RegistryJsonOptions);
+        string json = AotJson.Serialize(BuildGroupsSnapshotLocked(), RegistryJsonOptions);
 
         if (_controlPlaneStore != null)
         {
@@ -2863,7 +2864,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 return null;
             }
 
-            var payload = JsonSerializer.Deserialize<TokenPayload>(payloadBytes);
+            var payload = AotJson.Deserialize<TokenPayload>(payloadBytes);
             if (payload == null ||
                 string.IsNullOrWhiteSpace(payload.Username) ||
                 string.IsNullOrWhiteSpace(payload.Jti) ||
@@ -2894,7 +2895,7 @@ public sealed class AuthService : IAuthService, IDisposable
             Exp: nowUnix + _tokenLifetimeSeconds,
             Aid: profile.AccountId);
 
-        byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
+        byte[] payloadBytes = AotJson.SerializeToUtf8Bytes(payload);
         using var hmac = new HMACSHA256(_tokenSigningSecret);
         byte[] signatureBytes = hmac.ComputeHash(payloadBytes);
 

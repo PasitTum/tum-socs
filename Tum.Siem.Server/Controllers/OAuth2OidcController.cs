@@ -8,6 +8,7 @@ using System.Linq;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using Tum.Siem.Server.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -235,7 +236,7 @@ public sealed class OAuth2OidcController : ControllerBase
 
         try
         {
-            var jsonRequest = await JsonSerializer.DeserializeAsync<OAuth2TokenRequest>(
+            var jsonRequest = await ServerAotJson.DeserializeAsync<OAuth2TokenRequest>(
                 Request.Body,
                 RequestJsonOptions,
                 cancellationToken).ConfigureAwait(false);
@@ -275,7 +276,7 @@ public sealed class OAuth2OidcController : ControllerBase
 
         try
         {
-            return await JsonSerializer.DeserializeAsync<OAuth2RevokeRequest>(
+            return await ServerAotJson.DeserializeAsync<OAuth2RevokeRequest>(
                 Request.Body,
                 RequestJsonOptions,
                 cancellationToken).ConfigureAwait(false);
