@@ -141,6 +141,11 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 QueryField.LogId => e => e.LogId,
                 QueryField.Payload => e => e.PayloadSanitized,
                 QueryField.StatusCode => _ => null,
+                QueryField.ParentImage => e => TumLogAttributes.Get(e, TumLogAttributes.ParentImage),
+                QueryField.Image => e => TumLogAttributes.Get(e, TumLogAttributes.Image),
+                QueryField.DestinationIp => e => TumLogAttributes.Get(e, TumLogAttributes.DestinationIp),
+                QueryField.DestinationPort => e => TumLogAttributes.Get(e, TumLogAttributes.DestinationPort),
+                QueryField.BytesReceived => e => TumLogAttributes.Get(e, TumLogAttributes.BytesReceived),
                 _ => throw new ArgumentOutOfRangeException(nameof(node))
             };
 

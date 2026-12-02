@@ -66,7 +66,7 @@ All repository documentation is organized into six cohesive domains (retaining m
 
 ### 05 — SIEM Product Documentation
 - `docs/features/LOG_INGESTION.md` — `TumRingBufferIngestor`, HTTP ingestion, `AgentIngestController`, `SyslogListenerService` (UDP RFC 5426 / TCP RFC 6587), and `SmartSamplingGovernor`.
-- `docs/features/DETECTION_ENGINE.md` — `SigmaRuleEngine`, `DynamicRiskEngine`, Wave B `ThreatHuntingService` (14-tactic MITRE ATT&CK), and Wave A/C posture/cloud/FIM monitors.
+- `docs/features/DETECTION_ENGINE.md` — `SigmaRuleEngine`, `DynamicRiskEngine`, Wave B `ThreatHuntingService` (15-tactic MITRE ATT&CK), and Wave A/C posture/cloud/FIM monitors.
 - `docs/features/INCIDENT_MANAGEMENT.md` — `IncidentManagementService` lifecycle (`open` → `investigating` → `contained` → `resolved` / `false_positive`) and persistence (`PostgreSQL` / atomic JSON).
 - `docs/features/LOG_PARSING.md` — `LogDecoderPipeline` (Syslog RFC, Nginx, OpenSSH, Firewall, Windows Event XML) and `TumPiiSanitizer` / `OutboundLeakDetector`.
 - `docs/features/SIGMA_INTEGRATION.md` — Baseline 22 rules (`rules/`, including Sigma v2 correlation), custom rule upload/toggle persistence, and dry-run sandbox (`POST /api/sigma/rules/test`).

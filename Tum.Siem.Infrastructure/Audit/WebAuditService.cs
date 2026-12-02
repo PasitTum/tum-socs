@@ -20,6 +20,7 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Audit;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Audit;
 
@@ -240,7 +241,7 @@ public sealed class WebAuditService : IWebAuditService
 
         if (string.Equals(format?.Trim(), "json", StringComparison.OrdinalIgnoreCase))
         {
-            return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(rows, ExportJsonOptions));
+            return Encoding.UTF8.GetBytes(AotJson.Serialize(rows, ExportJsonOptions));
         }
 
         var sb = new StringBuilder();
@@ -361,7 +362,7 @@ public sealed class WebAuditService : IWebAuditService
                     continue;
                 }
 
-                var rec = JsonSerializer.Deserialize<WebAuditEventRecord>(line, JsonLineOptions);
+                var rec = AotJson.Deserialize<WebAuditEventRecord>(line, JsonLineOptions);
                 if (rec == null)
                 {
                     continue;
@@ -393,7 +394,7 @@ public sealed class WebAuditService : IWebAuditService
 
     private void AppendJsonLineNoLock(WebAuditEventRecord record)
     {
-        string json = JsonSerializer.Serialize(record, JsonLineOptions);
+        string json = AotJson.Serialize(record, JsonLineOptions);
         byte[] bytes = Encoding.UTF8.GetBytes(json + "\n");
         using var fs = new FileStream(_auditFilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
         fs.Write(bytes, 0, bytes.Length);

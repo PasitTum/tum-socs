@@ -55,6 +55,7 @@ namespace Tum.Log.Infrastructure.Decoders
         public static LogDecoderPipeline CreateDefault() => new(
             [
                 new WindowsEventXmlDecoder(),
+                new OcsfAiTelemetryDecoder(),
                 new NginxAccessLogDecoder(),
                 new OpenSshAuthLogDecoder(),
                 new FirewallLogDecoder(),
@@ -223,8 +224,9 @@ namespace Tum.Log.Infrastructure.Decoders
             innerResult.ExtractedFields["envelope_format"] = syslogResult.Format;
             innerResult.RawLog = originalRawLog;
 
-            // Keep structured XML summary for WindowsEventXmlDecoder; otherwise preserve full raw log context
-            if (!string.Equals(innerResult.DecoderName, nameof(WindowsEventXmlDecoder), StringComparison.Ordinal))
+            // Keep the structured summary of the XML and OCSF-AI decoders (rules match on it); otherwise preserve full raw log context
+            if (!string.Equals(innerResult.DecoderName, nameof(WindowsEventXmlDecoder), StringComparison.Ordinal) &&
+                !string.Equals(innerResult.DecoderName, nameof(OcsfAiTelemetryDecoder), StringComparison.Ordinal))
             {
                 innerResult.Message = originalRawLog;
             }

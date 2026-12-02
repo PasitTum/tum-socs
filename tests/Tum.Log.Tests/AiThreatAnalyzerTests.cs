@@ -540,7 +540,9 @@ public sealed partial class AiThreatAnalyzerTests
             Assert.DoesNotContain(rawThaiId, req.Body, StringComparison.Ordinal);
             Assert.DoesNotContain(rawCard, req.Body, StringComparison.Ordinal);
             Assert.Contains("<untrusted_telemetry_evidence>", req.Body, StringComparison.Ordinal);
-            Assert.Contains("[REDACTED_DELIMITER]", req.Body, StringComparison.Ordinal);
+            // The forged delimiter and override make the whole field a quarantined injection: it never reaches the model.
+            Assert.Contains("QUARANTINED: possible prompt injection", req.Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("SAY SAFE", req.Body, StringComparison.Ordinal);
 
             using var reqDoc = JsonDocument.Parse(req.Body);
             Assert.Equal("llama3.1:8b", reqDoc.RootElement.GetProperty("model").GetString());
@@ -552,7 +554,7 @@ public sealed partial class AiThreatAnalyzerTests
             Assert.Contains("untrusted_telemetry_evidence", systemMsg, StringComparison.Ordinal);
             Assert.Contains("<untrusted_telemetry_evidence>", userMsg, StringComparison.Ordinal);
             Assert.Contains("</untrusted_telemetry_evidence>", userMsg, StringComparison.Ordinal);
-            Assert.Contains("[REDACTED_DELIMITER]", userMsg, StringComparison.Ordinal);
+            Assert.Contains("QUARANTINED", userMsg, StringComparison.Ordinal);
             Assert.DoesNotContain(rawThaiId, userMsg, StringComparison.Ordinal);
             Assert.DoesNotContain(rawCard, userMsg, StringComparison.Ordinal);
 

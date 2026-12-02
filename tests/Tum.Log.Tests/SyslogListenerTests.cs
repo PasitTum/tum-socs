@@ -692,6 +692,175 @@ namespace Tum.Trust.Security.Tests
             }
         }
 
+        /// <summary>A CA that may sign CRLs, and leaf client certificates it issues (PKCS#12 round-tripped for SslStream).</summary>
+        private sealed class CrlCa : IDisposable
+        {
+            private readonly AsymmetricAlgorithm _key;
+            public X509Certificate2 Certificate { get; }
+
+            public CrlCa(string name, bool ecdsa = false)
+            {
+                CertificateRequest request;
+                if (ecdsa)
+                {
+                    var ec = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                    _key = ec;
+                    request = new CertificateRequest($"CN={name}", ec, HashAlgorithmName.SHA256);
+                }
+                else
+                {
+                    var rsa = RSA.Create(2048);
+                    _key = rsa;
+                    request = new CertificateRequest($"CN={name}", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                }
+
+                request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+                request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+                request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+                Certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+            }
+
+            public X509Certificate2 Issue(string cn)
+            {
+                using var key = RSA.Create(2048);
+                var request = new CertificateRequest($"CN={cn}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }, false));
+                using var issued = _key is ECDsa ec
+                    ? request.Create(Certificate.SubjectName, X509SignatureGenerator.CreateForECDsa(ec), DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(30), RandomNumberGenerator.GetBytes(12))
+                    : request.Create(Certificate, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(30), RandomNumberGenerator.GetBytes(12));
+                return new X509Certificate2(issued.CopyWithPrivateKey(key).Export(X509ContentType.Pkcs12));
+            }
+
+            public byte[] Crl(DateTimeOffset nextUpdate, params X509Certificate2[] revoked)
+            {
+                var builder = new CertificateRevocationListBuilder();
+                foreach (var cert in revoked)
+                {
+                    builder.AddEntry(cert, DateTimeOffset.UtcNow.AddMinutes(-1));
+                }
+
+                return builder.Build(Certificate, System.Numerics.BigInteger.One, nextUpdate, HashAlgorithmName.SHA256,
+                    _key is RSA ? RSASignaturePadding.Pkcs1 : null, DateTimeOffset.UtcNow.AddMinutes(-2));
+            }
+
+            public void Dispose()
+            {
+                Certificate.Dispose();
+                _key.Dispose();
+            }
+        }
+
+        private static string Pem(byte[] crl) => new string(PemEncoding.Write("X509 CRL", crl));
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void A_Crl_Is_Parsed_And_Verified_Against_Its_Issuing_Ca(bool ecdsa)
+        {
+            using var ca = new CrlCa("Syslog CRL CA", ecdsa);
+            using var other = new CrlCa("Other CA");
+            using var revoked = ca.Issue("revoked-forwarder");
+            using var good = ca.Issue("good-forwarder");
+            byte[] crl = ca.Crl(DateTimeOffset.UtcNow.AddDays(1), revoked);
+            var roots = new X509Certificate2Collection { ca.Certificate };
+
+            var parsed = ClientCertificateTrust.ParseAndVerify(crl, roots);
+            var snapshot = new ClientCertificateTrust.Snapshot(roots, new Dictionary<string, ClientCertificateTrust.Crl> { [parsed.SignerKeyId] = parsed }, null);
+            Assert.False(snapshot.IsAllowed(revoked, ca.Certificate, DateTimeOffset.UtcNow, out string why));
+            Assert.Contains("revoked", why, StringComparison.Ordinal);
+            Assert.True(snapshot.IsAllowed(good, ca.Certificate, DateTimeOffset.UtcNow, out _));
+
+            // Past nextUpdate: fail closed. A leaf from an issuer without a CRL: fail closed.
+            Assert.False(snapshot.IsAllowed(good, ca.Certificate, DateTimeOffset.UtcNow.AddDays(2), out why));
+            Assert.Contains("expired", why, StringComparison.Ordinal);
+            using var foreign = other.Issue("foreign");
+            Assert.False(snapshot.IsAllowed(foreign, other.Certificate, DateTimeOffset.UtcNow, out why));
+            Assert.Contains("no CRL", why, StringComparison.Ordinal);
+
+            // A tampered CRL, or one signed by a CA that is not configured, does not load.
+            byte[] tampered = (byte[])crl.Clone();
+            tampered[^5] ^= 0x01;
+            Assert.ThrowsAny<CryptographicException>(() => ClientCertificateTrust.ParseAndVerify(tampered, roots));
+            Assert.ThrowsAny<CryptographicException>(() => ClientCertificateTrust.ParseAndVerify(other.Crl(DateTimeOffset.UtcNow.AddDays(1)), roots));
+        }
+
+        [Fact]
+        public async Task Mutual_Tls_Rejects_Revoked_Senders_And_Picks_Up_A_New_Crl_Without_A_Restart()
+        {
+            using var server = SelfSignedCertificate(out var serverKey);
+            using var _ = serverKey;
+            string pfx = WritePfx(server, "pfx-pass");
+            using var ca = new CrlCa("Syslog CRL CA");
+            using var revoked = ca.Issue("stolen-forwarder");
+            using var good = ca.Issue("forwarder01");
+            string caPath = Path.Combine(Path.GetTempPath(), "syslog_ca_" + Guid.NewGuid().ToString("N") + ".pem");
+            string crlPath = Path.Combine(Path.GetTempPath(), "syslog_crl_" + Guid.NewGuid().ToString("N") + ".pem");
+            File.WriteAllText(caPath, ca.Certificate.ExportCertificatePem());
+            File.WriteAllText(crlPath, Pem(ca.Crl(DateTimeOffset.UtcNow.AddDays(1), revoked)));
+
+            var (service, pipeline) = Create(o =>
+            {
+                o.UdpPort = null;
+                o.TcpPort = null;
+                o.TlsPort = 0;
+                o.TlsCertificatePath = pfx;
+                o.TlsCertificatePassword = "pfx-pass";
+                o.TlsClientCaPath = caPath;
+                o.TlsClientCrlPath = crlPath;
+            });
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                await TlsSendAsync(service.TlsEndpoint!, server, revoked, NoIp);
+                Assert.True(await TlsSendAsync(service.TlsEndpoint!, server, good, SshdWithIp));
+                var entry = Assert.Single(await pipeline.WaitForAsync(1));
+                Assert.Equal("203.0.113.9", entry.ClientIp);   // only the non-revoked sender got through
+
+                // Revoke the good sender too: the new CRL applies on the next handshake after the file changes.
+                File.WriteAllText(crlPath, Pem(ca.Crl(DateTimeOffset.UtcNow.AddDays(1), revoked, good)));
+                File.SetLastWriteTimeUtc(crlPath, DateTime.UtcNow.AddSeconds(5));
+                await Task.Delay(1200);   // reload check runs at most once a second
+                await TlsSendAsync(service.TlsEndpoint!, server, good, SshdWithIp);
+                await Task.Delay(300);
+                Assert.Single(pipeline.Entries);
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+                File.Delete(pfx);
+                File.Delete(caPath);
+                File.Delete(crlPath);
+            }
+        }
+
+        [Fact]
+        public async Task A_Crl_Path_Without_A_Client_Ca_Or_A_Bad_Crl_Fails_Start_Up()
+        {
+            using var server = SelfSignedCertificate(out var serverKey);
+            using var _ = serverKey;
+            string pfx = WritePfx(server, "pfx-pass");
+            using var ca = new CrlCa("Syslog CRL CA");
+            using var other = new CrlCa("Other CA");
+            string caPath = Path.Combine(Path.GetTempPath(), "syslog_ca_" + Guid.NewGuid().ToString("N") + ".pem");
+            string crlPath = Path.Combine(Path.GetTempPath(), "syslog_crl_" + Guid.NewGuid().ToString("N") + ".pem");
+            File.WriteAllText(caPath, ca.Certificate.ExportCertificatePem());
+            File.WriteAllText(crlPath, Pem(other.Crl(DateTimeOffset.UtcNow.AddDays(1))));   // signed by a CA we do not trust
+            try
+            {
+                var (noCa, _) = Create(o => { o.UdpPort = null; o.TcpPort = null; o.TlsPort = 0; o.TlsCertificatePath = pfx; o.TlsCertificatePassword = "pfx-pass"; o.TlsClientCrlPath = crlPath; });
+                await Assert.ThrowsAsync<InvalidOperationException>(() => noCa.StartAsync(CancellationToken.None));
+
+                var (badCrl, _) = Create(o => { o.UdpPort = null; o.TcpPort = null; o.TlsPort = 0; o.TlsCertificatePath = pfx; o.TlsCertificatePassword = "pfx-pass"; o.TlsClientCaPath = caPath; o.TlsClientCrlPath = crlPath; });
+                await Assert.ThrowsAnyAsync<CryptographicException>(() => badCrl.StartAsync(CancellationToken.None));
+            }
+            finally
+            {
+                File.Delete(pfx);
+                File.Delete(caPath);
+                File.Delete(crlPath);
+            }
+        }
+
         [Fact]
         public void ClientAuth_Eku_Must_Be_Explicit()
         {

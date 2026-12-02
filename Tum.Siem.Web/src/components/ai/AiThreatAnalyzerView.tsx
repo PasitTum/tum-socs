@@ -39,6 +39,7 @@ import type { UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
 import { hasPermission, PERMISSIONS } from '../../utils/permissions';
+import { ContainmentProposalCards } from './ContainmentProposalCards';
 
 interface AiThreatAnalyzerViewProps {
   lang: Language;
@@ -175,6 +176,7 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
   const isTh = lang === 'th';
   const canConfigureAi = hasPermission(user, PERMISSIONS.AI_CONFIGURE);
   const canWriteRules = hasPermission(user, PERMISSIONS.RULES_WRITE);
+  const canDecideContainment = hasPermission(user, PERMISSIONS.INCIDENTS_WRITE);
 
   const [subMode, setSubMode] = useState<SubMode>(() => {
     if (preselectedEvent || !canConfigureAi) return 'analyze';
@@ -1113,6 +1115,16 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                       )}
                     </div>
 
+                    {(analysisResult.quarantinedFields?.length ?? 0) > 0 && (
+                      <div role="status" className="dispatch-well px-3 py-2 text-xs border border-[var(--state-warning)] text-[var(--state-warning)]">
+                        <strong>{isTh ? 'กักกันข้อมูลที่อาจเป็น Prompt Injection' : 'Prompt-injection quarantine'}</strong>
+                        {': '}
+                        {isTh
+                          ? 'ฟิลด์เหล่านี้ไม่ถูกส่งให้โมเดล (บันทึกต้นฉบับใน WORM ไม่ถูกแก้ไข) '
+                          : 'these fields were withheld from the model (the sealed WORM record is unchanged): '}
+                        <span className="font-tabular break-all">{analysisResult.quarantinedFields!.join('; ')}</span>
+                      </div>
+                    )}
                     {analysisResult.hasUngroundedClaims && (
                       <div role="alert" className="dispatch-well px-3 py-2 text-xs border border-[var(--state-critical)] text-[var(--state-critical)]">
                         <strong>{isTh ? 'มีข้อกล่าวอ้างที่ไม่มีหลักฐานรองรับ' : 'Ungrounded Claim'}</strong>
@@ -1243,6 +1255,21 @@ export const AiThreatAnalyzerView: React.FC<AiThreatAnalyzerViewProps> = ({
                     )}
                   </div>
                 </div>
+
+                {(analysisResult.containmentProposals?.length ?? 0) > 0 && (
+                  <ContainmentProposalCards
+                    proposals={analysisResult.containmentProposals!}
+                    canDecide={canDecideContainment}
+                    isTh={isTh}
+                    onDecided={(updated) =>
+                      setAnalysisResult((prev) =>
+                        prev
+                          ? { ...prev, containmentProposals: prev.containmentProposals?.map((p) => (p.id === updated.id ? updated : p)) }
+                          : prev,
+                      )
+                    }
+                  />
+                )}
 
                 {/* Suggested Detection Rule YAML */}
                 {analysisResult.suggestedRuleYaml && analysisResult.suggestedRuleYaml.trim() !== '' && (

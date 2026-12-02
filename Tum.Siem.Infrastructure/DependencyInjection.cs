@@ -189,6 +189,9 @@ public static class DependencyInjection
         services.AddSingleton<ISigmaRuleLoaderService, SigmaRuleLoaderService>();
         services.AddSingleton<ISigmaBacktestService, SigmaBacktestService>();
         services.AddSingleton<IDigitalReceiptService, DigitalReceiptService>();
+        // ponytail: software key next to the ledger by default; point Siem:KeyCustody:KeyPath elsewhere or register an HSM IKeyCustody.
+        services.AddSingleton<IKeyCustody>(_ => new SoftwareKeyCustody(configuration["Siem:KeyCustody:KeyPath"] ?? Path.Combine(storageDirectory, "keys", "ledger-signing.p8")));
+        services.AddSingleton<ILedgerCheckpointService, LedgerCheckpointService>();
         services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
@@ -196,11 +199,17 @@ public static class DependencyInjection
         services.AddHttpClient(AiThreatAnalyzerService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
                 AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed));
+        services.AddHttpClient(SoarPlaybookService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddSingleton<SoarPlaybookService>();
+        services.AddSingleton<ISoarPlaybookService>(sp => sp.GetRequiredService<SoarPlaybookService>());
+        services.AddHostedService<SoarSlaMonitor>();
         services.AddHttpClient(OidcFederationService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddHttpClient(KevPrioritizerService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
+        services.AddSingleton<IPersonaReportService, PersonaReportService>();
         services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         var ec2Options = configuration.GetSection(AwsEc2FleetOptions.SectionName).Get<AwsEc2FleetOptions>() ?? new AwsEc2FleetOptions();
@@ -230,6 +239,8 @@ public static class DependencyInjection
         {
             services.AddSingleton<IInfraOrchestratorService>(_ => new InfraOrchestratorService());
         }
+        services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
+            sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -237,7 +248,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<IConfiguration>(),
             sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<IAlertDispatcher>()));
         services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
             sp.GetRequiredService<TumLogOptions>(),
             sp.GetRequiredService<IHttpClientFactory>(),
@@ -288,6 +300,7 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<EndpointDepthService>>(),
             sp.GetService<IEbpfFileTracingService>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IEvidenceCitationVerifier>(sp => new EvidenceCitationVerifier.Service(sp.GetRequiredService<ILogQueryStore>()));
         services.AddSingleton<IThreatHuntingService>(sp => new ThreatHuntingService(
             sp.GetRequiredService<ITamperProofLogStorage>(),
             sp.GetRequiredService<ISigmaRuleEngine>(),
@@ -303,7 +316,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IWebAuditService>(),
             sp.GetRequiredService<IEndpointDepthService>(),
             sp.GetService<TimeProvider>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<ITimeSyncStatus>()));
         services.AddSingleton<ICloudConnectorsService>(sp => new CloudConnectorsService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -311,6 +325,9 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<CloudConnectorsService>>(),
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<ProcessLineageTracker>();
+        services.AddSingleton<IdentityRiskScorer>();
+        services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
         services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
@@ -341,12 +358,15 @@ public static class DependencyInjection
         if (services.LastOrDefault(d => d.ServiceType == typeof(IAlertDispatcher)) is { } dispatcher)
         {
             services.Remove(dispatcher);
-            services.AddSingleton<IAlertDispatcher>(sp => new AlertStormShield(
+            services.AddSingleton(sp => new AlertStormShield(
                 (IAlertDispatcher)(dispatcher.ImplementationInstance
                     ?? dispatcher.ImplementationFactory?.Invoke(sp)
                     ?? ActivatorUtilities.CreateInstance(sp, dispatcher.ImplementationType!))));
+            // SOAR playbooks react to every alert after it went out through the shield.
+            services.AddSingleton<IAlertDispatcher>(sp => new SoarTriggerDispatcher(
+                sp.GetRequiredService<AlertStormShield>(), sp.GetRequiredService<SoarPlaybookService>(), sp.GetRequiredService<ILogger<SoarTriggerDispatcher>>()));
             services.AddHostedService(sp => new AlertStormFlusher(
-                sp.GetRequiredService<IAlertDispatcher>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
+                sp.GetRequiredService<AlertStormShield>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
         }
 
         return services;
