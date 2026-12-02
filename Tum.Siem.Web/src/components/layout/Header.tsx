@@ -20,6 +20,7 @@ import type { SystemStatus } from '../../types/siem';
 import type { UserProfile } from '../../types/auth';
 import { translations, type Language } from '../../i18n/translations';
 import { hasAnyPermission, hasPermission, PERMISSIONS } from '../../utils/permissions';
+import { ThemeSwitcher } from '../../theme/ThemeSwitcher';
 
 interface HeaderProps {
   activeTab: ActiveTab;
@@ -265,6 +266,11 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="hidden sm:inline">{isScanning ? t.btnScanning : t.btnScan}</span>
           </button>
         )}
+
+        {/* Theme (Dark / Light / High contrast / System) */}
+        <div className="hidden md:block">
+          <ThemeSwitcher lang={lang} compact />
+        </div>
 
         {/* Language Toggle */}
         <div className="flex items-center bg-[var(--bg-well)] border border-[var(--border-hairline)] rounded-[3px] p-0.5">

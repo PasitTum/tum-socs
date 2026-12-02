@@ -284,7 +284,7 @@ export const GuidedTour: React.FC<GuidedTourProps> = ({
           className="fixed rounded-[4px] border-2 border-[var(--accent-dispatch)] pointer-events-none transition-all duration-200"
           style={{
             ...highlightStyle,
-            boxShadow: '0 0 0 9999px rgba(10, 12, 15, 0.72)',
+            boxShadow: '0 0 0 9999px var(--overlay-scrim)',
           }}
         />
       ) : (
