@@ -85,9 +85,6 @@ public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCou
 
     public long TotalEntryCount => Current.TotalEntryCount;
 
-    public Task ResetGenesisForAdminPurgeAsync(CancellationToken cancellationToken = default)
-        => Current.ResetGenesisForAdminPurgeAsync(cancellationToken);
-
     /// <summary>The whole verified chain (correlation warm-up), not the interface default's recent window.</summary>
     public IEnumerable<TumLogEntry> ReadSealedEntries() => Current.ReadSealedEntries();
 }

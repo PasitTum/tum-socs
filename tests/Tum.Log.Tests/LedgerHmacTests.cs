@@ -173,18 +173,6 @@ public sealed class LedgerHmacTests : IDisposable
     }
 
     [Fact]
-    public async Task Genesis_Reset_Clears_The_Append_Block()
-    {
-        await Chain(Key).AppendEntryAsync(Entry("e1"));
-        var unkeyed = Chain(null);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => unkeyed.AppendEntryAsync(Entry("blocked")));
-
-        await unkeyed.ResetGenesisForAdminPurgeAsync();
-        await unkeyed.AppendEntryAsync(Entry("fresh"));
-        Assert.True(await unkeyed.VerifyChainIntegrityAsync());
-    }
-
-    [Fact]
     public async Task Pii_Scrubber_Verifies_A_Keyed_Ledger_With_The_Key()
     {
         await Chain(Key).AppendEntryAsync(Entry("e1"));

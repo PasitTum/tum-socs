@@ -23,21 +23,18 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
     private readonly ITamperProofLogStorage _storage;
     private readonly SiemServerOptions _options;
     private readonly ILogger<DatasetIngestionService> _logger;
-    private readonly IReadOnlyList<ColumnarLedgerReplicator> _replicators;
 
 
     public DatasetIngestionService(
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
         IOptions<SiemServerOptions> options,
-        ILogger<DatasetIngestionService> logger,
-        IEnumerable<ColumnarLedgerReplicator>? replicators = null)
+        ILogger<DatasetIngestionService> logger)
     {
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _options = options?.Value ?? new SiemServerOptions();
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        _replicators = replicators?.ToList() ?? new List<ColumnarLedgerReplicator>();
     }
 
     public DatasetCatalogResponse GetCatalog()
@@ -128,116 +125,6 @@ public sealed class DatasetIngestionService : IDatasetIngestionService
             GlobalMerkleRoot = lastMerkleRoot,
             TimestampUtc = DateTimeOffset.UtcNow
         };
-    }
-
-    public async Task<DatasetOperationResult> PurgeAllDataAsync(CancellationToken cancellationToken = default)
-    {
-        // Purge wipes the default ledger and every columnar projection: a platform operation, never a tenant's.
-        if (_storage is Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger { CurrentIsDefault: false })
-        {
-            return new DatasetOperationResult { Success = false, Message = "Purge is a platform (default-tenant) operation.", TimestampUtc = DateTimeOffset.UtcNow };
-        }
-
-        _logger.LogWarning("Executing complete purge of test telemetry. Preparing clean state for customer delivery.");
-
-        // Hold every columnar replicator for the whole purge: no in-flight or new batch can re-insert purged rows.
-        var paused = new List<IAsyncDisposable>();
-        try
-        {
-            foreach (var replicator in _replicators)
-            {
-                paused.Add(await replicator.PauseAsync(cancellationToken).ConfigureAwait(false));
-            }
-
-            // Empty the projections first. If a store is unreachable the purge fails here, before any local file is
-            // touched, instead of reporting success while /api/logs/query still serves the old rows from it.
-            foreach (var replicator in _replicators)
-            {
-                await replicator.ResetProjectionAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            string storageDir = Path.IsPathRooted(_options.StorageDirectory)
-                ? _options.StorageDirectory
-                : Path.Combine(AppContext.BaseDirectory, _options.StorageDirectory);
-
-            if (Directory.Exists(storageDir))
-            {
-                var files = Directory.GetFiles(storageDir, "tumlog_*.jsonl")
-                    .Concat(Directory.GetFiles(storageDir, "*.tumlog*"));
-
-                var failedFiles = new List<string>();
-                foreach (var file in files)
-                {
-                    try
-                    {
-                        File.Delete(file);
-                    }
-                    catch (Exception deleteEx)
-                    {
-                        _logger.LogError(deleteEx, "Failed to delete storage file during purge: {File}", file);
-                        failedFiles.Add(Path.GetFileName(file));
-                    }
-                }
-
-                if (failedFiles.Count > 0)
-                {
-                    return new DatasetOperationResult
-                    {
-                        Success = false,
-                        Message = $"ไม่สามารถล้างไฟล์ได้ครบถ้วน ({failedFiles.Count} ไฟล์ล้มเหลว): {string.Join(", ", failedFiles)}",
-                        TimestampUtc = DateTimeOffset.UtcNow
-                    };
-                }
-            }
-
-            if (((_storage as Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger)?.Current ?? _storage as Tum.Trust.Security.Infrastructure.Logging.TamperProofLogChain) is { } logChain)
-            {
-                await logChain.ResetGenesisForAdminPurgeAsync(cancellationToken);
-            }
-
-            // Verify clean chain integrity
-            bool intact = await _storage.VerifyChainIntegrityAsync();
-            if (!intact)
-            {
-                _logger.LogError("Chain integrity verification failed after purge.");
-                return new DatasetOperationResult
-                {
-                    Success = false,
-                    Message = "การตรวจสอบความถูกต้องของ Chain ล้มเหลวหลังการล้างข้อมูล",
-                    TimestampUtc = DateTimeOffset.UtcNow
-                };
-            }
-
-            _logger.LogInformation("System purged successfully. Chain verified intact for production installation.");
-
-            return new DatasetOperationResult
-            {
-                Success = true,
-                Message = "ล้างข้อมูลทดสอบทั้งหมดออกจากหน่วยความจำและดิสก์สำเร็จ ระบบกลับสู่สถานะ Genesis สะอาด 100% พร้อมส่งมอบให้ลูกค้า",
-                IngestedCount = 0,
-                ThreatMatchesCount = 0,
-                PiiRedactedCount = 0,
-                GlobalMerkleRoot = "GENESIS_LEGAL_SEAL",
-                TimestampUtc = DateTimeOffset.UtcNow
-            };
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to purge telemetry data.");
-            return new DatasetOperationResult
-            {
-                Success = false,
-                Message = $"เกิดข้อผิดพลาดในการล้างข้อมูล: {ex.Message}",
-                TimestampUtc = DateTimeOffset.UtcNow
-            };
-        }
-        finally
-        {
-            foreach (var handle in paused)
-            {
-                await handle.DisposeAsync().ConfigureAwait(false);
-            }
-        }
     }
 
     private List<TumLogEntry> GenerateAuthenticEntries(string datasetId, int limit)
