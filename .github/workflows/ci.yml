@@ -302,6 +302,7 @@ jobs:
           node --check tests/stress-test/stress-test-50k-eps.mjs
           node --check scripts/stress-test-50k-eps.mjs
           node --check tests/purple-lab/exercise.mjs
+          node --check tests/purple-lab/ot-honeypot.mjs
 
       - name: Validate Bash Scripts Syntax
         run: |

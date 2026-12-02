@@ -5,7 +5,7 @@
 """Static isolation check for the purple lab compose file. Runs in CI (no Docker needed) and before every lab run.
 
 Fails when the lab could reach or write production state: a published port, a non-internal network, a named or
-host volume other than the read-only exercise script, the production ClickHouse database or volume names, a
+host volume other than the read-only lab scripts, the production ClickHouse database or volume names, a
 ledger that is not tmpfs, or threat defense switched to blocking.
 """
 
@@ -16,7 +16,7 @@ import yaml
 PRODUCTION_NAMES = ("tum_siem_worm_storage", "tum_siem_clickhouse_data", "tum_siem_clickhouse_logs", "tum-enterprise-mesh")
 PRODUCTION_DB = "tum_siem"
 LAB_DB = "tum_siem_purple_lab"
-ALLOWED_BIND = "./exercise.mjs:/lab/exercise.mjs:ro"
+ALLOWED_BINDS = {"./exercise.mjs:/lab/exercise.mjs:ro", "./ot-honeypot.mjs:/lab/ot-honeypot.mjs:ro"}
 # Keys that hand a container host access or pull in configuration this check never reads.
 HOST_ACCESS_KEYS = ("privileged", "pid", "ipc", "userns_mode", "cap_add", "devices", "volumes_from", "extends", "extra_hosts", "security_opt", "cgroup_parent")
 
@@ -48,7 +48,7 @@ def problems(compose: dict) -> list[str]:
         if not svc.get("networks"):
             out.append(f"{name} has no lab network")
         for vol in svc.get("volumes") or []:
-            if vol != ALLOWED_BIND:
+            if vol not in ALLOWED_BINDS:
                 out.append(f"{name} mounts {vol!r}")
         env = svc.get("environment") or {}
         if isinstance(env, list):
