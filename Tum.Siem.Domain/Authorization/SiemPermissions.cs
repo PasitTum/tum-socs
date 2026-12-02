@@ -20,7 +20,7 @@ public sealed record PermissionDefinition(
     IReadOnlyList<string> DefaultRoles);
 
 /// <summary>
-/// Canonical 35-permission granular RBAC catalog, claim type, default role templates,
+/// Canonical 37-permission granular RBAC catalog, claim type, default role templates,
 /// and strict fail-closed permission validation utilities.
 /// </summary>
 public static class SiemPermissions
@@ -44,6 +44,8 @@ public static class SiemPermissions
     public const string AgentsDelete = "agents:delete";
     public const string AiAnalyze = "ai:analyze";
     public const string AiConfigure = "ai:configure";
+    public const string OtRead = "ot:read";
+    public const string OtManage = "ot:manage";
     public const string ComplianceRead = "compliance:read";
     public const string ComplianceWrite = "compliance:write";
     public const string AuditRead = "audit:read";
@@ -121,6 +123,10 @@ public static class SiemPermissions
             "Revoke agent credentials and remove endpoint agent registrations.", AdminOnlyRoles),
         new(AiAnalyze, "AI Analyzer", "Run AI Threat Analysis",
             "View masked AI provider status and invoke AI-assisted threat triage.", AdminAndAnalystRoles),
+        new(OtRead, "OT Hygiene & Drift", "View OT Baselines & Alerts",
+            "View deterministic OT drift baselines (learning/active) and OT hygiene alerts (unauthorized writes, off-shift setpoints, drift).", AdminAndAnalystRoles),
+        new(OtManage, "OT Hygiene & Drift", "Reset OT Baselines",
+            "Reset a device's drift baselines after maintenance or recalibration so it relearns.", AdminOnlyRoles),
         new(AiConfigure, "AI Analyzer", "Configure & Test AI Providers",
             "Configure BYOM AI provider settings, credentials, and run live connectivity tests.", AdminOnlyRoles),
         new(ComplianceRead, "Compliance", "View Compliance, PDPA & WORM Verification",
@@ -247,6 +253,12 @@ public static class SiemPermissions
         return true;
     }
 
+    /// <summary>Version of the role templates; records written before it get the one-time upgrade.</summary>
+    public const int TemplateVersion = 3;
+
+    /// <summary>Codes added to role templates after release 2.0; stored lists from before them are upgraded once.</summary>
+    private static readonly HashSet<string> AddedAfterRelease2 = new(StringComparer.Ordinal) { OtRead, OtManage };
+
     private static readonly HashSet<string> Legacy22AdminCodes = new(new[]
     {
         RadarRead, LogsRead, LogsIngest, IncidentsRead, IncidentsWrite,
@@ -264,7 +276,8 @@ public static class SiemPermissions
     public static IReadOnlyList<string> ResolveEffectivePermissions(
         string? role,
         IReadOnlyList<string>? storedPermissions,
-        bool allowLegacyMigration = false)
+        bool allowLegacyMigration = false,
+        bool promotePreviousTemplate = false)
     {
         if (storedPermissions == null || storedPermissions.Count == 0)
         {
@@ -284,6 +297,20 @@ public static class SiemPermissions
         if (validSet.Count == 0)
         {
             return GetDefaultPermissionsForRole(role);
+        }
+
+        // One-time upgrade, only for records written before the new codes existed (the caller decides from the record's
+        // provenance): a list that is exactly the previous template (today's minus the codes added since) is the
+        // template, so it gains the new codes. A list saved by this release is never promoted, so an administrator's
+        // revocation of a new code survives reloads; any other list is a custom grant and is kept as it is.
+        if (promotePreviousTemplate)
+        {
+            var template = GetDefaultPermissionsForRole(role);
+            var previousTemplate = template.Where(c => !AddedAfterRelease2.Contains(c)).ToHashSet(StringComparer.Ordinal);
+            if (previousTemplate.Count < template.Count && validSet.SetEquals(previousTemplate))
+            {
+                return template;
+            }
         }
 
         // Seamless schema migration: only for legacy persisted records (never newly created accounts)

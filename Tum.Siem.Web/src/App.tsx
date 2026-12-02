@@ -24,6 +24,7 @@ import { CloudIntegrationsView } from './components/integrations/CloudIntegratio
 import { IncidentsView } from './components/incidents/IncidentsView';
 import { AgentsView } from './components/agents/AgentsView';
 import { FimView } from './components/fim/FimView';
+import { OtDriftView } from './components/ot/OtDriftView';
 import { WebAuditView } from './components/audit/WebAuditView';
 import { SettingsView } from './components/settings/SettingsView';
 import { AttackSimulatorModal } from './components/simulation/AttackSimulatorModal';
@@ -243,6 +244,7 @@ export const App: React.FC = () => {
       posture: t.navPosture,
       agents: t.navAgents,
       fim: t.navFim,
+      ot: t.navOt,
       ai: t.navAi,
       compliance: t.navCompliance,
       audit: t.navAudit,
@@ -637,6 +639,8 @@ export const App: React.FC = () => {
               {activeTab === 'fim' && (
                 <FimView lang={lang} user={user} onOpenAgents={() => handleTabChange('agents')} />
               )}
+
+              {activeTab === 'ot' && <OtDriftView lang={lang} user={user} />}
 
               {activeTab === 'audit' && <WebAuditView lang={lang} user={user} />}
 
