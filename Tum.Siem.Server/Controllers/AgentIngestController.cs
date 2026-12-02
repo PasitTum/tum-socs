@@ -6,11 +6,13 @@ using System.Text;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
+using Tum.Log.Core.Interfaces;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -94,13 +96,16 @@ public sealed class AgentIngestController : ControllerBase
 
     private readonly IAgentFleetService _agentFleet;
     private readonly IEventIngestionPipeline _pipeline;
+    private readonly ILogDecoderPipeline? _decoders;
 
     public AgentIngestController(
         IAgentFleetService agentFleet,
-        IEventIngestionPipeline pipeline)
+        IEventIngestionPipeline pipeline,
+        ILogDecoderPipeline? decoders = null)
     {
         _agentFleet = agentFleet ?? throw new ArgumentNullException(nameof(agentFleet));
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
+        _decoders = decoders;
     }
 
     /// <summary>
@@ -204,6 +209,9 @@ public sealed class AgentIngestController : ControllerBase
     private async Task<IActionResult> IngestUnderGateAsync(AgentEventBatchRequest request, AgentSummaryDto agent, string clientIp, CancellationToken cancellationToken)
     {
         string applicationName = $"agent:{agent.Hostname}";
+
+        // The agent's events belong to the tenant that enrolled it (the request itself is anonymous).
+        using var tenantScope = TenantScope.Use(agent.TenantId);
         var submittedEvents =request.Events.Where(submitted => submitted != null).ToList();
         var answers = new IngestLogResponse?[submittedEvents.Count];
         var fresh = new List<(int Index, string? Key, TumLogEntry Entry)>();
@@ -211,7 +219,7 @@ public sealed class AgentIngestController : ControllerBase
         for (int i = 0; i < submittedEvents.Count; i++)
         {
             string? key = string.IsNullOrWhiteSpace(submittedEvents[i].EventId) ? null : $"{agent.AgentId}/{submittedEvents[i].EventId!.Trim()}";
-            var raw = MapToLogEntry(submittedEvents[i], agent, applicationName, clientIp);
+            var raw = MapToLogEntry(submittedEvents[i], agent, applicationName, clientIp, _decoders);
             if (key != null && SealedEvents.TryGetValue(key, out SealedEvent? earlier) && earlier != null)
             {
                 if (earlier.Done is { } done)
@@ -296,12 +304,62 @@ public sealed class AgentIngestController : ControllerBase
         });
     }
 
+    /// <summary>The agent's tailed-log event name: its message is a raw log line from a file on the host.</summary>
+    public const string TailedLogLineEvent = "AGENT.LOG_LINE";
+
     private static TumLogEntry MapToLogEntry(
         AgentSubmittedEventDto submitted,
         AgentSummaryDto agent,
         string applicationName,
-        string clientIp)
+        string clientIp,
+        ILogDecoderPipeline? decoders = null)
     {
+        // A tailed log line is decoded like syslog or the decoder API would (nginx, sshd, auditd, Spring, PHP-FPM ...),
+        // so it reaches Sigma with its structured fields; the agent's identity stays on the entry.
+        if (decoders != null && string.Equals(submitted.EventName?.Trim(), TailedLogLineEvent, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(submitted.Message) && decoders.Decode(submitted.Message.Trim()) is { Success: true } decoded)
+        {
+            var entry = decoded.ToTumLogEntry(applicationName);
+            if (decoded.TimestampUtc == null && submitted.TimestampUtc is { } capturedAt)
+            {
+                entry.TimestampUtc = capturedAt;
+            }
+
+            if (string.IsNullOrWhiteSpace(decoded.ClientIp))
+            {
+                entry.ClientIp = clientIp;   // the line names no client: attribute it to the agent's host
+            }
+
+            var attributes = entry.Attributes ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(decoded.ApplicationName))
+            {
+                attributes["source_app"] = decoded.ApplicationName;   // e.g. nginx; ApplicationName stays "agent:<host>"
+            }
+
+            entry.ApplicationName = applicationName;
+            attributes["agent_id"] = agent.AgentId;
+
+            // Hostname is the enrolled agent that read the file; a host the line itself names is kept beside it.
+            if (attributes.TryGetValue(TumLogAttributes.Hostname, out string? named) &&
+                !string.Equals(named, agent.Hostname, StringComparison.OrdinalIgnoreCase))
+            {
+                attributes["log_hostname"] = named;
+            }
+
+            attributes[TumLogAttributes.Hostname] = agent.Hostname;
+            if (!string.IsNullOrWhiteSpace(submitted.SourcePath))
+            {
+                attributes["source_path"] = submitted.SourcePath.Trim();
+            }
+
+            entry.Attributes = attributes;
+            var payload = new StringBuilder(entry.PayloadSanitized);
+            AppendMetadataField(payload, "agentId", agent.AgentId);
+            AppendMetadataField(payload, "sourcePath", submitted.SourcePath);
+            entry.PayloadSanitized = payload.ToString();
+            return entry;
+        }
+
         string eventName = string.IsNullOrWhiteSpace(submitted.EventName)
             ? "AGENT.EVENT"
             : submitted.EventName.Trim();

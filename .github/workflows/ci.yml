@@ -289,15 +289,23 @@ jobs:
           helm template tum-opensiem deploy/helm/tum-opensiem --set syslog.tls.existingSecret=syslog-tls --set syslog.tls.clientCrlKey=ca.crl > /dev/null
           helm template tum-opensiem deploy/helm/tum-opensiem | grep -q "kind: NetworkPolicy"
 
+      - name: Benchmark Statistics Self-Test
+        run: python tests/benchmarks/ei_vs_rule5_bench.py selftest
+
+      - name: Check Purple Lab Isolation
+        run: python tests/purple-lab/check-isolation.py tests/purple-lab/docker-compose.yml
+
       - name: Validate JavaScript Syntax
         run: |
           node --check tests/stress-test/stress-test-50k-eps.mjs
           node --check scripts/stress-test-50k-eps.mjs
+          node --check tests/purple-lab/exercise.mjs
 
       - name: Validate Bash Scripts Syntax
         run: |
           bash -n scripts/start-appliance.sh
           bash -n scripts/build-desktop.sh
+          bash -n tests/purple-lab/run-lab.sh
           bash -n hallmark-console/launch-console.sh
           bash -n deploy/docker-sandbox/single-node/setup-sandbox.sh
           bash -n deploy/docker-sandbox/single-node/config/certs-generator/generate-certs.sh
