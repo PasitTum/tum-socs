@@ -54,6 +54,10 @@ public sealed record ControlPlaneAiConfigRecord
     public int MaxTokens { get; init; } = 1500;
     public string? UpdatedBy { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; }
+    public bool PseudonymizeIdentifiers { get; init; } = true;
+    public string? CrossBorderBasis { get; init; }
+    public string? CrossBorderAttestedBy { get; init; }
+    public DateTimeOffset? CrossBorderAttestedAtUtc { get; init; }
 }
 
 public sealed record ControlPlaneAiHistoryRecord

@@ -89,6 +89,10 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             updated_by          VARCHAR(64),
             updated_at_utc      TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE ai_provider_configs ADD COLUMN IF NOT EXISTS pseudonymize_identifiers BOOLEAN NOT NULL DEFAULT TRUE;
+        ALTER TABLE ai_provider_configs ADD COLUMN IF NOT EXISTS cross_border_basis TEXT;
+        ALTER TABLE ai_provider_configs ADD COLUMN IF NOT EXISTS cross_border_attested_by VARCHAR(64);
+        ALTER TABLE ai_provider_configs ADD COLUMN IF NOT EXISTS cross_border_attested_at_utc TIMESTAMPTZ;
         """,
         """
         CREATE TABLE IF NOT EXISTS ai_analysis_history (
@@ -238,7 +242,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
 
     private const string SqlSelectAiConfig = """
         SELECT config_id, enabled, provider, base_url, model_name, api_key_ciphertext,
-               timeout_seconds, temperature, max_tokens, updated_by, updated_at_utc
+               timeout_seconds, temperature, max_tokens, updated_by, updated_at_utc,
+               pseudonymize_identifiers, cross_border_basis, cross_border_attested_by, cross_border_attested_at_utc
         FROM ai_provider_configs
         WHERE config_id = @config_id;
         """;
@@ -246,11 +251,13 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
     private const string SqlUpsertAiConfig = """
         INSERT INTO ai_provider_configs (
             config_id, enabled, provider, base_url, model_name, api_key_ciphertext,
-            timeout_seconds, temperature, max_tokens, updated_by, updated_at_utc
+            timeout_seconds, temperature, max_tokens, updated_by, updated_at_utc,
+            pseudonymize_identifiers, cross_border_basis, cross_border_attested_by, cross_border_attested_at_utc
         )
         VALUES (
             @config_id, @enabled, @provider, @base_url, @model_name, @api_key_ciphertext,
-            @timeout_seconds, @temperature, @max_tokens, @updated_by, @updated_at_utc
+            @timeout_seconds, @temperature, @max_tokens, @updated_by, @updated_at_utc,
+            @pseudonymize_identifiers, @cross_border_basis, @cross_border_attested_by, @cross_border_attested_at_utc
         )
         ON CONFLICT (config_id) DO UPDATE SET
             enabled = EXCLUDED.enabled,
@@ -262,7 +269,11 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             temperature = EXCLUDED.temperature,
             max_tokens = EXCLUDED.max_tokens,
             updated_by = EXCLUDED.updated_by,
-            updated_at_utc = EXCLUDED.updated_at_utc;
+            updated_at_utc = EXCLUDED.updated_at_utc,
+            pseudonymize_identifiers = EXCLUDED.pseudonymize_identifiers,
+            cross_border_basis = EXCLUDED.cross_border_basis,
+            cross_border_attested_by = EXCLUDED.cross_border_attested_by,
+            cross_border_attested_at_utc = EXCLUDED.cross_border_attested_at_utc;
         """;
 
     private const string SqlInsertAiHistory = """
@@ -721,7 +732,11 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                 Temperature = reader.GetDouble(7),
                 MaxTokens = reader.GetInt32(8),
                 UpdatedBy = reader.IsDBNull(9) ? null : reader.GetString(9),
-                UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(10)
+                UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(10),
+                PseudonymizeIdentifiers = reader.GetBoolean(11),
+                CrossBorderBasis = reader.IsDBNull(12) ? null : reader.GetString(12),
+                CrossBorderAttestedBy = reader.IsDBNull(13) ? null : reader.GetString(13),
+                CrossBorderAttestedAtUtc = reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14)
             };
         });
     }
@@ -753,6 +768,19 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                 Value = string.IsNullOrWhiteSpace(config.UpdatedBy) ? DBNull.Value : Truncate(config.UpdatedBy.Trim(), 64)
             });
             cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = config.UpdatedAtUtc.ToUniversalTime() });
+            cmd.Parameters.Add(new NpgsqlParameter("pseudonymize_identifiers", NpgsqlDbType.Boolean) { Value = config.PseudonymizeIdentifiers });
+            cmd.Parameters.Add(new NpgsqlParameter("cross_border_basis", NpgsqlDbType.Text)
+            {
+                Value = string.IsNullOrWhiteSpace(config.CrossBorderBasis) ? DBNull.Value : Truncate(config.CrossBorderBasis.Trim(), 1000)
+            });
+            cmd.Parameters.Add(new NpgsqlParameter("cross_border_attested_by", NpgsqlDbType.Varchar)
+            {
+                Value = string.IsNullOrWhiteSpace(config.CrossBorderAttestedBy) ? DBNull.Value : Truncate(config.CrossBorderAttestedBy.Trim(), 64)
+            });
+            cmd.Parameters.Add(new NpgsqlParameter("cross_border_attested_at_utc", NpgsqlDbType.TimestampTz)
+            {
+                Value = config.CrossBorderAttestedAtUtc is { } attestedAt ? attestedAt.ToUniversalTime() : DBNull.Value
+            });
             cmd.ExecuteNonQuery();
             return 0;
         });
