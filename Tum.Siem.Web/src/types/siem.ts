@@ -388,8 +388,41 @@ export interface AiThreatAnalysisResult {
   mitreTechniques: string[];
   indicatorsOfCompromise: string[];
   recommendedActions: string[];
+  /** AI-recommended containment, pending analyst approval (never executed from model output). */
+  containmentProposals?: ContainmentProposal[];
   suggestedRuleYaml?: string | null;
   rawModelOutput: string;
+  /** Telemetry fields withheld from the model as possible prompt injection ("logId:field (rules)"). */
+  quarantinedFields?: string[];
+  /** Model citations, each verified by the server against the evidence it was sent. */
+  evidenceRefs?: AiEvidenceReference[];
+  /** Indicators the model reported that do not occur in the evidence (not in indicatorsOfCompromise). */
+  ungroundedIndicators?: string[];
+  evidenceRefsMissing?: boolean;
+  groundingRatio?: number | null;
+  hasUngroundedClaims?: boolean;
+}
+
+export interface AiEvidenceReference {
+  logId: string;
+  timestampUtc?: string | null;
+  claim: string;
+  grounded: boolean;
+  timestampInvalid?: boolean;
 }
 
 
+
+export interface ContainmentProposal {
+  id: string;
+  action: 'isolate-host' | 'revoke-session' | 'block-indicator' | string;
+  target: string;
+  reason: string;
+  status: string;
+  recommendationDigest: string;
+  blastRadius: string;
+  blastRadiusEventCount: number;
+  decidedBy?: string | null;
+  justification?: string | null;
+  outcome?: string | null;
+}

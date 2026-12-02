@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using Tum.Siem.Server.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -46,7 +47,7 @@ public sealed class SettingsController : ControllerBase
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
-    private sealed record PersistedSystemSettings
+    internal sealed record PersistedSystemSettings
     {
         public string? ApplicationName { get; init; }
         public string? Environment { get; init; }
@@ -284,7 +285,7 @@ public sealed class SettingsController : ControllerBase
 
                 if (_controlPlaneStore != null)
                 {
-                    string json = JsonSerializer.Serialize(persisted, IndentedJsonOptions);
+                    string json = ServerAotJson.Serialize(persisted, IndentedJsonOptions);
                     _controlPlaneStore.UpsertSettingJson(SystemSettingsKey, json, User?.Identity?.Name, updatedAt);
                 }
 
@@ -382,7 +383,7 @@ public sealed class SettingsController : ControllerBase
                 return null;
             }
 
-            var persistedFromStore = JsonSerializer.Deserialize<PersistedSystemSettings>(record.SettingValueJson, IndentedJsonOptions);
+            var persistedFromStore = ServerAotJson.Deserialize<PersistedSystemSettings>(record.SettingValueJson, IndentedJsonOptions);
             if (persistedFromStore == null)
             {
                 return record.UpdatedAtUtc;
@@ -400,7 +401,7 @@ public sealed class SettingsController : ControllerBase
         try
         {
             string json = System.IO.File.ReadAllText(_settingsFilePath, Encoding.UTF8);
-            var persisted = JsonSerializer.Deserialize<PersistedSystemSettings>(json, IndentedJsonOptions);
+            var persisted = ServerAotJson.Deserialize<PersistedSystemSettings>(json, IndentedJsonOptions);
             if (persisted == null)
             {
                 return null;
@@ -488,7 +489,7 @@ public sealed class SettingsController : ControllerBase
         string tempPath = $"{_settingsFilePath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(settings, IndentedJsonOptions));
+            byte[] bytes = Encoding.UTF8.GetBytes(ServerAotJson.Serialize(settings, IndentedJsonOptions));
             using (var fs = new FileStream(
                        tempPath,
                        FileMode.CreateNew,

@@ -286,6 +286,8 @@ jobs:
         run: |
           helm lint deploy/helm/tum-opensiem
           helm template tum-opensiem deploy/helm/tum-opensiem > /dev/null
+          helm template tum-opensiem deploy/helm/tum-opensiem --set syslog.tls.existingSecret=syslog-tls --set syslog.tls.clientCrlKey=ca.crl > /dev/null
+          helm template tum-opensiem deploy/helm/tum-opensiem | grep -q "kind: NetworkPolicy"
 
       - name: Validate JavaScript Syntax
         run: |
@@ -317,3 +319,8 @@ jobs:
         run: |
           python scripts/validate-docs.py --self-test
           python scripts/validate-docs.py
+
+      - name: OSS License Hygiene Gate (Wazuh/GPLv2 ban, Sigma DRL attribution)
+        run: |
+          python scripts/license-hygiene.py --self-test
+          python scripts/license-hygiene.py
