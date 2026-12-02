@@ -124,7 +124,7 @@ export const PersonaReportPanel: React.FC<{ isTh: boolean }> = ({ isTh }) => {
             {current.executive.kpis.map((k) => (
               <div key={k.key} className="dispatch-well p-3 space-y-1">
                 <div className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
-                  <span aria-label={k.status} className="inline-block w-2.5 h-2.5 rounded-full" style={{ background: LIGHT[k.status] }} />
+                  <span role="img" aria-label={k.status} className="inline-block w-2.5 h-2.5 rounded-full" style={{ background: LIGHT[k.status] }} />
                   {k.label}
                 </div>
                 <div className="text-lg font-semibold font-tabular">

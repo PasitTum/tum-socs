@@ -305,6 +305,7 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang, user }) => {
           />
 
           <select
+            aria-label={isTh ? 'กรองตามระดับความสำคัญ' : 'Filter by severity'}
             value={severityFilter}
             onChange={(e) => setSeverityFilter(e.target.value)}
             className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
@@ -317,6 +318,7 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang, user }) => {
           </select>
 
           <select
+            aria-label={isTh ? 'กรองตาม HTTP Method' : 'Filter by HTTP method'}
             value={methodFilter}
             onChange={(e) => setMethodFilter(e.target.value)}
             className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
@@ -330,6 +332,7 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang, user }) => {
           </select>
 
           <select
+            aria-label={isTh ? 'กรองตามผลลัพธ์' : 'Filter by outcome'}
             value={outcomeFilter}
             onChange={(e) => setOutcomeFilter(e.target.value)}
             className="w-full px-3 py-1.5 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
@@ -342,7 +345,7 @@ export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang, user }) => {
           </select>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto" tabIndex={0}>
           <table className="w-full text-left border-collapse text-xs">
             <thead className="bg-[var(--bg-rail)] border-b border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
               <tr>

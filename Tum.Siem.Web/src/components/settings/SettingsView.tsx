@@ -1223,6 +1223,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           {isTh ? 'ชุดสิทธิ์เริ่มต้น (Role Preset)' : 'Role Preset'}
                         </label>
                         <select
+                          aria-label={isTh ? 'ชุดสิทธิ์เริ่มต้น (Role Preset)' : 'Role Preset'}
                           value={newRole}
                           onChange={(e) => handleNewRoleChange(e.target.value)}
                           className="w-full px-2.5 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"

@@ -221,6 +221,7 @@ export const CloudIntegrationsView: React.FC<CloudIntegrationsViewProps> = ({ la
                 <div>
                   <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">Scope / Org / Project</label>
                   <input
+                    aria-label="Scope / Org / Project"
                     type="text"
                     value={d.targetScope}
                     disabled={!canOperate}
