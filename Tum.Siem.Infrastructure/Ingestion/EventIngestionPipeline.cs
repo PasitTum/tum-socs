@@ -34,6 +34,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly IdentityRiskScorer? _identityRisk;
     private readonly IBehavioralAnalyzer? _behavior;
     private readonly ICanaryTokenService? _canaries;
+    private readonly OtDriftDetector? _otDrift;
     private readonly IOtTelemetryStore? _otTelemetry;
     private readonly Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? _pii;
 
@@ -49,9 +50,11 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         IdentityRiskScorer? identityRisk = null,
         IBehavioralAnalyzer? behavior = null,
         ICanaryTokenService? canaries = null,
+        OtDriftDetector? otDrift = null,
         IOtTelemetryStore? otTelemetry = null,
         Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? piiSanitizer = null)
     {
+        _otDrift = otDrift;
         _otTelemetry = otTelemetry;
         _pii = piiSanitizer;
         _identityRisk = identityRisk;
@@ -73,6 +76,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // 0. Canary check on the raw event: masking below may redact a canary secret, and sampling must never hide one.
         var canary = FindCanary(entry);
+        ObserveOt(entry);   // every OT event, telemetry samples included, before routing
         if (canary == null && TryRouteTelemetry(entry) is { } routed)
         {
             return routed;
@@ -102,6 +106,11 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         for (int i = 0; i < entries.Count; i++)
         {
             var entry = entries[i];
+            if (entry != null)
+            {
+                ObserveOt(entry);   // every OT event, in order, telemetry samples included, before routing
+            }
+
             routed[i] = entry != null && canaries[i] == null ? TryRouteTelemetry(entry) : null;
             sealing.Add(routed[i] != null
                 ? null
@@ -195,6 +204,44 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         }
 
         return response with { BehavioralFindings = findings };
+    }
+
+    /// <summary>OT drift and hygiene: alerts for unauthorized writes, off-shift setpoints and baseline drift.</summary>
+    private void ObserveOt(TumLogEntry entry)
+    {
+        var alerts = _otDrift?.Observe(entry);
+        if (alerts is not { Count: > 0 })
+        {
+            return;
+        }
+
+        foreach (var a in alerts)
+        {
+            bool critical = a.Severity == "Critical";
+            var alert = new AlertNotification
+            {
+                Title = $"OT {a.Kind}: {a.DeviceId}",
+                Description = a.Summary + " (deterministic statistical baseline, not machine learning)",
+                RiskScore = critical ? 95 : 75,
+                SeverityBand = critical ? RiskSeverityBand.Critical : RiskSeverityBand.High,
+                ClientIp = entry.ClientIp,
+                Environment = entry.Environment,
+                StandardAction = "OT_" + a.Kind.ToUpperInvariant().Replace('-', '_'),
+                TimestampUtc = a.AtUtc,
+                LogEntry = entry
+            };
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _alertDispatcher.DispatchAlertAsync(alert);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch OT alert for EventId: {EventId}", LogText.Sanitize(entry.LogId));
+                }
+            }, CancellationToken.None);
+        }
     }
 
     /// <summary>
