@@ -36,7 +36,7 @@
 | `UC-24` | 15 Compliance Frameworks (ISO 27001, NIST CSF 2.0, AI Pack, Thai CCA/PDPA/CSA), Persona Reports & Web Audit Trail | Env-A | Tester B | `NOT RUN` | — |
 | `UC-25` | Full Web Console Playwright E2E (18 Views, TH/EN i18n, 0 Console Errors) & Electron Desktop Console | Env-A | Tester B | `NOT RUN` | — |
 | `UC-26` | EI-VS Rule 5 Reproducible Benchmark & 24-Hour Disk-Flushed Soak (`ei_vs_rule5_bench.py`, `soak-verify.sh`) | Env-A / Linux | Tester A / Phase 2 | `NOT RUN` | — |
-| `UC-27` | Dataset Catalog/Load/Purge Reset (`DatasetController`) & Smart Sampling Governor API (`GovernorController`) | Env-A | Tester A | `NOT RUN` | — |
+| `UC-27` | Dataset Catalog/Load with `Siem:EnableDemoTools=true`, 404 by default, no purge endpoint (`DatasetController`) & Smart Sampling Governor API (`GovernorController`) | Env-A | Tester A | `NOT RUN` | — |
 | `UC-28` | Alerts, Incident Case Lifecycle (`open`->`resolved`/`false_positive`), Dashboard & Interactive Threat Hunting | Env-A | Tester A | `NOT RUN` | — |
 | `UC-29` | PDPA Policy & Live Masking Tester (`ComplianceController`) + Cross-Border Anonymized Rollup & Runtime Monitor (`ResidencyController`) | Env-A | Tester B | `NOT RUN` | — |
 | `UC-30` | Deployment Bundle Generator (`DeploymentController` ZIP + `docker compose config` / `helm lint`) & Opt-In DuckDB | Env-A | Tester A | `NOT RUN` | — |
