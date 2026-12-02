@@ -100,6 +100,42 @@ def main() -> int:
         )
         return 2
 
+    if out_dir.exists() and any(out_dir.iterdir()):
+        print(
+            f"ERROR: Destination directory is not empty ({out_dir}). "
+            "Use a fresh directory per test run to prevent stale evidence contamination.",
+            file=sys.stderr,
+        )
+        return 2
+
+    allure_sources: list[pathlib.Path] = []
+    for src_str in args.allure_dir:
+        src = pathlib.Path(src_str).expanduser().resolve()
+        if is_inside(out_dir, src) or is_inside(src, out_dir):
+            print(
+                f"ERROR: Overlapping --allure-dir ({src}) and --out-dir ({out_dir}).",
+                file=sys.stderr,
+            )
+            return 2
+        if not src.is_dir():
+            print(f"WARNING: allure-dir not found, skipping: {src}", file=sys.stderr)
+            continue
+        allure_sources.append(src)
+
+    artifact_sources: list[pathlib.Path] = []
+    for src_str in args.artifact:
+        src = pathlib.Path(src_str).expanduser().resolve()
+        if is_inside(out_dir, src) or is_inside(src, out_dir):
+            print(
+                f"ERROR: Overlapping --artifact ({src}) and --out-dir ({out_dir}).",
+                file=sys.stderr,
+            )
+            return 2
+        if not src.exists():
+            print(f"WARNING: artifact not found, skipping: {src}", file=sys.stderr)
+            continue
+        artifact_sources.append(src)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     merged_allure = out_dir / "allure-results"
     artifacts_dir = out_dir / "artifacts"
@@ -107,27 +143,26 @@ def main() -> int:
     artifacts_dir.mkdir(exist_ok=True)
 
     merged_count = 0
-    for idx, src_str in enumerate(args.allure_dir, start=1):
-        src = pathlib.Path(src_str).expanduser().resolve()
-        if not src.is_dir():
-            print(f"WARNING: allure-dir not found, skipping: {src}", file=sys.stderr)
-            continue
+    for src in allure_sources:
         for item in src.rglob("*"):
             if item.is_file():
-                rel = item.relative_to(src)
-                target = merged_allure / f"t{idx}_{rel.as_posix().replace('/', '_')}"
+                # Preserve exact filenames so Allure result JSON "source" attachment links remain valid.
+                target = merged_allure / item.name
+                if target.exists():
+                    print(
+                        f"ERROR: Duplicate Allure filename collision across inputs: {item.name}",
+                        file=sys.stderr,
+                    )
+                    return 2
                 shutil.copy2(item, target)
                 merged_count += 1
 
-    for src_str in args.artifact:
-        src = pathlib.Path(src_str).expanduser().resolve()
-        if not src.exists():
-            print(f"WARNING: artifact not found, skipping: {src}", file=sys.stderr)
-            continue
-        dest = artifacts_dir / src.name
+    for idx, src in enumerate(artifact_sources, start=1):
+        # Namespace each input so identical basenames from different testers never overwrite each other.
+        slot = artifacts_dir / f"input-{idx:02d}"
+        slot.mkdir(exist_ok=True)
+        dest = slot / src.name
         if src.is_dir():
-            if dest.exists():
-                shutil.rmtree(dest)
             shutil.copytree(src, dest)
         else:
             shutil.copy2(src, dest)
