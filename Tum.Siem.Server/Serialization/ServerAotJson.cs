@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.AspNetCore.Mvc;
+using Tum.Siem.Application.Contracts.Detection;
 using Tum.Siem.Domain.Entities.Identity;
 using Tum.Siem.Server.Controllers;
 
@@ -43,6 +44,7 @@ internal static class ServerAotJson
 [JsonSerializable(typeof(OAuth2RevokeRequest))]
 [JsonSerializable(typeof(SettingsController.PersistedSystemSettings))]
 [JsonSerializable(typeof(ProblemDetails))]
+[JsonSerializable(typeof(RegisterAiSuggestedRuleRequest))]
 [JsonSerializable(typeof(string))]   // ProblemDetails extension values (traceId)
 internal sealed partial class SiemServerJsonContext : JsonSerializerContext
 {
