@@ -19,6 +19,7 @@ using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Endpoint;
 using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Endpoint;
 
@@ -853,7 +854,7 @@ public sealed class EndpointDepthService : IEndpointDepthService
         try
         {
             string json = File.ReadAllText(path, Encoding.UTF8);
-            var loaded = JsonSerializer.Deserialize<Dictionary<string, T>>(json, JsonOptions);
+            var loaded = AotJson.Deserialize<Dictionary<string, T>>(json, JsonOptions);
             if (loaded == null) return;
 
             foreach (var kvp in loaded)
@@ -873,7 +874,7 @@ public sealed class EndpointDepthService : IEndpointDepthService
         string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(source, JsonOptions));
+            byte[] bytes = Encoding.UTF8.GetBytes(AotJson.Serialize(source, JsonOptions));
             using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
             {
                 fs.Write(bytes, 0, bytes.Length);

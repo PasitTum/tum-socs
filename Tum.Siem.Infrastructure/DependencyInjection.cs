@@ -189,6 +189,9 @@ public static class DependencyInjection
         services.AddSingleton<ISigmaRuleLoaderService, SigmaRuleLoaderService>();
         services.AddSingleton<ISigmaBacktestService, SigmaBacktestService>();
         services.AddSingleton<IDigitalReceiptService, DigitalReceiptService>();
+        // ponytail: software key next to the ledger by default; point Siem:KeyCustody:KeyPath elsewhere or register an HSM IKeyCustody.
+        services.AddSingleton<IKeyCustody>(_ => new SoftwareKeyCustody(configuration["Siem:KeyCustody:KeyPath"] ?? Path.Combine(storageDirectory, "keys", "ledger-signing.p8")));
+        services.AddSingleton<ILedgerCheckpointService, LedgerCheckpointService>();
         services.AddSingleton<IEbpfFileTracingService, EbpfFileTracingService>();
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
@@ -206,9 +209,12 @@ public static class DependencyInjection
         services.AddHttpClient(KevPrioritizerService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
+        services.AddSingleton<IPersonaReportService, PersonaReportService>();
         services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
+            sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -216,7 +222,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<IConfiguration>(),
             sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<IAlertDispatcher>()));
         services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
             sp.GetRequiredService<TumLogOptions>(),
             sp.GetRequiredService<IHttpClientFactory>(),
@@ -267,6 +274,7 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<EndpointDepthService>>(),
             sp.GetService<IEbpfFileTracingService>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IEvidenceCitationVerifier>(sp => new EvidenceCitationVerifier.Service(sp.GetRequiredService<ILogQueryStore>()));
         services.AddSingleton<IThreatHuntingService>(sp => new ThreatHuntingService(
             sp.GetRequiredService<ITamperProofLogStorage>(),
             sp.GetRequiredService<ISigmaRuleEngine>(),
@@ -282,7 +290,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IWebAuditService>(),
             sp.GetRequiredService<IEndpointDepthService>(),
             sp.GetService<TimeProvider>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<ITimeSyncStatus>()));
         services.AddSingleton<ICloudConnectorsService>(sp => new CloudConnectorsService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -290,6 +299,8 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<CloudConnectorsService>>(),
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IdentityRiskScorer>();
+        services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
         services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();

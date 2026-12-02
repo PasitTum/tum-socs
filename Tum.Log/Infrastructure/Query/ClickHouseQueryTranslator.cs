@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Tum.Trust.Security.Core.Models.Logging;
 
 namespace Tum.Trust.Security.Infrastructure.Query
 {
@@ -110,11 +111,23 @@ namespace Tum.Trust.Security.Infrastructure.Query
             QueryField.StandardAction => "standard_action",
             QueryField.ApplicationName => "application_name",
             QueryField.Environment => "environment",
-            QueryField.StatusCode => "status_code",
             QueryField.LogId => "log_id",
+            QueryField.StatusCode => "status_code",
             QueryField.Payload => "payload_sanitized",
+            QueryField.ParentImage => AttributeColumn(TumLogAttributes.ParentImage),
+            QueryField.Image => AttributeColumn(TumLogAttributes.Image),
+            QueryField.DestinationIp => AttributeColumn(TumLogAttributes.DestinationIp),
+            QueryField.DestinationPort => AttributeColumn(TumLogAttributes.DestinationPort),
+            QueryField.BytesReceived => AttributeColumn(TumLogAttributes.BytesReceived),
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, null)
         };
+
+        /// <summary>
+        /// The attribute under any spelling of the key (in-memory matching is case-insensitive, and rows written before
+        /// keys were canonicalized may hold another case); '' when absent, like the ifNull columns. Keys are constants.
+        /// </summary>
+        private static string AttributeColumn(string key)
+            => $"arrayElement(mapValues(mapFilter((k, v) -> lower(k) = '{key.ToLowerInvariant()}', attributes)), 1)";
 
         private sealed class Builder
         {
@@ -160,6 +173,8 @@ namespace Tum.Trust.Security.Infrastructure.Query
                         return node.Value.Length == 0 ? wildcard : $"({column} != '' AND {wildcard})";
                     case MatchKind.Contains:
                         return $"ilike({column}, {Bind("String", "%" + EscapeLike(node.Value) + "%")})";
+                    case MatchKind.Exact:
+                        return $"{column} = {Bind("String", node.Value)}";
                     default:
                         return $"ilike({column}, {Bind("String", EscapeLike(node.Value))})";
                 }

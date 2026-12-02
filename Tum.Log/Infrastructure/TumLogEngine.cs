@@ -87,6 +87,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             // Apply defense mode
             entry.DefenseModeApplied = _options.DefenseMode;
 
+            // Structured attributes come from decoders and agents: bound them before anything else reads them.
+            entry.Attributes = TumLogAttributes.Normalize(entry.Attributes);
+
             // 3. Auto Inbound PII Sanitization (Payload, RequestPath query/segments, and UserId)
             bool inboundPiiFound = false;
             if (_options.EnableAutoPiiMasking)
@@ -132,6 +135,18 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     entry.PiiRedactedCount += userDetections.Count;
                     entry.RedactedDetails.AddRange(userDetections);
                     if (userDetections.Count > 0) inboundPiiFound = true;
+                }
+
+                if (entry.Attributes != null)
+                {
+                    foreach (string key in entry.Attributes.Keys.ToList())
+                    {
+                        var (sanitizedValue, attributeDetections) = _piiSanitizer.SanitizeText(entry.Attributes[key]);
+                        entry.Attributes[key] = sanitizedValue;
+                        entry.PiiRedactedCount += attributeDetections.Count;
+                        entry.RedactedDetails.AddRange(attributeDetections);
+                        if (attributeDetections.Count > 0) inboundPiiFound = true;
+                    }
                 }
             }
 

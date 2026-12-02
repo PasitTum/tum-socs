@@ -33,10 +33,20 @@ public sealed class SiemSelfDefenseTests
     {
         public List<AlertNotification> Delivered { get; } = new();
         public int Result { get; set; } = 1;
+        public TaskCompletionSource<AlertNotification> FirstSummary { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void RegisterChannel(AlertChannelConfig channel) { }
         public Task<int> DispatchAlertAsync(AlertNotification alert, CancellationToken cancellationToken = default)
         {
-            Delivered.Add(alert);
+            lock (Delivered)
+            {
+                Delivered.Add(alert);
+            }
+
+            if (alert.StandardAction == "ALERT_STORM_SUMMARY")
+            {
+                FirstSummary.TrySetResult(alert);
+            }
+
             return Task.FromResult(Result);
         }
         public void Dispose() { }
@@ -184,20 +194,17 @@ public sealed class SiemSelfDefenseTests
         clock.Now = T0 + AlertStormShield.Window;                            // the flood stopped; no further alert arrives
         var flusher = new AlertStormFlusher(shield, NullLogger<AlertStormFlusher>.Instance, TimeSpan.FromMilliseconds(20));
         await flusher.StartAsync(CancellationToken.None);
+        AlertNotification summary;
         try
         {
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (!inner.Delivered.Any(a => a.StandardAction == "ALERT_STORM_SUMMARY") && DateTime.UtcNow < deadline)
-            {
-                await Task.Delay(20);
-            }
+            summary = await inner.FirstSummary.Task.WaitAsync(TimeSpan.FromSeconds(5));   // signalled by the writer: no shared enumeration
         }
         finally
         {
             await flusher.StopAsync(CancellationToken.None);
         }
 
-        Assert.Contains(inner.Delivered, a => a.StandardAction == "ALERT_STORM_SUMMARY" && a.Title.Contains("2 more", StringComparison.Ordinal));
+        Assert.Contains("2 more", summary.Title, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -225,5 +232,82 @@ public sealed class SiemSelfDefenseTests
 
         // Without the cleanup the stale count (2) would allow just one more attempt.
         Assert.Equal(2 + SensorSilenceMonitor.MaxDeliveryAttempts, alerts.Delivered.Count);
+    }
+
+    [Fact]
+    public async Task A_Summary_That_Reached_No_Channel_Is_Retried_A_Bounded_Number_Of_Times()
+    {
+        var clock = new Clock(T0);
+        var inner = new Recorder { Result = 0 };                             // every channel failing
+        var shield = new AlertStormShield(inner, clock);
+        for (int i = 0; i < AlertStormShield.BurstPerWindow + 1; i++)
+        {
+            await shield.DispatchAlertAsync(new AlertNotification { Title = "Noisy", ClientIp = "203.0.113.1" });
+        }
+
+        clock.Now = T0 + AlertStormShield.Window;
+        for (int i = 0; i < 6; i++)
+        {
+            await shield.FlushExpired();
+        }
+
+        Assert.Equal(AlertStormShield.MaxSummaryAttempts, inner.Delivered.Count(a => a.StandardAction == "ALERT_STORM_SUMMARY"));
+
+        // Once a channel accepts it, a summary is not replayed.
+        inner.Result = 1;
+        for (int i = 0; i < AlertStormShield.BurstPerWindow + 1; i++)
+        {
+            await shield.DispatchAlertAsync(new AlertNotification { Title = "Noisy-2", ClientIp = "203.0.113.2" });
+        }
+
+        clock.Now = T0 + 2 * AlertStormShield.Window;
+        await shield.FlushExpired();
+        await shield.FlushExpired();
+        Assert.Equal(1, inner.Delivered.Count(a => a.Title.Contains("Noisy-2", StringComparison.Ordinal) && a.StandardAction == "ALERT_STORM_SUMMARY"));
+    }
+
+    private sealed class CancelOnFirstSummary : IAlertDispatcher
+    {
+        public List<AlertNotification> Delivered { get; } = new();
+        public bool CancelNext { get; set; } = true;
+        public void RegisterChannel(AlertChannelConfig channel) { }
+        public Task<int> DispatchAlertAsync(AlertNotification alert, CancellationToken cancellationToken = default)
+        {
+            if (alert.StandardAction == "ALERT_STORM_SUMMARY" && CancelNext)
+            {
+                CancelNext = false;
+                throw new OperationCanceledException();
+            }
+
+            Delivered.Add(alert);
+            return Task.FromResult(1);
+        }
+        public void Dispose() { }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task A_Canceled_Send_Keeps_The_Summaries_It_Never_Attempted()
+    {
+        var clock = new Clock(T0);
+        var inner = new CancelOnFirstSummary();
+        var shield = new AlertStormShield(inner, clock);
+        foreach (string title in new[] { "Storm-A", "Storm-B", "Storm-C" })
+        {
+            for (int i = 0; i < AlertStormShield.BurstPerWindow + 1; i++)
+            {
+                await shield.DispatchAlertAsync(new AlertNotification { Title = title, ClientIp = "203.0.113.9" });
+            }
+        }
+
+        clock.Now = T0 + AlertStormShield.Window;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => shield.FlushExpired());
+        await shield.FlushExpired();
+
+        // The interrupted summary (A) is not replayed; B and C, never attempted, still go out.
+        var summaries = inner.Delivered.Where(a => a.StandardAction == "ALERT_STORM_SUMMARY").Select(a => a.Title).ToList();
+        Assert.Equal(2, summaries.Count);
+        Assert.Contains(summaries, t => t.Contains("Storm-B", StringComparison.Ordinal));
+        Assert.Contains(summaries, t => t.Contains("Storm-C", StringComparison.Ordinal));
     }
 }
