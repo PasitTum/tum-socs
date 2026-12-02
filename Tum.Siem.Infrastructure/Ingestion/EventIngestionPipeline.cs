@@ -34,6 +34,9 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
     private readonly IdentityRiskScorer? _identityRisk;
     private readonly IBehavioralAnalyzer? _behavior;
     private readonly ICanaryTokenService? _canaries;
+    private readonly OtDriftDetector? _otDrift;
+    private readonly IOtTelemetryStore? _otTelemetry;
+    private readonly Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? _pii;
 
     public EventIngestionPipeline(
         ITumLogEngine engine,
@@ -46,8 +49,14 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         ISmartSamplingGovernor? governor = null,
         IdentityRiskScorer? identityRisk = null,
         IBehavioralAnalyzer? behavior = null,
-        ICanaryTokenService? canaries = null)
+        ICanaryTokenService? canaries = null,
+        OtDriftDetector? otDrift = null,
+        IOtTelemetryStore? otTelemetry = null,
+        Tum.Trust.Security.Core.Interfaces.Logging.ITumPiiSanitizer? piiSanitizer = null)
     {
+        _otDrift = otDrift;
+        _otTelemetry = otTelemetry;
+        _pii = piiSanitizer;
         _identityRisk = identityRisk;
         _behavior = behavior;
         _canaries = canaries;
@@ -67,6 +76,11 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // 0. Canary check on the raw event: masking below may redact a canary secret, and sampling must never hide one.
         var canary = FindCanary(entry);
+        ObserveOt(entry);   // every OT event, telemetry samples included, before routing
+        if (canary == null && TryRouteTelemetry(entry) is { } routed)
+        {
+            return routed;
+        }
 
         // 1. Process log through TUMLog Core first (PII masking, Inbound threat detection, WORM Merkle chaining)
         // ISO-27001 guarantee: 100% of logs are committed to immutable WORM storage before downstream sampling.
@@ -86,23 +100,39 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // Start every seal before awaiting any: the ledger then commits the whole batch with one fsync (group commit).
         // LogAsync reaches the ledger's append queue synchronously, so the chain order is the list order.
-        var sealing = new List<Task<TumLogEntry>>(entries.Count);
+        var sealing = new List<Task<TumLogEntry>?>(entries.Count);
         var canaries = entries.Select(e => e == null ? null : FindCanary(e)).ToList();   // raw, before masking
-        foreach (var entry in entries)
+        var routed = new IngestLogResponse?[entries.Count];
+        for (int i = 0; i < entries.Count; i++)
         {
-            sealing.Add(entry == null
-                ? Task.FromException<TumLogEntry>(new ArgumentNullException(nameof(entries)))
-                : _engine.LogAsync(entry));
+            var entry = entries[i];
+            if (entry != null)
+            {
+                ObserveOt(entry);   // every OT event, in order, telemetry samples included, before routing
+            }
+
+            routed[i] = entry != null && canaries[i] == null ? TryRouteTelemetry(entry) : null;
+            sealing.Add(routed[i] != null
+                ? null
+                : entry == null
+                    ? Task.FromException<TumLogEntry>(new ArgumentNullException(nameof(entries)))
+                    : _engine.LogAsync(entry));
         }
 
         // Detection and analytics stay sequential and in list order (correlations depend on it).
         var results = new List<IngestBatchResult>(entries.Count);
         for (int i = 0; i < sealing.Count; i++)
         {
+            if (routed[i] is { } telemetry)
+            {
+                results.Add(new IngestBatchResult(telemetry, null));
+                continue;
+            }
+
             TumLogEntry? sealedEntry = null;
             try
             {
-                sealedEntry = await sealing[i].ConfigureAwait(false);
+                sealedEntry = await sealing[i]!.ConfigureAwait(false);
                 results.Add(new IngestBatchResult(await ProcessSealedAsync(canaries[i], sealedEntry, cancellationToken).ConfigureAwait(false), null));
             }
             catch (Exception ex)
@@ -174,6 +204,80 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         }
 
         return response with { BehavioralFindings = findings };
+    }
+
+    /// <summary>OT drift and hygiene: alerts for unauthorized writes, off-shift setpoints and baseline drift.</summary>
+    private void ObserveOt(TumLogEntry entry)
+    {
+        var alerts = _otDrift?.Observe(entry);
+        if (alerts is not { Count: > 0 })
+        {
+            return;
+        }
+
+        foreach (var a in alerts)
+        {
+            bool critical = a.Severity == "Critical";
+            var alert = new AlertNotification
+            {
+                Title = $"OT {a.Kind}: {a.DeviceId}",
+                Description = a.Summary + " (deterministic statistical baseline, not machine learning)",
+                RiskScore = critical ? 95 : 75,
+                SeverityBand = critical ? RiskSeverityBand.Critical : RiskSeverityBand.High,
+                ClientIp = entry.ClientIp,
+                Environment = entry.Environment,
+                StandardAction = "OT_" + a.Kind.ToUpperInvariant().Replace('-', '_'),
+                TimestampUtc = a.AtUtc,
+                LogEntry = entry
+            };
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _alertDispatcher.DispatchAlertAsync(alert);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch OT alert for EventId: {EventId}", LogText.Sanitize(entry.LogId));
+                }
+            }, CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// An OT telemetry sample goes to the columnar OT store instead of the ledger when one is configured (writes,
+    /// setpoints and door states are never routed). Only a sample this process decoded from a raw collector record
+    /// qualifies: a caller-supplied event name on structured ingest is sealed as usual. Text fields are PII-masked
+    /// first (the ledger path would have masked them). A full buffer drops the sample and says so, rather than pushing
+    /// a 1-10 Hz stream onto the ledger's fsync. "Telemetry" means queued, not yet persisted. Null when not routed.
+    /// </summary>
+    private IngestLogResponse? TryRouteTelemetry(TumLogEntry entry)
+    {
+        if (_otTelemetry is not { IsEnabled: true } || _pii == null || !Tum.Log.Core.Models.OtSampleProvenance.IsDecodedSample(entry))
+        {
+            return null;
+        }
+
+        var masked = new TumLogEntry
+        {
+            LogId = entry.LogId,
+            TimestampUtc = entry.TimestampUtc,
+            EventName = entry.EventName,
+            ClientIp = entry.ClientIp,
+            // The value is already a validated number; masking applies to the free-text fields (topic, device, zone...).
+            Attributes = entry.Attributes?.ToDictionary(
+                a => a.Key,
+                a => string.Equals(a.Key, Tum.Log.Infrastructure.Decoders.OtFields.MetricValue, StringComparison.OrdinalIgnoreCase) ? a.Value : _pii.SanitizeText(a.Value).SanitizedText,
+                StringComparer.OrdinalIgnoreCase)
+        };
+        bool stored = _otTelemetry.TryAppend(masked);
+        return new IngestLogResponse
+        {
+            LogId = entry.LogId,
+            TimestampUtc = entry.TimestampUtc,
+            SeverityBand = stored ? "Telemetry" : "TelemetryDropped",
+            SampledOut = !stored
+        };
     }
 
     private Tum.Siem.Domain.Entities.Detection.CanaryTokenDto? FindCanary(TumLogEntry entry)

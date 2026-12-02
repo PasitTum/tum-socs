@@ -33,12 +33,25 @@ Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormaliz
 | **List / Filter Incidents** | `GET /api/incidents?status=...` | `incidents:read` | Filters by status; invalid statuses return `400 Bad Request`. |
 | **Create Incident** | `POST /api/incidents` | `incidents:write` | Links severity, description, source IP, `RelatedLogIds`, and `MitreTechniques`. |
 | **Update / Assign / Append Note** | `PATCH /api/incidents/{incidentId}` | `incidents:write` | Updates status, assignee, severity, or appends triage notes (`IncidentNoteDto`) with `TimeProvider` timestamps. |
+| **Thai Notification Draft** | `GET /api/incidents/{incidentId}/notification-draft?form=pdpa\|csa` | `incidents:read` | Pre-filled draft for the PDPC Office (PDPA s.37(4); `NotifyByUtc` is an estimate, 72 h from case opening: if the organization knew of the breach earlier, the deadline runs from that earlier time) or the regulator/NCSA (Cybersecurity Act, proposed s.60 level from severity), plus the fields the organization must complete. Never submitted by the SIEM; not legal advice. |
 | **Delete Incident** | `DELETE /api/incidents/{incidentId}` | `incidents:delete` | Administrator-only deletion. |
 
 ---
 
-## 3. Automated Containment Boundaries (`PLANNED`)
+## 3. SOAR Containment Playbooks (`IMPLEMENTED`; multi-tenant case isolation and a playbook editor UI `PLANNED`)
 
+`SoarPlaybookService` runs containment playbooks against live alerts (every alert passes through `SoarTriggerDispatcher` after the alert-storm shield):
+
+| Part | Behavior |
+| :--- | :--- |
+| Trigger | Sigma rule ids (correlation rules included), alert standard actions (e.g. `IDENTITY_RBA`, `BEHAVIORAL_LOTL_INTENT_CHAIN`) and/or a minimum severity; all set criteria must match. SOAR's own notifications never trigger. |
+| Steps | ordered `block-ip`, `revoke-sessions`, `isolate-host` (performed by the automation behind the playbook's https webhook: firewall, IdP, EDR) and `notify` (alert channels); targets are the alert's client IP, user, or host (the host only from an agent-sourced alert, `agent:{hostname}`; otherwise the step fails rather than acting on a process name); a failed step stops the rest |
+| Definition | a run snapshots the playbook definition (with its SHA-256) when the alert triggers it; approval executes that snapshot, never a later edit, and the digest is in the run, decision and step audit entries |
+| Approval | containment steps always wait for an `incidents:write` operator with a justification (a playbook with isolate/revoke/block steps cannot opt out); notify-only playbooks may run immediately |
+| SLA | a run still awaiting approval past `SlaMinutes` is escalated once as a Critical `SOAR_SLA_ESCALATION` alert (checked every 30 s) and stays approvable |
+| Audit | playbook changes, runs, decisions (written before any step runs), steps and escalations are WORM entries (`SOAR.*`) |
+
+API: `GET /api/soar/playbooks` (`alerts:read`), `PUT|DELETE /api/soar/playbooks/{id}` (`alerts:manage`), `GET /api/soar/runs`, `POST /api/soar/runs/{id}/approve|reject` (`incidents:write`, `{ "justification": "..." }`). Playbooks persist to `soar_playbooks.json` (a change goes live only after the file is written); runs are kept in memory, at most 2,000 live runs (only finished runs are evicted; when the backlog is full new runs are dropped and audited as `SOAR.RUN_DROPPED`), with the ledger as the durable record. A refused decision record puts the run back to awaiting approval; an escalation counts only once a channel accepted it. Webhooks go through the SSRF-hardened client (https only, http on loopback).
 Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine webhooks, SLA escalation timers, and multi-tenant case isolation) are **`PLANNED`** and not yet implemented in executable backend code (see [`FEATURES.md`](../FEATURES.md)).
 
 ---

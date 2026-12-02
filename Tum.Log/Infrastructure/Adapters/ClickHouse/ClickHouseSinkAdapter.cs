@@ -110,6 +110,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             "tamper_proof_hash, previous_entry_hash, merkle_root, correlation_id, standard_action, defense_mode, compliance_flags, attributes";
 
         private const string ClickHouseTimestampFormat = "yyyy-MM-dd HH:mm:ss.fff";
+
         private const string UtcTimestampType = "DateTime64(3, 'UTC')";
 
         private readonly ClickHouseSinkOptions _options;
@@ -213,6 +214,10 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 var migrateResponse = await _httpClient.PostAsync($"{endpoint}/", migrateContent, cancellationToken).ConfigureAwait(false);
                 migrateResponse.EnsureSuccessStatusCode();
 
+                using var indexContent = new StringContent(GetPayloadIndexMigrationSql(), Encoding.UTF8, "text/plain");
+                var indexResponse = await _httpClient.PostAsync($"{endpoint}/", indexContent, cancellationToken).ConfigureAwait(false);
+                indexResponse.EnsureSuccessStatusCode();
+
                 _isInitialized = true;
                 _logger.LogInformation("ClickHouse table '{Database}.{TableName}' successfully initialized",
                     _options.Database, _options.TableName);
@@ -233,24 +238,48 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 return 0;
             }
 
+            await InsertJsonEachRowAsync(_options.TableName, FormatJsonEachRowPayload(batch), cancellationToken).ConfigureAwait(false);
+            return batch.Count;
+        }
+
+        /// <summary>The configured database (tables beside the log table live here).</summary>
+        public string Database => _options.Database;
+
+        /// <summary>Whether this adapter may create and alter tables; false means they are provisioned by the operator.</summary>
+        public bool AutoCreateSchema => _options.AutoCreateSchema;
+
+        /// <summary>
+        /// Inserts JSONEachRow <paramref name="rows"/> into <paramref name="table"/> of the configured database. With a
+        /// <paramref name="deduplicationToken"/>, a retry of an insert ClickHouse already committed is dropped (the table
+        /// needs a deduplication window).
+        /// </summary>
+        public async Task InsertJsonEachRowAsync(string table, string rows, CancellationToken cancellationToken = default, string? deduplicationToken = null)
+        {
+            ValidateIdentifier(table, nameof(table));
             ValidateTransportSecurity(_options);
-            string payload = FormatJsonEachRowPayload(batch);
-            string endpoint = _options.EndpointUri.TrimEnd('/');
-            string insertQuery = $"INSERT INTO {_options.Database}.{_options.TableName} FORMAT JSONEachRow";
-            string requestUrl = $"{endpoint}/?query={Uri.EscapeDataString(insertQuery)}";
+            string insertQuery = $"INSERT INTO {_options.Database}.{table} FORMAT JSONEachRow";
+            string requestUrl = $"{_options.EndpointUri.TrimEnd('/')}/?query={Uri.EscapeDataString(insertQuery)}" +
+                (deduplicationToken == null ? string.Empty : $"&insert_deduplication_token={Uri.EscapeDataString(deduplicationToken)}");
 
-            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var content = new StringContent(rows, Encoding.UTF8, "application/json");
             var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken).ConfigureAwait(false);
-
             if (!response.IsSuccessStatusCode)
             {
                 string errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                _logger.LogError("ClickHouse bulk ingestion failed with status {StatusCode}: {ErrorBody}",
-                    response.StatusCode, errorBody);
-                throw new HttpRequestException($"ClickHouse batch insertion error ({response.StatusCode}): {errorBody}");
+                _logger.LogError("ClickHouse bulk ingestion into {Table} failed with status {StatusCode}: {ErrorBody}",
+                    table, response.StatusCode, errorBody);
+                throw new ClickHouseRequestException(response.StatusCode, ClickHouseRequestException.ErrorCodeOf(response, errorBody),
+                    $"ClickHouse batch insertion error ({response.StatusCode}): {errorBody}");
             }
+        }
 
-            return batch.Count;
+        /// <summary>Runs one statement (DDL from code, never user input) against the configured endpoint.</summary>
+        public async Task ExecuteAsync(string sql, CancellationToken cancellationToken = default)
+        {
+            ValidateTransportSecurity(_options);
+            using var content = new StringContent(sql, Encoding.UTF8, "text/plain");
+            var response = await _httpClient.PostAsync($"{_options.EndpointUri.TrimEnd('/')}/", content, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
         }
 
         /// <inheritdoc />
@@ -305,7 +334,8 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
     standard_action LowCardinality(String),
     defense_mode LowCardinality(String),
     compliance_flags UInt32,
-    attributes Map(String, String)
+    attributes Map(String, String),
+    INDEX payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (timestamp, log_id);";
@@ -314,6 +344,15 @@ ORDER BY (timestamp, log_id);";
         /// <summary>Adds the <c>attributes</c> column to a table created by an earlier version.</summary>
         public string GetAttributesMigrationSql()
             => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD COLUMN IF NOT EXISTS attributes Map(String, String);";
+
+        /// <summary>
+        /// Adds the 3-gram bloom-filter skip index on <c>lowerUTF8(payload_sanitized)</c> (the form payload predicates use,
+        /// so a case-insensitive substring hunt can use it) to a table created by an earlier version,
+        /// so hunt queries with substring terms skip granules instead of scanning every payload. It covers parts written
+        /// from now on; <c>MATERIALIZE INDEX</c> builds it for older parts and is left to the operator (it rewrites data).
+        /// </summary>
+        public string GetPayloadIndexMigrationSql()
+            => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD INDEX IF NOT EXISTS payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4;";
 
         /// <summary>
         /// Formats a batch of log entries into newline-delimited ClickHouse JSONEachRow format
@@ -458,6 +497,8 @@ ORDER BY (timestamp, log_id);";
             CancellationToken cancellationToken)
         {
             ValidateTransportSecurity(_options);
+            // readonly=1 also forbids per-query SETTINGS, so query tuning (use_skip_indexes_if_final for the payload
+            // index under FINAL) lives in the server-side profile (10-tum-roles.sh), not in the SQL.
             var url = new StringBuilder(_options.EndpointUri.TrimEnd('/')).Append("/?readonly=1");
             foreach (var p in parameters)
             {
@@ -691,6 +732,46 @@ ORDER BY (timestamp, log_id);";
         {
             Dispose();
             return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>A ClickHouse HTTP error with its status and ClickHouse error code, so callers can tell a retryable failure from a rejection.</summary>
+    public sealed class ClickHouseRequestException : HttpRequestException
+    {
+        // Data errors: the same rows fail every time (parse and type errors).
+        private static readonly HashSet<int> PermanentCodes = new() { 6, 26, 27, 38, 41, 53, 69, 70, 72, 117 };
+
+        // Code 252 is both "too many partitions for single INSERT block" (the batch's shape: permanent) and "too many
+        // parts" (merges lagging: transient, must be retried). Only the first message makes it permanent.
+        private const int TooManyPartsOrPartitions = 252;
+        private const string PartitionsPerBlockMessage = "partitions for single INSERT block";
+
+        private readonly bool _blockShapeRejected;
+
+        public ClickHouseRequestException(HttpStatusCode status, int? errorCode, string message)
+            : base(message, null, status)
+        {
+            ErrorCode = errorCode;
+            _blockShapeRejected = errorCode == TooManyPartsOrPartitions && message.Contains(PartitionsPerBlockMessage, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The ClickHouse error code (X-ClickHouse-Exception-Code, else "Code: N" in the body), when known.</summary>
+        public int? ErrorCode { get; }
+
+        /// <summary>True when retrying the same request cannot succeed (a rejected batch must not block newer data).</summary>
+        public bool IsPermanent => _blockShapeRejected || (ErrorCode is int code && PermanentCodes.Contains(code));
+
+        /// <summary>Reads the error code from the response header or body.</summary>
+        public static int? ErrorCodeOf(HttpResponseMessage response, string body)
+        {
+            if (response.Headers.TryGetValues("X-ClickHouse-Exception-Code", out var values) &&
+                int.TryParse(values.FirstOrDefault(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int header))
+            {
+                return header;
+            }
+
+            var m = System.Text.RegularExpressions.Regex.Match(body ?? string.Empty, @"Code: (\d{1,5})\.", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(100));
+            return m.Success ? int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : null;
         }
     }
 }

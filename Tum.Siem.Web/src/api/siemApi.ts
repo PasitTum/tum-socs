@@ -7,6 +7,7 @@ import type {
   AiProviderConfig,
   AiThreatAnalysisResult,
   ContainmentProposal,
+  AnalyzeAttackEventInput,
   AnalyzeAttackRequest,
   AttackGraphData,
   ComplianceAuditSummary,
@@ -227,12 +228,17 @@ export const siemApi = {
     return handleResponse<SigmaRulesSummary>(res);
   },
 
-  async registerSigmaRule(yamlContent: string, origin?: 'ai-suggested'): Promise<RegisterSigmaRuleResult> {
+  /** AI-suggested rules go through the server's AI gate with the events they must detect (positiveSamples). */
+  async registerSigmaRule(
+    yamlContent: string,
+    origin?: 'ai-suggested',
+    positiveSamples: AnalyzeAttackEventInput[] = [],
+  ): Promise<RegisterSigmaRuleResult> {
     const query = origin ? `?origin=${encodeURIComponent(origin)}` : '';
     const res = await fetch(`${API_BASE}/sigma/rules${query}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain', ...getAuthHeader() },
-      body: yamlContent,
+      headers: { 'Content-Type': origin ? 'application/json' : 'text/plain', ...getAuthHeader() },
+      body: origin ? JSON.stringify({ yaml: yamlContent, positiveSamples }) : yamlContent,
     });
     return handleResponse<RegisterSigmaRuleResult>(res);
   },

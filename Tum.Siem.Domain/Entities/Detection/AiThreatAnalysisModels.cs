@@ -51,6 +51,14 @@ public sealed record AiProviderConfigResponse
     public bool IsConfigured { get; init; }
     public bool IsLocalEndpoint { get; init; }
     public DateTimeOffset? UpdatedAtUtc { get; init; }
+
+    /// <summary>IP addresses, user principal names / accounts and known host names are replaced by tokens before sending.</summary>
+    public bool PseudonymizeIdentifiers { get; init; } = true;
+
+    /// <summary>The recorded PDPA section 28/29 basis for sending data to a non-local (possibly cross-border) provider.</summary>
+    public string? CrossBorderBasis { get; init; }
+    public string? CrossBorderAttestedBy { get; init; }
+    public DateTimeOffset? CrossBorderAttestedAtUtc { get; init; }
 }
 
 /// <summary>
@@ -64,6 +72,16 @@ public sealed record UpdateAiProviderConfigRequest
     public string Model { get; init; } = string.Empty;
     public string? ApiKey { get; init; }
     public bool ClearApiKey { get; init; }
+
+    /// <summary>Null keeps the current setting.</summary>
+    public bool? PseudonymizeIdentifiers { get; init; }
+
+    /// <summary>
+    /// PDPA section 28/29 basis for a non-local provider (adequacy, appropriate safeguards / BCR, contract or consent
+    /// exception, with a reference). Null keeps the recorded basis; an empty string clears it. Recording one notes who
+    /// and when.
+    /// </summary>
+    public string? CrossBorderBasis { get; init; }
     public int? TimeoutSeconds { get; init; }
     public double? Temperature { get; init; }
     public int? MaxTokens { get; init; }
@@ -128,6 +146,9 @@ public sealed record AiThreatAnalysisResponse
     public int EventsAnalyzedCount { get; init; }
     public long LatencyMs { get; init; }
     public DateTimeOffset AnalyzedAtUtc { get; init; }
+
+    /// <summary>How many distinct identifiers (IPs, accounts, hosts) were sent as tokens and restored in this answer.</summary>
+    public int PseudonymizedIdentifierCount { get; init; }
     public string Summary { get; init; } = string.Empty;
     public string AttackClassification { get; init; } = "Unknown";
     public string SeverityAssessment { get; init; } = "Unknown";

@@ -65,6 +65,15 @@ networkPolicy:
   # Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...).
   enabled: true
 
+ot:
+  # Purdue L0-L2 networks (PLCs, RTUs, field devices). Automated containment on an address in them is refused (alert
+  # only, OT engineer hand-off). With networkPolicy.enabled=true and a CNI that enforces NetworkPolicy, the SIEM pods
+  # also get no egress to them (any port). NetworkPolicies are additive: another policy selecting the SIEM pods that
+  # allows these networks would reopen them.
+  protectedCidrs: []
+  # Host names of OT assets, for the same containment lock.
+  protectedHosts: []
+
 ingress:
   enabled: true
   className: "nginx"
@@ -130,6 +139,12 @@ clickhouse:
     pullPolicy: IfNotPresent
   database: tum_siem
   user: tum_admin
+  # Optional least-privilege users (files/clickhouse-initdb/10-tum-roles.sh), created on a fresh data volume:
+  # tum_hunter_ro (read-only, 15 s / 5M rows / 2 GiB / 2 concurrent, per-minute quota) and tum_ingestor
+  # (INSERT/SELECT on the SIEM database). Empty = not created; with existingSecret use keys
+  # clickhouse-hunter-password / clickhouse-ingestor-password. No single quote or backslash.
+  hunterPassword: ""
+  ingestorPassword: ""
   # Provide an existing Kubernetes Secret name or override via --set clickhouse.password=...
   # If neither clickhouse.existingSecret nor clickhouse.password is set at install time,
   # secret.yaml generates a random 24-character password.

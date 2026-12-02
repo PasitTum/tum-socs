@@ -21,6 +21,7 @@ namespace Tum.Siem.Infrastructure.Serialization;
 /// </summary>
 // Shared shapes
 [JsonSerializable(typeof(Tum.Siem.Domain.Entities.Detection.HuntRunRecord))]
+[JsonSerializable(typeof(List<Tum.Siem.Domain.Entities.Detection.OtBaseline>))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(IReadOnlyList<string>))]
 [JsonSerializable(typeof(Dictionary<string, bool>))]
