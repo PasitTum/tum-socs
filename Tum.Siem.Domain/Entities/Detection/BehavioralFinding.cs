@@ -15,6 +15,9 @@ public static class BehavioralFindingKinds
 
     /// <summary>A payload, URL or argument containing a long high-entropy (encoded or obfuscated) token.</summary>
     public const string HighEntropyPayload = "high-entropy-payload";
+
+    /// <summary>A service/agent process whose subtree ran a LotL tool, read credentials and connected out.</summary>
+    public const string LotlIntentChain = "lotl-intent-chain";
 }
 
 /// <summary>An explainable behavioral anomaly: what was seen and the numbers that made it one.</summary>
