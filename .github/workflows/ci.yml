@@ -191,6 +191,9 @@ jobs:
       - name: Run Electron Navigation Policy Tests
         run: npm run test:electron
 
+      - name: Run Web Unit Tests
+        run: npm run test:unit
+
       - name: Typecheck Web Console
         run: npx tsc -b --noEmit
 
