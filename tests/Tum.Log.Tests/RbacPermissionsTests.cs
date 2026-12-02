@@ -456,7 +456,7 @@ public sealed class RbacPermissionsTests
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/live")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/query")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/v1/receipts/root")).StatusCode);
-                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/dataset/catalog")).StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/dataset/catalog")).StatusCode);   // demo tools off by default
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/incidents")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/sigma/rules")).StatusCode);
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/posture/sca")).StatusCode);
@@ -474,7 +474,7 @@ public sealed class RbacPermissionsTests
                     SignatureHex = "0000"
                 })).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/dataset/load", new LoadDatasetRequest())).StatusCode);
-                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);   // no purge endpoint
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/incidents", new CreateIncidentRequest { Title = "T", Severity = "High" })).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PatchAsJsonAsync("/api/incidents/INC-1", new UpdateIncidentRequest { Status = "investigating" })).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.DeleteAsync("/api/incidents/INC-1")).StatusCode);
@@ -542,7 +542,7 @@ public sealed class RbacPermissionsTests
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/infra/nodes/register", new HostNodeMetrics { NodeId = "n1" })).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/governor/status")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/governor/configure", new ConfigureGovernorRequest())).StatusCode);
-                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);   // no purge endpoint
             }
         }
         finally

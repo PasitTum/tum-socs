@@ -63,8 +63,10 @@ export const Header: React.FC<HeaderProps> = ({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const t = translations[lang];
 
-  const canIngestLogs = hasPermission(user, PERMISSIONS.LOGS_INGEST);
-  const canOperateInfra = hasPermission(user, PERMISSIONS.INFRA_OPERATE);
+  // Demo and lab tools only when the server enables them (Siem:EnableDemoTools); never on a production node.
+  const demoTools = status?.demoToolsEnabled === true;
+  const canIngestLogs = demoTools && hasPermission(user, PERMISSIONS.LOGS_INGEST);
+  const canOperateInfra = demoTools && hasPermission(user, PERMISSIONS.INFRA_OPERATE);
   const canReadCompliance = hasPermission(user, PERMISSIONS.COMPLIANCE_READ);
   const canTriggerScan = hasAnyPermission(user, [PERMISSIONS.RADAR_READ, PERMISSIONS.COMPLIANCE_READ]);
   const hasOperationsSection = canIngestLogs || canOperateInfra;

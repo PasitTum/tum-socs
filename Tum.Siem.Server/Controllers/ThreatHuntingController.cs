@@ -141,9 +141,19 @@ public sealed class ThreatHuntingController : ControllerBase
     [Authorize(Policy = SiemPermissions.RulesRead)]
     [HttpGet("/api/mitre/matrix")]
     [ProducesResponseType(typeof(MitreMatrixResponse), StatusCodes.Status200OK)]
-    public async Task<ActionResult<MitreMatrixResponse>> GetMitreMatrix(CancellationToken cancellationToken = default)
+    public async Task<ActionResult<MitreMatrixResponse>> GetMitreMatrix([FromQuery] int? hours = null, CancellationToken cancellationToken = default)
     {
-        return Ok(await _service.GetMitreMatrixAsync(cancellationToken).ConfigureAwait(false));
+        return Ok(await _service.GetMitreMatrixAsync(hours, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>Drill-down: the recent events behind a technique's live hits.</summary>
+    [Authorize(Policy = SiemPermissions.RulesRead)]
+    [HttpGet("/api/mitre/techniques/{techniqueId}/hits")]
+    [ProducesResponseType(typeof(IReadOnlyList<MitreTechniqueHitDto>), StatusCodes.Status200OK)]
+    public async Task<ActionResult<IReadOnlyList<MitreTechniqueHitDto>>> GetMitreTechniqueHits(
+        string techniqueId, [FromQuery] int? hours = null, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
+    {
+        return Ok(await _service.GetMitreTechniqueHitsAsync(techniqueId, hours, limit, cancellationToken).ConfigureAwait(false));
     }
 
     [Authorize(Policy = SiemPermissions.AgentsRead)]

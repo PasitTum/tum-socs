@@ -90,6 +90,38 @@ public sealed record SoarStepResultDto
     public string Target { get; init; } = string.Empty;
     public bool Succeeded { get; init; }
     public string Detail { get; init; } = string.Empty;
+
+    /// <summary>The webhook delivery's idempotency key, "{runId}.{stepIndex}" (null for notify steps).</summary>
+    public string? DeliveryId { get; init; }
+
+    /// <summary>The automation's own signed report of the action: "succeeded" or "failed"; null until it reports.</summary>
+    public string? CallbackStatus { get; init; }
+
+    public string? CallbackDetail { get; init; }
+}
+
+/// <summary>Headers of a signed SOAR webhook or callback.</summary>
+public static class SoarHeaders
+{
+    /// <summary>Unix seconds; the signature covers "{timestamp}.{body}".</summary>
+    public const string Timestamp = "X-Tum-Timestamp";
+
+    /// <summary>"sha256=" + lowercase hex HMAC-SHA256 of "{timestamp}.{body}" under Siem:SoarWebhookSigningKey.</summary>
+    public const string Signature = "X-Tum-Signature";
+
+    /// <summary>The delivery id, also sent as Idempotency-Key.</summary>
+    public const string Delivery = "X-Tum-Delivery";
+}
+
+/// <summary>Body of the automation's signed callback (POST /api/soar/runs/{id}/callback).</summary>
+public sealed record SoarCallbackRequest
+{
+    public string? DeliveryId { get; init; }
+
+    /// <summary>"succeeded" or "failed".</summary>
+    public string? Status { get; init; }
+
+    public string? Detail { get; init; }
 }
 
 /// <summary>One triggering of a playbook: what fired it, its approval, step results and SLA state.</summary>

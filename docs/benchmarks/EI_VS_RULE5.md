@@ -35,6 +35,24 @@ Replace the storage description and the date in the report name with your own.
 
 The verdict is **INVALID** when a phase has no acknowledged request or no hunter query succeeded, and **FAIL** when more requests fail under hunter load than in the baseline. Failed requests are counted, never hidden in the latency figures.
 
+## Throughput: one event per request vs batches
+
+`POST /api/logs/ingest` acknowledges each event after its own WORM flush, so its throughput is bounded by round trips. `POST /api/logs/ingest/batch` (up to 500 events, `logs:ingest`) seals a whole array with shared (group-commit) flushes, in list order, and answers per event (`sealed` events must not be resent). For Tier 1 loads, send batches.
+
+Measured 2026-12-02 on the isolated bench stack (`tests/benchmarks/docker-compose.bench.yml`), closed-loop clients, 30 s per step, on the shared Windows/WSL2 workstation described in the 2026-12-02 audit reports (16 logical CPUs, Docker Desktop VHDX on NVMe):
+
+| Path | Clients | Events/s | p50 | p95 | p99 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `/api/logs/ingest`, 1 event per request | 1 | 128 | 5.9 ms | 16.6 ms | 18.2 ms |
+| | 16 | 231 | 51.9 ms | 112.8 ms | 310.3 ms |
+| | 64 | 345–405 | 124–186 ms | 183–271 ms | 367–963 ms |
+| | 128 | 355 | 276.9 ms | 559.7 ms | 705.5 ms |
+| `/api/logs/ingest/batch`, 50 events per request | 1 | 4,083 | 9.3 ms | 26.9 ms | 29.5 ms |
+| | 4 | 12,158 | 12.0 ms | 35.4 ms | 52.9 ms |
+| | 16 | 12,740 | 44.7 ms | 117.2 ms | 156.8 ms |
+
+Latencies are per request (a batch request carries 50 events). These are workstation figures; the Tier 1 certification run belongs on the dedicated Linux NVMe host.
+
 ## Not covered by the script
 
 - OT telemetry: `ingest` posts one structured event to `/api/logs/ingest`. It does not send collector records through a decoder or syslog, so it measures nothing about `ot_telemetry_metrics`. Do not publish OT numbers from it.
