@@ -109,18 +109,25 @@ public sealed class OtTenantIsolationTests : IDisposable
         Assert.Contains("acme-plc", File.ReadAllText(FileFor("acme")), StringComparison.Ordinal);
         Assert.DoesNotContain("acme-plc", File.ReadAllText(FileFor(TenantIds.Default)), StringComparison.Ordinal);
 
-        // After a restart the tenant's baselines come back into that tenant only.
-        var restarted = Drift();
-        using (TenantScope.Use("acme"))
-        {
-            restarted.Baselines();   // a tenant's detector exists once it is first used
-        }
-
-        new OtBaselinePersistence(restarted.All, _ => null, FileFor, NullLogger<OtBaselinePersistence>.Instance).LoadNow();
+        // After a restart a tenant's saved baselines are restored before its detector is first used, so the very
+        // first read (or reset) sees them, and they come back into that tenant only.
+        OtBaselinePersistence? restartedPersistence = null;
+        var restarted = new TenantOtDrift(new OtDriftDetector(), () => new OtDriftDetector(), new ScopeTenant(), (t, d) => restartedPersistence!.Restore(t, d));
+        restartedPersistence = new OtBaselinePersistence(restarted.All, _ => null, FileFor, NullLogger<OtBaselinePersistence>.Instance);
+        restartedPersistence.LoadNow();
         Assert.Empty(restarted.Baselines());
         using (TenantScope.Use("acme"))
         {
             Assert.Equal("acme-plc", Assert.Single(restarted.Baselines()).DeviceId);
+            Assert.Equal(1, restarted.Reset("acme-plc"));
+        }
+
+        // The reset sticks: the next tick does not bring the baseline back.
+        restartedPersistence.LoadNow();
+        restartedPersistence.SaveNow();
+        using (TenantScope.Use("acme"))
+        {
+            Assert.Empty(restarted.Baselines());
         }
     }
 
@@ -147,15 +154,14 @@ public sealed class OtTenantIsolationTests : IDisposable
         await store.FlushOnceAsync(new List<TumLogEntry>(), CancellationToken.None);
 
         var inserts = posted.Where(p => p.Contains("INSERT INTO", StringComparison.Ordinal)).ToList();
-        Assert.Equal(3, inserts.Count);   // default, acme, default: the acme sample ends the first batch
+        Assert.Equal(2, inserts.Count);   // interleaved default/acme/default: one batch per tenant, not one per sample
         string acmeInsert = Assert.Single(inserts, p => p.Contains("INSERT INTO tum_siem.ot_telemetry_metrics_t_acme_th ", StringComparison.Ordinal));
         Assert.Contains("acme-plc", acmeInsert, StringComparison.Ordinal);
         Assert.DoesNotContain("core-plc", acmeInsert, StringComparison.Ordinal);
-        Assert.All(inserts.Where(p => p != acmeInsert), p =>
-        {
-            Assert.Contains("INSERT INTO tum_siem.ot_telemetry_metrics ", p, StringComparison.Ordinal);
-            Assert.DoesNotContain("acme-plc", p, StringComparison.Ordinal);
-        });
+        string defaultInsert = Assert.Single(inserts, p => p != acmeInsert);
+        Assert.Contains("INSERT INTO tum_siem.ot_telemetry_metrics ", defaultInsert, StringComparison.Ordinal);
+        Assert.DoesNotContain("acme-plc", defaultInsert, StringComparison.Ordinal);
+        Assert.True(defaultInsert.IndexOf("\"core-plc\"", StringComparison.Ordinal) < defaultInsert.IndexOf("core-plc-2", StringComparison.Ordinal));   // tenant order kept
         Assert.Single(posted, p => p.Contains("CREATE TABLE IF NOT EXISTS tum_siem.ot_telemetry_metrics_t_acme_th", StringComparison.Ordinal));
     }
 

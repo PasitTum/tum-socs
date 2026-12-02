@@ -58,6 +58,8 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
     // The tenant of each queued sample, read when it was accepted (the request is gone by the time it is written).
     private readonly ConditionalWeakTable<TumLogEntry, string> _tenantOf = new();
     private readonly HashSet<string> _tenantTablesReady = new(StringComparer.Ordinal);
+    // Single-tenant batches carved from the last dequeued window, written one after another (flush loop only).
+    private readonly Queue<List<TumLogEntry>> _ready = new();
 
     public ClickHouseOtTelemetryStore(ClickHouseSinkAdapter clickHouse, ILogger<ClickHouseOtTelemetryStore> logger, ITenantContext? tenants = null)
     {
@@ -206,7 +208,7 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         {
         }
 
-        int left = pending.Count + _buffer.Reader.Count;
+        int left = pending.Count + _ready.Sum(b => b.Count) + _buffer.Reader.Count;
         if (left > 0)
         {
             _logger.LogWarning("OT telemetry: {Count} queued samples were not written before shutdown", left);
@@ -255,25 +257,28 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         {
             if (pending.Count == 0)
             {
-                // One tenant per batch: stop at the first sample of another tenant (it starts the next batch).
-                string? batchTenant = null;
-                while (pending.Count < BatchSize && _buffer.Reader.TryPeek(out var next))
+                if (_ready.Count == 0)
                 {
-                    string t = TenantOf(next);
-                    if (batchTenant != null && t != batchTenant)
+                    // Take up to BatchSize samples and split them by tenant, keeping each tenant's order: interleaved
+                    // tenants give one batch per tenant per window, not one insert per sample.
+                    var window = new List<TumLogEntry>(BatchSize);
+                    while (window.Count < BatchSize && _buffer.Reader.TryRead(out var sample))
                     {
-                        break;
+                        window.Add(sample);
                     }
 
-                    _buffer.Reader.TryRead(out _);
-                    pending.Add(next);
-                    batchTenant = t;
+                    foreach (var group in window.GroupBy(TenantOf, StringComparer.Ordinal))
+                    {
+                        _ready.Enqueue(group.ToList());
+                    }
                 }
 
-                if (pending.Count == 0)
+                if (_ready.Count == 0)
                 {
                     return;
                 }
+
+                pending.AddRange(_ready.Dequeue());
             }
 
             string table = TableFor(TenantOf(pending[0]));
