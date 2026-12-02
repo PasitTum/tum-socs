@@ -194,6 +194,10 @@ jobs:
       - name: Run Web Unit Tests
         run: npm run test:unit
 
+      - name: Test n8n Community Nodes
+        working-directory: integrations/n8n-nodes-tum-opensiem
+        run: npm test
+
       - name: Typecheck Web Console
         run: npx tsc -b --noEmit
 
