@@ -62,6 +62,39 @@ public sealed partial class AiThreatAnalyzerTests
     }
 
     [Fact]
+    public async Task Identifiers_In_An_Inline_Events_Free_Text_Fields_Are_Pseudonymized()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var handler = EchoFirstIpToken();
+            var service = CreateService(dir, handler, Array.Empty<TumLogEntry>());
+            await service.UpdateConfigAsync(new UpdateAiProviderConfigRequest { Enabled = true, Provider = "ollama", BaseUrl = "http://localhost:11434", Model = "m" });
+
+            await service.AnalyzeAsync(new AnalyzeAttackRequest
+            {
+                Mode = "event",
+                Language = "en",
+                Event = new AnalyzeInlineEventDto
+                {
+                    EventName = "MANUAL", ClientIp = "203.0.113.9", PayloadSanitized = "x",
+                    Category = "CORP\\dave", Severity = "CORP\\erin", HttpMethod = "CORP\\frank"
+                }
+            });
+
+            string prompt = string.Join("\n", StringsIn(JsonDocument.Parse(Assert.Single(handler.Requests).Body).RootElement));
+            foreach (string account in new[] { "dave", "erin", "frank" })
+            {
+                Assert.DoesNotContain(account, prompt, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task A_Connection_Test_Override_Keeps_Its_Transfer_Basis()
     {
         string dir = CreateTempDir();

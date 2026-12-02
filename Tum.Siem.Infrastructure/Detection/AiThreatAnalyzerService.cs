@@ -846,6 +846,10 @@ public sealed class AiThreatAnalyzerService : IAiThreatAnalyzerService
             Hostname = string.IsNullOrWhiteSpace(e.Hostname) ? e.Hostname : pseudonyms.Token("host", e.Hostname),
             RequestPath = e.RequestPath == null ? null : pseudonyms.Text(e.RequestPath),
             EventName = pseudonyms.Text(e.EventName),   // agent-supplied names can carry hosts or DOMAIN\user
+            // An inline event's category, severity and method are free text too, and reach the prompt as typed.
+            Category = pseudonyms.Text(e.Category),
+            Severity = pseudonyms.Text(e.Severity),
+            HttpMethod = e.HttpMethod == null ? null : pseudonyms.Text(e.HttpMethod),
             PayloadSanitized = pseudonyms.Text(e.PayloadSanitized)
         }).ToList();
     }
