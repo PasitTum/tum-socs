@@ -393,8 +393,13 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         else
         {
             // Disabled override first: if writing it fails, no rule file exists to be reloaded enabled after a restart.
-            UpdateRuleStatePersistence(rule.Id, enabled: false, removeOnlyIfPresent: false);
-            PersistCustomRule(rule);
+            // One lock section for both writes, so a concurrent DeleteRule cannot remove the override in between and
+            // leave a rule file that a restart loads enabled. (lock is reentrant; both helpers take it too.)
+            lock (_fileLock)
+            {
+                UpdateRuleStatePersistence(rule.Id, enabled: false, removeOnlyIfPresent: false);
+                PersistCustomRule(rule);
+            }
         }
 
         _logger.LogInformation("Dynamically registered and persisted custom Sigma rule '{Title}' ({Id})", SigmaLogText.Sanitize(rule.Title), SigmaLogText.Sanitize(rule.Id));
