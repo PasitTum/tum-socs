@@ -179,6 +179,15 @@ detection:
             Assert.Contains("backtracking", ex.Message, StringComparison.Ordinal);
         }
 
+        [Fact]
+        public void A_Backtracking_Regex_Behind_Another_Condition_Is_Still_Timed()
+        {
+            // The generic probe fails EventName first, so the regex only runs on near-misses built from the sample.
+            var ex = Rejected("ai-redos-guarded", "  selection:\n    EventName: 'APP.LOG'\n    PayloadSanitized|re: '^(a|aa)+$'",
+                new TumLogEntry { EventName = "APP.LOG", PayloadSanitized = "aaaa" });
+            Assert.Contains("backtracking", ex.Message, StringComparison.Ordinal);
+        }
+
         [Theory]
         [InlineData("  selection:\n    PayloadSanitized|contains: '*'")]
         [InlineData("  selection:\n    EventName: '*'\n    ClientIp: '**'")]

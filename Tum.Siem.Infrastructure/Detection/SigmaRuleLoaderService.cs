@@ -238,6 +238,14 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             }
 
             truePositives++;
+
+            // ReDoS on the path this sample takes: other conditions still hold, one field at a time becomes the
+            // near-miss string, so a regex behind an earlier condition is reached and timed too.
+            foreach (var nearMiss in NearMisses(sample, probe))
+            {
+                Matches(sandbox, nearMiss);
+            }
+
             if (WindowsDashVariant(sample) is { } variant && !Matches(sandbox, variant))
             {
                 throw new InvalidOperationException(
@@ -279,6 +287,21 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         }
 
         return matched;
+    }
+
+    /// <summary>Copies of <paramref name="sample"/> with one string field at a time replaced by <paramref name="probe"/>.</summary>
+    private static IEnumerable<TumLogEntry> NearMisses(TumLogEntry sample, string probe)
+    {
+        foreach (Action<TumLogEntry> set in new Action<TumLogEntry>[]
+        {
+            e => e.PayloadSanitized = probe, e => e.EventName = probe, e => e.RequestPath = probe,
+            e => e.UserId = probe, e => e.HttpMethod = probe, e => e.ClientIp = probe, e => e.ApplicationName = probe,
+        })
+        {
+            var copy = AotJson.Deserialize<TumLogEntry>(AotJson.Serialize(sample))!;
+            set(copy);
+            yield return copy;
+        }
     }
 
     /// <summary>The same event with Windows-style flags (<c>-enc</c> → <c>/enc</c>), or null when it has none.</summary>
@@ -362,9 +385,17 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
                 $"Sigma rule '{rule.Title}' ({rule.Id}) was rejected: unmapped field names, an invalid condition expression, or an id/name that collides with another rule.");
         }
 
-        PersistCustomRule(rule);
-        // Enabled is the default for a persisted custom rule; a staged (disabled) rule needs its state on record.
-        UpdateRuleStatePersistence(rule.Id, enabled, removeOnlyIfPresent: enabled);
+        if (enabled)
+        {
+            PersistCustomRule(rule);
+            UpdateRuleStatePersistence(rule.Id, enabled: true, removeOnlyIfPresent: true);
+        }
+        else
+        {
+            // Disabled override first: if writing it fails, no rule file exists to be reloaded enabled after a restart.
+            UpdateRuleStatePersistence(rule.Id, enabled: false, removeOnlyIfPresent: false);
+            PersistCustomRule(rule);
+        }
 
         _logger.LogInformation("Dynamically registered and persisted custom Sigma rule '{Title}' ({Id})", SigmaLogText.Sanitize(rule.Title), SigmaLogText.Sanitize(rule.Id));
         return rule;
