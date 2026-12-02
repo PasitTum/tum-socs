@@ -58,8 +58,16 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
     // The tenant of each queued sample, read when it was accepted (the request is gone by the time it is written).
     private readonly ConditionalWeakTable<TumLogEntry, string> _tenantOf = new();
     private readonly HashSet<string> _tenantTablesReady = new(StringComparer.Ordinal);
-    // Single-tenant batches carved from the last dequeued window, written one after another (flush loop only).
-    private readonly Queue<List<TumLogEntry>> _ready = new();
+    // Single-tenant batches carved from dequeued windows, written in order (flush loop only). A batch whose tenant
+    // table could not be created waits here, behind the others, until that table's retry time.
+    private readonly List<List<TumLogEntry>> _ready = new();
+    private readonly Dictionary<string, DateTimeOffset> _tableRetryAt = new(StringComparer.Ordinal);
+
+    /// <summary>How long a tenant table whose CREATE failed is skipped before it is tried again.</summary>
+    public static readonly TimeSpan TenantTableRetryDelay = TimeSpan.FromSeconds(30);
+
+    /// <summary>Samples one tenant may have waiting for its table; older ones are dropped and counted beyond this.</summary>
+    public const int MaxWaitingPerTenantTable = 10_000;
 
     public ClickHouseOtTelemetryStore(ClickHouseSinkAdapter clickHouse, ILogger<ClickHouseOtTelemetryStore> logger, ITenantContext? tenants = null)
     {
@@ -257,7 +265,8 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         {
             if (pending.Count == 0)
             {
-                if (_ready.Count == 0)
+                int next = NextWritable();
+                if (next < 0)
                 {
                     // Take up to BatchSize samples and split them by tenant, keeping each tenant's order: interleaved
                     // tenants give one batch per tenant per window, not one insert per sample.
@@ -269,24 +278,42 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
 
                     foreach (var group in window.GroupBy(TenantOf, StringComparer.Ordinal))
                     {
-                        _ready.Enqueue(group.ToList());
+                        _ready.Add(group.ToList());
                     }
+
+                    next = NextWritable();
                 }
 
-                if (_ready.Count == 0)
+                if (next < 0)
                 {
-                    return;
+                    return;   // nothing queued, or only batches whose tenant table is waiting for its retry time
                 }
 
-                pending.AddRange(_ready.Dequeue());
+                pending.AddRange(_ready[next]);
+                _ready.RemoveAt(next);
             }
 
             string table = TableFor(TenantOf(pending[0]));
+            try
+            {
+                await EnsureTenantTableAsync(table, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // One tenant's table failing must not hold up the others: its batch waits behind them and the table is
+                // tried again after TenantTableRetryDelay (a transient failure recovers, a permanent one stays bounded).
+                _tableRetryAt[table] = DateTimeOffset.UtcNow + TenantTableRetryDelay;
+                _ready.Add(new List<TumLogEntry>(pending));
+                pending.Clear();
+                TrimWaiting(table);
+                _logger.LogWarning(ex, "Could not create OT table {Table}; its samples wait and the table is retried", table);
+                continue;
+            }
+
             string rows = FormatRows(pending);
             string token = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(rows)));
             try
             {
-                await EnsureTenantTableAsync(table, cancellationToken).ConfigureAwait(false);
                 await _clickHouse.InsertJsonEachRowAsync(table, rows, cancellationToken, deduplicationToken: token).ConfigureAwait(false);
                 pending.Clear();
             }
@@ -306,6 +333,40 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
     }
 
     private string TenantOf(TumLogEntry sample) => _tenantOf.TryGetValue(sample, out var t) ? t : TenantIds.Default;
+
+    /// <summary>The first queued batch whose table is not waiting for a retry, or -1.</summary>
+    private int NextWritable()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        for (int i = 0; i < _ready.Count; i++)
+        {
+            if (!_tableRetryAt.TryGetValue(TableFor(TenantOf(_ready[i][0])), out var at) || at <= now)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>Keeps a failing tenant table's waiting samples bounded: the oldest batches beyond the limit are dropped.</summary>
+    private void TrimWaiting(string table)
+    {
+        var batches = _ready.Where(b => TableFor(TenantOf(b[0])) == table).ToList();
+        int waiting = batches.Sum(b => b.Count);
+        foreach (var oldest in batches)
+        {
+            if (waiting <= MaxWaitingPerTenantTable)
+            {
+                break;
+            }
+
+            _ready.Remove(oldest);
+            waiting -= oldest.Count;
+            Interlocked.Add(ref _dropped, oldest.Count);
+            _logger.LogError("OT table {Table} still cannot be created; {Count} of its oldest samples dropped", table, oldest.Count);
+        }
+    }
 
     /// <summary>The default tenant writes <see cref="TableName"/>; another tenant "{TableName}_t_{id}" ('-' as '_').</summary>
     public static string TableFor(string tenantId)

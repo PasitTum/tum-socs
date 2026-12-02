@@ -161,8 +161,47 @@ public sealed class OtTenantIsolationTests : IDisposable
         string defaultInsert = Assert.Single(inserts, p => p != acmeInsert);
         Assert.Contains("INSERT INTO tum_siem.ot_telemetry_metrics ", defaultInsert, StringComparison.Ordinal);
         Assert.DoesNotContain("acme-plc", defaultInsert, StringComparison.Ordinal);
-        Assert.True(defaultInsert.IndexOf("\"core-plc\"", StringComparison.Ordinal) < defaultInsert.IndexOf("core-plc-2", StringComparison.Ordinal));   // tenant order kept
+        int first = defaultInsert.IndexOf("\"core-plc\"", StringComparison.Ordinal);
+        int second = defaultInsert.IndexOf("\"core-plc-2\"", StringComparison.Ordinal);
+        Assert.True(first >= 0 && second >= 0, "both default-tenant samples are in the batch");
+        Assert.True(first < second);   // tenant order kept
         Assert.Single(posted, p => p.Contains("CREATE TABLE IF NOT EXISTS tum_siem.ot_telemetry_metrics_t_acme_th", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_Tenant_Table_That_Cannot_Be_Created_Does_Not_Hold_Up_Other_Tenants()
+    {
+        var posted = new List<string>();
+        var handler = new Handler(async req =>
+        {
+            string body = await req.Content!.ReadAsStringAsync();
+            posted.Add(Uri.UnescapeDataString(req.RequestUri!.ToString()) + " " + body);
+            bool brokenTable = (Uri.UnescapeDataString(req.RequestUri!.ToString()) + body).Contains("CREATE TABLE IF NOT EXISTS tum_siem.ot_telemetry_metrics_t_broken", StringComparison.Ordinal);
+            return new HttpResponseMessage(brokenTable ? HttpStatusCode.BadRequest : HttpStatusCode.OK);
+        });
+        var adapter = new ClickHouseSinkAdapter(new ClickHouseSinkOptions { EndpointUri = "http://127.0.0.1:8123", Database = "tum_siem", IsEnabled = true, AutoCreateSchema = true, CustomHttpMessageHandler = handler });
+        var store = new ClickHouseOtTelemetryStore(adapter, NullLogger<ClickHouseOtTelemetryStore>.Instance, new ScopeTenant());
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        using (TenantScope.Use("broken"))
+        {
+            Assert.True(store.TryAppend(Sample("broken-plc", 1.0, now)));
+        }
+
+        Assert.True(store.TryAppend(Sample("core-plc", 4.0, now)));
+        var pending = new List<TumLogEntry>();
+        await store.FlushOnceAsync(pending, CancellationToken.None);
+
+        // The default tenant's sample was written although the other tenant's table failed first.
+        Assert.Contains(posted, p => p.Contains("INSERT INTO tum_siem.ot_telemetry_metrics ", StringComparison.Ordinal) && p.Contains("core-plc", StringComparison.Ordinal));
+        Assert.DoesNotContain(posted, p => p.Contains("INSERT INTO tum_siem.ot_telemetry_metrics_t_broken", StringComparison.Ordinal));
+        Assert.Empty(pending);
+        Assert.Equal(0, store.DroppedSamples);   // the broken tenant's sample waits for the retry; it is not lost
+
+        // Within the retry delay the failing table is not tried again.
+        int creates = posted.Count(p => p.Contains("ot_telemetry_metrics_t_broken", StringComparison.Ordinal));
+        await store.FlushOnceAsync(pending, CancellationToken.None);
+        Assert.Equal(creates, posted.Count(p => p.Contains("ot_telemetry_metrics_t_broken", StringComparison.Ordinal)));
     }
 
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
