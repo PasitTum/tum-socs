@@ -17,6 +17,7 @@ using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Siem.Domain.Entities.Identity;
+using Tum.Siem.Domain.Entities.Operations;
 using Tum.Siem.Infrastructure.Operations;
 using Tum.Siem.Server.Extensions;
 using Tum.Trust.Security.Core.Interfaces.Logging;
@@ -159,4 +160,76 @@ public sealed class ResidencyGuardTests : IAsyncLifetime
     [Fact]
     public async Task No_Region_Salt_Means_No_Rollup()
         => await Assert.ThrowsAsync<InvalidOperationException>(() => Service(new() { ["Siem:Residency:HomeRegion"] = "TH" }).BuildRollupAsync(7));
+
+    private async Task<ITamperProofLogStorage> SeedAsync()
+    {
+        var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        for (int i = 0; i < 6; i++)
+        {
+            await storage.AppendEntryAsync(new TumLogEntry { EventName = "AUTH.FAILED", Severity = "High", Category = LogCategory.SecurityThreat, UserId = "somchai", ClientIp = "203.0.113.77", PayloadSanitized = "login failed for somchai", TimestampUtc = Noon.AddMinutes(-10 + i) });
+        }
+
+        await storage.AppendEntryAsync(new TumLogEntry { EventName = "AUTH.FAILED", Severity = "Critical", Category = LogCategory.SecurityThreat, UserId = "rare-user", ClientIp = "198.51.100.9", TimestampUtc = Noon.AddMinutes(-1) });
+        return storage;
+    }
+
+    [Fact]
+    public async Task Pushdown_Returns_Only_Counts_And_Withholds_Small_Buckets()
+    {
+        await SeedAsync();
+        var service = Service(new() { ["Siem:Residency:HomeRegion"] = "TH" });
+        var result = await service.PushdownAsync("event:AUTH.FAILED", 1);
+
+        Assert.Equal(7, result.Total);
+        Assert.Equal(6, result.BySeverity["High"]);
+        Assert.False(result.BySeverity.ContainsKey("Critical"));                  // one event: withheld
+        Assert.Contains("severity:Critical", result.Suppressed);
+        Assert.Equal(7, result.ByCategory[nameof(LogCategory.SecurityThreat)]);
+
+        string json = JsonSerializer.Serialize(result);
+        foreach (string identity in new[] { "somchai", "rare-user", "203.0.113.77", "198.51.100.9", "login failed" })
+        {
+            Assert.DoesNotContain(identity, json, StringComparison.Ordinal);
+        }
+
+        var tiny = await service.PushdownAsync("user:rare-user", 1);
+        Assert.Null(tiny.Total);                                                  // under the minimum, even the total is withheld
+        Assert.Empty(tiny.BySeverity);
+    }
+
+    [Fact]
+    public async Task Break_Glass_Needs_A_Justification_And_Is_Recorded_In_Worm_First()
+    {
+        var storage = await SeedAsync();
+        var service = Service(new() { ["Siem:Residency:HomeRegion"] = "TH" });
+
+        await Assert.ThrowsAsync<ArgumentException>(() => service.BreakGlassAsync(new ResidencyBreakGlassRequest { Query = "*", Justification = "because" }, "auditor"));
+        Assert.DoesNotContain(await storage.GetRecentEntriesAsync(50), e => e.EventName == "RESIDENCY.BREAK_GLASS");
+
+        var result = await service.BreakGlassAsync(new ResidencyBreakGlassRequest { Query = "user:rare-user", Justification = "Incident INC-42 requires raw events for the regulator" }, "auditor");
+
+        Assert.Equal(1, result.Returned);
+        Assert.Equal("rare-user", result.Events.Single().UserId);
+        var audit = Assert.Single(await storage.GetRecentEntriesAsync(50), e => e.EventName == "RESIDENCY.BREAK_GLASS");
+        Assert.Equal(result.AuditLogId, audit.LogId);
+        Assert.Equal("auditor", audit.UserId);
+        Assert.Contains("INC-42", audit.PayloadSanitized, StringComparison.Ordinal);
+        Assert.Contains("user:rare-user", audit.PayloadSanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Runtime_Monitor_Alerts_Once_Per_New_Cross_Region_Destination()
+    {
+        var settings = new Dictionary<string, string?> { ["Siem:Residency:HomeRegion"] = "TH", ["Siem:Residency:DestinationRegions:api.openai.com"] = "US" };
+        var storage = _app!.Services.GetRequiredService<ITamperProofLogStorage>();
+        var monitor = new ResidencyRuntimeMonitor(Service(settings, "https://api.openai.com/v1"), storage, new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
+
+        Assert.Single(await monitor.ScanAsync());
+        Assert.Empty(await monitor.ScanAsync());                                  // still open: no repeat alert
+        var entry = Assert.Single(await storage.GetRecentEntriesAsync(50), e => e.EventName == "RESIDENCY.DESTINATION_CROSS_REGION");
+        Assert.Equal("Critical", entry.Severity);
+
+        var unset = new ResidencyRuntimeMonitor(Service(new(), "https://api.openai.com/v1"), storage, new ConfigurationBuilder().Build());
+        Assert.Empty(await unset.ScanAsync());                                    // no home region: nothing to compare
+    }
 }

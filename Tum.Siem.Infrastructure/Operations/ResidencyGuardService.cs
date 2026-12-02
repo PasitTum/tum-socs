@@ -40,10 +40,15 @@ public sealed class ResidencyGuardService : IResidencyGuardService
     private readonly ITamperProofLogStorage _ledger;
     private readonly TimeProvider _time;
     private readonly int _readLimit;
+    private readonly IEventQueryEngine _query;
+
+    public const int BreakGlassMaxEvents = 100;
+    public const int MinJustificationLength = 20;
 
     public ResidencyGuardService(IConfiguration configuration, IAiThreatAnalyzerService ai, IAlertChannelManagerService channels,
-        ITamperProofLogStorage ledger, TimeProvider? timeProvider = null, TumLogOptions? logOptions = null)
+        ITamperProofLogStorage ledger, TimeProvider? timeProvider = null, TumLogOptions? logOptions = null, IEventQueryEngine? queryEngine = null)
     {
+        _query = queryEngine ?? new Tum.Trust.Security.Infrastructure.Query.EventQueryEngine();
         // Ask for exactly what the storage can serve, so "fewer than asked" really means "the whole ledger".
         _readLimit = Math.Min(SampleSize, Math.Max(1, logOptions?.RecentEntryCacheSize ?? new TumLogOptions().RecentEntryCacheSize));
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
@@ -171,6 +176,99 @@ public sealed class ResidencyGuardService : IResidencyGuardService
             Days = dayRows,
             SchemaAllowlist = SchemaAllowlist
         };
+    }
+
+    public async Task<ResidencyPushdownResponse> PushdownAsync(string? query, int days, CancellationToken cancellationToken = default)
+    {
+        var (matches, window, complete) = await MatchAsync(query, days, cancellationToken).ConfigureAwait(false);
+        var suppressed = new List<string>();
+        Dictionary<string, int> Kept(string dimension, IEnumerable<IGrouping<string, TumLogEntry>> groups)
+        {
+            var kept = new Dictionary<string, int>();
+            foreach (var g in groups)
+            {
+                if (g.Count() >= ResidencyPushdownResponse.MinBucket)
+                {
+                    kept[g.Key] = g.Count();
+                }
+                else
+                {
+                    suppressed.Add($"{dimension}:{g.Key}");
+                }
+            }
+
+            return kept;
+        }
+
+        return new ResidencyPushdownResponse
+        {
+            Region = HomeRegion,
+            Query = string.IsNullOrWhiteSpace(query) ? "*" : query.Trim(),
+            Days = window,
+            Total = matches.Count >= ResidencyPushdownResponse.MinBucket ? matches.Count : null,
+            BySeverity = Kept("severity", matches.GroupBy(e => Bucket(e.Severity))),
+            ByCategory = Kept("category", matches.GroupBy(e => e.Category.ToString())),
+            ByDay = Kept("day", matches.GroupBy(e => DateOnly.FromDateTime(e.TimestampUtc.UtcDateTime).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))),
+            Suppressed = suppressed,
+            Complete = complete
+        };
+    }
+
+    public async Task<ResidencyBreakGlassResponse> BreakGlassAsync(ResidencyBreakGlassRequest request, string actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string justification = (request.Justification ?? string.Empty).Trim();
+        if (justification.Length < MinJustificationLength)
+        {
+            throw new ArgumentException($"Break-glass access needs a justification of at least {MinJustificationLength} characters.", nameof(request));
+        }
+
+        var (matches, window, _) = await MatchAsync(request.Query, request.Days, cancellationToken).ConfigureAwait(false);
+        var returned = matches.OrderByDescending(e => e.TimestampUtc).Take(BreakGlassMaxEvents).ToList();
+
+        // Recorded before anything is returned: if the audit write fails, no raw event leaves the service.
+        var audit = new TumLogEntry
+        {
+            EventName = "RESIDENCY.BREAK_GLASS",
+            Category = LogCategory.AuditTrail,
+            Severity = "High",
+            UserId = actor,
+            ClientIp = "internal",
+            PayloadSanitized = $"break-glass raw access by {actor}: query=\"{(string.IsNullOrWhiteSpace(request.Query) ? "*" : request.Query.Trim())}\" days={window} returned={returned.Count} of {matches.Count}; justification: {justification}"
+        };
+        await _ledger.AppendEntryAsync(audit, cancellationToken).ConfigureAwait(false);
+
+        return new ResidencyBreakGlassResponse
+        {
+            AuditLogId = audit.LogId,
+            Returned = returned.Count,
+            Truncated = matches.Count > returned.Count,
+            Events = returned
+        };
+    }
+
+    private async Task<(List<TumLogEntry> Matches, int Window, bool Complete)> MatchAsync(string? query, int days, CancellationToken cancellationToken)
+    {
+        Func<TumLogEntry, bool> predicate;
+        try
+        {
+            predicate = _query.CompilePredicate(string.IsNullOrWhiteSpace(query) ? "*" : query.Trim());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new ArgumentException($"The query does not parse: {ex.Message}", nameof(query), ex);
+        }
+
+        int window = Math.Clamp(days, 1, 90);
+        DateTimeOffset now = _time.GetUtcNow();
+        var snapshot = await _ledger.VerifyChainWithRecentEntriesAsync(_readLimit, cancellationToken).ConfigureAwait(false);
+        var matches = snapshot.RecentEntries
+            .Where(e => e.TimestampUtc > now.AddDays(-window) && e.TimestampUtc <= now && !string.Equals(e.EventName, "RESIDENCY.BREAK_GLASS", StringComparison.Ordinal))
+            .Where(predicate)
+            .ToList();
+        int sampled = snapshot.RecentEntries.Count;
+        bool complete = sampled < _readLimit || snapshot.TotalEntryCount is { } total && total <= sampled;
+        return (matches, window, complete);
     }
 
     /// <summary>Only the standard severity names cross the border; anything free-form becomes "Other".</summary>
