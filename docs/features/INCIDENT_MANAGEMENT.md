@@ -52,7 +52,42 @@ Supported status filters validated fail-closed via `IncidentTaxonomy.TryNormaliz
 | Audit | playbook changes, runs, decisions (written before any step runs), steps and escalations are WORM entries (`SOAR.*`) |
 
 API: `GET /api/soar/playbooks` (`alerts:read`), `PUT|DELETE /api/soar/playbooks/{id}` (`alerts:manage`), `GET /api/soar/runs`, `POST /api/soar/runs/{id}/approve|reject` (`incidents:write`, `{ "justification": "..." }`). Playbooks persist to `soar_playbooks.json` (a change goes live only after the file is written); runs are kept in memory, at most 2,000 live runs (only finished runs are evicted; when the backlog is full new runs are dropped and audited as `SOAR.RUN_DROPPED`), with the ledger as the durable record. A refused decision record puts the run back to awaiting approval; an escalation counts only once a channel accepted it. Webhooks go through the SSRF-hardened client (https only, http on loopback).
-Automated containment playbooks (SOAR orchestration, firewall/IAM quarantine webhooks, SLA escalation timers, and multi-tenant case isolation) are **`PLANNED`** and not yet implemented in executable backend code (see [`FEATURES.md`](../FEATURES.md)).
+
+### Signed webhooks, idempotency and callbacks (`IMPLEMENTED`; n8n community node `PLANNED`)
+
+Approval, the OT actuation lock and the WORM audit stay inside TUM-OpenSIEM; the action itself runs in your automation (n8n, a SOAR, a script). With `Siem:SoarWebhookSigningKey` set (32+ characters, from a secret store), every webhook carries:
+
+| Header | Value |
+| :--- | :--- |
+| `X-Tum-Timestamp` | Unix seconds when it was sent |
+| `X-Tum-Signature` | `sha256=` + lowercase hex HMAC-SHA256 of `{timestamp}.{raw body}` |
+| `Idempotency-Key`, `X-Tum-Delivery` | `{runId}.{stepIndex}`, the same on every attempt of that step: drop a repeat |
+
+The body adds `deliveryId` and `callbackPath` (`/api/soar/runs/{runId}/callback`). Without a key, webhooks are sent unsigned (still with the idempotency key) and callbacks are refused.
+
+The automation reports the outcome with `POST {callbackPath}`, body `{"deliveryId":"…","status":"succeeded|failed","detail":"…"}`, signed the same way. No user token is needed: the server checks the signature (constant-time) and that the timestamp is within 300 s, writes a `SOAR.CALLBACK` WORM entry, then records it on the step; a reported failure turns a finished run to `failed`. A redelivered identical report changes nothing; a contradicting one is refused (409). Answers: 401 bad/missing signature or stale timestamp, 404 unknown run or delivery, 400 malformed body.
+
+Signing and verifying in an n8n **Code** node (allow the built-in: `NODE_FUNCTION_ALLOW_BUILTIN=crypto`; keep the key in an n8n credential or environment variable, here `TUM_SOAR_KEY`):
+
+```js
+const crypto = require('crypto');
+const sign = (ts, body) => 'sha256=' + crypto.createHmac('sha256', $env.TUM_SOAR_KEY).update(`${ts}.${body}`).digest('hex');
+
+// Incoming webhook: enable "Raw Body" on the Webhook node so the exact bytes are verified.
+const raw = $input.first().binary.data ? Buffer.from($input.first().binary.data.data, 'base64').toString('utf8') : JSON.stringify($json.body);
+const h = $json.headers;
+const fresh = Math.abs(Date.now() / 1000 - Number(h['x-tum-timestamp'])) <= 300;
+const valid = fresh && crypto.timingSafeEqual(Buffer.from(sign(h['x-tum-timestamp'], raw)), Buffer.from(h['x-tum-signature'] ?? ''));
+if (!valid) throw new Error('TUM-OpenSIEM webhook signature invalid');
+
+// After the action: the signed callback for an HTTP Request node (POST {SIEM}{callbackPath}, body = callbackBody).
+const payload = JSON.parse(raw);
+const ts = Math.floor(Date.now() / 1000).toString();
+const callbackBody = JSON.stringify({ deliveryId: payload.deliveryId, status: 'succeeded', detail: 'blocked on edge firewall' });
+return [{ json: { callbackUrl: payload.callbackPath, callbackBody, headers: { 'X-Tum-Timestamp': ts, 'X-Tum-Signature': sign(ts, callbackBody) } } }];
+```
+
+Test vector (asserted by `SoarPlaybookTests`): key `soar-webhook-signing-key-0123456789abcdef`, timestamp `1796220000`, body `{"deliveryId":"r1.0","status":"succeeded"}` → `sha256=87ec9fabc48ba6199a9dba81b4c29e0524825710ba232817eeab02cd5cbff85c`.
 
 ---
 

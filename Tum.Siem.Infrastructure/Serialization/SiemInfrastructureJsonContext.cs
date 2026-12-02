@@ -59,6 +59,7 @@ namespace Tum.Siem.Infrastructure.Serialization;
 [JsonSerializable(typeof(SoarPlaybookDto))]
 [JsonSerializable(typeof(List<SoarPlaybookDto>))]
 [JsonSerializable(typeof(SoarPlaybookService.WebhookPayload))]
+[JsonSerializable(typeof(SoarCallbackRequest))]
 internal sealed partial class SiemInfrastructureJsonContext : JsonSerializerContext
 {
 }
