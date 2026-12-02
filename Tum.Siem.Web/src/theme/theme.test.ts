@@ -48,6 +48,20 @@ for (const [name, selector, minimum] of themes) {
     const onAccent = ratio(t['accent-dispatch-ink'], t['accent-dispatch']);
     assert.ok(onAccent >= minimum, `${name}: text on the accent is ${onAccent.toFixed(2)}:1`);
   });
+
+  // Status stamps draw --state-X text on --state-X-tint laid over a surface (axe found these below 4.5:1 in dark).
+  test(`${name}: state text reaches ${minimum}:1 on its own tint over every surface`, () => {
+    const t = tokens(selector);
+    for (const state of ['critical', 'warning', 'verified', 'info']) {
+      const [r, g, b, a] = t[`state-${state}-tint`].match(/[\d.]+/g)!.map(Number);
+      for (const surface of SURFACES) {
+        const base = [1, 3, 5].map((i) => parseInt(t[surface].slice(i, i + 2), 16));
+        const bg = '#' + [r, g, b].map((c, i) => Math.round(a * c + (1 - a) * base[i]).toString(16).padStart(2, '0')).join('');
+        const v = ratio(t[`state-${state}`], bg);
+        assert.ok(v >= minimum, `${name}: --state-${state} on its tint over --${surface} is ${v.toFixed(2)}:1`);
+      }
+    }
+  });
 }
 
 test('every theme defines the same tokens', () => {
