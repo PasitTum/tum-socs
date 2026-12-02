@@ -38,8 +38,10 @@ teardown() {
 trap teardown EXIT
 
 echo "Exercise $PURPLE_EXERCISE_ID"
-dc up --build --detach --wait clickhouse siem
-dc run --rm exercise
+dc up --build --detach --wait clickhouse siem nginx ot-honeypot
+dc run --rm exercise node exercise.mjs attack
+# What the targets logged is replayed through the SIEM's decoders, as a passive collector would forward it.
+dc logs --no-log-prefix nginx ot-honeypot | dc run --rm -T exercise node exercise.mjs replay
 
 # The synthetic events must be in the lab's own (tmpfs) ledger.
 count="$(dc exec -T siem sh -c 'cat /app/tum_logs/*.jsonl' | grep -c -- "\[SYNTHETIC\] exercise=$PURPLE_EXERCISE_ID" || true)"
