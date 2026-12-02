@@ -214,6 +214,30 @@ public sealed class AwsEc2FleetProvisionerTests
     }
 
     [Fact]
+    public async Task An_Unreachable_Ec2_Endpoint_Is_Reported_Not_Thrown()
+    {
+        // Port 9 (discard) is closed: the request fails before EC2 answers.
+        using var ec2 = new AmazonEC2Client(new BasicAWSCredentials("x", "y"), new AmazonEC2Config { ServiceURL = "http://127.0.0.1:9", MaxErrorRetry = 0 });
+        var orchestrator = new InfraOrchestratorService(new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1" }));
+
+        var result = await orchestrator.ScaleAsync(new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "unreachable", DesiredReplicas = 1, InstanceType = "t3.micro" });
+
+        Assert.False(result.Success);
+        Assert.Equal("[AWS_EC2_ERROR]", result.ProviderAttribution);
+    }
+
+    [Fact]
+    public async Task The_Callers_Cancellation_Still_Propagates()
+    {
+        using var ec2 = new LaggingEc2(hiddenDescribes: 0, delay: TimeSpan.FromSeconds(5));
+        var orchestrator = new InfraOrchestratorService(new AwsEc2FleetProvisioner(ec2, new AwsEc2FleetOptions { Enabled = true, ImageId = "ami-1" }));
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => orchestrator.ScaleAsync(
+            new CloudScaleRequest { Provider = CloudProviderType.AwsEc2, TargetDeploymentName = "cancelled", DesiredReplicas = 1, InstanceType = "t3.micro" }, cts.Token));
+    }
+
+    [Fact]
     public async Task A_Partly_Failed_Scale_Down_Is_Reconciled_So_The_Next_Scale_Up_Launches_What_Is_Missing()
     {
         using var ec2 = new LaggingEc2(hiddenDescribes: 0);
