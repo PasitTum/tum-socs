@@ -265,6 +265,7 @@ public static class DependencyInjection
         }
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        var otActuationLock = OtActuationLock.FromConfiguration(configuration);   // read now: a bad CIDR stops start-up
         services.AddSingleton<IResidencyGuardService>(sp => new ResidencyGuardService(
             sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<IAiThreatAnalyzerService>(),
             sp.GetRequiredService<IAlertChannelManagerService>(), sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -272,7 +273,7 @@ public static class DependencyInjection
         services.AddSingleton<IAiEvalService>(sp => new AiEvalService(
             sp.GetRequiredService<IAiThreatAnalyzerService>(), sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetRequiredService<IOptions<SiemServerOptions>>()));
         services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
-            sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
+            sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>(), otLock: otActuationLock));
         // Store per tenant: alert channels and incidents get one instance (and one store) per tenant.
         IControlPlaneStore? TenantStore(IServiceProvider sp, string tenant)
             => sp.GetService<IControlPlaneStore>() == null
