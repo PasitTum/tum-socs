@@ -163,6 +163,19 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public void Interleaved_Tenants_Are_Submitted_As_Runs_In_Arrival_Order()
+        {
+            string[] tenants = ["acme", "beta", "acme", "acme", "beta"];
+
+            var runs = SyslogListenerService.TenantRuns(tenants.Length, i => tenants[i]);
+
+            // A1,B1,A2 stays A1,B1,A2: with tenancy off every run lands in one ledger, so regrouping would reorder it.
+            Assert.Equal(new[] { "acme", "beta", "acme", "beta" }, runs.Select(r => r.Tenant));
+            Assert.Equal(new[] { 0, 1, 2, 3, 4 }, runs.SelectMany(r => r.Indexes));
+            Assert.Equal(new[] { 2, 3 }, runs[2].Indexes);
+        }
+
+        [Fact]
         public async Task Senders_In_A_Tenant_Range_Are_Ingested_As_That_Tenant()
         {
             var (service, pipeline) = Create(o =>
