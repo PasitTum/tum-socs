@@ -26,7 +26,7 @@ public sealed class ClickHouseHunterIsolationTests
         string script = File.ReadAllText(Find("deploy", "helm", "tum-opensiem", "files", "clickhouse-initdb", "10-tum-roles.sh"));
 
         Assert.DoesNotContain("\r\n", script, StringComparison.Ordinal);   // runs in a Linux container
-        foreach (string limit in new[] { "readonly = 1", "max_execution_time = 15", "max_rows_to_read = 5000000", "max_memory_usage = 2147483648", "max_concurrent_queries_for_user = 2", "use_skip_indexes_if_final = 1" })
+        foreach (string limit in new[] { "readonly = 1", "max_threads = 2", "os_thread_priority = 19", "max_execution_time = 15", "max_rows_to_read = 5000000", "max_memory_usage = 2147483648", "max_concurrent_queries_for_user = 2", "use_skip_indexes_if_final = 1" })
         {
             Assert.Contains(limit, script, StringComparison.Ordinal);
         }
