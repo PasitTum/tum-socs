@@ -12,6 +12,7 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Application.Contracts.Operations;
 using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Authorization;
@@ -28,6 +29,7 @@ namespace Tum.Siem.Infrastructure.Operations;
 /// </summary>
 public sealed class ComplianceFrameworksService : IComplianceFrameworksService
 {
+    private readonly ITimeSyncStatus? _timeSync;
     private readonly TumLogOptions _tumLogOptions;
     private readonly ITamperProofLogStorage _wormStorage;
     private readonly ISigmaRuleEngine _sigmaEngine;
@@ -45,8 +47,10 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         IWebAuditService webAudit,
         IEndpointDepthService depthService,
         TimeProvider? timeProvider = null,
-        IControlPlaneStore? controlPlaneStore = null)
+        IControlPlaneStore? controlPlaneStore = null,
+        ITimeSyncStatus? timeSync = null)
     {
+        _timeSync = timeSync;
         _tumLogOptions = tumLogOptions ?? throw new ArgumentNullException(nameof(tumLogOptions));
         _wormStorage = wormStorage ?? throw new ArgumentNullException(nameof(wormStorage));
         _sigmaEngine = sigmaEngine ?? throw new ArgumentNullException(nameof(sigmaEngine));
@@ -527,7 +531,89 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ],
             aiMappedEvents);
 
-        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm];
+        // ===== ISO/IEC 27001:2022 Annex A (technical controls evidenced by live state) =====
+        TimeSyncSnapshot? clock = _timeSync?.Current;
+        DateTimeOffset clockNow = _timeProvider.GetUtcNow();   // read after the snapshot: a check finishing mid-request isn't "in the future"
+        bool clockFresh = clock != null && clockNow - clock.CheckedAtUtc is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(15);
+        bool hmacKeyed = _tumLogOptions.LedgerHmacKey is { Length: >= 32 };
+        bool? fips = CryptoPosture.OsFipsModeEnabled();
+        var iso27001 = BuildReport(
+            "iso-27001",
+            "ISO/IEC 27001",
+            "2022 Annex A",
+            "Information security management: Annex A technical controls mapped to live platform state. Technical Control Readiness & Evidence Mapping only: not a certification audit.",
+            [
+                new()
+                {
+                    ControlId = "A.5.15",
+                    Requirement = "Access control",
+                    Title = "Role-based access with least privilege",
+                    Status = "Pass",
+                    Evidence = "Granular permission policies enforced on every API controller; roles Administrator / SOC Analyst / Compliance Auditor."
+                },
+                new()
+                {
+                    ControlId = "A.5.33",
+                    Requirement = "Protection of records",
+                    Title = "Tamper-evident, retained security records (CCA Sec 26)",
+                    Status = !chainIntact ? "Fail" : retentionDays >= 90 ? "Pass" : "Warning",
+                    Evidence = $"WORM chain intact={chainIntact}, retention {retentionDays} days (Thai Computer Crime Act Sec 26 requires at least 90)."
+                },
+                new()
+                {
+                    ControlId = "A.8.12",
+                    Requirement = "Data leakage prevention",
+                    Title = "Personal data masked before storage (PDPA)",
+                    Status = piiMaskingOn ? "Pass" : "Fail",
+                    Evidence = $"Auto-PII masking active={piiMaskingOn}; {recentEntries.Count(e => e.PiiRedactedCount > 0)} redacted events in the sample."
+                },
+                new()
+                {
+                    ControlId = "A.8.15",
+                    Requirement = "Logging",
+                    Title = "Security event and operator activity logs protected",
+                    Status = chainIntact && auditChainOk ? "Pass" : "Fail",
+                    Evidence = $"Event ledger chain intact={chainIntact}; web activity audit hash chain valid={auditChainOk}."
+                },
+                new()
+                {
+                    ControlId = "A.8.16",
+                    Requirement = "Monitoring activities",
+                    Title = "Automated detection in force",
+                    Status = activeSigma >= 10 ? "Pass" : activeSigma > 0 ? "Warning" : "Fail",
+                    Evidence = $"{activeSigma} active detection rules."
+                },
+                new()
+                {
+                    ControlId = "A.8.17",
+                    Requirement = "Clock synchronization",
+                    Title = "Clock synchronized to an authoritative time source",
+                    Status = clock == null ? "Warning" : clockFresh && clock.Synchronized ? "Pass" : "Fail",
+                    Evidence = clock == null
+                        ? "No NTP source configured (Siem:NtpServerHost); event timestamps rely on the host clock."
+                        : $"NTP {clock.Server}: synchronized={clock.Synchronized}, stratum={clock.Stratum?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"}, offset={clock.Offset?.TotalMilliseconds.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) ?? "?"} ms, checked {clock.CheckedAtUtc:u}{(clockFresh ? string.Empty : " (stale)")}{(clock.Error == null ? string.Empty : $" - {clock.Error}")}."
+                },
+                new()
+                {
+                    ControlId = "A.8.24",
+                    Requirement = "Use of cryptography",
+                    Title = "Approved algorithms, keyed evidence and OS FIPS mode",
+                    Status = hmacKeyed && fips == true ? "Pass" : "Warning",
+                    Evidence = $"{CryptoPosture.Algorithms} (FIPS 140-approved algorithms). Ledger HMAC key configured={hmacKeyed}. " +
+                               $"OS FIPS mode={(fips == null ? "unknown" : fips.Value ? "enabled" : "disabled")} (the crypto provider this process loads is not separately verified, e.g. the OpenSSL FIPS provider). HSM key custody: not integrated (keys from configuration/environment)."
+                },
+                new()
+                {
+                    ControlId = "A.8.8",
+                    Requirement = "Management of technical vulnerabilities",
+                    Title = "Fleet vulnerabilities scanned and tracked",
+                    Status = fleetVuln.TotalAgentsScanned == 0 ? "Warning" : fleetVuln.CriticalCount == 0 ? "Pass" : "Warning",
+                    Evidence = $"{fleetVuln.TotalAgentsScanned} agents scanned; {fleetVuln.CriticalCount} critical / {fleetVuln.HighCount} high findings open."
+                }
+            ],
+            mappedEvents);
+
+        ComplianceFrameworkReportDto[] all = [pciDss, gdpr, hipaa, nist, tsc, iso27001, thPdpcAi, euAiAct, iso42001, nistAi, owaspLlm];
         return new MultiFrameworkComplianceResponse
         {
             EvaluatedAtUtc = now,

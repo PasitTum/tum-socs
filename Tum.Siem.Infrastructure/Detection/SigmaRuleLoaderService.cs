@@ -15,6 +15,7 @@ using Tum.Trust.Security.Infrastructure.Sigma;
 using Tum.Siem.Application.Contracts.Detection;
 using Tum.Siem.Application.Ports.Detection;
 using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Detection;
 
@@ -213,7 +214,7 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
                 $"AI-suggested rule rejected: the benign baseline corpus ({BenignBaselineRelativePath} under the rules directory) is missing, so the dry-run cannot run.");
         }
 
-        var events = JsonSerializer.Deserialize<List<TumLogEntry>>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        var events = AotJson.Deserialize<List<TumLogEntry>>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
         if (events is not { Count: > 0 })
         {
             throw new InvalidOperationException($"AI-suggested rule rejected: the benign baseline corpus at {path} is empty.");
@@ -652,7 +653,7 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         try
         {
             string json = File.ReadAllText(statesPath, Encoding.UTF8);
-            var parsed = JsonSerializer.Deserialize<Dictionary<string, bool>>(json, JsonOptions);
+            var parsed = AotJson.Deserialize<Dictionary<string, bool>>(json, JsonOptions);
             if (parsed != null)
             {
                 foreach (var kvp in parsed)
@@ -704,7 +705,7 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
         }
 
         string tempPath = $"{statesPath}.{Guid.NewGuid():N}.tmp";
-        string json = JsonSerializer.Serialize(states, JsonOptions);
+        string json = AotJson.Serialize(states, JsonOptions);
         File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         File.Move(tempPath, statesPath, overwrite: true);
     }

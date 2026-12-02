@@ -51,3 +51,17 @@ Steps are classified by binary name and path category, never by flags, so polymo
 | `NET.*` / `NETWORK.*` | `pid`, `dst` and/or `dst_ip` (`dest_ip`/`remote_ip`/`daddr`), optional `result`, `direction` |
 
 State is in memory per instance (20k processes per host, 5k hosts); ClickHouse lineage queries are the upgrade path for multi-replica or multi-day chains.
+## Adversarial Evasion Harness (CI gate)
+
+`AdversarialEvasionHarnessTests` runs deterministic evasion mutations against four boundaries on every test run:
+
+| Target | Seeds | Mutations | Gate |
+| :--- | :--- | :--- | :--- |
+| Sigma detection | every golden-corpus attack | case, whitespace/tab, `%20`, `+`, SQL `/**/`, zero-width, Cyrillic homoglyphs, fullwidth, HTML entities, base64 | no new bypass vs. `Fixtures/adversarial-baseline.json` |
+| `TumPiiSanitizer` | Thai ID, card, email, phone | dash/space/dot groups, fullwidth digits, zero-width, adjacent letters | zero escapes |
+| `LogText` (log forging) | CR/LF, NEL, U+2028/2029, VT, FF, ANSI, NUL | — | zero escapes |
+| SSRF guard | metadata / link-local hosts | decimal, hex, octal, IPv4-mapped, trailing dot, case | zero escapes |
+
+The baseline lists tolerated bypasses (currently only base64-wrapped payloads, left to the Sigma `base64` modifiers). A new bypass fails the build; a listed one that stops bypassing also fails, so the list only shrinks. Re-record deliberately with `TUM_ADVERSARIAL_RECORD=1`. Rates are printed per target.
+
+Hardening this harness drove: each Sigma rule matches as written OR on evasion-normalized text, decided per whole rule (so a normalized `not` filter can never suppress a raw match), with `contains` comparing canonical text (`SigmaEvasionNormalizer`: HTML/URL decode, NFKC, format characters removed, SQL comments and whitespace runs collapsed, common Cyrillic/Greek confusables folded). The raw match still applies, so normalization can only add detections. `TumPiiSanitizer` strips format characters and maps fullwidth ASCII before matching, accepts any `[ .-]` grouping and adjacent letters for Thai IDs and cards (checksum/Luhn validation still decides) and for phones after the `0`/`+66` prefix digit (e.g. `08-1234-5678`, `081-234-5678`, `+66 81 234 5678`). Raw secrets are masked before canonicalization, so canonicalizing punctuation can't shift a secret's boundary.

@@ -55,5 +55,12 @@ public sealed class SyslogListenerOptions
     /// </summary>
     public string? TlsClientCaPath { get; set; }
 
+    /// <summary>
+    /// Revocation for mutual TLS: PEM ("X509 CRL" blocks) or DER CRLs signed by the CAs in <see cref="TlsClientCaPath"/>.
+    /// When set, a sender is rejected if its certificate is listed, its issuer has no CRL here, or that CRL is past its
+    /// nextUpdate (fail closed: publish a fresh CRL before it expires). Both files are re-read when they change.
+    /// </summary>
+    public string? TlsClientCrlPath { get; set; }
+
     public bool IsEnabled => UdpPort.HasValue || TcpPort.HasValue || TlsPort.HasValue;
 }

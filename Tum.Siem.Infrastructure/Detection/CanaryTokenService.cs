@@ -13,6 +13,7 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Risk;
 using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Siem.Infrastructure.Serialization;
 
 namespace Tum.Siem.Infrastructure.Detection;
 
@@ -230,7 +231,7 @@ public sealed class CanaryTokenService : ICanaryTokenService
 
         try
         {
-            return (JsonSerializer.Deserialize<List<CanaryTokenDto>>(File.ReadAllText(_storePath)) ?? new List<CanaryTokenDto>(), false);
+            return (AotJson.Deserialize<List<CanaryTokenDto>>(File.ReadAllText(_storePath)) ?? new List<CanaryTokenDto>(), false);
         }
         catch (Exception ex)
         {
@@ -253,7 +254,7 @@ public sealed class CanaryTokenService : ICanaryTokenService
         string temp = _storePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllText(temp, JsonSerializer.Serialize(next, JsonOptions));
+            File.WriteAllText(temp, AotJson.Serialize(next, JsonOptions));
             File.Move(temp, _storePath, overwrite: true);
         }
         finally
