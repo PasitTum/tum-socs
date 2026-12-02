@@ -163,6 +163,13 @@ public sealed class SmartSamplingGovernor : ISmartSamplingGovernor
             return true;
         }
 
+        // 2b. OT writes, setpoints and state changes are never sampled (only telemetry samples may be)
+        if (entry.EventName != null && entry.EventName.StartsWith("OT.", StringComparison.Ordinal) &&
+            !string.Equals(entry.EventName, Tum.Log.Infrastructure.Decoders.OtEventNames.TelemetrySample, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
         // 3. Security, Audit, Legal compliance, or PII categories are never sampled
         if (entry.Category == LogCategory.SecurityThreat ||
             entry.Category == LogCategory.AuditTrail ||
