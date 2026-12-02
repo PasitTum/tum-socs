@@ -209,8 +209,13 @@ jobs:
         run: |
           PRE_FLAG=""
           [ "$IS_PRE" = "true" ] && PRE_FLAG="--prerelease"
+          NOTE="Container image: \`${IMAGE_REF}\`"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --clobber
+            # A rerun can push a new digest: replace the managed image line, keep the rest of the notes.
+            gh release view "$TAG_NAME" --json body --jq .body | grep -v '^Container image: `' > "$RUNNER_TEMP/notes-rest.md" || true
+            { printf '%s\n\n' "$NOTE"; cat "$RUNNER_TEMP/notes-rest.md"; } > "$RUNNER_TEMP/notes.md"
+            gh release edit "$TAG_NAME" --notes-file "$RUNNER_TEMP/notes.md"
           else
-            gh release create "$TAG_NAME" release-assets/* --generate-notes --notes "Container image: \`${IMAGE_REF}\`" --title "$TAG_NAME" ${PRE_FLAG}
+            gh release create "$TAG_NAME" release-assets/* --generate-notes --notes "$NOTE" --title "$TAG_NAME" ${PRE_FLAG}
           fi
