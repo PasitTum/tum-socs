@@ -11,6 +11,7 @@ using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Endpoint;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Server.Controllers;
 
@@ -204,6 +205,9 @@ public sealed class AgentIngestController : ControllerBase
     private async Task<IActionResult> IngestUnderGateAsync(AgentEventBatchRequest request, AgentSummaryDto agent, string clientIp, CancellationToken cancellationToken)
     {
         string applicationName = $"agent:{agent.Hostname}";
+
+        // The agent's events belong to the tenant that enrolled it (the request itself is anonymous).
+        using var tenantScope = TenantScope.Use(agent.TenantId);
         var submittedEvents =request.Events.Where(submitted => submitted != null).ToList();
         var answers = new IngestLogResponse?[submittedEvents.Count];
         var fresh = new List<(int Index, string? Key, TumLogEntry Entry)>();

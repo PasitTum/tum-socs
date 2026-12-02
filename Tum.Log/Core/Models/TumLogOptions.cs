@@ -72,6 +72,14 @@ namespace Tum.Trust.Security.Core.Models.Logging
         /// </summary>
         public string StorageDirectory { get; set; } = "./tum_logs";
 
+        /// <summary>A copy of these options writing to another directory (e.g. one tenant's ledger).</summary>
+        public TumLogOptions WithStorageDirectory(string storageDirectory)
+        {
+            var copy = (TumLogOptions)MemberwiseClone();
+            copy.StorageDirectory = storageDirectory;
+            return copy;
+        }
+
         /// <summary>
         /// Gets or sets how many of the most recent ledger entries are returned to live feeds and dashboards.
         /// The ledger files on disk always hold the full history; this only bounds RAM.

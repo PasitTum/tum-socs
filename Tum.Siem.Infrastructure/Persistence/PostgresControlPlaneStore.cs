@@ -56,6 +56,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             updated_at_utc   TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         ALTER TABLE app_users ADD COLUMN IF NOT EXISTS permissions_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE app_users ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(32) NOT NULL DEFAULT 'default';
         """,
         """
         CREATE TABLE IF NOT EXISTS auth_revoked_tokens (
@@ -145,6 +146,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS memory_usage_percent DOUBLE PRECISION;
         ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS disk_usage_percent DOUBLE PRECISION;
         ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS installed_packages_count INT;
+        ALTER TABLE endpoint_agents ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(32) NOT NULL DEFAULT 'default';
         CREATE INDEX IF NOT EXISTS idx_agents_status ON endpoint_agents (status);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_endpoint_agents_external_id ON endpoint_agents (external_id) WHERE external_id IS NOT NULL;
         """,
@@ -172,17 +174,17 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
     };
 
     private const string SqlSelectUsers = """
-        SELECT username, full_name, role, department, password_salt, password_hash, is_active, permissions_json::text, created_at_utc, updated_at_utc
+        SELECT username, full_name, role, department, password_salt, password_hash, is_active, permissions_json::text, created_at_utc, updated_at_utc, tenant_id
         FROM app_users
         ORDER BY username ASC;
         """;
 
     private const string SqlUpsertUser = """
         INSERT INTO app_users (
-            username, full_name, role, department, password_salt, password_hash, is_active, permissions_json, created_at_utc, updated_at_utc
+            username, full_name, role, department, password_salt, password_hash, is_active, permissions_json, created_at_utc, updated_at_utc, tenant_id
         )
         VALUES (
-            @username, @full_name, @role, @department, @password_salt, @password_hash, @is_active, @permissions_json, @created_at_utc, @updated_at_utc
+            @username, @full_name, @role, @department, @password_salt, @password_hash, @is_active, @permissions_json, @created_at_utc, @updated_at_utc, @tenant_id
         )
         ON CONFLICT (username) DO UPDATE SET
             full_name = EXCLUDED.full_name,
@@ -192,7 +194,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             password_hash = EXCLUDED.password_hash,
             is_active = EXCLUDED.is_active,
             permissions_json = EXCLUDED.permissions_json,
-            updated_at_utc = EXCLUDED.updated_at_utc;
+            updated_at_utc = EXCLUDED.updated_at_utc,
+            tenant_id = EXCLUDED.tenant_id;
         """;
 
     private const string SqlDeleteUser = """
@@ -323,7 +326,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         SELECT COALESCE(external_id, agent_id::text) AS resolved_id,
                hostname, ip_address, os_platform, os_version, agent_group, status, token_hash,
                cpu_usage_percent, memory_usage_percent, disk_usage_percent, installed_packages_count,
-               last_heartbeat, enrolled_at_utc
+               last_heartbeat, enrolled_at_utc, tenant_id
         FROM endpoint_agents
         ORDER BY enrolled_at_utc DESC;
         """;
@@ -332,12 +335,12 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         INSERT INTO endpoint_agents (
             agent_id, external_id, hostname, ip_address, os_platform, os_version, agent_group,
             status, token_hash, cpu_usage_percent, memory_usage_percent, disk_usage_percent,
-            installed_packages_count, last_heartbeat, enrolled_at_utc
+            installed_packages_count, last_heartbeat, enrolled_at_utc, tenant_id
         )
         VALUES (
             @agent_id, @external_id, @hostname, @ip_address, @os_platform, @os_version, @agent_group,
             @status, @token_hash, @cpu_usage_percent, @memory_usage_percent, @disk_usage_percent,
-            @installed_packages_count, @last_heartbeat, @enrolled_at_utc
+            @installed_packages_count, @last_heartbeat, @enrolled_at_utc, @tenant_id
         )
         ON CONFLICT (agent_id) DO UPDATE SET
             external_id = EXCLUDED.external_id,
@@ -404,6 +407,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
     private readonly ILogger<PostgresControlPlaneStore> _logger;
     private readonly int _commandTimeoutSeconds;
     private readonly bool _autoEnsureSchema;
+    private readonly string? _schema;
     private readonly SemaphoreSlim _schemaGate = new(1, 1);
     private volatile bool _schemaEnsured;
 
@@ -413,7 +417,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         string connectionString,
         ILogger<PostgresControlPlaneStore>? logger = null,
         int commandTimeoutSeconds = DefaultCommandTimeoutSeconds,
-        bool autoEnsureSchema = true)
+        bool autoEnsureSchema = true,
+        string? schema = null)
     {
         if (string.IsNullOrWhiteSpace(connectionString))
         {
@@ -428,6 +433,18 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
         if (csb.CommandTimeout <= 0)
         {
             csb.CommandTimeout = _commandTimeoutSeconds;
+        }
+
+        // A tenant's store: its own schema, and every unqualified table name resolves inside it.
+        if (schema != null)
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(schema, "^[a-z][a-z0-9_]{0,62}$"))
+            {
+                throw new ArgumentException($"Invalid schema name '{schema}'.", nameof(schema));
+            }
+
+            _schema = schema;
+            csb.SearchPath = schema;
         }
 
         _dataSource = NpgsqlDataSource.Create(csb.ConnectionString);
@@ -449,6 +466,12 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             }
 
             await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            if (_schema != null)
+            {
+                await using var createSchema = new NpgsqlCommand($"CREATE SCHEMA IF NOT EXISTS \"{_schema}\";", conn) { CommandTimeout = _commandTimeoutSeconds };
+                await createSchema.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             foreach (string statement in SchemaStatements)
             {
                 await using var cmd = new NpgsqlCommand(statement, conn)
@@ -516,7 +539,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                     IsActive = reader.GetBoolean(6),
                     Permissions = DeserializeStringList(reader.IsDBNull(7) ? null : reader.GetString(7)),
                     CreatedAtUtc = reader.GetFieldValue<DateTimeOffset>(8),
-                    UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(9)
+                    UpdatedAtUtc = reader.GetFieldValue<DateTimeOffset>(9),
+                    TenantId = reader.GetString(10)
                 });
             }
 
@@ -544,6 +568,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             });
             cmd.Parameters.Add(new NpgsqlParameter("created_at_utc", NpgsqlDbType.TimestampTz) { Value = user.CreatedAtUtc.ToUniversalTime() });
             cmd.Parameters.Add(new NpgsqlParameter("updated_at_utc", NpgsqlDbType.TimestampTz) { Value = user.UpdatedAtUtc.ToUniversalTime() });
+            cmd.Parameters.Add(new NpgsqlParameter("tenant_id", NpgsqlDbType.Varchar) { Value = TenantIds.Normalize(user.TenantId) });
             cmd.ExecuteNonQuery();
             return 0;
         });
@@ -940,7 +965,8 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                     DiskUsagePercent = reader.IsDBNull(10) ? null : reader.GetDouble(10),
                     InstalledPackagesCount = reader.IsDBNull(11) ? null : reader.GetInt32(11),
                     LastHeartbeatUtc = reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12),
-                    EnrolledAtUtc = reader.GetFieldValue<DateTimeOffset>(13)
+                    EnrolledAtUtc = reader.GetFieldValue<DateTimeOffset>(13),
+                    TenantId = reader.GetString(14)
                 });
             }
 
@@ -998,6 +1024,7 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
                 Value = agent.LastHeartbeatUtc.HasValue ? agent.LastHeartbeatUtc.Value.ToUniversalTime() : DBNull.Value
             });
             cmd.Parameters.Add(new NpgsqlParameter("enrolled_at_utc", NpgsqlDbType.TimestampTz) { Value = agent.EnrolledAtUtc.ToUniversalTime() });
+            cmd.Parameters.Add(new NpgsqlParameter("tenant_id", NpgsqlDbType.Varchar) { Value = TenantIds.Normalize(agent.TenantId) });
             cmd.ExecuteNonQuery();
             return 0;
         });
@@ -1168,6 +1195,12 @@ public sealed class PostgresControlPlaneStore : IControlPlaneStore, IDisposable,
             }
 
             using var conn = _dataSource.OpenConnection();
+            if (_schema != null)
+            {
+                using var createSchema = CreateCommand($"CREATE SCHEMA IF NOT EXISTS \"{_schema}\";", conn);
+                createSchema.ExecuteNonQuery();
+            }
+
             foreach (string statement in SchemaStatements)
             {
                 using var cmd = CreateCommand(statement, conn);
