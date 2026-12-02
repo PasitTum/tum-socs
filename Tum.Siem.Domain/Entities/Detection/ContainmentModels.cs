@@ -27,6 +27,9 @@ public static class ContainmentStatuses
 
     /// <summary>The executor was interrupted and may have partly run: reconcile with the backend; never re-executed automatically.</summary>
     public const string ExecutionInterrupted = "execution-interrupted";
+
+    /// <summary>The target is an OT/ICS asset: alert only, never approvable or executable; an OT engineer decides by hand.</summary>
+    public const string OtSafetyLocked = "ot-safety-locked";
 }
 
 /// <summary>An AI-recommended containment action and, once decided, who decided what and why.</summary>

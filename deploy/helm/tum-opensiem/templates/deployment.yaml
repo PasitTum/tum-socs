@@ -100,6 +100,14 @@ spec:
                   optional: {{ not .Values.clickhouse.enabled }}
             - name: TUM_RISK_THRESHOLD
               value: {{ .Values.siemConfig.alertRiskThreshold | quote }}
+            {{- range $i, $cidr := .Values.ot.protectedCidrs }}
+            - name: Siem__Ot__ProtectedCidrs__{{ $i }}
+              value: {{ $cidr | quote }}
+            {{- end }}
+            {{- range $i, $host := .Values.ot.protectedHosts }}
+            - name: Siem__Ot__ProtectedHosts__{{ $i }}
+              value: {{ $host | quote }}
+            {{- end }}
             {{- if and .Values.auth .Values.auth.existingSecret }}
             - name: Auth__SigningKey
               valueFrom:
