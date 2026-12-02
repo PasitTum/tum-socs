@@ -110,7 +110,7 @@ namespace Tum.Trust.Security.Tests
             Assert.Equal("s3cret", sinkOptions.Password);
             var adapter = provider.GetRequiredService<ClickHouseSinkAdapter>();
             Assert.Contains("CREATE TABLE IF NOT EXISTS siem_prod.events", adapter.GetSchemaDefinitionSql());
-            Assert.Same(adapter, provider.GetRequiredService<ILogQueryStore>());
+            Assert.IsType<ReplicationTailLogQueryStore>(provider.GetRequiredService<ILogQueryStore>());   // ClickHouse plus the not-yet-replicated ledger tail
 
             var replicator = Assert.Single(provider.GetServices<ColumnarLedgerReplicator>());
             Assert.Equal(StorageSinkType.ClickHouseColumnar, replicator.SinkType);
