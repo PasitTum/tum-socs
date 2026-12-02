@@ -4,6 +4,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -68,6 +71,45 @@ public sealed class SoarController : ControllerBase
     [HttpPost("runs/{id}/reject")]
     public Task<IActionResult> Reject(string id, [FromBody] SoarDecisionRequest? request, CancellationToken cancellationToken)
         => Decide(() => _soar.RejectAsync(id, Actor, request?.Justification ?? string.Empty, cancellationToken));
+
+    /// <summary>
+    /// The automation's report of a step it performed. No user token: the request is authenticated by its HMAC
+    /// signature (Siem:SoarWebhookSigningKey) over "{X-Tum-Timestamp}.{body}", within a 5-minute window.
+    /// </summary>
+    [AllowAnonymous]
+    [HttpPost("runs/{id}/callback")]
+    [RequestSizeLimit(16 * 1024)]
+    public async Task<IActionResult> Callback(string id, CancellationToken cancellationToken)
+    {
+        string body;
+        using (var reader = new StreamReader(Request.Body, Encoding.UTF8))
+        {
+            body = await reader.ReadToEndAsync(cancellationToken);
+        }
+
+        try
+        {
+            var run = await _soar.RecordCallbackAsync(id,
+                Request.Headers[SoarHeaders.Timestamp].FirstOrDefault(), Request.Headers[SoarHeaders.Signature].FirstOrDefault(), body, cancellationToken);
+            return Ok(new { runId = run.Id, status = run.Status });   // the run itself stays behind the analyst API
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return Unauthorized(new ProblemDetails { Title = "Callback not authenticated", Detail = ex.Message, Status = StatusCodes.Status401Unauthorized });
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new ProblemDetails { Title = "Unknown run or delivery", Detail = ex.Message, Status = StatusCodes.Status404NotFound });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new ProblemDetails { Title = "Delivery already reported", Detail = ex.Message, Status = StatusCodes.Status409Conflict });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails { Title = "Invalid callback", Detail = ex.Message, Status = StatusCodes.Status400BadRequest });
+        }
+    }
 
     private async Task<IActionResult> Decide(Func<Task<SoarRunDto>> decide)
     {
