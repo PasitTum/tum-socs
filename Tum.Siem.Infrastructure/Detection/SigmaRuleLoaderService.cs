@@ -290,13 +290,21 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
     {
         long started = Stopwatch.GetTimestamp();
         bool matched = sandbox.Evaluate(entry).Count > 0;
-        if (Stopwatch.GetElapsedTime(started) > MaxEvaluationTime)
+        // A GC pause or a busy host can stretch one run; catastrophic backtracking is slow every time, so re-time once.
+        if (Stopwatch.GetElapsedTime(started) > MaxEvaluationTime && !FastOnRetry(sandbox, entry))
         {
             throw new InvalidOperationException(
                 $"AI-suggested rule rejected: one evaluation took longer than {MaxEvaluationTime.TotalMilliseconds:0} ms (possible catastrophic regex backtracking).");
         }
 
         return matched;
+    }
+
+    private static bool FastOnRetry(SigmaRuleEngine sandbox, TumLogEntry entry)
+    {
+        long started = Stopwatch.GetTimestamp();
+        sandbox.Evaluate(entry);
+        return Stopwatch.GetElapsedTime(started) <= MaxEvaluationTime;
     }
 
     /// <summary>Copies of <paramref name="sample"/> with one string field at a time replaced by <paramref name="probe"/>.</summary>

@@ -296,7 +296,8 @@ public static class DependencyInjection
         services.AddSingleton<IResidencyGuardService>(sp => new ResidencyGuardService(
             sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<IAiThreatAnalyzerService>(),
             sp.GetRequiredService<IAlertChannelManagerService>(), sp.GetRequiredService<ITamperProofLogStorage>(),
-            sp.GetService<TimeProvider>(), sp.GetService<TumLogOptions>()));
+            sp.GetService<TimeProvider>(), sp.GetService<TumLogOptions>(), sp.GetService<IEventQueryEngine>()));
+        services.AddHostedService<ResidencyRuntimeMonitor>();
         services.AddSingleton<IAiEvalService>(sp => new AiEvalService(
             sp.GetRequiredService<IAiThreatAnalyzerService>(), sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetRequiredService<IOptions<SiemServerOptions>>()));
         services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
