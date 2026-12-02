@@ -91,7 +91,8 @@ public sealed class AuthService : IAuthService, IDisposable
         bool IsActive,
         IReadOnlyList<string> Permissions,
         DateTimeOffset CreatedAtUtc,
-        DateTimeOffset UpdatedAtUtc);
+        DateTimeOffset UpdatedAtUtc,
+        string TenantId = TenantIds.Default);
 
     internal sealed record PersistedUserRecord
     {
@@ -102,6 +103,7 @@ public sealed class AuthService : IAuthService, IDisposable
         public string FullName { get; set; } = string.Empty;
         public string Role { get; set; } = string.Empty;
         public string Department { get; set; } = string.Empty;
+        public string? TenantId { get; set; }
         public bool IsActive { get; set; } = true;
         public List<string>? Permissions { get; init; }
         public DateTimeOffset CreatedAtUtc { get; init; }
@@ -154,6 +156,12 @@ public sealed class AuthService : IAuthService, IDisposable
     private readonly Dictionary<string, PermissionGroupRecord> _groups = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedTokens = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Siem:Tenancy:Enabled. Off by default: only the WORM ledger is per-tenant so far, so accounts in other tenants
+    /// are refused until the remaining stores (Postgres, ClickHouse, agents) are tenant-scoped too.
+    /// </summary>
+    private readonly bool _tenancyEnabled;
+
     public AuthService(
         ILogger<AuthService>? logger = null,
         IConfiguration? configuration = null,
@@ -166,6 +174,7 @@ public sealed class AuthService : IAuthService, IDisposable
         _timeProvider = TimeProvider.System;
         _tokenLifetimeSeconds = ResolveTokenLifetime(configuration);
         _tokenSigningSecret = ResolveSigningKey(configuration);
+        _tenancyEnabled = bool.TryParse(configuration["Siem:Tenancy:Enabled"], out bool tenancy) && tenancy;
         _registryFilePath = _controlPlaneStore != null
             ? null
             : ResolveRegistryFilePath(configuration["Siem:StorageDirectory"]);
@@ -589,7 +598,8 @@ public sealed class AuthService : IAuthService, IDisposable
                 IsActive: entry.IsActive,
                 Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions),
                 CreatedAtUtc: entry.CreatedAtUtc,
-                UpdatedAtUtc: entry.UpdatedAtUtc);
+                UpdatedAtUtc: entry.UpdatedAtUtc,
+                TenantId: TenantIds.Normalize(entry.TenantId));
         }
 
         _revokedTokens.Clear();
@@ -654,6 +664,7 @@ public sealed class AuthService : IAuthService, IDisposable
         FullName = user.FullName,
         Role = user.Role,
         Department = user.Department,
+        TenantId = user.TenantId,
         IsActive = user.IsActive,
         Permissions = user.Permissions.ToArray(),
         CreatedAtUtc = user.CreatedAtUtc,
@@ -764,7 +775,8 @@ public sealed class AuthService : IAuthService, IDisposable
                     IsActive: entry.IsActive,
                     Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2),
                     CreatedAtUtc: created,
-                    UpdatedAtUtc: updated));
+                    UpdatedAtUtc: updated,
+                    TenantId: TenantIds.Normalize(entry.TenantId)));
             }
         }
         catch (Exception ex)
@@ -929,6 +941,7 @@ public sealed class AuthService : IAuthService, IDisposable
             FullName = u.FullName,
             Role = u.Role,
             Department = u.Department,
+            TenantId = u.TenantId,
             IsActive = u.IsActive,
             Permissions = u.Permissions.ToList(),
             CreatedAtUtc = u.CreatedAtUtc,
@@ -1156,6 +1169,13 @@ public sealed class AuthService : IAuthService, IDisposable
             return null;
         }
 
+        if (user.TenantId != TenantIds.Default && !_tenancyEnabled)
+        {
+            // With tenancy off its tenant would route nowhere and the account would see platform data.
+            _logger.LogWarning("Authentication rejected for {Username}: tenant accounts need Siem:Tenancy:Enabled.", user.Username);
+            return null;
+        }
+
         byte[] incomingHash = HashPassword(request.Password, user.Salt);
         bool matched = CryptographicOperations.FixedTimeEquals(incomingHash, user.PasswordHash);
 
@@ -1171,6 +1191,7 @@ public sealed class AuthService : IAuthService, IDisposable
             FullName = user.FullName,
             Role = user.Role,
             Department = user.Department,
+            TenantId = user.TenantId,
             Permissions = effectivePermissions,
             AccountId = AccountIdOf(user)
         };
@@ -1217,7 +1238,8 @@ public sealed class AuthService : IAuthService, IDisposable
 
         // Bound to the account incarnation that logged in: a token of a deleted account (or one minted before account
         // binding existed) never authenticates a recreated account with the same username.
-        if (currentUser == null || !currentUser.IsActive || !string.Equals(payload.Aid, AccountIdOf(currentUser), StringComparison.Ordinal))
+        if (currentUser == null || !currentUser.IsActive || !string.Equals(payload.Aid, AccountIdOf(currentUser), StringComparison.Ordinal)
+            || (currentUser.TenantId != TenantIds.Default && !_tenancyEnabled))
         {
             return null;
         }
@@ -1228,6 +1250,7 @@ public sealed class AuthService : IAuthService, IDisposable
             FullName = currentUser.FullName,
             Role = currentUser.Role,
             Department = currentUser.Department,
+            TenantId = currentUser.TenantId,
             Permissions = effectivePermissions,
             AccountId = AccountIdOf(currentUser)
         };
@@ -1324,6 +1347,23 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (null, "Department cannot exceed 128 characters.");
             }
 
+            // A tenant admin creates in its own tenant; only default-tenant (platform) admins pick another one.
+            string tenantId = request.TenantId == null && actorUser != null ? actorUser.TenantId : TenantIds.Normalize(request.TenantId);
+            if (!TenantIds.IsValid(tenantId))
+            {
+                return (null, "TenantId must be 1-32 lowercase letters, digits or '-'.");
+            }
+
+            if (tenantId != TenantIds.Default && !_tenancyEnabled)
+            {
+                return (null, "Multi-tenancy is not enabled (Siem:Tenancy:Enabled).");
+            }
+
+            if (CrossTenantErrorLocked(actorUser, tenantId) is { } tenantError)
+            {
+                return (null, tenantError);
+            }
+
             IReadOnlyList<string> resolvedPermissions;
             if (request.Permissions == null)
             {
@@ -1378,7 +1418,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 }
             }
 
-            var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive, resolvedPermissions);
+            var created = BuildNewUserRecord(username, request.Password, fullName, canonicalRole, department, request.IsActive, resolvedPermissions) with { TenantId = tenantId };
             if (_controlPlaneStore != null)
             {
                 _controlPlaneStore.UpsertUser(ToControlPlaneUserRecord(created));
@@ -1517,6 +1557,11 @@ public sealed class AuthService : IAuthService, IDisposable
             if (!_users.TryGetValue(trimmedUsername, out var existing))
             {
                 return (null, $"User '{trimmedUsername}' not found.");
+            }
+
+            if (CrossTenantErrorLocked(actorUser, existing.TenantId) is { } tenantError)
+            {
+                return (null, tenantError);
             }
 
             string resolvedRole = nextRole ?? existing.Role;
@@ -1753,6 +1798,11 @@ public sealed class AuthService : IAuthService, IDisposable
                 return (false, $"User '{trimmedUsername}' not found.");
             }
 
+            if (CrossTenantErrorLocked(LocalActorLocked(actorUsername), existing.TenantId) is { } tenantError)
+            {
+                return (false, tenantError);
+            }
+
             if (existing.IsActive && IsAdministrator(existing.Role) && CountActiveAdministratorsLocked() <= 1)
             {
                 return (false, "Cannot delete the last active Administrator.");
@@ -1886,6 +1936,16 @@ public sealed class AuthService : IAuthService, IDisposable
         return false;
     }
 
+    /// <summary>A local actor's record, or null for system calls and federated actors (platform-level).</summary>
+    private UserRecord? LocalActorLocked(string? actorUsername)
+        => !string.IsNullOrWhiteSpace(actorUsername) && _users.TryGetValue(actorUsername.Trim(), out var actor) ? actor : null;
+
+    /// <summary>Tenant admins manage only their own tenant's accounts; default-tenant (platform) admins manage all.</summary>
+    private static string? CrossTenantErrorLocked(UserRecord? actor, string targetTenantId)
+        => actor == null || actor.TenantId == TenantIds.Default || actor.TenantId == targetTenantId
+            ? null
+            : "Cross-tenant user management is not allowed.";
+
     private static bool IsAdministrator(string role)
         => string.Equals(role, AdminUserRoles.Administrator, StringComparison.OrdinalIgnoreCase);
 
@@ -1895,6 +1955,7 @@ public sealed class AuthService : IAuthService, IDisposable
         FullName = user.FullName,
         Role = user.Role,
         Department = user.Department,
+        TenantId = user.TenantId,
         IsActive = user.IsActive,
         Permissions = ResolveEffectivePermissionsForUserLocked(user),
         DirectPermissions = user.Permissions,

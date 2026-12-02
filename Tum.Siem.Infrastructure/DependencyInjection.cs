@@ -4,6 +4,7 @@
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -100,6 +101,15 @@ public static class DependencyInjection
             services.AddSingleton<ClickHouseOtTelemetryStore>();
             services.AddSingleton<IOtTelemetryStore>(sp => sp.GetRequiredService<ClickHouseOtTelemetryStore>());
             services.AddHostedService(sp => sp.GetRequiredService<ClickHouseOtTelemetryStore>());
+            // Store per tenant: each tenant ledger replicates into its own ClickHouse table.
+            if (bool.TryParse(configuration["Siem:Tenancy:Enabled"], out bool tenantTables) && tenantTables)
+            {
+                services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantClickHouse(sp.GetRequiredService<ClickHouseSinkOptions>(), sp.GetRequiredService<ILoggerFactory>()));
+                services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantColumnarReplicationService(
+                    storageDirectory, clickHouseOptions.CheckpointFileName, clickHouseOptions.BatchSize,
+                    sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantClickHouse>(), sp.GetRequiredService<ILoggerFactory>()));
+                services.AddHostedService(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantColumnarReplicationService>());
+            }
         }
 
         // 0.6 Embedded DuckDB analytical projection (registered ONLY when Siem:Storage:DuckDb:DatabasePath is set).
@@ -160,11 +170,34 @@ public static class DependencyInjection
             Tum.Trust.Security.Infrastructure.Logging.CompliancePolicyPersistence.ApplyIfPresent(opts);
         });
 
+        // Tenant routers only when multi-tenancy is on: with it off every service is registered exactly as before.
+        bool tenancyEnabled = bool.TryParse(configuration["Siem:Tenancy:Enabled"], out bool tenancyFlag) && tenancyFlag;
+        T Tenanted<T>(IServiceProvider sp, T platformInstance, Func<string, T> tenantFactory) where T : class
+            => tenancyEnabled ? Tum.Siem.Infrastructure.Tenancy.TenantRouter<T>.Create(platformInstance, tenantFactory, sp.GetService<ITenantContext>()) : platformInstance;
+
+        // Store per tenant: the default tenant keeps the ledger in StorageDirectory, others get tenants/{id}/.
+        services.AddSingleton(sp => new TamperProofLogChain(sp.GetRequiredService<TumLogOptions>()));
+        services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger(
+            sp.GetRequiredService<TamperProofLogChain>(), sp.GetRequiredService<TumLogOptions>(), sp.GetService<ITenantContext>()));
+        services.Replace(ServiceDescriptor.Singleton<ITamperProofLogStorage>(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger>()));
+
+        // Shared rule catalog, per-tenant detection and risk state (correlation windows never mix tenants).
+        services.Replace(ServiceDescriptor.Singleton<ISigmaRuleEngine>(sp => new Tum.Siem.Infrastructure.Tenancy.TenantSigmaRuleEngine(
+            new Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine(sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine>>()),
+            () => new Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine(sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Sigma.SigmaRuleEngine>>()),
+            sp.GetService<ITenantContext>())));
+        services.Replace(ServiceDescriptor.Singleton<IDynamicRiskEngine>(sp => Tenanted<IDynamicRiskEngine>(sp,
+            new Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine(sp.GetService<Tum.Trust.Security.Core.Models.Risk.DynamicRiskOptions>(), sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine>>()),
+            _ => new Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine(sp.GetService<Tum.Trust.Security.Core.Models.Risk.DynamicRiskOptions>(), sp.GetService<ILogger<Tum.Trust.Security.Infrastructure.Risk.DynamicRiskEngine>>()))));
+
         // 2. Analytics & Query Engines
         services.AddSingleton<IEventQueryEngine, EventQueryEngine>();
         if (clickHouseOptions.IsConfigured)
         {
-            services.AddSingleton<ILogQueryStore>(sp => sp.GetRequiredService<ClickHouseSinkAdapter>());
+            // Each tenant queries its own ClickHouse table (full history); the default tenant the configured one.
+            services.AddSingleton<ILogQueryStore>(sp => Tenanted<ILogQueryStore>(sp,
+                sp.GetRequiredService<ClickHouseSinkAdapter>(),
+                tenant => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantClickHouse>().For(tenant)));
         }
         else
         {
@@ -201,9 +234,19 @@ public static class DependencyInjection
         services.AddSingleton<ISmartSamplingGovernor, SmartSamplingGovernor>();
         services.AddSingleton<IDeploymentGeneratorService, DeploymentGeneratorService>();
         services.AddHttpClient();
-        services.AddHttpClient(AiThreatAnalyzerService.HttpClientName)
-            .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
-                AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed));
+        // Two pools: local-only requests never share a connection that a public-eligible request opened.
+        foreach (string aiClient in new[] { AiThreatAnalyzerService.HttpClientName, AiThreatAnalyzerService.LocalOnlyHttpClientName })
+        {
+            services.AddHttpClient(aiClient)
+                .ConfigurePrimaryHttpMessageHandler(sp => OutboundHttpSecurity.CreateSsrfProtectedHandler(
+                    AiNetworkPolicy.FromConfiguration(sp.GetRequiredService<IConfiguration>()).IsAllowed,
+                    AiThreatAnalyzerService.AllowsConnection));
+        }
+        services.AddHttpClient(SoarPlaybookService.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
+        services.AddSingleton<SoarPlaybookService>();
+        services.AddSingleton<ISoarPlaybookService>(sp => sp.GetRequiredService<SoarPlaybookService>());
+        services.AddHostedService<SoarSlaMonitor>();
         services.AddHttpClient(OidcFederationService.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateSsrfProtectedHandler());
         services.AddHttpClient(KevPrioritizerService.HttpClientName)
@@ -211,34 +254,81 @@ public static class DependencyInjection
         services.AddSingleton<IKevPrioritizerService, KevPrioritizerService>();
         services.AddSingleton<IPersonaReportService, PersonaReportService>();
         services.AddHostedService<KevSyncBackgroundService>();
+
+        // Kernel eBPF file and packet probes: off unless Siem:Ebpf:KernelProbes:Enabled (needs Linux + bpftrace + CAP_BPF).
+        if (bool.TryParse(configuration["Siem:Ebpf:KernelProbes:Enabled"], out bool kernelProbes) && kernelProbes)
+        {
+            string bpftrace = configuration["Siem:Ebpf:KernelProbes:BpftracePath"] ?? "bpftrace";
+            Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.Replace(services, ServiceDescriptor.Singleton(new Tum.Log.Core.Models.Ebpf.EbpfFileHookOptions { EnableKernelProbes = true, BpftracePath = bpftrace }));
+            Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.Replace(services, ServiceDescriptor.Singleton(new Tum.Log.Core.Models.Ebpf.EbpfSnifferOptions { EnableKernelProbes = true, BpftracePath = bpftrace }));
+            services.AddHostedService<Tum.Siem.Infrastructure.Endpoint.KernelProbeHostedService>();
+        }
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        services.AddSingleton<IResidencyGuardService>(sp => new ResidencyGuardService(
+            sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<IAiThreatAnalyzerService>(),
+            sp.GetRequiredService<IAlertChannelManagerService>(), sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetService<TimeProvider>(), sp.GetService<TumLogOptions>()));
+        services.AddSingleton<IAiEvalService>(sp => new AiEvalService(
+            sp.GetRequiredService<IAiThreatAnalyzerService>(), sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetRequiredService<IOptions<SiemServerOptions>>()));
         services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
             sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
-        services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
-            sp.GetRequiredService<IHttpClientFactory>(),
-            sp.GetRequiredService<ITamperProofLogStorage>(),
-            sp.GetRequiredService<ITumPiiSanitizer>(),
-            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
-            sp.GetRequiredService<IConfiguration>(),
-            sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
-            sp.GetService<IControlPlaneStore>(),
-            sp.GetService<IAlertDispatcher>()));
-        services.AddSingleton<IAlertChannelManagerService>(sp => new AlertChannelManagerService(
-            sp.GetRequiredService<TumLogOptions>(),
-            sp.GetRequiredService<IHttpClientFactory>(),
-            sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
-            sp.GetService<IControlPlaneStore>()));
+        // Store per tenant: alert channels and incidents get one instance (and one store) per tenant.
+        IControlPlaneStore? TenantStore(IServiceProvider sp, string tenant)
+            => sp.GetService<IControlPlaneStore>() == null
+                ? null
+                : new PostgresControlPlaneStore(appDatabaseConnectionString!.Trim(), sp.GetRequiredService<ILogger<PostgresControlPlaneStore>>(),
+                    schema: Tum.Siem.Infrastructure.Tenancy.TenantStores.SchemaName(tenant));
+        string TenantDir(string tenant) => Tum.Siem.Infrastructure.Tenancy.TenantRoutedLedger.TenantDirectory(storageDirectory, tenant);
+
+        services.AddSingleton<IAlertChannelManagerService>(sp => Tenanted<IAlertChannelManagerService>(sp,
+            new AlertChannelManagerService(
+                sp.GetRequiredService<TumLogOptions>(),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
+                sp.GetService<IControlPlaneStore>()),
+            tenant => new AlertChannelManagerService(
+                sp.GetRequiredService<TumLogOptions>().WithStorageDirectory(TenantDir(tenant)),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ILogger<AlertChannelManagerService>>(),
+                TenantStore(sp, tenant))));
         services.AddSingleton<IAgentFleetService>(sp => new AgentFleetService(
             sp.GetRequiredService<IOptions<SiemServerOptions>>(),
             sp.GetRequiredService<ILogger<AgentFleetService>>(),
             sp.GetService<TimeProvider>(),
-            sp.GetService<IControlPlaneStore>()));
-        services.AddSingleton<IIncidentManagementService>(sp => new IncidentManagementService(
-            sp.GetRequiredService<IOptions<SiemServerOptions>>(),
-            sp.GetRequiredService<ILogger<IncidentManagementService>>(),
-            sp.GetService<TimeProvider>(),
-            sp.GetService<IControlPlaneStore>()));
+            sp.GetService<IControlPlaneStore>(),
+            sp.GetService<ITenantContext>()));
+        services.AddSingleton<IIncidentManagementService>(sp => Tenanted<IIncidentManagementService>(sp,
+            new IncidentManagementService(
+                sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+                sp.GetRequiredService<ILogger<IncidentManagementService>>(),
+                sp.GetService<TimeProvider>(),
+                sp.GetService<IControlPlaneStore>()),
+            tenant => new IncidentManagementService(
+                Options.Create(new SiemServerOptions { StorageDirectory = TenantDir(tenant) }),
+                sp.GetRequiredService<ILogger<IncidentManagementService>>(),
+                sp.GetService<TimeProvider>(),
+                TenantStore(sp, tenant))));
+        // AI provider configuration and analysis history per tenant (a tenant brings its own model/endpoint).
+        services.AddSingleton<IAiThreatAnalyzerService>(sp => Tenanted<IAiThreatAnalyzerService>(sp,
+            new AiThreatAnalyzerService(
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ITamperProofLogStorage>(),
+                sp.GetRequiredService<ITumPiiSanitizer>(),
+                sp.GetRequiredService<IOptions<SiemServerOptions>>(),
+                sp.GetRequiredService<IConfiguration>(),
+                sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
+                sp.GetService<IControlPlaneStore>(),
+                sp.GetService<IAlertDispatcher>()),
+            tenant => new AiThreatAnalyzerService(
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<ITamperProofLogStorage>(),
+                sp.GetRequiredService<ITumPiiSanitizer>(),
+                Options.Create(new SiemServerOptions { StorageDirectory = TenantDir(tenant) }),
+                sp.GetRequiredService<IConfiguration>(),
+                sp.GetRequiredService<ILogger<AiThreatAnalyzerService>>(),
+                TenantStore(sp, tenant),
+                sp.GetService<IAlertDispatcher>())));
         services.AddSingleton<ILogDecoderPipeline>(_ => LogDecoderPipeline.CreateDefault());
         services.AddSingleton<IPostureAndCveService>(sp => new PostureAndCveService(
             sp.GetRequiredService<TumLogOptions>(),
@@ -291,7 +381,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IEndpointDepthService>(),
             sp.GetService<TimeProvider>(),
             sp.GetService<IControlPlaneStore>(),
-            sp.GetService<ITimeSyncStatus>()));
+            sp.GetService<ITimeSyncStatus>(),
+            sp.GetService<IIncidentManagementService>()));
         services.AddSingleton<ICloudConnectorsService>(sp => new CloudConnectorsService(
             sp.GetRequiredService<IHttpClientFactory>(),
             sp.GetRequiredService<ITamperProofLogStorage>(),
@@ -299,6 +390,7 @@ public static class DependencyInjection
             sp.GetRequiredService<ILogger<CloudConnectorsService>>(),
             sp.GetService<ITumPiiSanitizer>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<ProcessLineageTracker>();
         services.AddSingleton<IdentityRiskScorer>();
         services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
@@ -331,12 +423,15 @@ public static class DependencyInjection
         if (services.LastOrDefault(d => d.ServiceType == typeof(IAlertDispatcher)) is { } dispatcher)
         {
             services.Remove(dispatcher);
-            services.AddSingleton<IAlertDispatcher>(sp => new AlertStormShield(
+            services.AddSingleton(sp => new AlertStormShield(
                 (IAlertDispatcher)(dispatcher.ImplementationInstance
                     ?? dispatcher.ImplementationFactory?.Invoke(sp)
                     ?? ActivatorUtilities.CreateInstance(sp, dispatcher.ImplementationType!))));
+            // SOAR playbooks react to every alert after it went out through the shield.
+            services.AddSingleton<IAlertDispatcher>(sp => new SoarTriggerDispatcher(
+                sp.GetRequiredService<AlertStormShield>(), sp.GetRequiredService<SoarPlaybookService>(), sp.GetRequiredService<ILogger<SoarTriggerDispatcher>>()));
             services.AddHostedService(sp => new AlertStormFlusher(
-                sp.GetRequiredService<IAlertDispatcher>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
+                sp.GetRequiredService<AlertStormShield>(), sp.GetRequiredService<ILogger<AlertStormFlusher>>()));
         }
 
         return services;

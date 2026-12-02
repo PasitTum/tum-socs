@@ -289,6 +289,9 @@ jobs:
           helm template tum-opensiem deploy/helm/tum-opensiem --set syslog.tls.existingSecret=syslog-tls --set syslog.tls.clientCrlKey=ca.crl > /dev/null
           helm template tum-opensiem deploy/helm/tum-opensiem | grep -q "kind: NetworkPolicy"
 
+      - name: Benchmark Statistics Self-Test
+        run: python tests/benchmarks/ei_vs_rule5_bench.py selftest
+
       - name: Validate JavaScript Syntax
         run: |
           node --check tests/stress-test/stress-test-50k-eps.mjs

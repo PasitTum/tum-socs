@@ -110,6 +110,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
             "tamper_proof_hash, previous_entry_hash, merkle_root, correlation_id, standard_action, defense_mode, compliance_flags, attributes";
 
         private const string ClickHouseTimestampFormat = "yyyy-MM-dd HH:mm:ss.fff";
+
         private const string UtcTimestampType = "DateTime64(3, 'UTC')";
 
         private readonly ClickHouseSinkOptions _options;
@@ -212,6 +213,10 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 using var migrateContent = new StringContent(GetAttributesMigrationSql(), Encoding.UTF8, "text/plain");
                 var migrateResponse = await _httpClient.PostAsync($"{endpoint}/", migrateContent, cancellationToken).ConfigureAwait(false);
                 migrateResponse.EnsureSuccessStatusCode();
+
+                using var indexContent = new StringContent(GetPayloadIndexMigrationSql(), Encoding.UTF8, "text/plain");
+                var indexResponse = await _httpClient.PostAsync($"{endpoint}/", indexContent, cancellationToken).ConfigureAwait(false);
+                indexResponse.EnsureSuccessStatusCode();
 
                 _isInitialized = true;
                 _logger.LogInformation("ClickHouse table '{Database}.{TableName}' successfully initialized",
@@ -329,7 +334,8 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
     standard_action LowCardinality(String),
     defense_mode LowCardinality(String),
     compliance_flags UInt32,
-    attributes Map(String, String)
+    attributes Map(String, String),
+    INDEX payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (timestamp, log_id);";
@@ -338,6 +344,15 @@ ORDER BY (timestamp, log_id);";
         /// <summary>Adds the <c>attributes</c> column to a table created by an earlier version.</summary>
         public string GetAttributesMigrationSql()
             => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD COLUMN IF NOT EXISTS attributes Map(String, String);";
+
+        /// <summary>
+        /// Adds the 3-gram bloom-filter skip index on <c>lowerUTF8(payload_sanitized)</c> (the form payload predicates use,
+        /// so a case-insensitive substring hunt can use it) to a table created by an earlier version,
+        /// so hunt queries with substring terms skip granules instead of scanning every payload. It covers parts written
+        /// from now on; <c>MATERIALIZE INDEX</c> builds it for older parts and is left to the operator (it rewrites data).
+        /// </summary>
+        public string GetPayloadIndexMigrationSql()
+            => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD INDEX IF NOT EXISTS payload_ngram lowerUTF8(payload_sanitized) TYPE ngrambf_v1(3, 65536, 3, 0) GRANULARITY 4;";
 
         /// <summary>
         /// Formats a batch of log entries into newline-delimited ClickHouse JSONEachRow format
@@ -482,6 +497,8 @@ ORDER BY (timestamp, log_id);";
             CancellationToken cancellationToken)
         {
             ValidateTransportSecurity(_options);
+            // readonly=1 also forbids per-query SETTINGS, so query tuning (use_skip_indexes_if_final for the payload
+            // index under FINAL) lives in the server-side profile (10-tum-roles.sh), not in the SQL.
             var url = new StringBuilder(_options.EndpointUri.TrimEnd('/')).Append("/?readonly=1");
             foreach (var p in parameters)
             {
