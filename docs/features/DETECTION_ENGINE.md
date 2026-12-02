@@ -33,6 +33,24 @@
 
 ---
 
+## Process Lineage & LotL Intent Chains (`ProcessLineageTracker`) — `IMPLEMENTED` (in-memory, per instance; ClickHouse lineage `PLANNED`)
+
+Process, file and network events are linked per endpoint (the agent id the ingest controller appends, else `ApplicationName`) through `pid`/`ppid` and reported as one `lotl-intent-chain` behavioral finding (score 90, alerted as `BEHAVIORAL_LOTL_INTENT_CHAIN`) when, within 30 minutes, one process subtree shows:
+
+1. a network-facing service or AI agent ancestor (nginx, httpd, php-fpm, node, java, gunicorn/uvicorn, w3wp, langflow, ...),
+2. a shell, interpreter or LotL tool below it (sh/bash, powershell, python, curl/wget, nc, openssl, kubectl, cloud CLIs, certutil, ...),
+3. a credential or secret read (`/etc/shadow`, `.aws/credentials`, `.kube/config`, `.ssh/id_*`, `/proc/*/environ`, `.env`, `ntds.dit`, ...), as a file event or on a command line,
+4. an outbound connection to a public address.
+
+Steps are classified by binary name and path category, never by flags, so polymorphic variants of the same intent produce the same chain; an admin shell (sshd → bash) doing the same steps is not a service chain. Every process below the service must have started within the window before the connection; the credential read must fall in that window (and not after the connection); a confirmed process start replaces the record, so evidence never survives PID reuse; only read-capable file access counts; failed, refused or inbound connections never complete a chain; and the peer must be a public IP (a hostname alone is unknown scope). A service instance reports once per episode. Event payload contract (key=value tokens):
+
+| Event | Keys |
+| :--- | :--- |
+| `PROCESS.*` | `pid`, `ppid` (or `parent_pid`), `exe` (or `image`/`process`), optional `cmd` |
+| `FILE.READ` / `FILE.OPEN` / `FILE.ACCESS` (or any `FILE.*` with `access`/`op` containing read) | `pid`, `path` |
+| `NET.*` / `NETWORK.*` | `pid`, `dst` and/or `dst_ip` (`dest_ip`/`remote_ip`/`daddr`), optional `result`, `direction` |
+
+State is in memory per instance (20k processes per host, 5k hosts); ClickHouse lineage queries are the upgrade path for multi-replica or multi-day chains.
 ## Adversarial Evasion Harness (CI gate)
 
 `AdversarialEvasionHarnessTests` runs deterministic evasion mutations against four boundaries on every test run:
