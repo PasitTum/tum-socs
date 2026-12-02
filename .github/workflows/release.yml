@@ -137,6 +137,10 @@ jobs:
     needs: build-and-package
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # One publish per tag at a time (a re-run waits for the run in progress), so assets and notes can't interleave.
+    concurrency:
+      group: release-publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -213,7 +217,9 @@ jobs:
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --clobber
             # A rerun can push a new digest: replace the managed image line, keep the rest of the notes.
-            gh release view "$TAG_NAME" --json body --jq .body | grep -v '^Container image: `' > "$RUNNER_TEMP/notes-rest.md" || true
+            # Read the current notes on their own: a failed read must stop the step, not blank the notes.
+            gh release view "$TAG_NAME" --json body --jq .body > "$RUNNER_TEMP/notes-current.md"
+            grep -v '^Container image: `' "$RUNNER_TEMP/notes-current.md" > "$RUNNER_TEMP/notes-rest.md" || [ $? -eq 1 ]   # 1 = nothing left
             { printf '%s\n\n' "$NOTE"; cat "$RUNNER_TEMP/notes-rest.md"; } > "$RUNNER_TEMP/notes.md"
             gh release edit "$TAG_NAME" --notes-file "$RUNNER_TEMP/notes.md"
           else
