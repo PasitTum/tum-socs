@@ -3,13 +3,16 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Tum.Log.Infrastructure.Decoders;
+using Tum.Siem.Application.Ports.Identity;
 using Tum.Siem.Application.Ports.Ingestion;
+using Tum.Siem.Domain.Entities.Identity;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Infrastructure.Adapters.ClickHouse;
 
@@ -51,9 +54,14 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
     private readonly Channel<TumLogEntry> _buffer = Channel.CreateBounded<TumLogEntry>(
         new BoundedChannelOptions(Capacity) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
     private long _dropped;
+    private readonly ITenantContext? _tenants;
+    // The tenant of each queued sample, read when it was accepted (the request is gone by the time it is written).
+    private readonly ConditionalWeakTable<TumLogEntry, string> _tenantOf = new();
+    private readonly HashSet<string> _tenantTablesReady = new(StringComparer.Ordinal);
 
-    public ClickHouseOtTelemetryStore(ClickHouseSinkAdapter clickHouse, ILogger<ClickHouseOtTelemetryStore> logger)
+    public ClickHouseOtTelemetryStore(ClickHouseSinkAdapter clickHouse, ILogger<ClickHouseOtTelemetryStore> logger, ITenantContext? tenants = null)
     {
+        _tenants = tenants;
         _clickHouse = clickHouse ?? throw new ArgumentNullException(nameof(clickHouse));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
@@ -75,6 +83,12 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
             return false;
         }
 
+        string tenant = _tenants?.TenantId ?? TenantIds.Default;
+        if (tenant != TenantIds.Default)
+        {
+            _tenantOf.AddOrUpdate(sample, tenant);
+        }
+
         if (_buffer.Writer.TryWrite(sample))
         {
             return true;
@@ -89,8 +103,8 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
     }
 
     /// <summary>The table DDL for <paramref name="database"/>.</summary>
-    public static string SchemaSql(string database) => $"""
-        CREATE TABLE IF NOT EXISTS {database}.{TableName} (
+    public static string SchemaSql(string database, string table = TableName) => $"""
+        CREATE TABLE IF NOT EXISTS {database}.{table} (
             timestamp DateTime64(3, 'UTC') CODEC(Delta, ZSTD),
             facility_zone LowCardinality(String),
             device_id LowCardinality(String),
@@ -241,9 +255,19 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
         {
             if (pending.Count == 0)
             {
-                while (pending.Count < BatchSize && _buffer.Reader.TryRead(out var sample))
+                // One tenant per batch: stop at the first sample of another tenant (it starts the next batch).
+                string? batchTenant = null;
+                while (pending.Count < BatchSize && _buffer.Reader.TryPeek(out var next))
                 {
-                    pending.Add(sample);
+                    string t = TenantOf(next);
+                    if (batchTenant != null && t != batchTenant)
+                    {
+                        break;
+                    }
+
+                    _buffer.Reader.TryRead(out _);
+                    pending.Add(next);
+                    batchTenant = t;
                 }
 
                 if (pending.Count == 0)
@@ -252,11 +276,13 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
                 }
             }
 
+            string table = TableFor(TenantOf(pending[0]));
             string rows = FormatRows(pending);
             string token = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(rows)));
             try
             {
-                await _clickHouse.InsertJsonEachRowAsync(TableName, rows, cancellationToken, deduplicationToken: token).ConfigureAwait(false);
+                await EnsureTenantTableAsync(table, cancellationToken).ConfigureAwait(false);
+                await _clickHouse.InsertJsonEachRowAsync(table, rows, cancellationToken, deduplicationToken: token).ConfigureAwait(false);
                 pending.Clear();
             }
             catch (ClickHouseRequestException ex) when (ex.IsPermanent)
@@ -272,5 +298,23 @@ public sealed class ClickHouseOtTelemetryStore : BackgroundService, IOtTelemetry
                 return;
             }
         }
+    }
+
+    private string TenantOf(TumLogEntry sample) => _tenantOf.TryGetValue(sample, out var t) ? t : TenantIds.Default;
+
+    /// <summary>The default tenant writes <see cref="TableName"/>; another tenant "{TableName}_t_{id}" ('-' as '_').</summary>
+    public static string TableFor(string tenantId)
+        => tenantId == TenantIds.Default ? TableName : Tum.Siem.Infrastructure.Tenancy.TenantClickHouse.TableName(TableName, tenantId);
+
+    /// <summary>A tenant table is created on its first batch (the default table is created at start-up).</summary>
+    private async Task EnsureTenantTableAsync(string table, CancellationToken cancellationToken)
+    {
+        if (table == TableName || !_clickHouse.AutoCreateSchema || _tenantTablesReady.Contains(table))
+        {
+            return;
+        }
+
+        await _clickHouse.ExecuteAsync(SchemaSql(_clickHouse.Database, table), cancellationToken).ConfigureAwait(false);
+        _tenantTablesReady.Add(table);
     }
 }

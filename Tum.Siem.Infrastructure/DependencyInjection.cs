@@ -436,9 +436,16 @@ public static class DependencyInjection
         services.AddSingleton<IdentityRiskScorer>();
         services.AddSingleton<IIdentityRiskView>(sp => sp.GetRequiredService<IdentityRiskScorer>());   // per-identity windows outlive a request scope
         services.AddSingleton(OtDriftDetector.FromConfiguration(configuration));   // read now: a bad controller IP stops start-up
-        services.AddSingleton<IOtDriftMonitor>(sp => sp.GetRequiredService<OtDriftDetector>());
-        services.AddHostedService(sp => new OtBaselinePersistence(sp.GetRequiredService<OtDriftDetector>(), sp.GetService<IControlPlaneStore>(),
-            Path.Combine(storageDirectory, "ot", "drift_baselines.json"), sp.GetRequiredService<ILogger<OtBaselinePersistence>>()));
+        // One OT drift detector per tenant (baselines, door state and alerts never mix); with tenancy off only the platform one.
+        services.AddSingleton(sp => new Tum.Siem.Infrastructure.Tenancy.TenantOtDrift(
+            sp.GetRequiredService<OtDriftDetector>(), () => OtDriftDetector.FromConfiguration(configuration), sp.GetService<ITenantContext>()));
+        services.AddSingleton<IOtDriftMonitor>(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantOtDrift>());
+        services.AddSingleton<IOtDriftObserver>(sp => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantOtDrift>());
+        services.AddHostedService(sp => new OtBaselinePersistence(
+            sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantOtDrift>().All,
+            tenant => tenant == Tum.Siem.Domain.Entities.Identity.TenantIds.Default ? sp.GetService<IControlPlaneStore>() : TenantStore(sp, tenant),
+            tenant => Path.Combine(tenant == Tum.Siem.Domain.Entities.Identity.TenantIds.Default ? storageDirectory : TenantDir(tenant), "ot", "drift_baselines.json"),
+            sp.GetRequiredService<ILogger<OtBaselinePersistence>>()));
         services.AddSingleton<IBehavioralAnalyzer, BehavioralAnalyzer>();   // per-source state must outlive a request scope
         services.AddSingleton<ICanaryTokenService, CanaryTokenService>();
         services.AddScoped<IEventIngestionPipeline, EventIngestionPipeline>();
