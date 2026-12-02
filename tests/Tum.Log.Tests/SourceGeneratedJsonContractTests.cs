@@ -135,6 +135,40 @@ public sealed class SourceGeneratedJsonContractTests
         return Type.EmptyTypes;
     }
 
+    /// <summary>
+    /// Reflection-based JSON (serializer calls and the HttpClient JSON extensions without a JsonTypeInfo) fails under
+    /// trimming and Native AOT. Production code goes through AotJson / ServerAotJson or passes generated metadata.
+    /// </summary>
+    [Fact]
+    public void Production_Code_Makes_No_Reflection_Based_Json_Calls()
+    {
+        var call = new System.Text.RegularExpressions.Regex(@"JsonSerializer\.(Serialize|Deserialize)|\b(PostAsJsonAsync|PutAsJsonAsync|ReadFromJsonAsync|GetFromJsonAsync)\b");
+        string root = RepoRoot();
+        var offenders = new[] { "Tum.Siem.Domain", "Tum.Siem.Application", "Tum.Siem.Infrastructure", "Tum.Siem.Server" }
+            .SelectMany(project => System.IO.Directory.EnumerateFiles(System.IO.Path.Combine(root, project), "*.cs", System.IO.SearchOption.AllDirectories))
+            .Where(f => !f.Contains($"{System.IO.Path.DirectorySeparatorChar}obj{System.IO.Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+                        && !System.IO.Path.GetFileName(f).EndsWith("AotJson.cs", StringComparison.Ordinal))
+            .SelectMany(f => System.IO.File.ReadLines(f).Select((line, i) => (f, i, line)))
+            .Where(x => call.IsMatch(x.line) && !x.line.Contains("Info<", StringComparison.Ordinal) && !x.line.Contains("TypeInfo", StringComparison.Ordinal))
+            .Select(x => $"{System.IO.Path.GetRelativePath(root, x.f)}:{x.i + 1}: {x.line.Trim()}")
+            .ToList();
+
+        Assert.True(offenders.Count == 0, string.Join(Environment.NewLine, offenders));
+    }
+
+    private static string RepoRoot()
+    {
+        for (var dir = new System.IO.DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
+            if (System.IO.File.Exists(System.IO.Path.Combine(dir.FullName, "Tum.Socs.sln")))
+            {
+                return dir.FullName;
+            }
+        }
+
+        throw new System.IO.DirectoryNotFoundException("Tum.Socs.sln");
+    }
+
     private static string Describe(JsonTypeInfo info)
         => $"{info.Type}: {info.Kind} [" + string.Join(", ", info.Properties.Select(p =>
             $"{p.Name}:{p.PropertyType.Name}{(p.Get != null ? " get" : "")}{(p.Set != null ? " set" : "")}{(p.IsRequired ? " required" : "")}")) + "]";

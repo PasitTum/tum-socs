@@ -13,6 +13,7 @@ using Microsoft.Extensions.Options;
 using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Operations;
+using Tum.Siem.Infrastructure.Serialization;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -34,7 +35,11 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
     public const int MaxRuns = 2_000;
     public const int MinJustificationLength = 10;
     private static readonly Regex IdPattern = new("^[a-z0-9][a-z0-9-]{1,62}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(50));
+    /// <summary>The body posted to a playbook's automation webhook (camelCase on the wire).</summary>
+    internal sealed record WebhookPayload(string RunId, string PlaybookId, string Action, string Target, string? ApprovedBy, string Alert, string Severity);
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private static readonly JsonSerializerOptions WebhookJson = new(JsonSerializerDefaults.Web);
 
     private Dictionary<string, SoarPlaybookDto> _playbooks = new(StringComparer.Ordinal);   // replaced only after a successful save
     private readonly HashSet<string> _escalating = new(StringComparer.Ordinal);
@@ -61,7 +66,7 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         _storePath = Path.Combine(dir, "soar_playbooks.json");
         if (File.Exists(_storePath))
         {
-            foreach (var p in JsonSerializer.Deserialize<List<SoarPlaybookDto>>(File.ReadAllText(_storePath), Json) ?? [])
+            foreach (var p in AotJson.Deserialize<List<SoarPlaybookDto>>(File.ReadAllText(_storePath), Json) ?? [])
             {
                 _playbooks[p.Id] = p;
             }
@@ -322,10 +327,9 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
 
         try
         {
-            using var response = await _http.CreateClient(HttpClientName).PostAsJsonAsync(playbook.WebhookUrl, new
-            {
-                runId = run.Id, playbookId = playbook.Id, action, target, approvedBy = run.DecidedBy, alert = run.AlertTitle, severity = run.AlertSeverity
-            }, cancellationToken).ConfigureAwait(false);
+            var payload = new WebhookPayload(run.Id, playbook.Id, action, target, run.DecidedBy, run.AlertTitle, run.AlertSeverity);
+            using var response = await _http.CreateClient(HttpClientName)
+                .PostAsync(playbook.WebhookUrl, JsonContent.Create(payload, AotJson.Info<WebhookPayload>(WebhookJson)), cancellationToken).ConfigureAwait(false);
             return new SoarStepResultDto
             {
                 Action = action,
@@ -479,12 +483,12 @@ public sealed class SoarPlaybookService : ISoarPlaybookService
         => entry?.ApplicationName is { } app && app.StartsWith("agent:", StringComparison.OrdinalIgnoreCase) && app.Length > 6 ? app[6..] : null;
 
     private static string DefinitionDigest(SoarPlaybookDto p)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(p, Json)))).ToLowerInvariant();
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(AotJson.Serialize(p, Json)))).ToLowerInvariant();
 
     private void Save(Dictionary<string, SoarPlaybookDto> playbooks)
     {
         string tmp = _storePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(playbooks.Values.ToList(), Json));
+        File.WriteAllText(tmp, AotJson.Serialize(playbooks.Values.ToList(), Json));
         File.Move(tmp, _storePath, overwrite: true);
     }
 
