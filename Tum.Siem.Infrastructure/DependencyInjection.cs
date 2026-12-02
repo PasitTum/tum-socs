@@ -213,6 +213,10 @@ public static class DependencyInjection
         services.AddHostedService<KevSyncBackgroundService>();
         services.AddSingleton<IHostTelemetryService, HostTelemetryService>();
         services.AddSingleton<IInfraOrchestratorService, InfraOrchestratorService>();
+        services.AddSingleton<IResidencyGuardService>(sp => new ResidencyGuardService(
+            sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<IAiThreatAnalyzerService>(),
+            sp.GetRequiredService<IAlertChannelManagerService>(), sp.GetRequiredService<ITamperProofLogStorage>(),
+            sp.GetService<TimeProvider>(), sp.GetService<TumLogOptions>()));
         services.AddSingleton<IAiEvalService>(sp => new AiEvalService(
             sp.GetRequiredService<IAiThreatAnalyzerService>(), sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetRequiredService<IOptions<SiemServerOptions>>()));
         services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
