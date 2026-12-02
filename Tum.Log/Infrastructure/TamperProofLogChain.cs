@@ -307,37 +307,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
-        /// <summary>
-        /// Explicitly resets the in-memory chain state and removes persisted ledger files during an
-        /// administrator-authorized demo/test dataset purge. Unauthorized external deletion of ledger
-        /// files continues to fail integrity checks via <see cref="VerifyChainIntegrityAsync"/>.
-        /// </summary>
-        public async Task ResetGenesisForAdminPurgeAsync(CancellationToken cancellationToken = default)
-        {
-            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                if (Directory.Exists(_options.StorageDirectory))
-                {
-                    foreach (var file in Directory.GetFiles(_options.StorageDirectory, "tumlog_*.jsonl"))
-                    {
-                        File.Delete(file);
-                    }
-                }
-
-                _recentEntries.Clear();
-                _totalEntryCount = 0;
-                _lastBlockHash = GenesisHash;
-                _currentMerkleRoot = GenesisHash;
-                _startupCorruptionDetected = false;
-                _appendBlockedReason = null;   // the keyed history it protected is gone
-            }
-            finally
-            {
-                _lock.Release();
-            }
-        }
-
         /// <inheritdoc />
         public async Task<LedgerVerificationSnapshot> VerifyChainWithRecentEntriesAsync(int recentCount, CancellationToken cancellationToken = default)
         {
