@@ -26,6 +26,8 @@ namespace Tum.Siem.Infrastructure.Serialization;
 [JsonSerializable(typeof(IReadOnlyList<string>))]
 [JsonSerializable(typeof(Dictionary<string, bool>))]
 [JsonSerializable(typeof(Dictionary<string, DateTimeOffset>))]
+[JsonSerializable(typeof(Dictionary<string, double>))]
+[JsonSerializable(typeof(string[]))]
 // Audit
 [JsonSerializable(typeof(ReceiptLedgerEntry))]
 [JsonSerializable(typeof(WebAuditEventRecord))]
@@ -54,6 +56,9 @@ namespace Tum.Siem.Infrastructure.Serialization;
 [JsonSerializable(typeof(List<IncidentManagementService.PersistedIncidentRecord>))]
 [JsonSerializable(typeof(IReadOnlyList<IncidentNoteDto>))]
 [JsonSerializable(typeof(List<IncidentNoteDto>))]
+[JsonSerializable(typeof(SoarPlaybookDto))]
+[JsonSerializable(typeof(List<SoarPlaybookDto>))]
+[JsonSerializable(typeof(SoarPlaybookService.WebhookPayload))]
 internal sealed partial class SiemInfrastructureJsonContext : JsonSerializerContext
 {
 }
