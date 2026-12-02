@@ -12,8 +12,8 @@ It needs Docker with Compose v2 and `python3` with PyYAML. The script:
 
 1. Runs `check-isolation.py` on the compose file and stops if the lab could reach or write production state.
 2. Generates lab-only secrets for this run: ClickHouse password, ledger HMAC key, auth signing secret, receipt HMAC key and admin password. They are never written to disk.
-3. Builds the SIEM image from this checkout, then starts ClickHouse and the SIEM.
-4. Runs `exercise.mjs`, which ingests synthetic, attack-shaped events and waits until each one is queryable.
+3. Builds the SIEM image from this checkout, then starts ClickHouse, the SIEM and the two targets (Nginx and the OT honeypot).
+4. Runs `exercise.mjs attack`, which sends attack-shaped traffic to the targets, then `exercise.mjs replay`, which sends what the targets logged, plus PHP-FPM and Spring Boot lines in their native formats, through the SIEM's raw-log decoders. It checks each line is decoded by the expected decoder, ingested and queryable, and reports which scenarios a rule detected.
 5. Checks that the lab ledger holds the exercise's records.
 6. Tears everything down and fails if any lab container, volume or network is left.
 
@@ -34,14 +34,14 @@ CI runs `check-isolation.py`, so a change that breaks these rules fails the buil
 
 ## Scenarios
 
-`exercise.mjs` replays five scenarios as synthetic log events, not live traffic:
+| Scenario | Source | Decoder |
+| :--- | :--- | :--- |
+| SQL injection, path traversal | Raw HTTP requests to the `nginx` target; its own access log | `NginxAccessLogDecoder` |
+| Modbus write (function 16) | A Modbus/TCP frame to `ot-honeypot`, which logs it as an OT collector record | `OtProtocolLogDecoder` |
+| PHP webshell call | A PHP-FPM error-log line in its native format | `PhpFpmErrorLogDecoder` |
+| Java JNDI lookup | A Spring Boot log line in its native format | `JavaSpringLogDecoder` |
 
-- SQL injection and path traversal against an Nginx front end
-- A PHP webshell call
-- A Java JNDI lookup string
-- A Modbus multiple-register write to an OT honeypot
-
-Add scenarios to the `scenarios` list. Real vulnerable targets (PHP, Java, Nginx and OT honeypot containers) are not included yet. When a scenario needs real traffic, add them to the compose file on the `lab` network only.
+The targets are real servers on the internal `lab` network, but nothing behind them is exploitable or actuated. Nginx serves its default page. The OT honeypot (`ot-honeypot.mjs`) answers Modbus like a PLC and keeps its registers in memory only. No deliberately vulnerable application is shipped. Add scenarios to `exercise.mjs`, and any further target to the compose file on the `lab` network only (`check-isolation.py` enforces this).
 
 ## Kubernetes
 
