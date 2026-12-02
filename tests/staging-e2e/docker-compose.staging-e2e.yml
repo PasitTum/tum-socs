@@ -99,6 +99,8 @@ services:
       - Auth__AdminPassword=${QA_ADMIN_PASSWORD:?Set QA_ADMIN_PASSWORD in .env.qa}
       - Auth__AnalystPassword=${QA_ANALYST_PASSWORD:?Set QA_ANALYST_PASSWORD in .env.qa}
       - Siem__Syslog__UdpPort=5514
+      # Demo/lab tools (sample datasets, attack simulator) are for test stacks only (off on production nodes).
+      - Siem__EnableDemoTools=${QA_ENABLE_DEMO_TOOLS:-true}
       - Siem__Syslog__TcpPort=5514
       - Siem__Storage__ClickHouse__Endpoint=http://clickhouse:8123
       - Siem__Storage__ClickHouse__Database=tum_siem_qa

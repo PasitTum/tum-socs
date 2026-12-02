@@ -53,9 +53,9 @@ const TOUR_STEPS: TourStep[] = [
     titleTh: 'เครื่องมือปฏิบัติการ & สแกนระบบ',
     titleEn: 'Operator Tools & System Scan',
     bodyTh:
-      'เปิดเมนูนี้เพื่อทดสอบยิงเหตุการณ์โจมตีจำลอง (Red-Team), โหลดชุดข้อมูลเหตุการณ์จริงหรือล้างข้อมูลก่อนขึ้น Production, เชื่อมต่อ Cyber Range และส่งออกรายงานพยานหลักฐาน',
+      'เปิดเมนูนี้เพื่อส่งออกรายงานพยานหลักฐานและเริ่มทัวร์แนะนำ บนเครื่องทดสอบที่เปิด Siem:EnableDemoTools จะมีเครื่องมือจำลองการโจมตี ชุดข้อมูลตัวอย่าง และ Cyber Range เพิ่มขึ้นมา',
     bodyEn:
-      'Use this menu to inject Red-Team test payloads, load sample datasets or purge to clean Genesis state, open Cyber Range, and export legal audit evidence.',
+      'Use this menu to export legal audit evidence and start this tour. Test nodes with Siem:EnableDemoTools also get the attack simulator, sample datasets and Cyber Range here.',
     tipTh: 'เคล็ดลับ: ลองกด "จำลองการโจมตี" แล้วสังเกตค่า Risk Score และกราฟที่อัปเดตทันที',
     tipEn: 'Tip: Trigger a test payload in the simulator to see the Risk Score and live feed update immediately.',
   },
