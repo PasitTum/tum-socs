@@ -162,6 +162,7 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
     public static readonly TimeSpan MaxEvaluationTime = TimeSpan.FromMilliseconds(50);
 
     private static readonly Regex CodeFence = new(@"^\s*```[A-Za-z]*[ \t]*\r?\n(?<body>.*?)\r?\n\s*```\s*$", RegexOptions.Singleline | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex Base64Token = new(@"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly Regex DashFlag = new(@"(?<=^|\s)-(?=[A-Za-z])", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     /// <inheritdoc />
@@ -251,6 +252,15 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
                 throw new InvalidOperationException(
                     "AI-suggested rule rejected: it is evaded when a command-line flag uses / instead of - (use the windash modifier).");
             }
+
+            foreach (var shifted in Base64OffsetVariants(sample))
+            {
+                if (!Matches(sandbox, shifted))
+                {
+                    throw new InvalidOperationException(
+                        "AI-suggested rule rejected: it is evaded when the base64-encoded part starts at another offset (use the base64offset modifier on the decoded text).");
+                }
+            }
         }
 
         if (truePositives == 0)
@@ -301,6 +311,54 @@ public sealed class SigmaRuleLoaderService : ISigmaRuleLoaderService
             var copy = AotJson.Deserialize<TumLogEntry>(AotJson.Serialize(sample))!;
             set(copy);
             yield return copy;
+        }
+    }
+
+    /// <summary>
+    /// Copies of the event whose base64 text (decoding to printable UTF-8) is re-encoded with one and two leading
+    /// spaces, so the same command appears at the other two base64 offsets. Empty when there is no such text.
+    /// </summary>
+    private static IEnumerable<TumLogEntry> Base64OffsetVariants(TumLogEntry sample)
+    {
+        string payload = sample.PayloadSanitized ?? string.Empty;
+        foreach (Match token in Base64Token.Matches(payload))
+        {
+            string? plain = TryDecodePrintable(token.Value);
+            if (plain == null)
+            {
+                continue;
+            }
+
+            foreach (string pad in new[] { " ", "  " })
+            {
+                var copy = AotJson.Deserialize<TumLogEntry>(AotJson.Serialize(sample))!;
+                copy.PayloadSanitized = payload.Replace(token.Value, Convert.ToBase64String(Encoding.UTF8.GetBytes(pad + plain)), StringComparison.Ordinal);
+                yield return copy;
+            }
+
+            yield break;   // one encoded part is enough to show the rule does not depend on its offset
+        }
+    }
+
+    private static string? TryDecodePrintable(string token)
+    {
+        if (token.Length % 4 != 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            string text = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(Convert.FromBase64String(token));
+            return text.Length > 0 && text.All(c => !char.IsControl(c) || c is '\n' or '\r' or '\t') ? text : null;
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+        catch (ArgumentException)
+        {
+            return null;
         }
     }
 

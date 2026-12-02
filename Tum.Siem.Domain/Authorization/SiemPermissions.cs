@@ -20,7 +20,7 @@ public sealed record PermissionDefinition(
     IReadOnlyList<string> DefaultRoles);
 
 /// <summary>
-/// Canonical 38-permission granular RBAC catalog, claim type, default role templates,
+/// Canonical 39-permission granular RBAC catalog, claim type, default role templates,
 /// and strict fail-closed permission validation utilities.
 /// </summary>
 public static class SiemPermissions
@@ -36,6 +36,7 @@ public static class SiemPermissions
     public const string RulesRead = "rules:read";
     public const string RulesWrite = "rules:write";
     public const string RulesDelete = "rules:delete";
+    public const string PurpleOperate = "purple:operate";
     public const string DecodersRead = "decoders:read";
     public const string PostureRead = "posture:read";
     public const string PostureScan = "posture:scan";
@@ -110,6 +111,8 @@ public static class SiemPermissions
             "Register, upload, or toggle active state of Sigma detection rules.", AdminOnlyRoles),
         new(RulesDelete, "Detection Rules", "Delete Sigma Rules",
             "Permanently delete Sigma detection rules from the rule store.", AdminOnlyRoles),
+        new(PurpleOperate, "Detection Rules", "Enable AI & Purple-Synthesized Rules",
+            "Enable Sigma rules staged disabled by the AI gate or purple-team synthesis (DoA Level 2 approval; audited).", AdminOnlyRoles),
         new(DecodersRead, "Log Decoders", "Inspect & Dry-Run Log Decoders",
             "View registered log decoders and run dry-run log parsing with PII preview.", AdminAndAnalystRoles),
         new(PostureRead, "Posture & CVE", "View SCA Posture Baselines",
@@ -257,10 +260,15 @@ public static class SiemPermissions
     }
 
     /// <summary>Version of the role templates; records written before it get the one-time upgrade.</summary>
-    public const int TemplateVersion = 3;
+    public const int TemplateVersion = 4;
 
-    /// <summary>Codes added to role templates after release 2.0; stored lists from before them are upgraded once.</summary>
-    private static readonly HashSet<string> AddedAfterRelease2 = new(StringComparer.Ordinal) { HuntingRun, OtRead, OtManage };
+    /// <summary>Codes each template version added (release 2.0 is version 2). A record saved at version v is upgraded
+    /// with the codes of every later version, once.</summary>
+    private static readonly (int Version, string[] Codes)[] AddedByTemplateVersion =
+    [
+        (3, [HuntingRun, OtRead, OtManage]),
+        (4, [PurpleOperate]),
+    ];
 
     private static readonly HashSet<string> Legacy22AdminCodes = new(new[]
     {
@@ -280,7 +288,8 @@ public static class SiemPermissions
         string? role,
         IReadOnlyList<string>? storedPermissions,
         bool allowLegacyMigration = false,
-        bool promotePreviousTemplate = false)
+        bool promotePreviousTemplate = false,
+        int savedTemplateVersion = 2)
     {
         if (storedPermissions == null || storedPermissions.Count == 0)
         {
@@ -309,7 +318,8 @@ public static class SiemPermissions
         if (promotePreviousTemplate)
         {
             var template = GetDefaultPermissionsForRole(role);
-            var previousTemplate = template.Where(c => !AddedAfterRelease2.Contains(c)).ToHashSet(StringComparer.Ordinal);
+            var addedSince = AddedByTemplateVersion.Where(a => a.Version > savedTemplateVersion).SelectMany(a => a.Codes).ToHashSet(StringComparer.Ordinal);
+            var previousTemplate = template.Where(c => !addedSince.Contains(c)).ToHashSet(StringComparer.Ordinal);
             if (previousTemplate.Count < template.Count && validSet.SetEquals(previousTemplate))
             {
                 return template;
