@@ -19,6 +19,7 @@ using Tum.Log.Core.Interfaces;
 using Tum.Log.Infrastructure.Decoders;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Domain.Entities.Identity;
 
 namespace Tum.Siem.Infrastructure.Operations.Syslog;
 
@@ -70,6 +71,71 @@ public sealed class SyslogListenerService : BackgroundService
             FullMode = BoundedChannelFullMode.Wait
         });
         _connectionSlots = new SemaphoreSlim(Math.Max(1, _options.MaxTcpConnections));
+        _tenantSources = ParseTenantSources(_options.TenantSources);
+    }
+
+    private readonly IReadOnlyList<(IPNetwork Range, string TenantId)> _tenantSources;
+
+    /// <summary>Bad ranges or tenant ids stop startup instead of silently sending a tenant's logs to the default tenant.</summary>
+    private static IReadOnlyList<(IPNetwork Range, string TenantId)> ParseTenantSources(IEnumerable<SyslogTenantSource>? sources)
+    {
+        var parsed = new List<(IPNetwork Range, string TenantId)>();
+        foreach (var source in sources ?? Enumerable.Empty<SyslogTenantSource>())
+        {
+            if (!IPNetwork.TryParse(source.Cidr?.Trim(), out var range))
+            {
+                throw new InvalidOperationException($"Siem:Syslog:TenantSources: '{source.Cidr}' is not a CIDR range.");
+            }
+
+            string tenant = TenantIds.Normalize(source.TenantId);
+            if (!TenantIds.IsValid(tenant))
+            {
+                throw new InvalidOperationException($"Siem:Syslog:TenantSources: '{source.TenantId}' is not a valid tenant id.");
+            }
+
+            // Peers arrive as plain IPv4 (mapped ones are unmapped in TenantFor), so ::ffff:a.b.c.d/n becomes a.b.c.d/(n-96).
+            if (range.BaseAddress.IsIPv4MappedToIPv6 && range.PrefixLength >= 96)
+            {
+                range = new IPNetwork(range.BaseAddress.MapToIPv4(), range.PrefixLength - 96);
+            }
+
+            parsed.Add((range, tenant));
+        }
+
+        return parsed.OrderByDescending(s => s.Range.PrefixLength).ToList();   // most specific first
+    }
+
+    /// <summary>Indexes 0..count-1 split into runs of consecutive items with the same tenant, in order.</summary>
+    public static List<(string Tenant, List<int> Indexes)> TenantRuns(int count, Func<int, string> tenantOf)
+    {
+        var runs = new List<(string Tenant, List<int> Indexes)>();
+        for (int i = 0; i < count; i++)
+        {
+            string tenant = tenantOf(i);
+            if (runs.Count == 0 || runs[^1].Tenant != tenant)
+            {
+                runs.Add((tenant, new List<int>()));
+            }
+
+            runs[^1].Indexes.Add(i);
+        }
+
+        return runs;
+    }
+
+    /// <summary>The tenant a sender belongs to (most specific matching range), or the default tenant.</summary>
+    public string TenantFor(IPAddress peer)
+    {
+        IPAddress address = peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer;
+        foreach (var (range, tenant) in _tenantSources)
+        {
+            if (range.Contains(address))
+            {
+                return tenant;
+            }
+        }
+
+        return TenantIds.Default;
     }
 
     /// <summary>Bound UDP endpoint, once started (useful when the configured port is 0).</summary>
@@ -445,18 +511,29 @@ public sealed class SyslogListenerService : BackgroundService
                 }
             }
 
-            // One batch call: the ledger seals the whole batch with a single fsync (group commit), in arrival order.
-            // Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
-            var results = await pipeline.IngestBatchAsync(entries, drainToken).ConfigureAwait(false);
-            for (int i = 0; i < results.Count; i++)
+            // One batch call per run of consecutive same-tenant messages: each run seals with a single fsync (group
+            // commit), and runs go in arrival order, so the order is kept even when tenancy is off and every run lands in
+            // the default ledger. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
+            // ponytail: interleaved tenants mean more, smaller batches; group per tenant only if that cost shows up.
+            foreach (var (tenant, indexes) in TenantRuns(entries.Count, i => TenantFor(peers[i])))
             {
-                if (results[i].Error is { } error)
+                if (drainToken.IsCancellationRequested)
                 {
-                    _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[i]);
+                    break;   // past the drain deadline: no new submissions; the rest is aborted like the queued messages
                 }
-                else
+
+                using var tenantScope = TenantScope.Use(tenant);
+                var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
+                for (int r = 0; r < results.Count; r++)
                 {
-                    Interlocked.Increment(ref _ingestedMessages);
+                    if (results[r].Error is { } error)
+                    {
+                        _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[indexes[r]]);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref _ingestedMessages);
+                    }
                 }
             }
         }

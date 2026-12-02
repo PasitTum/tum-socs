@@ -87,6 +87,25 @@ namespace Tum.Trust.Security.Tests
             Assert.Empty(junk.Parameters);
         }
 
+        [Theory]
+        [InlineData("payload:\u212Aey")]   // Kelvin sign: .NET lowers it to k, ClickHouse's lowerUTF8 keeps it
+        [InlineData("\u212Aey")]
+        public void A_Non_Ascii_Term_Also_Matches_The_Text_As_Typed(string query)
+        {
+            var filter = ClickHouseQueryTranslator.Translate(query);
+            Assert.Contains("ilike(payload_sanitized,", filter.Sql, StringComparison.Ordinal);
+            Assert.Contains(filter.Parameters, p => p.Value == "%\u212Aey%");
+            Assert.Contains("like(lowerUTF8(payload_sanitized),", filter.Sql, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void An_Ascii_Payload_Term_Keeps_Only_The_Indexed_Lowercase_Match()
+        {
+            var filter = ClickHouseQueryTranslator.Translate("payload:Key");
+            Assert.DoesNotContain("ilike(payload_sanitized", filter.Sql, StringComparison.Ordinal);
+            Assert.Equal("%key%", Assert.Single(filter.Parameters).Value);
+        }
+
         [Fact]
         public void And_Binds_Tighter_Than_Or_And_Parentheses_Group()
         {
