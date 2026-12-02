@@ -21,6 +21,8 @@ Portable, zero-cost local staging environment for **Independent End-to-End QA** 
 
 ## 2. Quickstart for Multi-Tester Teams (Windows / Linux / macOS)
 
+> **Working Directory:** Run all commands below from the **repository root** (`tum-socs/`) so `--env-file` and script paths resolve identically on every machine.
+
 ### Step 1: Check Prerequisites
 ```powershell
 pwsh tests/staging-e2e/scripts/check-prereqs.ps1

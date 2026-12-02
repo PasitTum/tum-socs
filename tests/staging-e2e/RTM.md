@@ -24,7 +24,7 @@
 | `UC-12` | Autonomous Hunt Worker (H1/H2 over ClickHouse 50k Rows) & Human Containment Approval Gate | Env-A | Tester A | `NOT RUN` | — |
 | `UC-13` | Air-Gapped Purple Team Lab (`tests/purple-lab/run-lab.sh`, `[SYNTHETIC]` Isolation, OT Honeypot) & Clean-Room Rule Synthesis | Env-C | Phase 2 | `NOT RUN` | — |
 | `UC-14` | OT Protocol Decoding (Modbus/BACnet/MQTT via Mosquitto RO ACL) & ClickHouse vs WORM Telemetry Split | Env-A | Tester B | `NOT RUN` | — |
-| `UC-15` | OT Statistical Drift Engine (EWMA `N>=30`, `|z|>3.5`, Door-then-Drift, Unauth Write, Off-Shift) & `ot-safety-locked` | Env-A | Tester B | `NOT RUN` | — |
+| `UC-15` | OT Statistical Drift Engine (EWMA `N>=30`, `\|z\|>3.5`, Door-then-Drift, Unauth Write, Off-Shift) & `ot-safety-locked` | Env-A | Tester B | `NOT RUN` | — |
 | `UC-16` | BYOM AI Threat Analyzer (Ollama + Cloud), Egress Redaction, Pseudonymization, Injection Quarantine, Grounding, Rate/Concurrency/Byte Caps | Env-A | Tester B | `NOT RUN` | — |
 | `UC-17` | Prompt-to-Query Bounded DSL Translator, AI Eval Drift Gate & `TumAiGuard` SDK Telemetry | Env-A | Tester B | `NOT RUN` | — |
 | `UC-18` | External OIDC SSO (Keycloak PKCE `S256`, RS256 JWKS, Role Mapping), 39 RBAC Permissions & Logout Revocation | Env-A | Tester B | `NOT RUN` | — |
