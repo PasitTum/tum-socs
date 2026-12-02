@@ -239,6 +239,8 @@ public static class DependencyInjection
         {
             services.AddSingleton<IInfraOrchestratorService>(_ => new InfraOrchestratorService());
         }
+        services.AddSingleton<IAiEvalService>(sp => new AiEvalService(
+            sp.GetRequiredService<IAiThreatAnalyzerService>(), sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetRequiredService<IOptions<SiemServerOptions>>()));
         services.AddSingleton<IContainmentApprovalService>(sp => new ContainmentApprovalService(
             sp.GetRequiredService<ITamperProofLogStorage>(), sp.GetService<IContainmentExecutor>()));
         services.AddSingleton<IAiThreatAnalyzerService>(sp => new AiThreatAnalyzerService(
