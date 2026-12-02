@@ -88,7 +88,8 @@ python tests/staging-e2e/scripts/package-evidence.py `
 
 This generates:
 - `run-metadata.json` (Git Commit SHA, branch, UTC timestamp, host hardware disclosure)
-- `allure-report/` (Unified interactive HTML report when `allure` CLI is installed)
+- `allure-report.html` (the same report as one self-contained file: open it straight from disk in any browser; needs Allure CLI 2.24+)
+- `allure-report/` (Unified interactive HTML report when `allure` CLI is installed; it loads its data over HTTP, so open it with `allure open <dir>/allure-report`, not from `file://`)
 - `manifest.sha256` (SHA-256 checksum of every evidence file)
 
 ---
