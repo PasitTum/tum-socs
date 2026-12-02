@@ -44,4 +44,39 @@ public sealed class ResidencyController : ControllerBase
             return Conflict(new ProblemDetails { Title = "Rollup not anonymized", Detail = ex.Message, Status = StatusCodes.Status409Conflict });
         }
     }
+
+    /// <summary>Federated pushdown: counts for a query, computed in-region; buckets under 5 events are withheld.</summary>
+    [Authorize(Policy = SiemPermissions.ComplianceRead)]
+    [HttpGet("pushdown")]
+    [ProducesResponseType(typeof(ResidencyPushdownResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> Pushdown([FromQuery] string? query, [FromQuery] int days = 7, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return Ok(await _residency.PushdownAsync(query, days, cancellationToken));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails { Title = "Invalid query", Detail = ex.Message, Status = StatusCodes.Status400BadRequest });
+        }
+    }
+
+    /// <summary>Break-glass raw access: needs compliance:write and a justification; recorded in the WORM ledger before events are returned.</summary>
+    [Authorize(Policy = SiemPermissions.ComplianceWrite)]
+    [HttpPost("break-glass")]
+    [ProducesResponseType(typeof(ResidencyBreakGlassResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> BreakGlass([FromBody] ResidencyBreakGlassRequest request, CancellationToken cancellationToken = default)
+    {
+        string actor = User.Identity?.Name is { Length: > 0 } name ? name : "unknown";
+        try
+        {
+            return Ok(await _residency.BreakGlassAsync(request, actor, cancellationToken));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails { Title = "Break-glass refused", Detail = ex.Message, Status = StatusCodes.Status400BadRequest });
+        }
+    }
 }
