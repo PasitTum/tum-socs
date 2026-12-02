@@ -153,14 +153,6 @@ export const siemApi = {
     return handleResponse<DatasetOperationResult>(res);
   },
 
-  async purgeDataForProduction(): Promise<DatasetOperationResult> {
-    const res = await fetch(`${API_BASE}/dataset/purge`, {
-      method: 'POST',
-      headers: { ...getAuthHeader() },
-    });
-    return handleResponse<DatasetOperationResult>(res);
-  },
-
   // SIEM Core Endpoints
   async getStatus(): Promise<SystemStatus> {
     const res = await fetch(`${API_BASE}/status`, {

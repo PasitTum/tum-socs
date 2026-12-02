@@ -161,8 +161,6 @@ export const translations = {
     datasetModalDesc: 'นำเข้า Log จริงจากการเจาะระบบในโลกไซเบอร์เพื่อทดสอบ หรือล้างข้อมูลทั้งหมดคืนสู่สถานะ Genesis สะอาด 100%',
     btnLoadDataset: 'นำเข้าข้อมูลนี้',
     btnLoadingDataset: 'กำลังนำเข้า...',
-    btnPurgeProd: 'ล้างข้อมูลทดสอบทั้งหมด (Reset to Clean Production)',
-    purgeConfirm: 'คุณแน่ใจหรือไม่ว่าต้องการล้างข้อมูลทดสอบทั้งหมด? ข้อมูลในดิสก์จะถูกลบและรีเซ็ตราก Merkle คืนสู่ Genesis เพื่อส่งมอบลูกค้า',
     records: 'รายการ',
   },
   en: {
@@ -321,8 +319,6 @@ export const translations = {
     datasetModalDesc: 'Ingest authentic real-world cyber attack logs for demonstration, or execute complete wipe to clean Genesis state for customer delivery.',
     btnLoadDataset: 'Ingest Dataset',
     btnLoadingDataset: 'Ingesting...',
-    btnPurgeProd: 'Purge All Test Telemetry (Reset for Production Delivery)',
-    purgeConfirm: 'Are you sure you want to purge all test telemetry? All disk records will be wiped and Merkle root reset to pristine Genesis seal for customer delivery.',
     records: 'records',
   },
 };

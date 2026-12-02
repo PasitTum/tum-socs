@@ -675,10 +675,7 @@ detection:
                 typeof(UsersController).GetMethod(nameof(UsersController.CreateUser))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
                 a => a.Policy == SiemPermissions.UsersManage);
-            Assert.Contains(
-                typeof(DatasetController).GetMethod(nameof(DatasetController.PurgeForProduction))!
-                    .GetCustomAttributes<AuthorizeAttribute>(),
-                a => a.Policy == SiemPermissions.InfraOperate);
+            Assert.Null(typeof(DatasetController).GetMethod("PurgeForProduction"));   // the WORM ledger has no runtime purge
             Assert.Contains(
                 typeof(InfraController).GetMethod(nameof(InfraController.ExecuteCommand))!
                     .GetCustomAttributes<AuthorizeAttribute>(),
@@ -814,7 +811,7 @@ detection:
                 Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/logs/live")).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/infra/orchestrate/command", new HostCommandRequest { Command = "uptime" })).StatusCode);
                 Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/infra/orchestrate/scale", new CloudScaleRequest { Provider = CloudProviderType.AwsEc2 })).StatusCode);
-                Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsync("/api/dataset/purge", null)).StatusCode);
 
                 var registerRuleReq = new HttpRequestMessage(HttpMethod.Post, "/api/sigma/rules")
                 {
