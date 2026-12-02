@@ -93,6 +93,10 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
 
         [JsonPropertyName("compliance_flags")]
         public uint ComplianceFlags { get; set; }
+
+        /// <summary><c>TumLogEntry.Attributes</c> as a <c>Map(String, String)</c>; empty when the entry has none.</summary>
+        [JsonPropertyName("attributes")]
+        public Dictionary<string, string> Attributes { get; set; } = new();
     }
     /// <summary>
     /// High-throughput Columnar Storage Adapter streaming audit and threat logs to ClickHouse MergeTree tables.
@@ -103,7 +107,7 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         private const string SelectColumns =
             "log_id, timestamp, event_name, category, severity, application_name, environment, user_id, client_ip, " +
             "request_path, http_method, status_code, execution_duration_ms, payload_sanitized, pii_redacted_count, " +
-            "tamper_proof_hash, previous_entry_hash, merkle_root, correlation_id, standard_action, defense_mode, compliance_flags";
+            "tamper_proof_hash, previous_entry_hash, merkle_root, correlation_id, standard_action, defense_mode, compliance_flags, attributes";
 
         private const string ClickHouseTimestampFormat = "yyyy-MM-dd HH:mm:ss.fff";
         private const string UtcTimestampType = "DateTime64(3, 'UTC')";
@@ -204,6 +208,11 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
                 var tableResponse = await _httpClient.PostAsync($"{endpoint}/", tableContent, cancellationToken).ConfigureAwait(false);
                 tableResponse.EnsureSuccessStatusCode();
 
+                // 3. Tables created before structured attributes existed gain the column (no-op when present).
+                using var migrateContent = new StringContent(GetAttributesMigrationSql(), Encoding.UTF8, "text/plain");
+                var migrateResponse = await _httpClient.PostAsync($"{endpoint}/", migrateContent, cancellationToken).ConfigureAwait(false);
+                migrateResponse.EnsureSuccessStatusCode();
+
                 _isInitialized = true;
                 _logger.LogInformation("ClickHouse table '{Database}.{TableName}' successfully initialized",
                     _options.Database, _options.TableName);
@@ -295,11 +304,16 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
     correlation_id String,
     standard_action LowCardinality(String),
     defense_mode LowCardinality(String),
-    compliance_flags UInt32
+    compliance_flags UInt32,
+    attributes Map(String, String)
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (timestamp, log_id);";
         }
+
+        /// <summary>Adds the <c>attributes</c> column to a table created by an earlier version.</summary>
+        public string GetAttributesMigrationSql()
+            => $"ALTER TABLE {_options.Database}.{_options.TableName} ADD COLUMN IF NOT EXISTS attributes Map(String, String);";
 
         /// <summary>
         /// Formats a batch of log entries into newline-delimited ClickHouse JSONEachRow format
@@ -336,7 +350,8 @@ ORDER BY (timestamp, log_id);";
                     CorrelationId = entry.CorrelationId,
                     StandardAction = entry.StandardAction,
                     DefenseMode = entry.DefenseModeApplied.ToString(),
-                    ComplianceFlags = (uint)entry.ComplianceFlags
+                    ComplianceFlags = (uint)entry.ComplianceFlags,
+                    Attributes = entry.Attributes ?? new Dictionary<string, string>()
                 };
                 string json = JsonSerializer.Serialize(row, TumLogJsonSerializerContext.Default.ClickHouseLogRow);
                 sb.Append(json).Append('\n');
@@ -575,7 +590,8 @@ ORDER BY (timestamp, log_id);";
             CorrelationId = row.CorrelationId,
             StandardAction = row.StandardAction,
             DefenseModeApplied = Enum.TryParse<ThreatDefenseMode>(row.DefenseMode, out var mode) ? mode : ThreatDefenseMode.AuditOnly,
-            ComplianceFlags = (ComplianceStandard)row.ComplianceFlags
+            ComplianceFlags = (ComplianceStandard)row.ComplianceFlags,
+            Attributes = row.Attributes is { Count: > 0 } attributes ? new Dictionary<string, string>(attributes, StringComparer.OrdinalIgnoreCase) : null
         };
 
         private static void ValidateTransportSecurity(ClickHouseSinkOptions options)
