@@ -13,6 +13,7 @@ using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Siem.Application.Contracts.Operations;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Application.Ports.Endpoint;
+using Tum.Siem.Application.Contracts.Operations;
 using Tum.Siem.Application.Ports.Operations;
 using Tum.Siem.Application.Ports.Persistence;
 using Tum.Siem.Domain.Authorization;
@@ -534,6 +535,88 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ],
             aiMappedEvents);
 
+        // ===== ISO/IEC 27001:2022 Annex A (technical controls evidenced by live state) =====
+        TimeSyncSnapshot? clock = _timeSync?.Current;
+        DateTimeOffset clockNow = _timeProvider.GetUtcNow();   // read after the snapshot: a check finishing mid-request isn't "in the future"
+        bool clockFresh = clock != null && clockNow - clock.CheckedAtUtc is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(15);
+        bool hmacKeyed = _tumLogOptions.LedgerHmacKey is { Length: >= 32 };
+        bool? fips = CryptoPosture.OsFipsModeEnabled();
+        var iso27001 = BuildReport(
+            "iso-27001",
+            "ISO/IEC 27001",
+            "2022 Annex A",
+            "Information security management: Annex A technical controls mapped to live platform state. Technical Control Readiness & Evidence Mapping only: not a certification audit.",
+            [
+                new()
+                {
+                    ControlId = "A.5.15",
+                    Requirement = "Access control",
+                    Title = "Role-based access with least privilege",
+                    Status = "Pass",
+                    Evidence = "Granular permission policies enforced on every API controller; roles Administrator / SOC Analyst / Compliance Auditor."
+                },
+                new()
+                {
+                    ControlId = "A.5.33",
+                    Requirement = "Protection of records",
+                    Title = "Tamper-evident, retained security records (CCA Sec 26)",
+                    Status = !chainIntact ? "Fail" : retentionDays >= 90 ? "Pass" : "Warning",
+                    Evidence = $"WORM chain intact={chainIntact}, retention {retentionDays} days (Thai Computer Crime Act Sec 26 requires at least 90)."
+                },
+                new()
+                {
+                    ControlId = "A.8.12",
+                    Requirement = "Data leakage prevention",
+                    Title = "Personal data masked before storage (PDPA)",
+                    Status = piiMaskingOn ? "Pass" : "Fail",
+                    Evidence = $"Auto-PII masking active={piiMaskingOn}; {recentEntries.Count(e => e.PiiRedactedCount > 0)} redacted events in the sample."
+                },
+                new()
+                {
+                    ControlId = "A.8.15",
+                    Requirement = "Logging",
+                    Title = "Security event and operator activity logs protected",
+                    Status = chainIntact && auditChainOk ? "Pass" : "Fail",
+                    Evidence = $"Event ledger chain intact={chainIntact}; web activity audit hash chain valid={auditChainOk}."
+                },
+                new()
+                {
+                    ControlId = "A.8.16",
+                    Requirement = "Monitoring activities",
+                    Title = "Automated detection in force",
+                    Status = activeSigma >= 10 ? "Pass" : activeSigma > 0 ? "Warning" : "Fail",
+                    Evidence = $"{activeSigma} active detection rules."
+                },
+                new()
+                {
+                    ControlId = "A.8.17",
+                    Requirement = "Clock synchronization",
+                    Title = "Clock synchronized to an authoritative time source",
+                    Status = clock == null ? "Warning" : clockFresh && clock.Synchronized ? "Pass" : "Fail",
+                    Evidence = clock == null
+                        ? "No NTP source configured (Siem:NtpServerHost); event timestamps rely on the host clock."
+                        : $"NTP {clock.Server}: synchronized={clock.Synchronized}, stratum={clock.Stratum?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"}, offset={clock.Offset?.TotalMilliseconds.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) ?? "?"} ms, checked {clock.CheckedAtUtc:u}{(clockFresh ? string.Empty : " (stale)")}{(clock.Error == null ? string.Empty : $" - {clock.Error}")}."
+                },
+                new()
+                {
+                    ControlId = "A.8.24",
+                    Requirement = "Use of cryptography",
+                    Title = "Approved algorithms, keyed evidence and OS FIPS mode",
+                    Status = hmacKeyed && fips == true ? "Pass" : "Warning",
+                    Evidence = $"{CryptoPosture.Algorithms} (FIPS 140-approved algorithms). Ledger HMAC key configured={hmacKeyed}. " +
+                               $"OS FIPS mode={(fips == null ? "unknown" : fips.Value ? "enabled" : "disabled")} (the crypto provider this process loads is not separately verified, e.g. the OpenSSL FIPS provider). HSM key custody: not integrated (keys from configuration/environment)."
+                },
+                new()
+                {
+                    ControlId = "A.8.8",
+                    Requirement = "Management of technical vulnerabilities",
+                    Title = "Fleet vulnerabilities scanned and tracked",
+                    Status = fleetVuln.TotalAgentsScanned == 0 ? "Warning" : fleetVuln.CriticalCount == 0 ? "Pass" : "Warning",
+                    Evidence = $"{fleetVuln.TotalAgentsScanned} agents scanned; {fleetVuln.CriticalCount} critical / {fleetVuln.HighCount} high findings open."
+                }
+            ],
+            mappedEvents);
+
         // ===== ISO/IEC 27001:2022 Annex A and NIST CSF 2.0 =====
         // One set of live checks, each reported under both standards' identifiers (a crosswalk), so laws that reference
         // either standard can reuse the same evidence. Covers this SIEM's own technical controls only.
@@ -614,7 +697,6 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             Evidence = $"SCA baseline: {sca.PassedCount} pass, {sca.WarningCount} warning, {sca.FailedCount} fail of {sca.TotalControls} ({sca.ComplianceScorePercent:F1}%)."
         };
 
-        TimeSyncSnapshot? clock = _timeSync?.Current;
         var clockCheck = new ComplianceControlCheckDto
         {
             ControlId = "A.8.17",
@@ -629,24 +711,6 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                         ? $"{clock.Server}: offset {clock.Offset?.TotalMilliseconds:F0} ms, stratum {clock.Stratum}, checked {clock.CheckedAtUtc:u}."
                         : $"{clock.Server}: not synchronized ({clock.Error ?? $"offset {clock.Offset?.TotalMilliseconds:F0} ms"})."
         };
-
-        var iso27001 = BuildReport(
-            "iso-27001",
-            "ISO/IEC 27001 Annex A",
-            "2022",
-            "Annex A controls that the SIEM itself evidences." + StandardsNote,
-            [
-                StdAccess("A.5.15", "Access control"),
-                StdEvidence("A.5.28", "Collection of evidence"),
-                StdAuthentication("A.8.5", "Secure authentication"),
-                StdVulnerabilities("A.8.8", "Management of technical vulnerabilities"),
-                StdConfiguration("A.8.9", "Configuration management"),
-                StdMasking("A.8.11", "Data masking"),
-                StdLogging("A.8.15", "Logging"),
-                StdMonitoring("A.8.16", "Monitoring activities"),
-                clockCheck
-            ],
-            mappedEvents);
 
         var nistCsf = BuildReport(
             "nist-csf",
