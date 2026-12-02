@@ -151,23 +151,26 @@ def ingest_phase(base: str, token: str, seconds: int, eps: int, label: str, rows
         req = urllib.request.Request(base + "/api/logs/ingest", data=body, method="POST",
                                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
         t0 = time.perf_counter()
-        ok = True
+        err = None
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 r.read()
-        except (OSError, http.client.HTTPException):   # URLError/HTTPError/timeouts/resets are OSError; dropped connections are HTTPException
-            ok = False
-        rows.append({"phase": label, "i": i, "ms": (time.perf_counter() - t0) * 1000, "ok": ok, "t_utc": time.time()})
+        except (OSError, http.client.HTTPException) as e:   # URLError/HTTPError/timeouts/resets are OSError; dropped connections are HTTPException
+            err = f"{type(e).__name__}: {e}"[:200]
+        row = {"phase": label, "i": i, "ms": (time.perf_counter() - t0) * 1000, "ok": err is None, "t_utc": time.time()}
+        if err:
+            row["error"] = err   # so a client-side failure (e.g. no free local port) can be told apart from the SIEM
+        rows.append(row)
         i += 1
         next_at += interval
         time.sleep(max(0.0, next_at - time.monotonic()))
     return rows
 
 
-def hunter_load(ch: str, user: str, password: str, database: str, stop: threading.Event, sink: list[dict]) -> None:
+def hunter_load(ch: str, user: str, password: str, table: str, stop: threading.Event, sink: list[dict]) -> None:
     queries = [
-        f"SELECT count() FROM {database}.logs WHERE like(lowerUTF8(payload_sanitized), '%bench%')",
-        f"SELECT client_ip, count() c FROM {database}.logs GROUP BY client_ip ORDER BY c DESC LIMIT 20",
+        f"SELECT count() FROM {table} WHERE like(lowerUTF8(payload_sanitized), '%bench%')",
+        f"SELECT client_ip, count() c FROM {table} GROUP BY client_ip ORDER BY c DESC LIMIT 20",
     ]
     i = 0
     while not stop.is_set():
@@ -175,6 +178,10 @@ def hunter_load(ch: str, user: str, password: str, database: str, stop: threadin
         code, _ = ch_query(ch, user, password, queries[i % len(queries)])
         sink.append({"q": i % len(queries), "ms": (time.perf_counter() - t0) * 1000, "http": code})
         i += 1
+        if code != 200:
+            # Refused by the hunter quota/concurrency limit: back off instead of spinning, which would exhaust the
+            # client's local ports and fail ingest requests for reasons that have nothing to do with the SIEM.
+            stop.wait(0.1)
 
 
 def ch_query(ch: str, user: str, password: str, sql: str) -> tuple[int, str]:
@@ -206,7 +213,7 @@ def run_ingest(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
     base_rows = ingest_phase(args.siem, token, args.seconds, args.eps, "baseline")
     raw = [write_raw(args.raw_dir, "ingest-baseline.jsonl", base_rows)]   # kept even if the loaded phase dies
     stop, hunts = threading.Event(), []
-    workers = [threading.Thread(target=hunter_load, args=(args.clickhouse, args.hunter_user, env["BENCH_HUNTER_PASSWORD"], args.database, stop, hunts), daemon=True)
+    workers = [threading.Thread(target=hunter_load, args=(args.clickhouse, args.hunter_user, env["BENCH_HUNTER_PASSWORD"], f"{args.database}.{args.table}", stop, hunts), daemon=True)
                for _ in range(args.hunters)]
     loaded_rows: list[dict] = []
     try:
@@ -257,9 +264,9 @@ def verdict_line(results: dict, fail_rate: dict, hunts: list[dict], args: argpar
 def run_hunt(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
     password = require_env("BENCH_HUNTER_PASSWORD")["BENCH_HUNTER_PASSWORD"]
     queries = {
-        "payload-substring": f"SELECT count() FROM {args.database}.logs FINAL WHERE like(lowerUTF8(payload_sanitized), '%union select%')",
-        "auth-failures-by-user": f"SELECT user_id, count() FROM {args.database}.logs FINAL WHERE event_name = 'AUTH.FAILED' GROUP BY user_id ORDER BY 2 DESC LIMIT 50",
-        "ip-24h": f"SELECT count() FROM {args.database}.logs FINAL WHERE client_ip = '10.99.0.1' AND timestamp > now() - INTERVAL 1 DAY",
+        "payload-substring": f"SELECT count() FROM {args.database}.{args.table} FINAL WHERE like(lowerUTF8(payload_sanitized), '%union select%')",
+        "auth-failures-by-user": f"SELECT user_id, count() FROM {args.database}.{args.table} FINAL WHERE event_name = 'AUTH.FAILED' GROUP BY user_id ORDER BY 2 DESC LIMIT 50",
+        "ip-24h": f"SELECT count() FROM {args.database}.{args.table} FINAL WHERE client_ip = '10.99.0.1' AND timestamp > now() - INTERVAL 1 DAY",
     }
     rows, lines = [], ["## ClickHouse hunt latency (tum_hunter_ro)", ""]
     for name, sql in queries.items():
@@ -322,11 +329,12 @@ def run_detection(args: argparse.Namespace) -> tuple[list[str], list[dict]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["ingest", "hunt", "detection", "selftest"])
-    ap.add_argument("--siem", default="http://localhost:5200")
+    ap.add_argument("--siem", default="http://127.0.0.1:5200")
     ap.add_argument("--user", default="admin")
-    ap.add_argument("--clickhouse", default="http://localhost:8123")
+    ap.add_argument("--clickhouse", default="http://127.0.0.1:8123")
     ap.add_argument("--hunter-user", default="tum_hunter_ro")
     ap.add_argument("--database", default="tum_siem")
+    ap.add_argument("--table", default="tum_security_logs", help="SIEM log table (Siem:Storage:ClickHouse:Table)")
     ap.add_argument("--eps", type=int, default=200)
     ap.add_argument("--seconds", type=int, default=300)
     ap.add_argument("--hunters", type=int, default=2)
