@@ -297,6 +297,9 @@ jobs:
       - name: Benchmark Statistics Self-Test
         run: python tests/benchmarks/ei_vs_rule5_bench.py selftest
 
+      - name: QA Evidence Packager Self-Test
+        run: python tests/staging-e2e/scripts/package-evidence.py --self-test
+
       - name: Check Purple Lab Isolation
         run: python tests/purple-lab/check-isolation.py tests/purple-lab/docker-compose.yml
 
