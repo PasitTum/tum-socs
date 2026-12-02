@@ -261,6 +261,8 @@ export const App: React.FC = () => {
   }, [activeTab, lang, user]);
 
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  // Simulator, datasets and cyber range exist only when the server enables demo tools (TS-118).
+  const demoTools = status?.demoToolsEnabled === true;
   const [summary, setSummary] = useState<ThreatDashboardSummary | null>(null);
   const [attackGraph, setAttackGraph] = useState<AttackGraphData | null>(null);
   const [liveEvents, setLiveEvents] = useState<TumLogEntry[]>([]);
@@ -469,13 +471,13 @@ export const App: React.FC = () => {
           user={user}
           telemetryError={telemetryError}
           onOpenSimulator={() => {
-            if (canIngestLogs) setIsSimulatorOpen(true);
+            if (demoTools && canIngestLogs) setIsSimulatorOpen(true);
           }}
           onOpenDatasets={() => {
-            if (canIngestLogs) setIsDatasetOpen(true);
+            if (demoTools && canIngestLogs) setIsDatasetOpen(true);
           }}
           onOpenCyberRange={() => {
-            if (canOperateInfra) setIsCyberRangeOpen(true);
+            if (demoTools && canOperateInfra) setIsCyberRangeOpen(true);
           }}
           onExportAudit={handleExportAudit}
           onStartTour={() => setIsTourOpen(true)}
@@ -725,8 +727,9 @@ export const App: React.FC = () => {
         activeTab={activeTab}
         onTabChange={handleTabChange}
         onOpenSimulator={() => {
-          if (canIngestLogs) setIsSimulatorOpen(true);
+          if (demoTools && canIngestLogs) setIsSimulatorOpen(true);
         }}
+        demoTools={demoTools}
         user={user}
         lang={lang}
       />
