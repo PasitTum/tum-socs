@@ -195,6 +195,31 @@ public sealed class SigmaController : ControllerBase
     }
 
     /// <summary>
+    /// Purple-team synthesis: drafts a Sigma rule for each event type in the lab traces that no enabled rule matched.
+    /// Drafts pass the AI rule gate and are staged experimental and disabled; only lab traces are accepted.
+    /// </summary>
+    [Authorize(Policy = SiemPermissions.RulesWrite)]
+    [HttpPost("purple/synthesize")]
+    [ProducesResponseType(typeof(PurpleSynthesisResult), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public IActionResult SynthesizePurpleRules([FromBody] List<TumLogEntry>? traces, [FromServices] IPurpleRuleSynthesisService synthesis)
+    {
+        try
+        {
+            return Ok(synthesis.Synthesize(traces ?? new List<TumLogEntry>()));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid Purple Synthesis Request",
+                Detail = ex.Message,
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+    }
+
+    /// <summary>
     /// Uploads and hot-compiles one or more Sigma rule configuration files (.yml, .yaml, .json, .zip).
     /// </summary>
     [Authorize(Policy = SiemPermissions.RulesWrite)]
@@ -281,16 +306,18 @@ public sealed class SigmaController : ControllerBase
             });
         }
 
-        // DoA gate: an AI-suggested rule goes live only on an Administrator's action (recorded by the web audit and WORM ledger).
+        // DoA gate: an AI-suggested or purple-synthesized rule goes live only on the action of someone holding
+        // purple:operate (Administrator template), recorded by the web audit and its WORM ledger.
         if (request.Enabled
             && _sigmaEngine.GetRules().FirstOrDefault(r => string.Equals(r.Id, ruleId.Trim(), StringComparison.OrdinalIgnoreCase)) is { } target
-            && target.Tags.Contains(SigmaRuleLoaderService.AiSuggestedTag, StringComparer.OrdinalIgnoreCase)
-            && !(User?.IsInRole("Admin") ?? false))
+            && (target.Tags.Contains(SigmaRuleLoaderService.AiSuggestedTag, StringComparer.OrdinalIgnoreCase)
+                || target.Tags.Contains(PurpleRuleSynthesisService.SynthesizedTag, StringComparer.OrdinalIgnoreCase))
+            && !(User?.HasClaim(SiemPermissions.ClaimType, SiemPermissions.PurpleOperate) ?? false))
         {
             return StatusCode(StatusCodes.Status403Forbidden, new ProblemDetails
             {
-                Title = "Administrator Approval Required",
-                Detail = "AI-suggested rules can only be enabled by an Administrator.",
+                Title = "Approval Permission Required",
+                Detail = "AI-suggested and purple-synthesized rules can only be enabled with the purple:operate permission.",
                 Status = StatusCodes.Status403Forbidden
             });
         }

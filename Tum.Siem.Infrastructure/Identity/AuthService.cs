@@ -573,7 +573,10 @@ public sealed class AuthService : IAuthService, IDisposable
         // Rows carry no schema version, so the template upgrade runs once per database, marked by a setting; after it,
         // a revocation an administrator saves is never undone by a reload.
         string templateVersion = SiemPermissions.TemplateVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        bool promoteTemplates = _controlPlaneStore.LoadSettingJson(TemplateVersionSettingKey)?.SettingValueJson?.Trim() != templateVersion;
+        string? savedMarker = _controlPlaneStore.LoadSettingJson(TemplateVersionSettingKey)?.SettingValueJson?.Trim();
+        bool promoteTemplates = savedMarker != templateVersion;
+        // No marker: the database predates the upgrades (release 2.0 templates).
+        int savedTemplateVersion = int.TryParse(savedMarker, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int marker) ? marker : 2;
         var upgraded = new List<(UserRecord User, IReadOnlyList<string> Loaded)>();
 
         _users.Clear();
@@ -605,7 +608,7 @@ public sealed class AuthService : IAuthService, IDisposable
                 Role: role,
                 Department: (entry.Department ?? string.Empty).Trim(),
                 IsActive: entry.IsActive,
-                Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, promotePreviousTemplate: promoteTemplates),
+                Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, promotePreviousTemplate: promoteTemplates, savedTemplateVersion: savedTemplateVersion),
                 CreatedAtUtc: entry.CreatedAtUtc,
                 UpdatedAtUtc: entry.UpdatedAtUtc,
                 TenantId: TenantIds.Normalize(entry.TenantId));
@@ -828,7 +831,8 @@ public sealed class AuthService : IAuthService, IDisposable
                     Department: (entry.Department ?? string.Empty).Trim(),
                     IsActive: entry.IsActive,
                     Permissions: SiemPermissions.ResolveEffectivePermissions(role, entry.Permissions, allowLegacyMigration: entry.SchemaVersion < 2,
-                        promotePreviousTemplate: entry.SchemaVersion < SiemPermissions.TemplateVersion),
+                        promotePreviousTemplate: entry.SchemaVersion < SiemPermissions.TemplateVersion,
+                        savedTemplateVersion: Math.Max(2, entry.SchemaVersion)),
                     CreatedAtUtc: created,
                     UpdatedAtUtc: updated,
                     TenantId: TenantIds.Normalize(entry.TenantId)));
