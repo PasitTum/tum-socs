@@ -41,7 +41,9 @@ for (const lang of ['th', 'en'] as const) {
         await expect(page.locator('section[role="alert"]', { hasText: 'RBAC' })).toHaveCount(0);
         await page.waitForTimeout(2_000);   // let the view's first polls settle
         expect(pageErrors, 'pageerror').toEqual([]);
-        expect(consoleErrors, 'console.error').toEqual([]);
+        // /api/status is rate limited per IP (Status:RateLimitPerMinute, 60): 36 back-to-back cold reloads can trip it.
+        // That is the limiter working, not a view defect; every other console error still fails the test.
+        expect(consoleErrors.filter((e) => !/status of 429 .*\/api\/status/.test(e)), 'console.error').toEqual([]);
       });
     }
   });

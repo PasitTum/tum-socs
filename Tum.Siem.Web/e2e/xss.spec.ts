@@ -25,6 +25,7 @@ async function token(request: APIRequestContext): Promise<string> {
 test.describe('Stored XSS (UI-02)', () => {
   test.describe.configure({ mode: 'serial' });
   const injected: Record<string, boolean> = {};
+  let usernameStatus = 0;
 
   test.beforeAll(async ({ request }) => {
     const headers = { Authorization: `Bearer ${await token(request)}` };
@@ -34,14 +35,22 @@ test.describe('Stored XSS (UI-02)', () => {
     }));
     injected.logPayload = (await request.post('/api/logs/ingest/batch', { headers, data: events })).ok();
 
+    // Usernames are restricted to [a-zA-Z0-9._-]: markup must be refused, so the vectors ride in the profile fields instead.
+    const badName = await request.post('/api/users', { headers, data: {
+      username: VECTORS[0], password: `Xss!${MARK}Aa9`, fullName: 'XSS probe', role: 'SocAnalyst' } });
+    usernameStatus = badName.status();
     const user = await request.post('/api/users', { headers, data: {
       username: `xss_${MARK}`.slice(0, 30), password: `Xss!${MARK}Aa9`, fullName: VECTORS[1], department: VECTORS[2], role: 'SocAnalyst' } });
-    injected.username = user.ok();
+    injected.userProfile = user.ok();
 
     // A fresh env has no incidents: create one whose title/description carry vectors, then append a vector note.
     const created = await request.post('/api/incidents', { headers, data: { title: `XSS.PROBE ${VECTORS[1]}`, severity: 'Low', description: VECTORS[2] } });
     const id = created.ok() ? ((await created.json()).incidentId as string) : undefined;
     injected.incidentNote = !!id && (await request.patch(`/api/incidents/${id}`, { headers, data: { appendNote: VECTORS[0] } })).ok();
+    // The web audit log records request paths, not bodies: a request whose path carries a vector is logged
+    // (target "connector:<path segment>") and shown in the audit view, where the view test below must find it.
+    const probed = await request.get(`/api/integrations/connectors/${encodeURIComponent(VECTORS[1])}`, { headers });
+    injected.auditPath = probed.status() < 500;
     console.log('injected:', JSON.stringify(injected));
   });
 
@@ -56,12 +65,13 @@ test.describe('Stored XSS (UI-02)', () => {
         await page.locator('form button[type="submit"]').click();
       }
       if (view === 'incidents') {
-        await page.locator('main').getByRole('button').filter({ hasText: /XSS\.PROBE/ }).first().click({ timeout: 10_000 }).catch(() => {});
+        // The detail view must open: a missing incident is a failure, not a silent pass.
+        await page.locator('main').getByRole('button').filter({ hasText: /XSS\.PROBE/ }).first().click({ timeout: 10_000 });
       }
-      await page.waitForTimeout(3_000);
+      // The vector must be on screen as text; an empty or unrelated page proves nothing.
+      await expect(page.locator('body')).toContainText(MARK, { timeout: 15_000 });
+      await page.waitForTimeout(1_000);   // give any onerror/onload handler a chance to fire
       const executed = await page.evaluate(() => (window as unknown as { __xss?: number }).__xss ?? 0);
-      const shownAsText = await page.locator('body').innerText().then((t) => t.includes(MARK));
-      test.info().annotations.push({ type: 'vector-visible-as-text', description: String(shownAsText) });
       expect(executed, 'injected script executed').toBe(0);
       expect(dialogs, 'alert() dialog opened').toBe(0);
     });
@@ -69,6 +79,10 @@ test.describe('Stored XSS (UI-02)', () => {
 
   test('every injection path was accepted', () => {
     // A rejected injection is not a pass: the vector never reached the UI.
-    expect(injected).toEqual({ logPayload: true, username: true, incidentNote: true });
+    expect(injected).toEqual({ logPayload: true, userProfile: true, incidentNote: true, auditPath: true });
+  });
+
+  test('a username carrying markup is refused', () => {
+    expect(usernameStatus).toBe(400);
   });
 });
