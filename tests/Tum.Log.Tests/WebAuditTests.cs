@@ -94,6 +94,44 @@ public sealed class WebAuditTests
     }
 
     [Fact]
+    public async Task A_Failed_Write_Is_Not_Chained_Or_Shown()
+    {
+        string dir = CreateTempDir("web_audit_failed_write");
+        try
+        {
+            var options = Options.Create(new SiemServerOptions { StorageDirectory = dir });
+            var svc = new WebAuditService(options, NullLogger<WebAuditService>.Instance);
+            WebAuditEventRecord Read(string path) => new()
+            {
+                EventType = "WEB_API_READ", Username = "analyst", HttpMethod = "GET", RequestPath = path, StatusCode = 200,
+                ClientIp = "10.0.0.7", Outcome = WebAuditOutcomes.Success, ActionSummary = $"GET {path} -> HTTP 200"
+            };
+
+            var first = await svc.RecordAsync(Read("/api/one"));
+
+            // Make the next append fail: a directory where the file should be.
+            string file = Path.Combine(dir, "web_audit_logs.jsonl");
+            File.Move(file, file + ".bak");
+            Directory.CreateDirectory(file);
+            await Assert.ThrowsAnyAsync<Exception>(() => svc.RecordAsync(Read("/api/lost")));
+            Directory.Delete(file);
+            File.Move(file + ".bak", file);
+
+            var third = await svc.RecordAsync(Read("/api/three"));
+
+            Assert.Equal(first.IntegrityHashSha256, third.PreviousHashSha256);   // the chain skips the record that was never written
+            var view = svc.Query(new WebAuditQueryFilter { Limit = 50 });
+            Assert.Equal(2, view.TotalMatched);
+            Assert.DoesNotContain(view.Events, r => r.RequestPath == "/api/lost");
+            Assert.True(new WebAuditService(options, NullLogger<WebAuditService>.Instance).Query(new WebAuditQueryFilter { Limit = 50 }).Summary.HashChainValid);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task WebAuditService_Should_Chain_Sha256_DetectTampering_MirrorToWorm_And_ExportCsv()
     {
         string dir = CreateTempDir("web_audit_chain");

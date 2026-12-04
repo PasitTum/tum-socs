@@ -3,7 +3,6 @@
 // Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -123,7 +122,21 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         // TS-124: a crowd of consoles on the same view sends the same query. Identical queries share one ClickHouse
         // round trip while it runs and for RecentQueryTtl after it starts, so results are at most that old.
         private static readonly TimeSpan RecentQueryTtl = TimeSpan.FromSeconds(1);
-        private readonly ConcurrentDictionary<string, (DateTime Expires, Lazy<Task<EventQueryResult>> Result)> _recentQueries = new(StringComparer.Ordinal);
+        private readonly object _recentLock = new();
+        private readonly Dictionary<string, SharedQuery> _recentQueries = new(StringComparer.Ordinal);
+
+        /// <summary>One ClickHouse round trip shared by every caller that asked the same query while it was recent.</summary>
+        private sealed class SharedQuery(DateTime expires)
+        {
+            public DateTime Expires { get; } = expires;
+
+            /// <summary>Cancelled when every caller has given up, so nobody's query keeps a slot busy.</summary>
+            public CancellationTokenSource Abandoned { get; } = new();
+
+            public Task<EventQueryResult> Result { get; set; } = null!;
+
+            public int Waiters { get; set; }   // guarded by _recentLock
+        }
 
         // Distinct queries beyond this wait for a slot instead of piling FINAL scans onto ClickHouse until it runs out of
         // memory. One adapter serves one tenant's table.
@@ -424,70 +437,108 @@ ORDER BY (timestamp, log_id);";
                 throw new LogStoreUnavailableException("ClickHouse log store is disabled.");
             }
 
-            string key = string.Join('', request.Query, request.FromUtc?.UtcTicks, request.ToUtc?.UtcTicks, request.Category,
+            string key = string.Join('\u001f', request.Query, request.FromUtc?.UtcTicks, request.ToUtc?.UtcTicks, request.Category,
                 request.Limit, request.Offset);
-            DateTime now = DateTime.UtcNow;
-            if (_recentQueries.Count > 1024)
+
+            SharedQuery shared;
+            lock (_recentLock)
             {
-                foreach (var stale in _recentQueries)
+                DateTime now = DateTime.UtcNow;
+                if (!_recentQueries.TryGetValue(key, out shared!) ||
+                    shared.Result.IsFaulted || shared.Result.IsCanceled ||
+                    (shared.Result.IsCompleted && shared.Expires <= now))
                 {
-                    if (stale.Value.Expires <= now && stale.Value.Result.IsValueCreated && stale.Value.Result.Value.IsCompleted)
-                    {
-                        _recentQueries.TryRemove(stale);
-                    }
+                    // Not tied to any one caller's token: one caller giving up must not fail the others.
+                    shared = new SharedQuery(now + RecentQueryTtl);
+                    shared.Result = RunQueryAsync(request, shared.Abandoned.Token);
+                    _recentQueries[key] = shared;
+                    _ = ForgetWhenStaleAsync(key, shared);
                 }
+
+                shared.Waiters++;
             }
 
-            // The shared query is not tied to any one caller's token: one caller giving up must not fail the others.
-            var entry = _recentQueries.AddOrUpdate(key,
-                _ => (now + RecentQueryTtl, new Lazy<Task<EventQueryResult>>(() => RunQueryAsync(request))),
-                (_, old) => old.Expires > now || !old.Result.IsValueCreated || !old.Result.Value.IsCompleted
-                    ? old
-                    : (now + RecentQueryTtl, new Lazy<Task<EventQueryResult>>(() => RunQueryAsync(request))));
-
-            EventQueryResult shared;
+            EventQueryResult result;
             try
             {
-                shared = await entry.Result.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+                result = await shared.Result.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch when (entry.Result.Value.IsFaulted)
+            finally
             {
-                _recentQueries.TryRemove(new KeyValuePair<string, (DateTime, Lazy<Task<EventQueryResult>>)>(key, entry));   // retry, not a cached failure
-                throw;
+                lock (_recentLock)
+                {
+                    // Last caller gone before the answer: cancel it (as the caller's own token used to) and do not reuse it.
+                    if (--shared.Waiters == 0 && !shared.Result.IsCompleted)
+                    {
+                        shared.Abandoned.Cancel();
+                        if (_recentQueries.TryGetValue(key, out var current) && ReferenceEquals(current, shared))
+                        {
+                            _recentQueries.Remove(key);
+                        }
+                    }
+                }
             }
 
             // Callers may adjust the result (ReplicationTailLogQueryStore merges the ledger tail in): each gets its own copy.
             return new EventQueryResult
             {
-                QueryExecuted = shared.QueryExecuted,
-                TotalScanned = shared.TotalScanned,
-                TotalMatched = shared.TotalMatched,
-                ExecutionDurationMs = shared.ExecutionDurationMs,
-                Items = new List<TumLogEntry>(shared.Items),
-                TranslatedSqlWhere = shared.TranslatedSqlWhere,
-                Backend = shared.Backend
+                QueryExecuted = result.QueryExecuted,
+                TotalScanned = result.TotalScanned,
+                TotalMatched = result.TotalMatched,
+                ExecutionDurationMs = result.ExecutionDurationMs,
+                Items = new List<TumLogEntry>(result.Items),
+                TranslatedSqlWhere = result.TranslatedSqlWhere,
+                Backend = result.Backend
             };
         }
 
-        // A shared query outlives the callers that gave up on it; this bounds how long it can hold a slot.
-        private static readonly TimeSpan SharedQueryTimeout = TimeSpan.FromSeconds(30);
-
-        private async Task<EventQueryResult> RunQueryAsync(EventQueryRequest request)
+        /// <summary>Drops a shared result once it is older than <see cref="RecentQueryTtl"/>, so results never pile up.</summary>
+        private async Task ForgetWhenStaleAsync(string key, SharedQuery shared)
         {
-            using var timeout = new CancellationTokenSource(SharedQueryTimeout);
             try
             {
-                await _querySlots.WaitAsync(timeout.Token).ConfigureAwait(false);
+                await shared.Result.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Failures reach the callers; this only observes them.
+            }
+
+            TimeSpan left = shared.Expires - DateTime.UtcNow;
+            if (left > TimeSpan.Zero)
+            {
+                await Task.Delay(left).ConfigureAwait(false);
+            }
+
+            lock (_recentLock)
+            {
+                if (_recentQueries.TryGetValue(key, out var current) && ReferenceEquals(current, shared))
+                {
+                    _recentQueries.Remove(key);
+                }
+            }
+        }
+
+        // A shared query outlives a caller that gave up on it while others still wait; this bounds how long it can run.
+        private static readonly TimeSpan SharedQueryTimeout = TimeSpan.FromSeconds(30);
+
+        private async Task<EventQueryResult> RunQueryAsync(EventQueryRequest request, CancellationToken abandoned)
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(abandoned);
+            limit.CancelAfter(SharedQueryTimeout);
+            try
+            {
+                await _querySlots.WaitAsync(limit.Token).ConfigureAwait(false);
                 try
                 {
-                    return await RunQueryCoreAsync(request, timeout.Token).ConfigureAwait(false);
+                    return await RunQueryCoreAsync(request, limit.Token).ConfigureAwait(false);
                 }
                 finally
                 {
                     _querySlots.Release();
                 }
             }
-            catch (OperationCanceledException ex) when (timeout.IsCancellationRequested)
+            catch (OperationCanceledException ex) when (limit.IsCancellationRequested && !abandoned.IsCancellationRequested)
             {
                 throw new LogStoreUnavailableException("ClickHouse query timed out.", ex);
             }

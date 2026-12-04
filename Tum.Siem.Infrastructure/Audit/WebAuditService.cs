@@ -56,8 +56,9 @@ public sealed class WebAuditService : IWebAuditService
     private readonly List<WebAuditEventRecord> _records = new();
     private string _lastHashSha256 = GenesisHash;
     private bool _hashChainValid = true;
-    private readonly List<(byte[] Line, TaskCompletionSource Durable)> _pendingLines = new();
+    private readonly List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)> _pendingLines = new();
     private bool _flushing;
+    private string _lastDurableHashSha256 = GenesisHash;   // head of the chain as written to disk
 
     public WebAuditService(
         IOptions<SiemServerOptions> options,
@@ -79,6 +80,7 @@ public sealed class WebAuditService : IWebAuditService
         _timeProvider = timeProvider ?? TimeProvider.System;
 
         LoadExistingLedger();
+        _lastDurableHashSha256 = _lastHashSha256;
     }
 
     public async Task<WebAuditEventRecord> RecordAsync(
@@ -122,20 +124,17 @@ public sealed class WebAuditService : IWebAuditService
             string integrityHash = ComputeRecordHash(unsigned);
             chained = unsigned with { IntegrityHashSha256 = integrityHash };
 
-            _pendingLines.Add((SerializeLine(chained), durable));
+            // Chained now (in order) but visible to queries and exports only once it is on disk.
+            _pendingLines.Add((chained, SerializeLine(chained), durable));
             writer = !_flushing;
             _flushing = true;
             _lastHashSha256 = integrityHash;
-            _records.Add(chained);
-            if (_records.Count > MaxInMemoryCache)
-            {
-                _records.RemoveRange(0, _records.Count - MaxInMemoryCache);
-            }
         }
 
         if (writer)
         {
-            WritePendingLines();
+            // In the background, so this caller waits for its own line only, not for everyone queued behind it.
+            _ = Task.Run(WritePendingLines, CancellationToken.None);
         }
 
         await durable.Task.ConfigureAwait(false);   // on disk before the request completes, as before
@@ -410,14 +409,16 @@ public sealed class WebAuditService : IWebAuditService
 
     /// <summary>
     /// Group commit (TS-124): every API request is audited, and one fsync per request under the lock capped the whole API
-    /// at the disk's fsync rate. One caller at a time writes every line queued so far, in chain order, with a single fsync;
-    /// each caller still waits for its own line to be on disk.
+    /// at the disk's fsync rate. A single background writer drains every line queued so far, in chain order, with one
+    /// fsync; each caller still waits for its own line to be on disk. Records become visible to queries and exports only
+    /// after that. If a write fails, the failed records and everything chained after them are dropped and their callers
+    /// fail, and the chain continues from the last record on disk, so nothing ever links to a record that was not written.
     /// </summary>
     private void WritePendingLines()
     {
         while (true)
         {
-            List<(byte[] Line, TaskCompletionSource Durable)> batch;
+            List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)> batch;
             lock (_lock)
             {
                 if (_pendingLines.Count == 0)
@@ -426,7 +427,7 @@ public sealed class WebAuditService : IWebAuditService
                     return;
                 }
 
-                batch = new List<(byte[] Line, TaskCompletionSource Durable)>(_pendingLines);
+                batch = new List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)>(_pendingLines);
                 _pendingLines.Clear();
             }
 
@@ -434,32 +435,47 @@ public sealed class WebAuditService : IWebAuditService
             {
                 using (var fs = new FileStream(_auditFilePath, FileMode.Append, FileAccess.Write, FileShare.Read))
                 {
-                    foreach (var (line, _) in batch)
+                    foreach (var (_, line, _) in batch)
                     {
                         fs.Write(line, 0, line.Length);
                     }
 
                     fs.Flush(flushToDisk: true);
                 }
-
-                foreach (var (_, done) in batch)
-                {
-                    done.SetResult();
-                }
             }
             catch (Exception ex)
             {
-                // The in-memory chain already links these records, so the file no longer matches it: say so.
+                List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)> chainedAfter;
                 lock (_lock)
                 {
-                    _hashChainValid = false;
+                    chainedAfter = new List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)>(_pendingLines);
+                    _pendingLines.Clear();
+                    _lastHashSha256 = _lastDurableHashSha256;
                 }
 
-                _logger.LogError(ex, "Failed writing {Count} web audit records to '{Path}'.", batch.Count, _auditFilePath);
-                foreach (var (_, done) in batch)
+                _logger.LogError(ex, "Failed writing {Count} web audit records to '{Path}'; {Dropped} records chained after them were dropped too.",
+                    batch.Count, _auditFilePath, chainedAfter.Count);
+                foreach (var (_, _, done) in batch.Concat(chainedAfter))
                 {
                     done.SetException(ex);
                 }
+
+                continue;
+            }
+
+            lock (_lock)
+            {
+                _lastDurableHashSha256 = batch[^1].Record.IntegrityHashSha256;
+                _records.AddRange(batch.Select(b => b.Record));
+                if (_records.Count > MaxInMemoryCache)
+                {
+                    _records.RemoveRange(0, _records.Count - MaxInMemoryCache);
+                }
+            }
+
+            foreach (var (_, _, done) in batch)
+            {
+                done.SetResult();
             }
         }
     }

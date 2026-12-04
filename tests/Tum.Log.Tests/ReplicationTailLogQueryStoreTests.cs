@@ -23,7 +23,7 @@ public sealed class ReplicationTailLogQueryStoreTests
     private static readonly EventQueryEngine Engine = new();
 
     /// <summary>The columnar store: only the replicated entries, newest first, like ClickHouse.</summary>
-    private sealed class Columnar(List<TumLogEntry> replicated, bool down = false) : ILogQueryStore
+    private sealed class Columnar(List<TumLogEntry> replicated, bool down = false, List<TumLogEntry>? replicatedAfterPage = null) : ILogQueryStore
     {
         public int Calls => Requests.Count;
 
@@ -37,7 +37,9 @@ public sealed class ReplicationTailLogQueryStoreTests
                 throw new LogStoreUnavailableException("columnar store down");
             }
 
-            var ordered = replicated.OrderByDescending(e => e.TimestampUtc).ThenByDescending(e => e.LogId, StringComparer.Ordinal).ToList();
+            // replicatedAfterPage: arrived after the page was computed (a shared result), so only the id lookup sees it.
+            var visible = request.Query.StartsWith("logid:", StringComparison.Ordinal) ? replicated.Concat(replicatedAfterPage ?? []) : replicated;
+            var ordered = visible.OrderByDescending(e => e.TimestampUtc).ThenByDescending(e => e.LogId, StringComparer.Ordinal).ToList();
             var result = Engine.ExecuteQuery(ordered, request);
             result.Backend = LogQueryBackends.ClickHouse;
             return Task.FromResult(result);
@@ -67,6 +69,21 @@ public sealed class ReplicationTailLogQueryStoreTests
 
     private static EventQueryRequest Query(string q = "event:AUTH.FAILED", int limit = 100, int offset = 0)
         => new() { Query = q, FromUtc = Now.AddHours(-1), ToUtc = Now, Limit = limit, Offset = offset };
+
+    [Fact]
+    public async Task An_Event_Newer_Than_A_Stale_First_Page_Is_Still_On_It()
+    {
+        var old = Event("a-old", 60);
+        var fresh = Event("b-fresh", 1);   // replicated after the (shared) page was computed
+        var columnar = new Columnar([old], replicatedAfterPage: [fresh]);
+        var store = new ReplicationTailLogQueryStore(columnar, LedgerOf(fresh, old), Engine);
+
+        var result = await store.QueryAsync(Query());
+
+        Assert.Equal(["b-fresh", "a-old"], result.Items.Select(e => e.LogId).ToArray());
+        Assert.Equal(2, result.TotalMatched);
+        Assert.Equal(1, columnar.Calls);   // no id lookup needed for entries that belong on the first page
+    }
 
     [Fact]
     public async Task The_Held_Check_Only_Spans_The_Candidates_Not_The_Whole_Window()
