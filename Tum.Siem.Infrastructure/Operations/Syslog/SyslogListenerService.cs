@@ -31,9 +31,13 @@ namespace Tum.Siem.Infrastructure.Operations.Syslog;
 /// </summary>
 public sealed class SyslogListenerService : BackgroundService
 {
-    // Up to LogsController.MaxBatchSize: the consumer takes whatever is queued, so a backlog seals in fewer, larger group
-    // commits (one fsync each) instead of falling further behind. A 100 cap lost ~8.5% of UDP at 5k EPS (TS-123).
-    private const int IngestBatchSize = 500;
+    // Up to TamperProofLogChain.MaxGroupCommitEntries: the consumer takes whatever is queued, so a backlog seals in
+    // fewer, larger group commits (one fsync each) instead of falling further behind. A 500 cap still saturated fsync
+    // latency at 5k EPS under sustained Docker/ext4 load (TS-123).
+    private const int IngestBatchSize = 1024;
+    // Below this, a batch is decoded on the consumer thread: Parallel.For overhead outweighs the gain on small batches.
+    private const int ParallelDecodeThreshold = 32;
+    private static readonly int DecodeParallelism = Math.Max(1, Environment.ProcessorCount / 2);
     // ponytail: fixed; the kernel caps it at net.core.rmem_max, raise that on the host for bursts beyond this.
     private const int UdpReceiveBufferBytes = 8 * 1024 * 1024;
     private const string SourceHint = "syslog";
@@ -44,6 +48,7 @@ public sealed class SyslogListenerService : BackgroundService
     private readonly ILogDecoderPipeline _decoder;
     private readonly ILogger<SyslogListenerService> _logger;
     private readonly Channel<SyslogMessage> _queue;
+    private readonly QueueByteBudget _byteBudget;
     private readonly SemaphoreSlim _connectionSlots;
     private readonly ConcurrentDictionary<Guid, Task> _connections = new();
     private readonly CancellationTokenSource _drainCts = new();
@@ -75,6 +80,7 @@ public sealed class SyslogListenerService : BackgroundService
             SingleReader = true,
             FullMode = BoundedChannelFullMode.Wait
         });
+        _byteBudget = new QueueByteBudget(Math.Max(1, _options.MaxQueueBytes));
         _connectionSlots = new SemaphoreSlim(Math.Max(1, _options.MaxTcpConnections));
         _tenantSources = ParseTenantSources(_options.TenantSources);
     }
@@ -238,9 +244,16 @@ public sealed class SyslogListenerService : BackgroundService
             catch (OperationCanceledException)
             {
                 long left = 0;
-                while (_queue.Reader.TryRead(out _))
+                long abortedBytes = 0;
+                while (_queue.Reader.TryRead(out var dropped))
                 {
                     left++;
+                    abortedBytes += dropped.EstimatedBytes;
+                }
+
+                if (abortedBytes > 0)
+                {
+                    _byteBudget.Release(abortedBytes);
                 }
 
                 long aborted = Interlocked.Add(ref _abortedOnShutdown, left);
@@ -286,12 +299,20 @@ public sealed class SyslogListenerService : BackgroundService
             return;
         }
 
+        // Single reusable buffer sized to max IPv4/IPv6 UDP payload (65,507 B) so ReceiveFromAsync never
+        // truncates datagrams and avoids per-packet byte[] allocations under 5,000+ EPS bursts.
+        var socket = _udp.Client;
+        var buffer = new byte[65_536];
+        EndPoint anyRemote = socket.AddressFamily == AddressFamily.InterNetworkV6
+            ? new IPEndPoint(IPAddress.IPv6Any, 0)
+            : new IPEndPoint(IPAddress.Any, 0);
+
         while (!stoppingToken.IsCancellationRequested)
         {
-            UdpReceiveResult datagram;
+            SocketReceiveFromResult datagram;
             try
             {
-                datagram = await _udp.ReceiveAsync(stoppingToken).ConfigureAwait(false);
+                datagram = await socket.ReceiveFromAsync(buffer, SocketFlags.None, anyRemote, stoppingToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || stoppingToken.IsCancellationRequested)
             {
@@ -304,14 +325,15 @@ public sealed class SyslogListenerService : BackgroundService
                 continue;
             }
 
-            if (datagram.Buffer.Length > LogDecoderPipeline.MaxRawLogLength)
+            if (datagram.ReceivedBytes > LogDecoderPipeline.MaxRawLogLength)
             {
                 RecordDrop("oversized datagram");
                 continue;
             }
 
-            string raw = SyslogFrameReader.Decode(new ReadOnlySequence<byte>(datagram.Buffer));
-            if (raw.Length > 0 && !_queue.Writer.TryWrite(new SyslogMessage(raw, datagram.RemoteEndPoint.Address)))
+            string raw = SyslogFrameReader.Decode(buffer.AsSpan(0, datagram.ReceivedBytes));
+            var peer = (datagram.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
+            if (raw.Length > 0 && !TryEnqueueUdp(raw, peer))
             {
                 RecordDrop("queue full");
             }
@@ -455,7 +477,7 @@ public sealed class SyslogListenerService : BackgroundService
                     if (!string.IsNullOrEmpty(message))
                     {
                         // Backpressure: a slow pipeline slows the sender instead of dropping its messages.
-                        await _queue.Writer.WriteAsync(new SyslogMessage(message, peer), _drainCts.Token).ConfigureAwait(false);
+                        await EnqueueTcpAsync(message, peer, _drainCts.Token).ConfigureAwait(false);
                     }
                 }
 
@@ -470,7 +492,7 @@ public sealed class SyslogListenerService : BackgroundService
                         string tail = SyslogFrameReader.Decode(buffer);
                         if (tail.Length > 0)
                         {
-                            await _queue.Writer.WriteAsync(new SyslogMessage(tail, peer), _drainCts.Token).ConfigureAwait(false);
+                            await EnqueueTcpAsync(tail, peer, _drainCts.Token).ConfigureAwait(false);
                         }
                     }
 
@@ -496,9 +518,16 @@ public sealed class SyslogListenerService : BackgroundService
         while (await _queue.Reader.WaitToReadAsync(drainToken).ConfigureAwait(false))
         {
             batch.Clear();
+            long batchBytes = 0;
             while (batch.Count < IngestBatchSize && _queue.Reader.TryRead(out var message))
             {
                 batch.Add(message);
+                batchBytes += message.EstimatedBytes;
+            }
+
+            if (batchBytes > 0)
+            {
+                _byteBudget.Release(batchBytes);
             }
 
             // Dequeued but not yet handed to the pipeline: counted as aborted if the drain deadline cuts this batch short.
@@ -512,25 +541,50 @@ public sealed class SyslogListenerService : BackgroundService
                 drainToken.ThrowIfCancellationRequested();
                 var entries = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>(batch.Count);
                 var peers = new List<IPAddress>(batch.Count);
-                foreach (var message in batch)
+                if (batch.Count >= ParallelDecodeThreshold && DecodeParallelism > 1)
                 {
-                    try
+                    var decodedEntries = new Tum.Trust.Security.Core.Models.Logging.TumLogEntry?[batch.Count];
+                    var decodeErrors = new Exception?[batch.Count];
+                    Parallel.For(0, batch.Count, new ParallelOptions { MaxDegreeOfParallelism = DecodeParallelism }, i =>
                     {
-                        var decoded = _decoder.Decode(message.Raw);
-                        var entry = decoded.ToTumLogEntry(SourceHint);
-                        if (string.IsNullOrWhiteSpace(decoded.ClientIp))
+                        try
                         {
-                            // No address in the message itself: attribute it to the sending host.
-                            entry.ClientIp = message.Peer.ToString();
+                            decodedEntries[i] = DecodeMessage(batch[i]);
                         }
+                        catch (Exception ex)
+                        {
+                            decodeErrors[i] = ex;
+                        }
+                    });
 
-                        entries.Add(entry);
-                        peers.Add(message.Peer);
-                    }
-                    catch (Exception ex)
+                    for (int i = 0; i < batch.Count; i++)
                     {
-                        pending--;   // failed, not aborted
-                        _logger.LogError(ex, "Failed to decode syslog message from {Peer}.", message.Peer);
+                        if (decodeErrors[i] is { } error)
+                        {
+                            pending--;   // failed, not aborted
+                            _logger.LogError(error, "Failed to decode syslog message from {Peer}.", batch[i].Peer);
+                        }
+                        else if (decodedEntries[i] is { } entry)
+                        {
+                            entries.Add(entry);
+                            peers.Add(batch[i].Peer);
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var message in batch)
+                    {
+                        try
+                        {
+                            entries.Add(DecodeMessage(message));
+                            peers.Add(message.Peer);
+                        }
+                        catch (Exception ex)
+                        {
+                            pending--;   // failed, not aborted
+                            _logger.LogError(ex, "Failed to decode syslog message from {Peer}.", message.Peer);
+                        }
                     }
                 }
 
@@ -565,6 +619,19 @@ public sealed class SyslogListenerService : BackgroundService
                 throw;
             }
         }
+    }
+
+    private Tum.Trust.Security.Core.Models.Logging.TumLogEntry DecodeMessage(SyslogMessage message)
+    {
+        var decoded = _decoder.Decode(message.Raw);
+        var entry = decoded.ToTumLogEntry(SourceHint);
+        if (string.IsNullOrWhiteSpace(decoded.ClientIp))
+        {
+            // No address in the message itself: attribute it to the sending host.
+            entry.ClientIp = message.Peer.ToString();
+        }
+
+        return entry;
     }
 
     private const string ClientAuthEku = "1.3.6.1.5.5.7.3.2";
@@ -685,6 +752,40 @@ public sealed class SyslogListenerService : BackgroundService
         return (leaf, intermediates);
     }
 
+    private static long EstimateBytes(string raw) => Math.Max(1L, (long)raw.Length * sizeof(char));
+
+    private bool TryEnqueueUdp(string raw, IPAddress peer)
+    {
+        long bytes = EstimateBytes(raw);
+        if (!_byteBudget.TryAcquire(bytes))
+        {
+            return false;
+        }
+
+        if (_queue.Writer.TryWrite(new SyslogMessage(raw, peer, bytes)))
+        {
+            return true;
+        }
+
+        _byteBudget.Release(bytes);
+        return false;
+    }
+
+    private async ValueTask EnqueueTcpAsync(string raw, IPAddress peer, CancellationToken cancellationToken)
+    {
+        long bytes = EstimateBytes(raw);
+        await _byteBudget.AcquireAsync(bytes, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _queue.Writer.WriteAsync(new SyslogMessage(raw, peer, bytes), cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            _byteBudget.Release(bytes);
+            throw;
+        }
+    }
+
     private void RecordDrop(string reason)
     {
         long dropped = Interlocked.Increment(ref _droppedMessages);
@@ -694,5 +795,69 @@ public sealed class SyslogListenerService : BackgroundService
         }
     }
 
-    private readonly record struct SyslogMessage(string Raw, IPAddress Peer);
+    private readonly record struct SyslogMessage(string Raw, IPAddress Peer, long EstimatedBytes);
+
+    /// <summary>
+    /// Byte budget bounding queued syslog payloads so large count capacities stay within a fixed memory ceiling
+    /// even under 32 KiB adversarial messages. Always admits at least one message when empty to avoid deadlock.
+    /// </summary>
+    private sealed class QueueByteBudget
+    {
+        private readonly long _limit;
+        private readonly object _gate = new();
+        private long _used;
+        private TaskCompletionSource _spaceAvailable = NewWaiter();
+
+        public QueueByteBudget(long limit) => _limit = Math.Max(1, limit);
+
+        public bool TryAcquire(long bytes)
+        {
+            lock (_gate)
+            {
+                if (_used > 0 && _used + bytes > _limit)
+                {
+                    return false;
+                }
+
+                _used += bytes;
+                return true;
+            }
+        }
+
+        public async ValueTask AcquireAsync(long bytes, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task wait;
+                lock (_gate)
+                {
+                    if (_used == 0 || _used + bytes <= _limit)
+                    {
+                        _used += bytes;
+                        return;
+                    }
+
+                    wait = _spaceAvailable.Task;
+                }
+
+                await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public void Release(long bytes)
+        {
+            TaskCompletionSource toWake;
+            lock (_gate)
+            {
+                _used = Math.Max(0, _used - bytes);
+                toWake = _spaceAvailable;
+                _spaceAvailable = NewWaiter();
+            }
+
+            toWake.TrySetResult();
+        }
+
+        private static TaskCompletionSource NewWaiter()
+            => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 }

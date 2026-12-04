@@ -71,6 +71,9 @@ public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCou
     public Task<TamperProofReceipt> AppendEntryAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
         => Current.AppendEntryAsync(entry, cancellationToken);
 
+    public IReadOnlyList<Task<TamperProofReceipt>> AppendEntries(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+        => Current.AppendEntries(entries, cancellationToken);
+
     public Task<bool> VerifyChainIntegrityAsync(CancellationToken cancellationToken = default)
         => Current.VerifyChainIntegrityAsync(cancellationToken);
 

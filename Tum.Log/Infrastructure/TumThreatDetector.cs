@@ -143,6 +143,11 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         private static string SafeUrlDecode(string input)
         {
+            if (input.AsSpan().IndexOfAny('%', '+') < 0)
+            {
+                return input;
+            }
+
             try
             {
                 string unescaped = Uri.UnescapeDataString(input);

@@ -45,10 +45,6 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
     /// <summary>Failure timestamps kept per source: counts saturate past the thresholds, so this bounds memory and work.</summary>
     internal const int MaxFailuresPerSource = 2 * LowSlow7d;
 
-    private static readonly Regex TokenSplit = new(@"[\s""'<>(),;&|?]+", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
-
-    // Key separators: '=' followed by more token ("data=QUJD"), never trailing base64 padding ("QUJD==").
-    private static readonly Regex KeySplit = new(@"=+(?=[^=])", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     private static readonly Regex Base64Token = new(@"^[A-Za-z0-9+/]{40,}={0,2}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     private static readonly Regex HexToken = new(@"^[0-9a-fA-F]{48,}$", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     private static readonly string[] FailureMarkers = ["FAIL", "DENIED", "INVALID", "UNAUTHORIZED", "REJECT"];
@@ -89,7 +85,7 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
             at = now + MaxFutureSkew;
         }
 
-        if (HighEntropyToken(string.Join(" ", entry.PayloadSanitized, entry.RequestPath)) is { } blob)
+        if (HighEntropyToken(entry.PayloadSanitized, entry.RequestPath) is { } blob)
         {
             findings.Add(new BehavioralFinding
             {
@@ -118,8 +114,9 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
                 state.Recent.Dequeue();
             }
 
-            if (state.Recent.Count == CadenceWindow && Cadence(state.Recent) is { } cadence &&
-                (state.CadenceReportedUntil is null || at > state.CadenceReportedUntil))
+            if (state.Recent.Count == CadenceWindow &&
+                (state.CadenceReportedUntil is null || at > state.CadenceReportedUntil) &&
+                Cadence(state.Recent) is { } cadence)
             {
                 state.CadenceReportedUntil = at + TimeSpan.FromMinutes(10);   // one finding per 10-minute episode
                 findings.Add(new BehavioralFinding
@@ -250,17 +247,37 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
         return state;
     }
 
-    private static (double MeanMs, double Cv)? Cadence(IEnumerable<DateTimeOffset> arrivals)
+    private static (double MeanMs, double Cv)? Cadence(Queue<DateTimeOffset> arrivals)
     {
-        var times = arrivals.OrderBy(t => t).ToList();
-        var gaps = times.Zip(times.Skip(1), (a, b) => (b - a).TotalMilliseconds).ToList();
-        double mean = gaps.Average();
+        Span<long> ticks = stackalloc long[CadenceWindow];
+        int count = 0;
+        foreach (var arrival in arrivals)
+        {
+            ticks[count++] = arrival.UtcTicks;
+        }
+
+        ticks[..count].Sort();
+        int gapCount = count - 1;
+        double sum = 0;
+        for (int i = 0; i < gapCount; i++)
+        {
+            sum += (ticks[i + 1] - ticks[i]) / (double)TimeSpan.TicksPerMillisecond;
+        }
+
+        double mean = sum / gapCount;
         if (mean <= 0 || mean >= MaxMachineMeanGap.TotalMilliseconds)
         {
             return null;
         }
 
-        double sd = Math.Sqrt(gaps.Sum(g => (g - mean) * (g - mean)) / gaps.Count);
+        double sqDiffSum = 0;
+        for (int i = 0; i < gapCount; i++)
+        {
+            double diff = ((ticks[i + 1] - ticks[i]) / (double)TimeSpan.TicksPerMillisecond) - mean;
+            sqDiffSum += diff * diff;
+        }
+
+        double sd = Math.Sqrt(sqDiffSum / gapCount);
         double cv = sd / mean;
         return cv < MaxMachineCv ? (mean, cv) : null;
     }
@@ -274,40 +291,91 @@ public sealed class BehavioralAnalyzer : IBehavioralAnalyzer
 
     /// <summary>The most suspicious token: one at or above the entropy threshold, or a long base64/hex blob (encoded
     /// data such as UTF-16 PowerShell has lower per-char entropy but is still an obfuscation signal).</summary>
-    private static (string Token, int Length, double Entropy, string Encoding)? HighEntropyToken(string? text)
+    private static (string Token, int Length, double Entropy, string Encoding)? HighEntropyToken(string? primary, string? secondary)
     {
-        if (string.IsNullOrEmpty(text))
+        (string Token, int Length, double Entropy, string Encoding)? best = null;
+        ScanHighEntropyTokens(primary, ref best);
+        ScanHighEntropyTokens(secondary, ref best);
+        return best;
+    }
+
+    private static void ScanHighEntropyTokens(string? text, ref (string Token, int Length, double Entropy, string Encoding)? best)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length < MinTokenLength)
         {
-            return null;
+            return;
         }
 
-        string[] tokens;
-        try
+        ReadOnlySpan<char> span = text.AsSpan();
+        int i = 0;
+        while (i < span.Length)
         {
-            tokens = TokenSplit.Split(text).SelectMany(t => KeySplit.Split(t)).ToArray();
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            return null;
-        }
+            while (i < span.Length && IsTokenDelimiter(span[i]))
+            {
+                i++;
+            }
 
-        (string, int, double, string)? best = null;
-        foreach (string token in tokens)
-        {
-            if (token.Length < MinTokenLength || token.StartsWith('[') /* redaction markers */)
+            int start = i;
+            while (i < span.Length && !IsTokenDelimiter(span[i]))
+            {
+                i++;
+            }
+
+            int len = i - start;
+            if (len < MinTokenLength)
             {
                 continue;
             }
 
-            double h = ShannonEntropy(token);
-            string encoding = EncodingOf(token);
-            if ((h >= MinEntropy || encoding != "none") && (best is null || h > best.Value.Item3))
+            // Key separators: '=' followed by more token ("data=QUJD"), never trailing base64 padding ("QUJD==").
+            ReadOnlySpan<char> outer = span.Slice(start, len);
+            int subStart = 0;
+            int j = 0;
+            while (j < outer.Length)
             {
-                best = (token, token.Length, h, encoding);
+                if (outer[j] != '=')
+                {
+                    j++;
+                    continue;
+                }
+
+                int eqEnd = j;
+                while (eqEnd < outer.Length && outer[eqEnd] == '=')
+                {
+                    eqEnd++;
+                }
+
+                if (eqEnd == outer.Length)
+                {
+                    break;
+                }
+
+                EvaluateCandidateToken(outer.Slice(subStart, j - subStart), ref best);
+                subStart = eqEnd;
+                j = eqEnd;
             }
+
+            EvaluateCandidateToken(outer.Slice(subStart), ref best);
+        }
+    }
+
+    private static bool IsTokenDelimiter(char c)
+        => char.IsWhiteSpace(c) || c is '"' or '\'' or '<' or '>' or '(' or ')' or ',' or ';' or '&' or '|' or '?';
+
+    private static void EvaluateCandidateToken(ReadOnlySpan<char> candidate, ref (string Token, int Length, double Entropy, string Encoding)? best)
+    {
+        if (candidate.Length < MinTokenLength || candidate[0] == '[' /* redaction markers */)
+        {
+            return;
         }
 
-        return best;
+        string token = candidate.ToString();
+        double h = ShannonEntropy(token);
+        string encoding = EncodingOf(token);
+        if ((h >= MinEntropy || encoding != "none") && (best is null || h > best.Value.Entropy))
+        {
+            best = (token, token.Length, h, encoding);
+        }
     }
 
     private static string EncodingOf(string token)

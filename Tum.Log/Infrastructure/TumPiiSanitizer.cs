@@ -69,14 +69,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
 
             var detections = new List<PiiDetectionResult>();
-            var emailMasks = new List<string>();
+            List<string>? emailMasks = null;
             // Pass 1 on the original text (secret boundaries intact), pass 2 on its canonical form for
             // obfuscated values (fullwidth, zero-width). Pass 1 masks first, so nothing is reported twice.
-            string sanitized = SanitizeCore(input, detections, emailMasks, canonicalPass: false);
-            string canonical = Canonicalize(sanitized);
-            if (!ReferenceEquals(canonical, sanitized))
+            string sanitized = SanitizeCore(input, detections, ref emailMasks, canonicalPass: false, out bool hasNonAscii);
+            if (hasNonAscii)
             {
-                sanitized = SanitizeCore(canonical, detections, emailMasks, canonicalPass: true);
+                string canonical = Canonicalize(sanitized);
+                if (!ReferenceEquals(canonical, sanitized))
+                {
+                    sanitized = SanitizeCore(canonical, detections, ref emailMasks, canonicalPass: true, out _);
+                }
             }
 
             return (sanitized, detections);
@@ -89,12 +92,65 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// <param name="input">Text to mask.</param>
         /// <param name="detections">Receives one entry per masked value.</param>
         /// <param name="emailMasks">Email masks the first pass wrote; the second pass skips exactly these, once each.</param>
-        private string SanitizeCore(string input, List<PiiDetectionResult> detections, List<string> emailMasks, bool canonicalPass)
+        /// <param name="hasNonAscii">True when <paramref name="input"/> contains any non-ASCII character (requiring canonicalization).</param>
+        private string SanitizeCore(string input, List<PiiDetectionResult> detections, ref List<string>? emailMasks, bool canonicalPass, out bool hasNonAscii)
         {
             string sanitized = input;
 
+            // Single-pass character inventory so rules that cannot possibly match skip regex execution.
+            int asciiDigits = 0;
+            int totalDigits = 0;
+            bool hasAsciiUpper = false;
+            bool hasAt = false;
+            bool hasDot = false;
+            bool hasQuote = false;
+            bool hasColon = false;
+            hasNonAscii = false;
+
+            for (int i = 0; i < input.Length; i++)
+            {
+                char c = input[i];
+                if (c < 0x80)
+                {
+                    if (c is >= '0' and <= '9')
+                    {
+                        asciiDigits++;
+                        totalDigits++;
+                    }
+                    else if (c is >= 'A' and <= 'Z')
+                    {
+                        hasAsciiUpper = true;
+                    }
+                    else if (c == '@')
+                    {
+                        hasAt = true;
+                    }
+                    else if (c == '.')
+                    {
+                        hasDot = true;
+                    }
+                    else if (c == '"')
+                    {
+                        hasQuote = true;
+                    }
+                    else if (c == ':')
+                    {
+                        hasColon = true;
+                    }
+                }
+                else
+                {
+                    hasNonAscii = true;
+                    if (char.IsDigit(c))
+                    {
+                        totalDigits++;
+                    }
+                }
+            }
+
             // 1. Bearer JWT Tokens
-            if (IsCategoryEnabled(PiiType.BearerToken))
+            if (hasAsciiUpper && hasDot && IsCategoryEnabled(PiiType.BearerToken) &&
+                sanitized.Contains("Bearer", StringComparison.Ordinal))
             sanitized = BearerJwtRegex.Replace(sanitized, match =>
             {
                 string raw = match.Groups[1].Value;
@@ -110,7 +166,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 2. Sensitive JSON / Key-Value Secrets & Passwords (preserve JSON key cleanly)
-            if (IsCategoryEnabled(PiiType.SecretOrPassword))
+            if (hasQuote && hasColon && IsCategoryEnabled(PiiType.SecretOrPassword))
             sanitized = SecretJsonRegex.Replace(sanitized, match =>
             {
                 if (canonicalPass && match.Groups[2].Value == "[REDACTED_SECRET]")
@@ -130,7 +186,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 3. Thai National ID (13 Digits with Modulo-11 Checksum Validation)
-            if (IsCategoryEnabled(PiiType.ThaiNationalId))
+            if (asciiDigits >= 13 && IsCategoryEnabled(PiiType.ThaiNationalId))
             sanitized = MaskInDigitRuns(sanitized, 13, 13, (digits, offset) =>
             {
                 if (!IsValidThaiNationalId(digits))
@@ -150,7 +206,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 4. Credit / Debit Cards (with Luhn Validation)
-            if (IsCategoryEnabled(PiiType.CreditCardNumber))
+            if (asciiDigits >= 15 && IsCategoryEnabled(PiiType.CreditCardNumber))
             sanitized = MaskInDigitRuns(sanitized, 15, 16, (digits, offset) =>
             {
                 if (!IsValidCreditCard(digits))
@@ -170,7 +226,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 5. Thai Mobile Phone Numbers
-            if (IsCategoryEnabled(PiiType.PhoneNumber))
+            if (totalDigits >= 10 && IsCategoryEnabled(PiiType.PhoneNumber))
             sanitized = ThaiPhoneRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
@@ -196,7 +252,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 6. Passport Numbers
-            if (IsCategoryEnabled(PiiType.PassportNumber))
+            if (hasAsciiUpper && totalDigits >= 7 && sanitized.Length >= 8 && IsCategoryEnabled(PiiType.PassportNumber))
             sanitized = PassportRegex.Replace(sanitized, match =>
             {
                 string raw = match.Value;
@@ -212,46 +268,51 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             });
 
             // 7. Emails
-            string beforeEmails = sanitized;
-            if (IsCategoryEnabled(PiiType.EmailAddress))
-            sanitized = EmailRegex.Replace(sanitized, match =>
+            if (hasAt && hasDot && IsCategoryEnabled(PiiType.EmailAddress))
             {
-                string raw = match.Value;
-                if (canonicalPass && match.Index >= 4)
+                string beforeEmails = sanitized;
+                var localEmailMasks = emailMasks;
+                sanitized = EmailRegex.Replace(sanitized, match =>
                 {
-                    // The tail of an address the first pass masked (a***z@...) matches again here. Skip it only if this
-                    // call wrote that exact mask; a '*' the caller wrote proves nothing.
-                    int own = emailMasks.IndexOf(beforeEmails.Substring(match.Index - 4, match.Length + 4));
-                    if (own >= 0)
+                    string raw = match.Value;
+                    if (canonicalPass && match.Index >= 4 && localEmailMasks != null)
                     {
-                        emailMasks.RemoveAt(own);
-                        return raw;
-                    }
-                }
-
-                int atIdx = raw.IndexOf('@');
-                if (atIdx > 0)
-                {
-                    string name = raw.Substring(0, atIdx);
-                    string domain = raw.Substring(atIdx);
-                    string maskedName = name.Length > 2 ? $"{name[0]}***{name[name.Length - 1]}" : "***";
-                    string masked = $"{maskedName}{domain}";
-                    if (!canonicalPass)
-                    {
-                        emailMasks.Add(masked);
+                        // The tail of an address the first pass masked (a***z@...) matches again here. Skip it only if this
+                        // call wrote that exact mask; a '*' the caller wrote proves nothing.
+                        int own = localEmailMasks.IndexOf(beforeEmails.Substring(match.Index - 4, match.Length + 4));
+                        if (own >= 0)
+                        {
+                            localEmailMasks.RemoveAt(own);
+                            return raw;
+                        }
                     }
 
-                    detections.Add(new PiiDetectionResult
+                    int atIdx = raw.IndexOf('@');
+                    if (atIdx > 0)
                     {
-                        Type = PiiType.EmailAddress,
-                        MaskedSnippet = masked,
-                        ConfidenceScore = 0.95,
-                        CharacterOffset = match.Index
-                    });
-                    return masked;
-                }
-                return raw;
-            });
+                        string name = raw.Substring(0, atIdx);
+                        string domain = raw.Substring(atIdx);
+                        string maskedName = name.Length > 2 ? $"{name[0]}***{name[name.Length - 1]}" : "***";
+                        string masked = $"{maskedName}{domain}";
+                        if (!canonicalPass)
+                        {
+                            localEmailMasks ??= new List<string>();
+                            localEmailMasks.Add(masked);
+                        }
+
+                        detections.Add(new PiiDetectionResult
+                        {
+                            Type = PiiType.EmailAddress,
+                            MaskedSnippet = masked,
+                            ConfidenceScore = 0.95,
+                            CharacterOffset = match.Index
+                        });
+                        return masked;
+                    }
+                    return raw;
+                });
+                emailMasks = localEmailMasks;
+            }
 
             return sanitized;
         }
@@ -300,6 +361,11 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         private static string MaskInDigitRuns(string text, int minDigits, int maxDigits, Func<string, int, string?> tryMask)
             => DigitRunRegex.Replace(text, run =>
             {
+                if (run.Length < minDigits)
+                {
+                    return run.Value;
+                }
+
                 string raw = run.Value;
                 var output = new StringBuilder(raw.Length);
                 var digits = new StringBuilder(maxDigits);

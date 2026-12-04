@@ -50,6 +50,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// <summary>Appends waiting to be sealed; drained in batches by whichever caller holds <see cref="_lock"/>.</summary>
         private readonly ConcurrentQueue<PendingAppend> _pendingAppends = new();
 
+        /// <summary>0 = idle, 1 = a single leader drain loop is running or waiting on <see cref="_lock"/>.</summary>
+        private int _drainActive;
+
         /// <summary>Upper bound on entries sealed by one fsync (bounds batch memory and worst-case latency).</summary>
         internal const int MaxGroupCommitEntries = 1024;
 
@@ -164,7 +167,85 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             // Cancellation claims the entry with the same 0 -> x transition batch selection uses: whichever wins decides
             // whether it is written (receipt) or not (cancelled), with no window in between.
-            using var cancellation = cancellationToken.Register(static state =>
+            using var cancellation = RegisterCancellation(pending, cancellationToken);
+            _pendingAppends.Enqueue(pending);
+            EnsureDraining();
+
+            return await pending.Completion.Task.ConfigureAwait(false);
+        }
+
+        /// <inheritdoc />
+        public IReadOnlyList<Task<TamperProofReceipt>> AppendEntries(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+        {
+            if (entries == null)
+            {
+                throw new ArgumentNullException(nameof(entries));
+            }
+
+            if (entries.Count == 0)
+            {
+                return Array.Empty<Task<TamperProofReceipt>>();
+            }
+
+            var tasks = new Task<TamperProofReceipt>[entries.Count];
+            bool anyQueued = false;
+            bool canCancel = cancellationToken.CanBeCanceled;
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                if (entry == null)
+                {
+                    tasks[i] = Task.FromException<TamperProofReceipt>(new ArgumentNullException(nameof(entries)));
+                    continue;
+                }
+
+                if (_appendBlockedReason != null)
+                {
+                    tasks[i] = Task.FromException<TamperProofReceipt>(new InvalidOperationException(_appendBlockedReason));
+                    continue;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    tasks[i] = Task.FromCanceled<TamperProofReceipt>(cancellationToken);
+                    continue;
+                }
+
+                var pending = new PendingAppend(entry);
+                if (canCancel)
+                {
+                    var registration = RegisterCancellation(pending, cancellationToken);
+                    _pendingAppends.Enqueue(pending);
+                    tasks[i] = AwaitAndDisposeRegistrationAsync(pending.Completion.Task, registration);
+                }
+                else
+                {
+                    _pendingAppends.Enqueue(pending);
+                    tasks[i] = pending.Completion.Task;
+                }
+
+                anyQueued = true;
+            }
+
+            // Kick the single leader drain only after every entry in the batch is enqueued, so an uncontended
+            // batch seals together in one fsync instead of flushing entry 0 alone first.
+            if (anyQueued)
+            {
+                EnsureDraining();
+            }
+
+            return tasks;
+        }
+
+        private static CancellationTokenRegistration RegisterCancellation(PendingAppend pending, CancellationToken cancellationToken)
+        {
+            if (!cancellationToken.CanBeCanceled)
+            {
+                return default;
+            }
+
+            return cancellationToken.Register(static state =>
             {
                 var (p, token) = ((PendingAppend, CancellationToken))state!;
                 if (Interlocked.CompareExchange(ref p.State, 2, 0) == 0)
@@ -172,32 +253,57 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     p.Completion.TrySetCanceled(token);
                 }
             }, (pending, cancellationToken));
-            _pendingAppends.Enqueue(pending);
+        }
 
+        private static async Task<TamperProofReceipt> AwaitAndDisposeRegistrationAsync(
+            Task<TamperProofReceipt> completion,
+            CancellationTokenRegistration registration)
+        {
+            await using (registration.ConfigureAwait(false))
+            {
+                return await completion.ConfigureAwait(false);
+            }
+        }
+
+        private void EnsureDraining()
+        {
+            if (Interlocked.CompareExchange(ref _drainActive, 1, 0) == 0)
+            {
+                _ = DrainLoopAsync();
+            }
+        }
+
+        private async Task DrainLoopAsync()
+        {
             try
             {
-                await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Either cancelled before batching (completion is cancelled) or already taken (it will be durable).
-                return await pending.Completion.Task.ConfigureAwait(false);
-            }
-
-            try
-            {
-                // Another holder may have sealed this entry in its batch while we waited for the lock. Otherwise seal until
-                // it is: one batch takes at most MaxGroupCommitEntries, and this entry may be queued behind more than that.
-                while (!pending.Completion.Task.IsCompleted && await SealPendingBatchLockedAsync().ConfigureAwait(false))
+                while (true)
                 {
+                    await _lock.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        while (await SealPendingBatchLockedAsync().ConfigureAwait(false))
+                        {
+                        }
+                    }
+                    finally
+                    {
+                        _lock.Release();
+                    }
+
+                    // Release drain ownership with a full barrier, then re-check for items enqueued before the reset.
+                    Interlocked.Exchange(ref _drainActive, 0);
+                    if (_pendingAppends.IsEmpty || Interlocked.CompareExchange(ref _drainActive, 1, 0) != 0)
+                    {
+                        return;
+                    }
                 }
             }
-            finally
+            catch
             {
-                _lock.Release();
+                Interlocked.Exchange(ref _drainActive, 0);
+                throw;
             }
-
-            return await pending.Completion.Task.ConfigureAwait(false);
         }
 
         /// <summary>Seals up to <see cref="MaxGroupCommitEntries"/> queued appends with one write + fsync. Caller holds <see cref="_lock"/>.</summary>
@@ -239,7 +345,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             var receipts = new List<TamperProofReceipt>(batch.Count);
             try
             {
-                var buffer = new MemoryStream();
+                var buffer = new MemoryStream(Math.Min(batch.Count * 768, 4 * 1024 * 1024));
                 foreach (var item in batch)
                 {
                     var e = item.Entry;

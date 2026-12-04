@@ -37,9 +37,11 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             ['\u0395'] = 'E', ['\u0399'] = 'I', ['\u039A'] = 'K', ['\u039C'] = 'M', ['\u039D'] = 'N', ['\u03A4'] = 'T',
         };
 
-        // One entry's field is evaluated by many rules in a row: remember the last result per thread.
-        [ThreadStatic] private static string? _lastInput;
-        [ThreadStatic] private static string? _lastOutput;
+        // One entry has several fields (PayloadSanitized, EventName, RequestPath, attributes) evaluated across many
+        // rules in a row: keep a small per-thread ring cache so switching fields does not constantly evict the payload.
+        private const int CacheSlots = 4;
+        [ThreadStatic] private static (string? Input, string? Output)[]? _cache;
+        [ThreadStatic] private static int _cacheCursor;
 
         /// <summary>The canonical form of <paramref name="input"/> (the same instance when nothing needs undoing).</summary>
         public static string Normalize(string input)
@@ -49,14 +51,19 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 return input;
             }
 
-            if (ReferenceEquals(input, _lastInput))
+            var cache = _cache ??= new (string?, string?)[CacheSlots];
+            for (int i = 0; i < CacheSlots; i++)
             {
-                return _lastOutput!;
+                if (ReferenceEquals(input, cache[i].Input))
+                {
+                    return cache[i].Output!;
+                }
             }
 
             string result = NeedsWork(input) ? Canonicalize(input) : input;
-            _lastInput = input;
-            _lastOutput = result;
+            int slot = _cacheCursor;
+            _cacheCursor = (slot + 1) & (CacheSlots - 1);
+            cache[slot] = (input, result);
             return result;
         }
 
