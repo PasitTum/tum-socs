@@ -63,6 +63,8 @@ public sealed class SyslogListenerService : BackgroundService
     private long _droppedMessages;
     private long _ingestedMessages;
     private long _abortedOnShutdown;
+    private long _failedSeals;
+    private long _unprocessedSealedMessages;
 
     public SyslogListenerService(
         IOptions<SyslogListenerOptions> options,
@@ -161,11 +163,17 @@ public sealed class SyslogListenerService : BackgroundService
     /// <summary>UDP messages discarded because the queue was full or the datagram was oversized.</summary>
     public long DroppedMessages => Interlocked.Read(ref _droppedMessages);
 
-    /// <summary>Messages handed to the ingestion pipeline.</summary>
+    /// <summary>Messages handed to the ingestion pipeline and processed cleanly (including post-seal resumes).</summary>
     public long IngestedMessages => Interlocked.Read(ref _ingestedMessages);
 
     /// <summary>Accepted messages (UDP or TCP) still queued when the shutdown drain deadline passed, and so not ingested.</summary>
     public long AbortedOnShutdown => Interlocked.Read(ref _abortedOnShutdown);
+
+    /// <summary>Messages whose pipeline ingest failed before the WORM ledger sealed them.</summary>
+    public long FailedSeals => Interlocked.Read(ref _failedSeals);
+
+    /// <summary>Messages sealed in the WORM ledger whose post-seal detection/processing could not finish.</summary>
+    public long UnprocessedSealedMessages => Interlocked.Read(ref _unprocessedSealedMessages);
 
     /// <summary>Binds the sockets before the host reports started, so a port conflict fails start-up loudly.</summary>
     public override Task StartAsync(CancellationToken cancellationToken)
@@ -602,13 +610,27 @@ public sealed class SyslogListenerService : BackgroundService
                     var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
                     for (int r = 0; r < results.Count; r++)
                     {
-                        if (results[r].Error is { } error)
+                        if (results[r].Error is not { } error)
                         {
-                            _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[indexes[r]]);
+                            Interlocked.Increment(ref _ingestedMessages);
+                            continue;
+                        }
+
+                        if (results[r].SealedEntry is { } sealedEntry)
+                        {
+                            if (await TryResumeSealedAsync(pipeline, entries[indexes[r]], sealedEntry, peers[indexes[r]], error, drainToken).ConfigureAwait(false))
+                            {
+                                Interlocked.Increment(ref _ingestedMessages);
+                            }
+                            else
+                            {
+                                Interlocked.Increment(ref _unprocessedSealedMessages);
+                            }
                         }
                         else
                         {
-                            Interlocked.Increment(ref _ingestedMessages);
+                            Interlocked.Increment(ref _failedSeals);
+                            _logger.LogError(error, "Failed to ingest syslog message from {Peer} before sealing in ledger.", peers[indexes[r]]);
                         }
                     }
                 }
@@ -618,6 +640,45 @@ public sealed class SyslogListenerService : BackgroundService
                 Interlocked.Add(ref _abortedOnShutdown, pending);
                 throw;
             }
+        }
+    }
+
+    private async Task<bool> TryResumeSealedAsync(
+        IEventIngestionPipeline pipeline,
+        Tum.Trust.Security.Core.Models.Logging.TumLogEntry rawEntry,
+        Tum.Trust.Security.Core.Models.Logging.TumLogEntry sealedEntry,
+        IPAddress peer,
+        Exception initialError,
+        CancellationToken drainToken)
+    {
+        if (drainToken.IsCancellationRequested)
+        {
+            _logger.LogError(
+                initialError,
+                "Syslog event {LogId} from {Peer} was sealed in the WORM ledger, but post-seal processing could not finish before shutdown drain.",
+                sealedEntry.LogId,
+                peer);
+            return false;
+        }
+
+        try
+        {
+            await pipeline.ResumeSealedAsync(rawEntry, sealedEntry, drainToken).ConfigureAwait(false);
+            _logger.LogWarning(
+                initialError,
+                "Recovered post-seal processing for sealed syslog event {LogId} from {Peer} via ResumeSealedAsync.",
+                sealedEntry.LogId,
+                peer);
+            return true;
+        }
+        catch (Exception resumeError)
+        {
+            _logger.LogError(
+                resumeError,
+                "Syslog event {LogId} from {Peer} was sealed in the WORM ledger, but post-seal resume failed.",
+                sealedEntry.LogId,
+                peer);
+            return false;
         }
     }
 

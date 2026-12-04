@@ -133,6 +133,7 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
 
         // Detection and analytics stay sequential and in list order (correlations depend on it).
         var results = new List<IngestBatchResult>(entries.Count);
+        Exception? postSealHaltedBy = null;
         for (int i = 0; i < sealing.Length; i++)
         {
             if (routed[i] is { } telemetry)
@@ -145,10 +146,23 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
             try
             {
                 sealedEntry = await sealing[i]!.ConfigureAwait(false);
+                if (postSealHaltedBy != null)
+                {
+                    // An earlier sealed entry in this batch failed post-seal evaluation; defer later sealed entries
+                    // too so callers resuming SealedEntry items preserve list-order correlation semantics.
+                    results.Add(new IngestBatchResult(null, postSealHaltedBy) { SealedEntry = sealedEntry });
+                    continue;
+                }
+
                 results.Add(new IngestBatchResult(await ProcessSealedAsync(canaries[i], sealedEntry, cancellationToken).ConfigureAwait(false), null));
             }
             catch (Exception ex)
             {
+                if (sealedEntry != null)
+                {
+                    postSealHaltedBy ??= ex;
+                }
+
                 // Sealed but not processed: hand the sealed entry back, so a retry finishes it instead of appending it again.
                 results.Add(new IngestBatchResult(null, ex) { SealedEntry = sealedEntry });
             }
