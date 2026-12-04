@@ -60,7 +60,7 @@ export const translations = {
     btnScan: 'สแกนทั้งระบบ',
     btnScanning: 'กำลังสแกน...',
     btnExport: 'ส่งออกรายงานพยานหลักฐาน',
-    btnDatasets: 'คลังชุดข้อมูลจริง & ล้างขยะ Prod',
+    btnDatasets: 'คลังชุดข้อมูลจริง',
     btnCyberRange: 'สนามจำลองไซเบอร์เสมือนจริง (Cyber Range)',
     btnLogout: 'ออกจากระบบ',
 
@@ -218,7 +218,7 @@ export const translations = {
     btnScan: 'Full Security Scan',
     btnScanning: 'Scanning...',
     btnExport: 'Export Audit Evidence',
-    btnDatasets: 'Real Datasets & Prod Clean',
+    btnDatasets: 'Real Datasets',
     btnCyberRange: 'Enterprise Cyber Range',
     btnLogout: 'Sign Out',
 
