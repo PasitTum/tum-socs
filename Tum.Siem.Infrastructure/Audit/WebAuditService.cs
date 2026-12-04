@@ -510,6 +510,7 @@ public sealed class WebAuditService : IWebAuditService
                         _haltedAtLength = lengthBefore;
                         _chainValidBeforeHalt = _hashChainValid;
                         _hashChainValid = false;
+                        _lastHashSha256 = _lastDurableHashSha256;   // the failed batch and everything queued behind it are gone
                         batch.AddRange(_pendingLines);
                         _pendingLines.Clear();
                     }
