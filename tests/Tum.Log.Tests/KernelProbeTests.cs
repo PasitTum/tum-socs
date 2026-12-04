@@ -2,9 +2,11 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Text.RegularExpressions;
 using Tum.Log.Core.Models.Ebpf;
 using Tum.Log.Infrastructure.Ebpf;
 using Xunit;
@@ -25,11 +27,47 @@ public sealed class LiveEbpfFactAttribute : FactAttribute
 
 /// <summary>
 /// Kernel eBPF probes. Parser and fallback tests run everywhere. The live tests attach real probes and need Linux,
-/// bpftrace >= 0.20 and root/CAP_BPF: set TUM_TEST_EBPF=1 (e.g. in a privileged container, see docs/development/TESTING.md).
+/// bpftrace >= 0.17 and root/CAP_BPF: set TUM_TEST_EBPF=1 (e.g. in a privileged container, see docs/development/TESTING.md).
 /// </summary>
 [Trait("Category", "KernelEbpf")]
 public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output)
 {
+
+    [Fact]
+    public void Probe_Scripts_Use_Arrow_Syntax_For_Tracepoint_Args_And_Define_All_File_Tracepoints()
+    {
+        // bpftrace 0.17 (Debian 12 Bookworm) types tracepoint `args` as a pointer (`struct _tracepoint_* *`),
+        // rejecting dot access (`args.field`). Arrow syntax (`args->field`) compiles on both 0.17 and >= 0.20.
+        Assert.DoesNotMatch(new Regex(@"\bargs\."), KernelProbeScripts.FileScript);
+        Assert.DoesNotMatch(new Regex(@"\bargs\."), KernelProbeScripts.PacketScript);
+
+        Assert.Contains("BEGIN { printf(\"ready\\n\"); }", KernelProbeScripts.FileScript, StringComparison.Ordinal);
+        Assert.Contains("BEGIN { printf(\"ready\\n\"); }", KernelProbeScripts.PacketScript, StringComparison.Ordinal);
+
+        foreach (string required in new[]
+        {
+            "tracepoint:syscalls:sys_enter_openat",
+            "args->flags",
+            "args->filename",
+            "tracepoint:syscalls:sys_enter_truncate",
+            "args->path",
+            "tracepoint:syscalls:sys_enter_unlinkat",
+            "args->pathname",
+            "tracepoint:syscalls:sys_enter_renameat2",
+            "args->oldname",
+            "args->newname",
+            "tracepoint:syscalls:sys_enter_fchmodat",
+            "args->mode",
+            "tracepoint:syscalls:sys_enter_fchownat",
+            "args->user"
+        })
+        {
+            Assert.Contains(required, KernelProbeScripts.FileScript, StringComparison.Ordinal);
+        }
+
+        Assert.Contains("args->skbaddr", KernelProbeScripts.PacketScript, StringComparison.Ordinal);
+        Assert.Contains("args->name", KernelProbeScripts.PacketScript, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void File_Lines_Map_To_Syscalls_And_A_Crafted_Process_Name_Cannot_Move_The_Path()
@@ -38,10 +76,17 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         Assert.Equal((42, 1000, "vim", "/etc/shadow", EbpfFileSyscall.Truncate), (open.Pid, open.Uid, open.ProcessName, open.FilePath, open.Syscall));
 
         Assert.Equal(EbpfFileSyscall.Write, KernelProbeScripts.ParseFileLine("O\t1\t0\t65\tsh\t/tmp/a")!.Syscall);
+        var trunc = KernelProbeScripts.ParseFileLine("T\t12\t0\t0\tperl\\x00\t/tmp/trunc.dat")!;
+        Assert.Equal((12, 0, "perl", "/tmp/trunc.dat", EbpfFileSyscall.Truncate), (trunc.Pid, trunc.Uid, trunc.ProcessName, trunc.FilePath, trunc.Syscall));
         Assert.Equal(EbpfFileSyscall.UnlinkAt, KernelProbeScripts.ParseFileLine("U\t1\t0\t0\trm\t/var/log/tum-siem/x.jsonl")!.Syscall);
 
         var chmod = KernelProbeScripts.ParseFileLine("C\t1\t0\t4755\tchmod\t/tmp/x")!;
         Assert.Equal((EbpfFileSyscall.Chmod, "4755"), (chmod.Syscall, chmod.ModeOrPermissions));
+
+        var chown = KernelProbeScripts.ParseFileLine("W\t15\t0\t0\tchown\\x00\t/tmp/x")!;
+        Assert.Equal((EbpfFileSyscall.Chown, "owner:0", "chown", "/tmp/x"), (chown.Syscall, chown.ModeOrPermissions, chown.ProcessName, chown.FilePath));
+        var chownUnchanged = KernelProbeScripts.ParseFileLine("W\t15\t0\t-1\tchown\\x00\t/tmp/x")!;
+        Assert.Equal((EbpfFileSyscall.Chown, "owner:-1"), (chownUnchanged.Syscall, chownUnchanged.ModeOrPermissions));
 
         // A rename is two lines joined by thread id; another thread's lines in between do not mix them up.
         var parser = new KernelProbeScripts.FileLineParser();
@@ -52,6 +97,12 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         Assert.True(KernelProbeScripts.ParseFileLine("O\t1\t0\t65\tsh\t/" + new string('x', KernelProbeScripts.MaxStrLen - 2))!.PathTruncated);
         Assert.Equal((EbpfFileSyscall.RenameAt, "/home/a/doc\ttab.txt", "/home/a/doc.txt.locked"), (rename.Syscall, rename.FilePath, rename.NewFilePath));
         Assert.Null(parser.Parse("N\t9\t0\t99\tmv\t/no-first-half"));
+
+        // Truncation on the source half (R) propagates to the joined rename event even when the destination (N) is short.
+        Assert.Null(parser.Parse("R\t10\t0\t101\tmv\\x00\t/" + new string('a', KernelProbeScripts.MaxStrLen - 2)));
+        var truncatedFromRename = parser.Parse("N\t10\t0\t101\tmv\\x00\t/tmp/short")!;
+        Assert.True(truncatedFromRename.PathTruncated);
+        Assert.Equal("/tmp/short", truncatedFromRename.NewFilePath);
 
         // bpftrace escapes a tab in comm as \x09, so it stays inside the process name.
         var crafted = KernelProbeScripts.ParseFileLine("O\t9\t0\t1\tx\\x09/usr/bin/ls\\x00\t/etc/passwd")!;
@@ -144,6 +195,75 @@ public sealed class KernelProbeTests(Xunit.Abstractions.ITestOutputHelper output
         finally
         {
             await monitor.StopAsync();
+        }
+    }
+
+    [LiveEbpfFact]
+    public async Task Live_File_Probes_Capture_All_Six_File_Syscalls_Through_FileLineParser()
+    {
+        var parser = new KernelProbeScripts.FileLineParser();
+        var captured = new ConcurrentQueue<EbpfFileTraceRaw>();
+        var rawLines = new ConcurrentQueue<string>();
+
+        await using var host = new KernelProbeHost(KernelProbeScripts.FileScript, line =>
+        {
+            rawLines.Enqueue(line);
+            if (parser.Parse(line) is { } raw)
+            {
+                captured.Enqueue(raw);
+            }
+        });
+
+        Assert.True(await host.StartAsync(TimeSpan.FromSeconds(15)), $"Failed to attach FileScript: {host.Status}");
+        Assert.Equal("attached", host.Status);
+
+        string dir = Directory.CreateTempSubdirectory("ebpf_all6_").FullName;
+        string target = $"{dir}/probe.dat";
+        string renamed = $"{dir}/probe.dat.renamed";
+        try
+        {
+            await Sh(
+                $"echo payload > {target} && " +
+                $"perl -e 'truncate(\"{target}\", 3) or die $!' && " +
+                $"chmod 4755 {target} && " +
+                $"chown 0 {target} && " +
+                $"mv {target} {renamed} && " +
+                $"rm {renamed}");
+
+            var matching = await WaitFor(
+                () => captured.Where(e => e.FilePath.StartsWith(dir, StringComparison.Ordinal)).ToArray(),
+                evs =>
+                    evs.Any(e => e.FilePath == target && e.ProcessName == "sh") &&
+                    evs.Any(e => e.Syscall == EbpfFileSyscall.Truncate && e.FilePath == target && e.ProcessName == "perl") &&
+                    evs.Any(e => e.Syscall == EbpfFileSyscall.Chmod && e.FilePath == target && e.ModeOrPermissions == "4755") &&
+                    evs.Any(e => e.Syscall == EbpfFileSyscall.Chown && e.FilePath == target && e.ModeOrPermissions == "owner:0") &&
+                    evs.Any(e => e.Syscall == EbpfFileSyscall.RenameAt && e.FilePath == target && e.NewFilePath == renamed) &&
+                    evs.Any(e => e.Syscall == EbpfFileSyscall.UnlinkAt && e.FilePath == renamed),
+                assert: false);
+
+            var matchingRaw = rawLines.Where(l => l.Contains(dir, StringComparison.Ordinal)).ToArray();
+            output.WriteLine($"Captured {matching.Length} parsed events ({matchingRaw.Length} raw lines): {string.Join(" | ", matchingRaw)}");
+
+            Assert.Contains(matchingRaw, l => l.StartsWith("O\t", StringComparison.Ordinal) && l.Contains(target, StringComparison.Ordinal));
+            Assert.Contains(matchingRaw, l => l.StartsWith("T\t", StringComparison.Ordinal) && l.Contains(target, StringComparison.Ordinal));
+            Assert.Contains(matchingRaw, l => l.StartsWith("C\t", StringComparison.Ordinal) && l.Contains(target, StringComparison.Ordinal));
+            Assert.Contains(matchingRaw, l => l.StartsWith("W\t", StringComparison.Ordinal) && l.Contains(target, StringComparison.Ordinal));
+            Assert.Contains(matchingRaw, l => l.StartsWith("R\t", StringComparison.Ordinal) && l.Contains(target, StringComparison.Ordinal));
+            Assert.Contains(matchingRaw, l => l.StartsWith("N\t", StringComparison.Ordinal) && l.Contains(renamed, StringComparison.Ordinal));
+            Assert.Contains(matchingRaw, l => l.StartsWith("U\t", StringComparison.Ordinal) && l.Contains(renamed, StringComparison.Ordinal));
+
+            Assert.Contains(matching, e => e.Syscall == EbpfFileSyscall.Truncate && e.FilePath == target && e.ProcessName == "perl");
+            Assert.Contains(matching, e => e.Syscall == EbpfFileSyscall.Chmod && e.FilePath == target && e.ModeOrPermissions == "4755");
+            Assert.Contains(matching, e => e.Syscall == EbpfFileSyscall.Chown && e.FilePath == target && e.ModeOrPermissions == "owner:0");
+            Assert.Contains(matching, e => e.Syscall == EbpfFileSyscall.RenameAt && e.FilePath == target && e.NewFilePath == renamed);
+            Assert.Contains(matching, e => e.Syscall == EbpfFileSyscall.UnlinkAt && e.FilePath == renamed);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
         }
     }
 

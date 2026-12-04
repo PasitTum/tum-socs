@@ -19,7 +19,7 @@ namespace Tum.Log.Infrastructure.Ebpf;
 /// name containing a newline cannot forge a second event. Events reach user space through the kernel's perf/ring buffer;
 /// what the kernel drops under load is counted in <see cref="Lost"/>.
 /// ponytail: bpftrace instead of a libbpf loader + clang-built objects: no BPF toolchain in the build, one runtime
-/// dependency (bpftrace >= 0.20, CAP_BPF/CAP_PERFMON or root). Swap in libbpf if per-event cost ever matters.
+/// dependency (bpftrace >= 0.17, CAP_BPF/CAP_PERFMON or root). Swap in libbpf if per-event cost ever matters.
 /// </summary>
 public sealed class KernelProbeHost : IAsyncDisposable
 {
@@ -77,7 +77,9 @@ public sealed class KernelProbeHost : IAsyncDisposable
         };
         // 1024 pages per CPU for the kernel->user event buffer (bpftrace default: 64): fewer drops under bursts.
         start.Environment["BPFTRACE_PERF_RB_PAGES"] = "1024";
-        start.Environment["BPFTRACE_MAX_STRLEN"] = KernelProbeScripts.MaxStrLen.ToString(CultureInfo.InvariantCulture);
+        string maxStrLen = KernelProbeScripts.MaxStrLen.ToString(CultureInfo.InvariantCulture);
+        start.Environment["BPFTRACE_MAX_STRLEN"] = maxStrLen;   // bpftrace >= 0.20
+        start.Environment["BPFTRACE_STRLEN"] = maxStrLen;       // bpftrace 0.17-0.19 (Debian 12 Bookworm)
         start.ArgumentList.Add("-B");
         start.ArgumentList.Add("line");   // a pipe would otherwise hold a few events in bpftrace's 4 KB stdout buffer
         start.ArgumentList.Add("-f");
@@ -92,7 +94,7 @@ public sealed class KernelProbeHost : IAsyncDisposable
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
-            Status = $"unavailable: cannot run '{_bpftrace}' ({ex.Message}); install bpftrace >= 0.20";
+            Status = $"unavailable: cannot run '{_bpftrace}' ({ex.Message}); install bpftrace >= 0.17";
             return false;
         }
 
