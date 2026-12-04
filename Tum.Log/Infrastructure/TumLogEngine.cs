@@ -120,12 +120,33 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 }
             }
 
-            var sealing = new List<Task<TumLogEntry>>(entries.Count);
+            var prepared = new List<TumLogEntry>(entries.Count);
+            var preparedIndexes = new List<int>(entries.Count);
             for (int i = 0; i < entries.Count; i++)
             {
-                sealing.Add(failures[i] is { } failure
-                    ? Task.FromException<TumLogEntry>(failure)
-                    : DispatchPreparedAsync(entries[i], cancellationToken));
+                if (failures[i] == null)
+                {
+                    prepared.Add(entries[i]);
+                    preparedIndexes.Add(i);
+                }
+            }
+
+            var sealing = new Task<TumLogEntry>[entries.Count];
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (failures[i] is { } failure)
+                {
+                    sealing[i] = Task.FromException<TumLogEntry>(failure);
+                }
+            }
+
+            if (prepared.Count > 0)
+            {
+                var dispatchedTasks = _sinkDispatcher.DispatchMany(prepared, cancellationToken);
+                for (int k = 0; k < prepared.Count; k++)
+                {
+                    sealing[preparedIndexes[k]] = CompletePreparedAsync(prepared[k], dispatchedTasks[k]);
+                }
             }
 
             return sealing;
@@ -137,6 +158,12 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             var dispatched = await _sinkDispatcher.DispatchAsync(entry, cancellationToken).ConfigureAwait(false);
             entry.DispatchedSinks = dispatched;
 
+            return entry;
+        }
+
+        private static async Task<TumLogEntry> CompletePreparedAsync(TumLogEntry entry, Task<List<StorageSinkType>> dispatchTask)
+        {
+            entry.DispatchedSinks = await dispatchTask.ConfigureAwait(false);
             return entry;
         }
 
@@ -209,15 +236,31 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     if (userDetections.Count > 0) inboundPiiFound = true;
                 }
 
-                if (entry.Attributes != null)
+                if (entry.Attributes != null && entry.Attributes.Count > 0)
                 {
-                    foreach (string key in entry.Attributes.Keys.ToList())
+                    List<(string Key, string Value)>? sanitizedUpdates = null;
+                    foreach (var kvp in entry.Attributes)
                     {
-                        var (sanitizedValue, attributeDetections) = _piiSanitizer.SanitizeText(entry.Attributes[key]);
-                        entry.Attributes[key] = sanitizedValue;
-                        entry.PiiRedactedCount += attributeDetections.Count;
-                        entry.RedactedDetails.AddRange(attributeDetections);
-                        if (attributeDetections.Count > 0) inboundPiiFound = true;
+                        var (sanitizedValue, attributeDetections) = _piiSanitizer.SanitizeText(kvp.Value);
+                        if (attributeDetections.Count > 0 || !ReferenceEquals(sanitizedValue, kvp.Value))
+                        {
+                            sanitizedUpdates ??= new List<(string Key, string Value)>();
+                            sanitizedUpdates.Add((kvp.Key, sanitizedValue));
+                            if (attributeDetections.Count > 0)
+                            {
+                                entry.PiiRedactedCount += attributeDetections.Count;
+                                entry.RedactedDetails.AddRange(attributeDetections);
+                                inboundPiiFound = true;
+                            }
+                        }
+                    }
+
+                    if (sanitizedUpdates != null)
+                    {
+                        foreach (var (key, value) in sanitizedUpdates)
+                        {
+                            entry.Attributes[key] = value;
+                        }
                     }
                 }
             }

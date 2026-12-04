@@ -29,6 +29,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         }
 
         private readonly List<CompiledSigmaRule> _rules = new();
+        private volatile CompiledSigmaRule[] _rulesSnapshot = Array.Empty<CompiledSigmaRule>();
         private readonly object _lock = new();
         private readonly ILogger<SigmaRuleEngine> _logger;
         private readonly SigmaCorrelationEngine _correlations = new();
@@ -86,6 +87,10 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             {
                 int removed = _rules.RemoveAll(r =>
                     string.Equals(r.Rule.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
+                if (removed > 0)
+                {
+                    _rulesSnapshot = _rules.ToArray();
+                }
                 var aliasMap = BuildAliasMapUnderLock();
                 if (_correlations.Remove(trimmedId, aliasMap))
                 {
@@ -171,6 +176,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     lock (_lock)
                     {
                         _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
+                        _rulesSnapshot = _rules.ToArray();
                         _correlations.RefreshSuppression(BuildAliasMapUnderLock());
                     }
                     _logger.LogWarning("Rejected Sigma rule '{Title}' ({Id}) because it contains unmapped fields or invalid condition.", SanitizeForLog(rule.Title), SanitizeForLog(rule.Id));
@@ -183,6 +189,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                     collidesWith = FindIdentifierCollisionUnderLock(rule);
                     _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
                     _rules.Add(new CompiledSigmaRule { Rule = rule, Evaluator = evaluator });
+                    _rulesSnapshot = _rules.ToArray();
                     var aliasMap = BuildAliasMapUnderLock();
                     _correlations.Remove(rule.Id, aliasMap);
                 }
@@ -209,6 +216,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             lock (_lock)
             {
                 _rules.RemoveAll(r => string.Equals(r.Rule.Id, rule.Id, StringComparison.OrdinalIgnoreCase));
+                _rulesSnapshot = _rules.ToArray();
                 var aliasMap = BuildAliasMapUnderLock();
                 var correlation = rule.Correlation!;
                 // A reference may be a rule ID or a name: two spellings of one detection would let a single event (or
@@ -286,25 +294,30 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
         {
             if (entry == null) return Array.Empty<SigmaMatchResult>();
 
-            List<CompiledSigmaRule> candidates;
-            lock (_lock)
-            {
-                // Every enabled rule is tested. A category prefilter guessed from the entry (event name keywords)
-                // silently skipped rules once more than 25 were loaded: a missed detection, not an optimization.
-                // ponytail: linear in rule count; index on a real field (e.g. logsource) if thousands of rules load.
-                candidates = _rules.Where(r => r.Rule.Enabled).ToList();
-            }
+            // Every enabled rule is tested using the lock-free snapshot (rebuilt on register/remove/clear).
+            // A category prefilter guessed from the entry (event name keywords) silently skipped rules once more
+            // than 25 were loaded: a missed detection, not an optimization.
+            // ponytail: linear in rule count; index on a real field (e.g. logsource) if thousands of rules load.
+            var candidates = _rulesSnapshot;
 
-            var matchedEntries = new List<(SigmaRule Rule, SigmaMatchResult Match)>();
-            var matchedIdentifiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<(SigmaRule Rule, SigmaMatchResult Match)>? matchedEntries = null;
+            HashSet<string>? matchedIdentifiers = null;
             var aliasMap = _aliasMap;
-            for (int i = 0; i < candidates.Count; i++)
+            for (int i = 0; i < candidates.Length; i++)
             {
                 var item = candidates[i];
+                if (!item.Rule.Enabled)
+                {
+                    continue;
+                }
+
                 try
                 {
                     if (item.Evaluator(entry))
                     {
+                        matchedEntries ??= new List<(SigmaRule Rule, SigmaMatchResult Match)>();
+                        matchedIdentifiers ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
                         matchedIdentifiers.Add(item.Rule.Id);
                         // Only a name that resolves to this rule counts; a shadowed or ambiguous name must not feed another rule's correlation.
                         if (!string.IsNullOrWhiteSpace(item.Rule.Name) &&
@@ -332,8 +345,14 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
                 }
             }
 
+            // No base rule matched: correlation rules only observe events matching a referenced base rule.
+            if (matchedEntries == null)
+            {
+                return Array.Empty<SigmaMatchResult>();
+            }
+
             // Capture suppression & correlation state from a single atomic snapshot so concurrent removal or toggle cannot desync base matches.
-            var correlated = _correlations.Process(entry, matchedIdentifiers, out var suppressedSnapshot);
+            var correlated = _correlations.Process(entry, matchedIdentifiers!, out var suppressedSnapshot);
             if (correlated.Count == 0 && suppressedSnapshot.Ids.Count == 0 && suppressedSnapshot.Aliases.Count == 0)
             {
                 return matchedEntries.Select(x => x.Match).ToList();
@@ -352,6 +371,7 @@ namespace Tum.Trust.Security.Infrastructure.Sigma
             lock (_lock)
             {
                 _rules.Clear();
+                _rulesSnapshot = Array.Empty<CompiledSigmaRule>();
                 _correlations.Clear();
             }
         }

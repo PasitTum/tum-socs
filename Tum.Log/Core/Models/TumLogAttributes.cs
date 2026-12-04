@@ -51,6 +51,30 @@ namespace Tum.Trust.Security.Core.Models.Logging
                 return null;
             }
 
+            // Fast path when the input cannot exceed MaxCount: skip SortedDictionary (sorting only affects eviction).
+            if (source is ICollection<KeyValuePair<string, string>> collection && collection.Count <= MaxCount)
+            {
+                if (collection.Count == 0)
+                {
+                    return null;
+                }
+
+                var fast = new Dictionary<string, string>(collection.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var (key, value) in collection)
+                {
+                    string? k = key?.Trim();
+                    if (string.IsNullOrEmpty(k) || k.Length > MaxKeyLength || !IsValidKey(k) || string.IsNullOrWhiteSpace(value) || fast.ContainsKey(k))
+                    {
+                        continue;
+                    }
+
+                    k = CanonicalKey(k);
+                    fast[k] = value.Length > MaxValueLength ? value[..MaxValueLength] : value;
+                }
+
+                return fast.Count == 0 ? null : fast;
+            }
+
             var result = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (key, value) in source)
             {
