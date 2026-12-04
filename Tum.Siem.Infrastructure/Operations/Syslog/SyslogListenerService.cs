@@ -53,7 +53,7 @@ public sealed class SyslogListenerService : BackgroundService
     private readonly ConcurrentDictionary<Guid, Task> _connections = new();
     private readonly CancellationTokenSource _drainCts = new();
 
-    private readonly List<UdpClient> _udpSockets = new();
+    private UdpClient? _udp;
     private TcpListener? _tcp;
     private TcpListener? _tls;
     private X509Certificate2? _tlsCertificate;
@@ -182,15 +182,13 @@ public sealed class SyslogListenerService : BackgroundService
 
         if (_options.UdpPort is { } udpPort)
         {
-            BindUdpSockets(address, udpPort);
-            var primary = _udpSockets[0];
-            int actualRcvBuf = primary.Client.ReceiveBufferSize;
+            _udp = new UdpClient(new IPEndPoint(address, udpPort));
+            _udp.Client.ReceiveBufferSize = UdpReceiveBufferBytes;
+            int actualRcvBuf = _udp.Client.ReceiveBufferSize;
             // Linux doubles SO_RCVBUF in getsockopt() for kernel bookkeeping overhead (2 * min(requested, rmem_max)).
             int effectiveRcvBuf = OperatingSystem.IsLinux() ? actualRcvBuf / 2 : actualRcvBuf;
-            UdpEndpoint = (IPEndPoint)primary.Client.LocalEndPoint!;
-            _logger.LogInformation(
-                "Syslog UDP listener bound to {Endpoint} ({Readers} reader(s), SO_RCVBUF={ReceiveBufferBytes} bytes).",
-                UdpEndpoint, _udpSockets.Count, actualRcvBuf);
+            UdpEndpoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
+            _logger.LogInformation("Syslog UDP listener bound to {Endpoint} (SO_RCVBUF={ReceiveBufferBytes} bytes).", UdpEndpoint, actualRcvBuf);
             if (effectiveRcvBuf < UdpReceiveBufferBytes)
             {
                 _logger.LogWarning(
@@ -237,14 +235,10 @@ public sealed class SyslogListenerService : BackgroundService
         var consumer = ConsumeAsync(_drainCts.Token);
         try
         {
-            var tasks = new List<Task>(_udpSockets.Count + 2);
-            for (int i = 0; i < _udpSockets.Count; i++)
-            {
-                tasks.Add(ReceiveUdpAsync(_udpSockets[i], i, stoppingToken));
-            }
-            tasks.Add(AcceptTcpAsync(_tcp, null, stoppingToken));
-            tasks.Add(AcceptTcpAsync(_tls, _tlsContext, stoppingToken));
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            await Task.WhenAll(
+                ReceiveUdpAsync(stoppingToken),
+                AcceptTcpAsync(_tcp, null, stoppingToken),
+                AcceptTcpAsync(_tls, _tlsContext, stoppingToken)).ConfigureAwait(false);
         }
         finally
         {
@@ -292,10 +286,7 @@ public sealed class SyslogListenerService : BackgroundService
         // Cancel first: ReceiveAsync/AcceptSocketAsync/ReadAsync all observe the stopping token, so the
         // loops exit through cancellation rather than racing a closed socket. Release the ports afterwards.
         await base.StopAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var udp in _udpSockets)
-        {
-            udp.Dispose();
-        }
+        _udp?.Dispose();
         _tcp?.Stop();
         _tls?.Stop();
     }
@@ -303,10 +294,7 @@ public sealed class SyslogListenerService : BackgroundService
     public override void Dispose()
     {
         _drainCts.Dispose();
-        foreach (var udp in _udpSockets)
-        {
-            udp.Dispose();
-        }
+        _udp?.Dispose();
         _tcp?.Stop();
         _tls?.Stop();
         _tlsCertificate?.Dispose();
@@ -321,62 +309,17 @@ public sealed class SyslogListenerService : BackgroundService
         base.Dispose();
     }
 
-    private void BindUdpSockets(IPAddress address, int udpPort)
+    private Task ReceiveUdpAsync(CancellationToken stoppingToken)
     {
-        int desiredReaders = OperatingSystem.IsLinux() && udpPort > 0
-            ? Math.Clamp(Environment.ProcessorCount, 2, 4)
-            : 1;
-
-        if (desiredReaders > 1)
+        if (_udp == null)
         {
-            try
-            {
-                for (int i = 0; i < desiredReaders; i++)
-                {
-                    _udpSockets.Add(BindSingleUdpSocket(address, udpPort, reusePort: true));
-                }
-
-                return;
-            }
-            catch (SocketException)
-            {
-                foreach (var udp in _udpSockets)
-                {
-                    udp.Dispose();
-                }
-
-                _udpSockets.Clear();
-            }
+            return Task.CompletedTask;
         }
 
-        _udpSockets.Add(BindSingleUdpSocket(address, udpPort, reusePort: false));
-    }
-
-    // Linux <asm-generic/socket.h> SOL_SOCKET = 1, SO_REUSEPORT = 15 (not exposed on .NET 8 SocketOptionName).
-    private const int LinuxSolSocket = 1;
-    private const int LinuxSoReusePort = 15;
-
-    private static UdpClient BindSingleUdpSocket(IPAddress address, int udpPort, bool reusePort)
-    {
-        var udp = new UdpClient(address.AddressFamily);
-        if (reusePort && OperatingSystem.IsLinux())
-        {
-            Span<byte> enable = stackalloc byte[sizeof(int)];
-            BitConverter.TryWriteBytes(enable, 1);
-            udp.Client.SetRawSocketOption(LinuxSolSocket, LinuxSoReusePort, enable);
-        }
-
-        udp.Client.Bind(new IPEndPoint(address, udpPort));
-        udp.Client.ReceiveBufferSize = UdpReceiveBufferBytes;
-        return udp;
-    }
-
-    private Task ReceiveUdpAsync(UdpClient udp, int readerIndex, CancellationToken stoppingToken)
-    {
         // Dedicated OS thread + reusable SocketAddress so ThreadPool contention and per-packet IPEndPoint/IPAddress
         // allocations cannot stall kernel UDP draining during bursts after idle.
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var socket = udp.Client;
+        var socket = _udp.Client;
         var thread = new Thread(() =>
         {
             try
@@ -478,7 +421,7 @@ public sealed class SyslogListenerService : BackgroundService
         })
         {
             IsBackground = true,
-            Name = $"tum-syslog-udp-rx-{readerIndex}",
+            Name = "tum-syslog-udp-rx",
             Priority = ThreadPriority.AboveNormal
         };
 
