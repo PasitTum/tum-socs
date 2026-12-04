@@ -56,6 +56,8 @@ public sealed class WebAuditService : IWebAuditService
     private readonly List<WebAuditEventRecord> _records = new();
     private string _lastHashSha256 = GenesisHash;
     private bool _hashChainValid = true;
+    private readonly List<(byte[] Line, TaskCompletionSource Durable)> _pendingLines = new();
+    private bool _flushing;
 
     public WebAuditService(
         IOptions<SiemServerOptions> options,
@@ -95,6 +97,8 @@ public sealed class WebAuditService : IWebAuditService
         bool shouldMirrorToWorm = ShouldMirrorToWorm(entry);
 
         WebAuditEventRecord chained;
+        TaskCompletionSource durable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool writer;
         lock (_lock)
         {
             string prevHash = _lastHashSha256;
@@ -118,7 +122,9 @@ public sealed class WebAuditService : IWebAuditService
             string integrityHash = ComputeRecordHash(unsigned);
             chained = unsigned with { IntegrityHashSha256 = integrityHash };
 
-            AppendJsonLineNoLock(chained);
+            _pendingLines.Add((SerializeLine(chained), durable));
+            writer = !_flushing;
+            _flushing = true;
             _lastHashSha256 = integrityHash;
             _records.Add(chained);
             if (_records.Count > MaxInMemoryCache)
@@ -126,6 +132,13 @@ public sealed class WebAuditService : IWebAuditService
                 _records.RemoveRange(0, _records.Count - MaxInMemoryCache);
             }
         }
+
+        if (writer)
+        {
+            WritePendingLines();
+        }
+
+        await durable.Task.ConfigureAwait(false);   // on disk before the request completes, as before
 
         if (shouldMirrorToWorm && _wormStorage != null)
         {
@@ -392,13 +405,63 @@ public sealed class WebAuditService : IWebAuditService
         }
     }
 
-    private void AppendJsonLineNoLock(WebAuditEventRecord record)
+    private static byte[] SerializeLine(WebAuditEventRecord record)
+        => Encoding.UTF8.GetBytes(AotJson.Serialize(record, JsonLineOptions) + "\n");
+
+    /// <summary>
+    /// Group commit (TS-124): every API request is audited, and one fsync per request under the lock capped the whole API
+    /// at the disk's fsync rate. One caller at a time writes every line queued so far, in chain order, with a single fsync;
+    /// each caller still waits for its own line to be on disk.
+    /// </summary>
+    private void WritePendingLines()
     {
-        string json = AotJson.Serialize(record, JsonLineOptions);
-        byte[] bytes = Encoding.UTF8.GetBytes(json + "\n");
-        using var fs = new FileStream(_auditFilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
-        fs.Write(bytes, 0, bytes.Length);
-        fs.Flush(flushToDisk: true);
+        while (true)
+        {
+            List<(byte[] Line, TaskCompletionSource Durable)> batch;
+            lock (_lock)
+            {
+                if (_pendingLines.Count == 0)
+                {
+                    _flushing = false;
+                    return;
+                }
+
+                batch = new List<(byte[] Line, TaskCompletionSource Durable)>(_pendingLines);
+                _pendingLines.Clear();
+            }
+
+            try
+            {
+                using (var fs = new FileStream(_auditFilePath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                {
+                    foreach (var (line, _) in batch)
+                    {
+                        fs.Write(line, 0, line.Length);
+                    }
+
+                    fs.Flush(flushToDisk: true);
+                }
+
+                foreach (var (_, done) in batch)
+                {
+                    done.SetResult();
+                }
+            }
+            catch (Exception ex)
+            {
+                // The in-memory chain already links these records, so the file no longer matches it: say so.
+                lock (_lock)
+                {
+                    _hashChainValid = false;
+                }
+
+                _logger.LogError(ex, "Failed writing {Count} web audit records to '{Path}'.", batch.Count, _auditFilePath);
+                foreach (var (_, done) in batch)
+                {
+                    done.SetException(ex);
+                }
+            }
+        }
     }
 
     private string SanitizeText(string input)
