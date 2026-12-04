@@ -65,12 +65,16 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 return result;
             }
 
-            // Which of them does the columnar store already hold (on another page)? Ask by id, in the same range.
+            // Which of them does the columnar store already hold (on another page)? Ask by id, within the candidates' own
+            // time span (a few seconds of the tail, ±1 ms for millisecond rounding) rather than the whole request range:
+            // ClickHouse then reads only the granules of that span instead of scanning the full window again (TS-124).
+            var oldest = candidates.Min(e => e.TimestampUtc).AddMilliseconds(-1);
+            var newest = candidates.Max(e => e.TimestampUtc).AddMilliseconds(1);
             var held = await _columnar.QueryAsync(new EventQueryRequest
             {
                 Query = string.Join(" OR ", candidates.Select(e => "logid:" + e.LogId)),
-                FromUtc = request.FromUtc,
-                ToUtc = request.ToUtc,
+                FromUtc = request.FromUtc is { } from && from > oldest ? from : oldest,
+                ToUtc = request.ToUtc is { } to && to < newest ? to : newest,
                 Limit = candidates.Count,
                 Offset = 0
             }, cancellationToken).ConfigureAwait(false);

@@ -115,7 +115,9 @@ public sealed class LogsController : ControllerBase
         request ??= new QueryLogsRequest();
 
         // Always bounded on both ends: default end is now, default start is one window before the end.
-        DateTimeOffset to = (request.ToUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();   // one time basis for checks and maths
+        // Default end: now, rounded up to the whole second, so consoles polling the same view in the same second send the
+        // identical query and share one ClickHouse round trip (TS-124). An explicit toUtc is used as given.
+        DateTimeOffset to = (request.ToUtc ?? CeilingToSecond(DateTimeOffset.UtcNow)).ToUniversalTime();   // one time basis for checks and maths
         if (request.FromUtc is null && to - DateTimeOffset.MinValue < DefaultQueryWindow)
         {
             return InvalidTimeRange("toUtc is too early to apply the default search window; pass fromUtc.");
@@ -139,6 +141,9 @@ public sealed class LogsController : ControllerBase
         var result = await _queryStore.QueryAsync(queryRequest, cancellationToken);
         return Ok(result);
     }
+
+    private static DateTimeOffset CeilingToSecond(DateTimeOffset value)
+        => new(value.UtcTicks + (TimeSpan.TicksPerSecond - value.UtcTicks % TimeSpan.TicksPerSecond) % TimeSpan.TicksPerSecond, TimeSpan.Zero);
 
     private BadRequestObjectResult InvalidTimeRange(string detail) => BadRequest(new ProblemDetails
     {
