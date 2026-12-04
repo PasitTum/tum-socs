@@ -1,6 +1,6 @@
 # TUMLog: System Requirement Specification (SRS)
 **Document Reference:** TUM-LOG-SRS-2026-V1.0  
-**Classification:** **COMMERCIAL / CLIENT-FACING WITH NDA (เปิดเผยแก่ลูกค้าภายใต้สัญญา NDA)**  
+**Classification:** **Public SDK Technical Reference (Apache License 2.0)**  
 **Target Audience:** Enterprise Software Architects, Lead Security Engineers, DevSecOps Leads  
 **Product:** TUMLog — Sovereign Application Compliance & Threat Defense Mesh (*Powered by TUM*)  
 **Version:** 1.0.0  

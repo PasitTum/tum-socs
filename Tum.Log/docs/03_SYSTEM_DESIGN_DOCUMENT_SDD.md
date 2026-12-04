@@ -1,6 +1,6 @@
 # TUMLog: System Design Document (SDD)
 **Document Reference:** TUM-LOG-SDD-2026-V1.0  
-**Classification:** **CONFIDENTIAL / INTERNAL & ENTERPRISE ARCHITECTURE REVIEW (เอกสารลับภายใน / การประเมินสถาปัตยกรรมระดับองค์กร)**  
+**Classification:** **Public SDK Architecture Reference (Apache License 2.0)**  
 **Target Audience:** Chief Technology Officer (CTO), Principal Engineers, Enterprise Solution Architects  
 **Product:** TUMLog — Sovereign Application Compliance & Threat Defense Mesh (*Powered by TUM*)  
 **Version:** 1.0.0  
