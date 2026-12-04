@@ -54,3 +54,8 @@ tests/staging-e2e/evidence/
 qa-evidence/
 **/__pycache__/
 *.pyc
+
+# Internal / commercial / confidential documentation (keep in private repo TUMOhm/tum-socs-internal)
+docs/internal/
+**/*.private.md
+**/*.confidential.md
