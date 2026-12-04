@@ -43,6 +43,18 @@ using Xunit;
 
 namespace Tum.Trust.Security.Tests
 {
+    /// <summary>A real-time UDP throughput test: reported as skipped unless TUM_TEST_SYSLOG_PERF=1.</summary>
+    public sealed class SyslogPerfFactAttribute : FactAttribute
+    {
+        public SyslogPerfFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("TUM_TEST_SYSLOG_PERF") != "1")
+            {
+                Skip = "Sustained 5,000 EPS UDP perf test: set TUM_TEST_SYSLOG_PERF=1 and run in isolation to avoid kernel UDP buffer contention from parallel tests.";
+            }
+        }
+    }
+
     public class SyslogFrameReaderTests
     {
         private const int Max = 1024;
@@ -1134,66 +1146,73 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Syslog_Real_Pipeline_Ingests_Batch_With_Zero_Drops_And_Intact_Worm_Chain()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ts123_real_tcp_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var (service, ledger, _) = CreateRealPipelineService(tempDir, o =>
+                {
+                    o.BindAddress = "127.0.0.1";
+                    o.UdpPort = null;
+                    o.TcpPort = 0;
+                });
+
+                const int totalMessages = 500;
+                await service.StartAsync(CancellationToken.None);
+                try
+                {
+                    using (var tcp = new TcpClient())
+                    {
+                        await tcp.ConnectAsync(service.TcpEndpoint!);
+                        var sb = new StringBuilder(totalMessages * 80);
+                        for (int i = 0; i < totalMessages; i++)
+                        {
+                            sb.Append($"<134>1 2026-12-04T12:00:00Z qa-host app 1001 - - TS123_DETERMINISTIC seq={i}\n");
+                        }
+
+                        await tcp.GetStream().WriteAsync(Encoding.UTF8.GetBytes(sb.ToString()));
+                    }
+
+                    var deadline = DateTime.UtcNow.AddSeconds(15);
+                    while (service.IngestedMessages < totalMessages && DateTime.UtcNow < deadline)
+                    {
+                        await Task.Delay(20);
+                    }
+                }
+                finally
+                {
+                    await service.StopAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(0, service.DroppedMessages);
+                Assert.Equal(0, service.AbortedOnShutdown);
+                Assert.Equal(totalMessages, service.IngestedMessages);
+                Assert.Equal(totalMessages, ledger.TotalEntryCount);
+                Assert.True(await ledger.VerifyChainIntegrityAsync());
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [SyslogPerfFact]
+        [Trait("Category", "SyslogPerf")]
         public async Task Sustained_Udp_5000_Eps_Ingests_With_Zero_Queue_Drops_And_Intact_Worm_Chain()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "ts123_udp_5k_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
             try
             {
-                var tumOptions = new TumLogOptions
+                var (service, ledger, pipeline) = CreateRealPipelineService(tempDir, o =>
                 {
-                    StorageDirectory = tempDir,
-                    EnableAutoPiiMasking = true,
-                    EnableThreatDetection = true,
-                    EnableMerkleChaining = true,
-                    Environment = "Production",
-                    ApplicationName = "TUM-OpenSIEM-Core"
-                };
-                var siemOptions = Options.Create(new SiemServerOptions
-                {
-                    StorageDirectory = tempDir,
-                    RulesDirectory = FindRulesDirectory() ?? "nonexistent_rules",
-                    EnableAutoPiiMasking = true,
-                    EnableThreatDetection = true,
-                    EnableMerkleChaining = true,
-                    AlertRiskThreshold = 70.0
+                    o.BindAddress = "127.0.0.1";
+                    o.UdpPort = 0;
                 });
 
-                var pii = new TumPiiSanitizer(tumOptions);
-                var threat = new TumThreatDetector(tumOptions);
-                var outbound = new OutboundLeakDetector(pii, tumOptions);
-                var ledger = new TamperProofLogChain(tumOptions);
-                var dispatcher = new LogSinkDispatcher(tumOptions, ledger);
-                var engine = new TumLogEngine(pii, threat, outbound, ledger, dispatcher, new EndpointRegistry(), tumOptions);
-
-                var sigma = new SigmaRuleEngine();
-                var ruleLoader = new SigmaRuleLoaderService(sigma, siemOptions, NullLogger<SigmaRuleLoaderService>.Instance);
-                ruleLoader.LoadAllRules();
-
-                var pipeline = new EventIngestionPipeline(
-                    engine,
-                    sigma,
-                    new DynamicRiskEngine(),
-                    new ThreatAnalyticsEngine(ledger, sigma, options: tumOptions),
-                    new NoopAlertDispatcher(),
-                    siemOptions,
-                    NullLogger<EventIngestionPipeline>.Instance,
-                    new SmartSamplingGovernor(),
-                    new IdentityRiskScorer(),
-                    new BehavioralAnalyzer(lineage: new ProcessLineageTracker()),
-                    new CanaryTokenService(siemOptions, NullLogger<CanaryTokenService>.Instance),
-                    piiSanitizer: pii);
-
-                var services = new ServiceCollection();
-                services.AddScoped<IEventIngestionPipeline>(_ => pipeline);
-                var provider = services.BuildServiceProvider();
-
                 var decoder = LogDecoderPipeline.CreateDefault();
-                var service = new SyslogListenerService(
-                    Options.Create(new SyslogListenerOptions { BindAddress = "127.0.0.1", UdpPort = 0 }),
-                    provider.GetRequiredService<IServiceScopeFactory>(),
-                    decoder,
-                    NullLogger<SyslogListenerService>.Instance);
 
                 // Warm up JIT before measuring sustained 5,000 EPS over 5 s.
                 await pipeline.IngestBatchAsync(
@@ -1247,6 +1266,69 @@ namespace Tum.Trust.Security.Tests
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        private static (SyslogListenerService Service, TamperProofLogChain Ledger, EventIngestionPipeline Pipeline) CreateRealPipelineService(
+            string storageDir,
+            Action<SyslogListenerOptions> configure)
+        {
+            var tumOptions = new TumLogOptions
+            {
+                StorageDirectory = storageDir,
+                EnableAutoPiiMasking = true,
+                EnableThreatDetection = true,
+                EnableMerkleChaining = true,
+                Environment = "Production",
+                ApplicationName = "TUM-OpenSIEM-Core"
+            };
+            var siemOptions = Options.Create(new SiemServerOptions
+            {
+                StorageDirectory = storageDir,
+                RulesDirectory = FindRulesDirectory() ?? "nonexistent_rules",
+                EnableAutoPiiMasking = true,
+                EnableThreatDetection = true,
+                EnableMerkleChaining = true,
+                AlertRiskThreshold = 70.0
+            });
+
+            var pii = new TumPiiSanitizer(tumOptions);
+            var threat = new TumThreatDetector(tumOptions);
+            var outbound = new OutboundLeakDetector(pii, tumOptions);
+            var ledger = new TamperProofLogChain(tumOptions);
+            var dispatcher = new LogSinkDispatcher(tumOptions, ledger);
+            var engine = new TumLogEngine(pii, threat, outbound, ledger, dispatcher, new EndpointRegistry(), tumOptions);
+
+            var sigma = new SigmaRuleEngine();
+            var ruleLoader = new SigmaRuleLoaderService(sigma, siemOptions, NullLogger<SigmaRuleLoaderService>.Instance);
+            ruleLoader.LoadAllRules();
+
+            var pipeline = new EventIngestionPipeline(
+                engine,
+                sigma,
+                new DynamicRiskEngine(),
+                new ThreatAnalyticsEngine(ledger, sigma, options: tumOptions),
+                new NoopAlertDispatcher(),
+                siemOptions,
+                NullLogger<EventIngestionPipeline>.Instance,
+                new SmartSamplingGovernor(),
+                new IdentityRiskScorer(),
+                new BehavioralAnalyzer(lineage: new ProcessLineageTracker()),
+                new CanaryTokenService(siemOptions, NullLogger<CanaryTokenService>.Instance),
+                piiSanitizer: pii);
+
+            var services = new ServiceCollection();
+            services.AddScoped<IEventIngestionPipeline>(_ => pipeline);
+            var provider = services.BuildServiceProvider();
+
+            var options = new SyslogListenerOptions();
+            configure(options);
+            var service = new SyslogListenerService(
+                Options.Create(options),
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                LogDecoderPipeline.CreateDefault(),
+                NullLogger<SyslogListenerService>.Instance);
+
+            return (service, ledger, pipeline);
         }
 
         private static string? FindRulesDirectory()
