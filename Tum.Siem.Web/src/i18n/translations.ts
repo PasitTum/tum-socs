@@ -157,8 +157,8 @@ export const translations = {
     complianceNote: 'รองรับการตรวจสอบสิทธิ์และบันทึกเหตุการณ์ตาม พ.ร.บ.คอมพิวเตอร์ฯ ม.26',
 
     // Dataset Manager Modal
-    datasetModalTitle: 'คลังชุดข้อมูลภัยคุกคามจริง & การเตรียมขึ้น Production',
-    datasetModalDesc: 'นำเข้า Log จริงจากการเจาะระบบในโลกไซเบอร์เพื่อทดสอบ หรือล้างข้อมูลทั้งหมดคืนสู่สถานะ Genesis สะอาด 100%',
+    datasetModalTitle: 'คลังชุดข้อมูลภัยคุกคามจริง',
+    datasetModalDesc: 'นำเข้า Log จริงจากการเจาะระบบในโลกไซเบอร์เพื่อทดสอบหรือสาธิต ข้อมูลที่นำเข้าจะถูกบันทึกลง WORM ledger และลบออกไม่ได้',
     btnLoadDataset: 'นำเข้าข้อมูลนี้',
     btnLoadingDataset: 'กำลังนำเข้า...',
     records: 'รายการ',
@@ -315,8 +315,8 @@ export const translations = {
     complianceNote: 'Role-Based Access & Thai CCA Sec 26 Audit Logging',
 
     // Dataset Manager Modal
-    datasetModalTitle: 'Authentic Threat Datasets & Production Cleanup Suite',
-    datasetModalDesc: 'Ingest authentic real-world cyber attack logs for demonstration, or execute complete wipe to clean Genesis state for customer delivery.',
+    datasetModalTitle: 'Authentic Threat Datasets',
+    datasetModalDesc: 'Ingest authentic real-world cyber attack logs for testing or demonstration. Ingested events are sealed in the WORM ledger and cannot be deleted.',
     btnLoadDataset: 'Ingest Dataset',
     btnLoadingDataset: 'Ingesting...',
     records: 'records',
