@@ -352,7 +352,8 @@ public sealed class SyslogListenerService : BackgroundService
         _udpSockets.Add(BindSingleUdpSocket(address, udpPort, reusePort: false));
     }
 
-    // Linux <asm-generic/socket.h> SO_REUSEPORT = 15 (not exposed on .NET 8 SocketOptionName).
+    // Linux <asm-generic/socket.h> SOL_SOCKET = 1, SO_REUSEPORT = 15 (not exposed on .NET 8 SocketOptionName).
+    private const int LinuxSolSocket = 1;
     private const int LinuxSoReusePort = 15;
 
     private static UdpClient BindSingleUdpSocket(IPAddress address, int udpPort, bool reusePort)
@@ -360,7 +361,9 @@ public sealed class SyslogListenerService : BackgroundService
         var udp = new UdpClient(address.AddressFamily);
         if (reusePort && OperatingSystem.IsLinux())
         {
-            udp.Client.SetSocketOption(SocketOptionLevel.Socket, (SocketOptionName)LinuxSoReusePort, 1);
+            Span<byte> enable = stackalloc byte[sizeof(int)];
+            BitConverter.TryWriteBytes(enable, 1);
+            udp.Client.SetRawSocketOption(LinuxSolSocket, LinuxSoReusePort, enable);
         }
 
         udp.Client.Bind(new IPEndPoint(address, udpPort));
