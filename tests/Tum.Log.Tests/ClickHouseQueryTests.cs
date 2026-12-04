@@ -184,7 +184,7 @@ namespace Tum.Trust.Security.Tests
                 " AND category = {r_category:String}";
             Assert.Equal($"SELECT count() FROM siem.events FINAL WHERE {expectedWhere} FORMAT TabSeparated", countSql);
             Assert.StartsWith("SELECT log_id, timestamp,", rowsSql);
-            Assert.EndsWith($" FROM siem.events FINAL WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
+            Assert.EndsWith($" FROM siem.events WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 1 BY timestamp, log_id LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
 
             string decoded = Uri.UnescapeDataString(rowsUrl);
             Assert.StartsWith("http://clickhouse:8123/?readonly=1&cancel_http_readonly_queries_on_client_close=1&", decoded);

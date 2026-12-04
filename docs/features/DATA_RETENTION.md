@@ -18,7 +18,7 @@
 ## 2. Historical Query Pushdown (`ILogQueryStore`)
 
 - When `Siem:Storage:ClickHouse:Endpoint` is configured, `LogsController` routes queries (`Lucene`-style AST parsed by `EventQueryParser` and translated by `ClickHouseQueryTranslator`) directly to ClickHouse via `ClickHouseSinkAdapter`.
-- All count and page SQL statements append **`FINAL`** (`FROM db.table FINAL WHERE ...`) to deduplicate unmerged `ReplacingMergeTree` replay rows.
+- Unmerged `ReplacingMergeTree` replay rows are deduplicated at read time: the count uses **`FINAL`** (`SELECT count() FROM db.table FINAL WHERE ...`), and the page uses **`LIMIT 1 BY timestamp, log_id`** (a replayed row is an identical ledger copy, so the page is the same, but ClickHouse reads in sort-key order instead of merging the whole window).
 - Parses ClickHouse `simple`, `iso`, and `unix_timestamp` output formats fail-closed (`LogStoreUnavailableException` -> `HTTP 503`).
 - When ClickHouse is not configured, `InMemoryRecentLogQueryStore` serves queries from the bounded recent ledger window (`RecentEntryCacheSize`).
 
