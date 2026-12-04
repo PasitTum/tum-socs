@@ -30,9 +30,10 @@ public sealed class SyslogListenerOptions
 
     /// <summary>
     /// Messages buffered between the network and the ingestion pipeline. When full, UDP messages are
-    /// dropped and counted; TCP senders are slowed down (backpressure).
+    /// dropped and counted; TCP senders are slowed down (backpressure). 50,000 is ~10 s at 5k EPS, enough to ride out an
+    /// fsync stall without dropping (TS-123).
     /// </summary>
-    public int QueueCapacity { get; set; } = 10_000;
+    public int QueueCapacity { get; set; } = 50_000;
 
     /// <summary>
     /// Multi-tenancy: messages from a sender inside <see cref="SyslogTenantSource.Cidr"/> belong to that tenant (most

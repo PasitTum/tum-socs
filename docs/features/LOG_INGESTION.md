@@ -28,7 +28,7 @@
 
 ## 3. Syslog Receiver Backpressure & Shutdown Semantics
 
-- Bounded `Channel<SyslogMessage>` (`QueueCapacity = 10,000` default, single reader, `BoundedChannelFullMode.Wait`).
+- Bounded `Channel<SyslogMessage>` (`QueueCapacity = 50,000` default, batches of up to 500 per group commit, single reader, `BoundedChannelFullMode.Wait`).
 - **UDP:** Drops datagrams if oversized (`> 32 KB`) or queue is full (`DroppedMessages` counter incremented).
 - **TCP:** Caps concurrent senders (`MaxTcpConnections = 256`), enforces idle timeout (`TcpIdleTimeoutSeconds = 300`), closes malformed/oversized streams immediately, and backpressures slow consumers through channel writes.
 - **Shutdown:** Drains already-queued frames under a bounded `5s` timeout (`ShutdownDrainTimeout`) so stalled storage cannot hang process termination indefinitely.

@@ -31,7 +31,11 @@ namespace Tum.Siem.Infrastructure.Operations.Syslog;
 /// </summary>
 public sealed class SyslogListenerService : BackgroundService
 {
-    private const int IngestBatchSize = 100;
+    // Up to LogsController.MaxBatchSize: the consumer takes whatever is queued, so a backlog seals in fewer, larger group
+    // commits (one fsync each) instead of falling further behind. A 100 cap lost ~8.5% of UDP at 5k EPS (TS-123).
+    private const int IngestBatchSize = 500;
+    // ponytail: fixed; the kernel caps it at net.core.rmem_max, raise that on the host for bursts beyond this.
+    private const int UdpReceiveBufferBytes = 8 * 1024 * 1024;
     private const string SourceHint = "syslog";
     private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
 
@@ -161,6 +165,7 @@ public sealed class SyslogListenerService : BackgroundService
         if (_options.UdpPort is { } udpPort)
         {
             _udp = new UdpClient(new IPEndPoint(address, udpPort));
+            _udp.Client.ReceiveBufferSize = UdpReceiveBufferBytes;
             UdpEndpoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
             _logger.LogInformation("Syslog UDP listener bound to {Endpoint}.", UdpEndpoint);
         }
