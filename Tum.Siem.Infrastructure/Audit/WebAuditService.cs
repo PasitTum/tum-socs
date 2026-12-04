@@ -56,8 +56,9 @@ public sealed class WebAuditService : IWebAuditService
     private readonly List<WebAuditEventRecord> _records = new();
     private string _lastHashSha256 = GenesisHash;
     private bool _hashChainValid = true;
-    private readonly List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)> _pendingLines = new();
+    private readonly List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource<WebAuditEventRecord> Durable)> _pendingLines = new();
     private bool _flushing;
+    private bool _appendsHalted;
     private string _lastDurableHashSha256 = GenesisHash;   // head of the chain as written to disk
 
     public WebAuditService(
@@ -99,10 +100,15 @@ public sealed class WebAuditService : IWebAuditService
         bool shouldMirrorToWorm = ShouldMirrorToWorm(entry);
 
         WebAuditEventRecord chained;
-        TaskCompletionSource durable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<WebAuditEventRecord> durable = new(TaskCreationOptions.RunContinuationsAsynchronously);
         bool writer;
         lock (_lock)
         {
+            if (_appendsHalted)
+            {
+                throw new IOException("Web audit appends are halted: an earlier write failed and the file could not be restored.");
+            }
+
             string prevHash = _lastHashSha256;
             WebAuditEventRecord unsigned = entry with
             {
@@ -137,7 +143,9 @@ public sealed class WebAuditService : IWebAuditService
             _ = Task.Run(WritePendingLines, CancellationToken.None);
         }
 
-        await durable.Task.ConfigureAwait(false);   // on disk before the request completes, as before
+        // On disk before the request completes, as before. The written record can differ from `chained` only in its
+        // hashes: it is re-chained if an earlier batch failed while it was queued.
+        chained = await durable.Task.ConfigureAwait(false);
 
         if (shouldMirrorToWorm && _wormStorage != null)
         {
@@ -411,14 +419,19 @@ public sealed class WebAuditService : IWebAuditService
     /// Group commit (TS-124): every API request is audited, and one fsync per request under the lock capped the whole API
     /// at the disk's fsync rate. A single background writer drains every line queued so far, in chain order, with one
     /// fsync; each caller still waits for its own line to be on disk. Records become visible to queries and exports only
-    /// after that. If a write fails, the failed records and everything chained after them are dropped and their callers
-    /// fail, and the chain continues from the last record on disk, so nothing ever links to a record that was not written.
+    /// after that.
+    /// <para>
+    /// If a write fails, the file is cut back to its length before that batch, so its tail is again the last record on
+    /// disk (a torn line cannot stay behind). The failed batch's callers fail, as a failed append always did; records
+    /// queued behind it were never attempted, so they are re-chained from the last record on disk and written next. If the
+    /// file cannot be restored, appends stop and the chain is reported invalid rather than appending after unknown bytes.
+    /// </para>
     /// </summary>
     private void WritePendingLines()
     {
         while (true)
         {
-            List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)> batch;
+            List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource<WebAuditEventRecord> Durable)> batch;
             lock (_lock)
             {
                 if (_pendingLines.Count == 0)
@@ -427,14 +440,16 @@ public sealed class WebAuditService : IWebAuditService
                     return;
                 }
 
-                batch = new List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)>(_pendingLines);
+                batch = new List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource<WebAuditEventRecord> Durable)>(_pendingLines);
                 _pendingLines.Clear();
             }
 
+            long lengthBefore = -1;
             try
             {
                 using (var fs = new FileStream(_auditFilePath, FileMode.Append, FileAccess.Write, FileShare.Read))
                 {
+                    lengthBefore = fs.Length;
                     foreach (var (_, line, _) in batch)
                     {
                         fs.Write(line, 0, line.Length);
@@ -445,17 +460,37 @@ public sealed class WebAuditService : IWebAuditService
             }
             catch (Exception ex)
             {
-                List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)> chainedAfter;
+                bool restored = lengthBefore < 0 || TryTruncate(lengthBefore);
                 lock (_lock)
                 {
-                    chainedAfter = new List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource Durable)>(_pendingLines);
-                    _pendingLines.Clear();
-                    _lastHashSha256 = _lastDurableHashSha256;
+                    if (restored)
+                    {
+                        string head = _lastDurableHashSha256;
+                        for (int i = 0; i < _pendingLines.Count; i++)
+                        {
+                            var (record, _, done) = _pendingLines[i];
+                            var relinked = record with { PreviousHashSha256 = head, IntegrityHashSha256 = string.Empty };
+                            relinked = relinked with { IntegrityHashSha256 = ComputeRecordHash(relinked) };
+                            _pendingLines[i] = (relinked, SerializeLine(relinked), done);
+                            head = relinked.IntegrityHashSha256;
+                        }
+
+                        _lastHashSha256 = head;
+                    }
+                    else
+                    {
+                        _appendsHalted = true;
+                        _hashChainValid = false;
+                        batch.AddRange(_pendingLines);
+                        _pendingLines.Clear();
+                    }
                 }
 
-                _logger.LogError(ex, "Failed writing {Count} web audit records to '{Path}'; {Dropped} records chained after them were dropped too.",
-                    batch.Count, _auditFilePath, chainedAfter.Count);
-                foreach (var (_, _, done) in batch.Concat(chainedAfter))
+                _logger.LogError(ex, restored
+                    ? "Failed writing {Count} web audit records to '{Path}'; the file was restored and later records re-chained."
+                    : "Failed writing {Count} web audit records to '{Path}' and could not restore it; audit appends are halted.",
+                    batch.Count, _auditFilePath);
+                foreach (var (_, _, done) in batch)
                 {
                     done.SetException(ex);
                 }
@@ -473,10 +508,27 @@ public sealed class WebAuditService : IWebAuditService
                 }
             }
 
-            foreach (var (_, _, done) in batch)
+            foreach (var (record, _, done) in batch)
             {
-                done.SetResult();
+                done.SetResult(record);
             }
+        }
+    }
+
+    /// <summary>Cuts the audit file back to <paramref name="length"/> bytes; false if that fails.</summary>
+    private bool TryTruncate(long length)
+    {
+        try
+        {
+            using var fs = new FileStream(_auditFilePath, FileMode.Open, FileAccess.Write, FileShare.Read);
+            fs.SetLength(length);
+            fs.Flush(flushToDisk: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not restore web audit file '{Path}' to {Length} bytes.", _auditFilePath, length);
+            return false;
         }
     }
 

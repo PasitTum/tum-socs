@@ -86,6 +86,22 @@ public sealed class ReplicationTailLogQueryStoreTests
     }
 
     [Fact]
+    public async Task Sub_Millisecond_Ledger_Ticks_Do_Not_Put_An_Entry_Ahead_Of_The_Page()
+    {
+        // ClickHouse keeps milliseconds: "a" (ledger 10.0005 s) and "b" (10.000 s) tie there, and "b" sorts first by id.
+        var b = Event("b", 10);
+        var aInLedger = new TumLogEntry { LogId = "a", EventName = "AUTH.FAILED", TimestampUtc = b.TimestampUtc.AddTicks(5_000) };
+        var aInClickHouse = new TumLogEntry { LogId = "a", EventName = "AUTH.FAILED", TimestampUtc = b.TimestampUtc };
+        var columnar = new Columnar([b, aInClickHouse]);
+        var store = new ReplicationTailLogQueryStore(columnar, LedgerOf(aInLedger, b), Engine);
+
+        var result = await store.QueryAsync(Query(limit: 1));
+
+        Assert.Equal(["b"], result.Items.Select(e => e.LogId).ToArray());   // "a" is on page 2, not pushed onto page 1
+        Assert.Equal(2, result.TotalMatched);                               // and not counted twice
+    }
+
+    [Fact]
     public async Task The_Held_Check_Only_Spans_The_Candidates_Not_The_Whole_Window()
     {
         var onPage = Event("z-page", 1);
