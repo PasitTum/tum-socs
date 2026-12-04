@@ -59,6 +59,8 @@ public sealed class WebAuditService : IWebAuditService
     private readonly List<(WebAuditEventRecord Record, byte[] Line, TaskCompletionSource<WebAuditEventRecord> Durable)> _pendingLines = new();
     private bool _flushing;
     private bool _appendsHalted;
+    private long _haltedAtLength;
+    private bool _chainValidBeforeHalt;
     private string _lastDurableHashSha256 = GenesisHash;   // head of the chain as written to disk
 
     public WebAuditService(
@@ -104,9 +106,17 @@ public sealed class WebAuditService : IWebAuditService
         bool writer;
         lock (_lock)
         {
+            // Halted after a failed write that could not be undone: try the restore again; resume only once it succeeds.
             if (_appendsHalted)
             {
-                throw new IOException("Web audit appends are halted: an earlier write failed and the file could not be restored.");
+                if (!TryTruncate(_haltedAtLength))
+                {
+                    throw new IOException("Web audit appends are halted: an earlier write failed and the file could not be restored.");
+                }
+
+                _appendsHalted = false;
+                _hashChainValid = _chainValidBeforeHalt;   // the file ends at the chain head again; keep any earlier verdict
+                _logger.LogWarning("Web audit file '{Path}' restored to {Length} bytes; appends resumed.", _auditFilePath, _haltedAtLength);
             }
 
             string prevHash = _lastHashSha256;
@@ -445,20 +455,37 @@ public sealed class WebAuditService : IWebAuditService
             }
 
             long lengthBefore = -1;
-            try
+            Exception? failure = null;
+            for (int attempt = 1; attempt <= 2; attempt++)   // one retry: a transient error should not fail a whole batch
             {
-                using (var fs = new FileStream(_auditFilePath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                failure = null;
+                lengthBefore = -1;
+                try
                 {
-                    lengthBefore = fs.Length;
-                    foreach (var (_, line, _) in batch)
+                    using (var fs = new FileStream(_auditFilePath, FileMode.Append, FileAccess.Write, FileShare.Read))
                     {
-                        fs.Write(line, 0, line.Length);
+                        lengthBefore = fs.Length;
+                        foreach (var (_, line, _) in batch)
+                        {
+                            fs.Write(line, 0, line.Length);
+                        }
+
+                        fs.Flush(flushToDisk: true);
                     }
 
-                    fs.Flush(flushToDisk: true);
+                    break;
+                }
+                catch (Exception writeError)
+                {
+                    failure = writeError;
+                    if (lengthBefore >= 0 && !TryTruncate(lengthBefore))
+                    {
+                        break;   // cannot undo it: no retry on top of unknown bytes
+                    }
                 }
             }
-            catch (Exception ex)
+
+            if (failure is { } ex)
             {
                 bool restored = lengthBefore < 0 || TryTruncate(lengthBefore);
                 lock (_lock)
@@ -480,6 +507,8 @@ public sealed class WebAuditService : IWebAuditService
                     else
                     {
                         _appendsHalted = true;
+                        _haltedAtLength = lengthBefore;
+                        _chainValidBeforeHalt = _hashChainValid;
                         _hashChainValid = false;
                         batch.AddRange(_pendingLines);
                         _pendingLines.Clear();
