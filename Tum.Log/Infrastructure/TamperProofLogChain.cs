@@ -529,7 +529,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     _lock.Release();
                 }
 
-                lastPassBytes = await ScanLedgerAsync(cursor, frontier, onEntry, stopOnFirstBreak, cancellationToken).ConfigureAwait(false);
+                lastPassBytes = await ScanLedgerAsync(cursor, frontier, final: false, onEntry, stopOnFirstBreak, cancellationToken).ConfigureAwait(false);
             }
 
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -537,7 +537,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             {
                 if (cursor.Intact || !stopOnFirstBreak)
                 {
-                    await ScanLedgerAsync(cursor, DurableFrontierLocked(), onEntry, stopOnFirstBreak, cancellationToken).ConfigureAwait(false);
+                    await ScanLedgerAsync(cursor, DurableFrontierLocked(), final: true, onEntry, stopOnFirstBreak, cancellationToken).ConfigureAwait(false);
                 }
 
                 underLock?.Invoke();
@@ -563,7 +563,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         {
             public bool Intact = intact;
             public readonly List<string> Files = new();   // files reached so far, in chain order
-            public long Offset;                            // bytes already read from the last of Files
+            public readonly List<long> Consumed = new();   // bytes already read from each of Files
             public string ExpectedPrev = GenesisHash;
             public string RollingMerkle = GenesisHash;
             public long EntryCount;
@@ -574,69 +574,100 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// Streams the ledger from the cursor up to <paramref name="frontier"/>, re-deriving each entry hash, the
         /// previous-hash link and the rolling Merkle root. Memory use is one line at a time regardless of ledger size.
         /// </summary>
+        /// <param name="final">The pass under the lock: reads to the end of every file, an unterminated last record included.</param>
         /// <returns>Bytes read in this pass.</returns>
         private async Task<long> ScanLedgerAsync(
             LedgerScanCursor cursor,
             IReadOnlyList<(string Path, long Length)> frontier,
+            bool final,
             Action<TumLogEntry>? onEntry,
             bool stopOnFirstBreak,
             CancellationToken cancellationToken)
         {
-            // Files are only ever appended to or added: one that vanished, was renamed or got shorter was tampered with.
+            // Files are only ever appended to or added: one that vanished, was renamed or got shorter than what an earlier
+            // pass already read was tampered with. Checked for every file on every pass, the final one included.
+            // ponytail: bytes rewritten in place behind the cursor, at the same length, are not seen by this verify (nor were
+            // they by the old single locked scan once it had read past them); the next verify reads them again and catches it.
             for (int i = 0; i < cursor.Files.Count; i++)
             {
-                if (i >= frontier.Count || !string.Equals(frontier[i].Path, cursor.Files[i], StringComparison.Ordinal))
+                if (i >= frontier.Count
+                    || !string.Equals(frontier[i].Path, cursor.Files[i], StringComparison.Ordinal)
+                    || frontier[i].Length < cursor.Consumed[i])
                 {
                     cursor.Intact = false;
                     return 0;
                 }
             }
 
-            if (cursor.Files.Count > 0 && frontier[cursor.Files.Count - 1].Length < cursor.Offset)
-            {
-                cursor.Intact = false;
-                return 0;
-            }
-
             long read = 0;
-            for (int i = Math.Max(cursor.Files.Count - 1, 0); i < frontier.Count; i++)
+            for (int i = 0; i < frontier.Count; i++)
             {
                 if (i == cursor.Files.Count)
                 {
                     cursor.Files.Add(frontier[i].Path);
-                    cursor.Offset = 0;
+                    cursor.Consumed.Add(0);
                 }
 
-                long from = cursor.Offset;
-                long to = frontier[i].Length;
-                if (to <= from)
-                {
-                    continue;
-                }
+                long from = cursor.Consumed[i];
+                long fileEnd = frontier[i].Length;
 
-                using (var reader = new StreamReader(new LengthLimitedStream(OpenLedgerForRead(frontier[i].Path, from), to - from), Encoding.UTF8))
+                // An unlocked pass reads whole lines only. A record without its newline (a torn write left by a crash) must
+                // not be taken as complete: a later append would make it "record1record2\n", one malformed line, and a
+                // pass split at the frontier would otherwise accept both halves. Leave it for the next pass and stop here,
+                // since reading later files first would put their entries ahead of it in the chain.
+                long to = final ? fileEnd : LastLineEnd(frontier[i].Path, from, fileEnd);
+                if (to > from)
                 {
-                    string? line;
-                    while ((line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)) != null)
+                    using (var reader = new StreamReader(new LengthLimitedStream(OpenLedgerForRead(frontier[i].Path, from), to - from), Encoding.UTF8))
                     {
-                        if (string.IsNullOrWhiteSpace(line))
+                        string? line;
+                        while ((line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)) != null)
                         {
-                            continue;
-                        }
+                            if (string.IsNullOrWhiteSpace(line))
+                            {
+                                continue;
+                            }
 
-                        CheckLine(cursor, line, onEntry);
-                        if (!cursor.Intact && stopOnFirstBreak)
-                        {
-                            return read;
+                            CheckLine(cursor, line, onEntry);
+                            if (!cursor.Intact && stopOnFirstBreak)
+                            {
+                                return read;
+                            }
                         }
                     }
+                    read += to - from;
+                    cursor.Consumed[i] = to;
                 }
 
-                read += to - from;
-                cursor.Offset = to;
+                if (to < fileEnd)
+                {
+                    break;
+                }
             }
 
             return read;
+        }
+
+        /// <summary>The offset just past the last newline in [<paramref name="from"/>, <paramref name="to"/>), or <paramref name="from"/> if there is none.</summary>
+        private static long LastLineEnd(string path, long from, long to)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.RandomAccess);
+            var buffer = new byte[64 * 1024];
+            for (long end = to; end > from;)
+            {
+                int n = (int)Math.Min(buffer.Length, end - from);
+                fs.Seek(end - n, SeekOrigin.Begin);
+                fs.ReadExactly(buffer, 0, n);
+                int at = Array.LastIndexOf(buffer, (byte)'\n', n - 1, n);
+                if (at >= 0)
+                {
+                    return end - n + at + 1;
+                }
+
+                end -= n;
+            }
+
+            return from;
         }
 
         private void CheckLine(LedgerScanCursor cursor, string line, Action<TumLogEntry>? onEntry)

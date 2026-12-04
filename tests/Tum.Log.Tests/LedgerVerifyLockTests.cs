@@ -26,17 +26,18 @@ namespace Tum.Trust.Security.Tests
             }
         }
 
-        /// <summary>Pauses the first ledger read of a verify until the test releases it.</summary>
-        private sealed class PausingChain(TumLogOptions options) : TamperProofLogChain(options)
+        /// <summary>Pauses one ledger read of a verify (by default the first) until the test releases it.</summary>
+        private sealed class PausingChain(TumLogOptions options, Func<string, bool>? pauseOn = null) : TamperProofLogChain(options)
         {
             public readonly TaskCompletionSource ScanStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            private int _opened;
+            private int _paused;
 
             protected override Stream OpenLedgerForRead(string path, long offset)
             {
                 var inner = base.OpenLedgerForRead(path, offset);
-                return Interlocked.Increment(ref _opened) == 1 ? new PausedStream(inner, this) : inner;
+                bool pause = (pauseOn?.Invoke(path) ?? true) && Interlocked.Exchange(ref _paused, 1) == 0;
+                return pause ? new PausedStream(inner, this) : inner;
             }
 
             private sealed class PausedStream(Stream inner, PausingChain chain) : Stream
@@ -130,6 +131,57 @@ namespace Tum.Trust.Security.Tests
             Assert.True(snapshot.ChainIntact);
             Assert.Equal(4, snapshot.TotalEntryCount);
             Assert.Equal("during-snapshot", snapshot.RecentEntries[0].LogId);
+        }
+
+        [Fact]
+        public async Task An_Earlier_File_Cut_Short_During_A_Verify_Is_Caught()
+        {
+            // Two ledger files: an older day with three entries, then today's with three more.
+            var first = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
+            for (int i = 0; i < 3; i++)
+            {
+                await first.AppendEntryAsync(new TumLogEntry { LogId = $"old-{i}", EventName = "TEST" });
+            }
+
+            string older = Path.Combine(_dir, "tumlog_20200101.jsonl");
+            File.Move(Directory.GetFiles(_dir, "tumlog_*.jsonl").Single(), older);
+            var chain = new PausingChain(new TumLogOptions { StorageDirectory = _dir }, path => !path.EndsWith("tumlog_20200101.jsonl", StringComparison.Ordinal));
+            for (int i = 0; i < 3; i++)
+            {
+                await chain.AppendEntryAsync(new TumLogEntry { LogId = $"new-{i}", EventName = "TEST" });
+            }
+
+            var verify = Task.Run(() => chain.VerifyChainIntegrityAsync());
+            await chain.ScanStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));   // the older file has been read
+
+            var lines = File.ReadAllLines(older);
+            File.WriteAllLines(older, lines.Take(lines.Length - 1));             // drop its last entry behind the cursor
+
+            chain.Release.SetResult();
+            Assert.False(await verify.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+
+        [Fact]
+        public async Task A_Record_Missing_Its_Newline_Is_Not_Split_From_The_Next_Append()
+        {
+            var seed = new TamperProofLogChain(new TumLogOptions { StorageDirectory = _dir });
+            for (int i = 0; i < 3; i++)
+            {
+                await seed.AppendEntryAsync(new TumLogEntry { LogId = $"seed-{i}", EventName = "TEST" });
+            }
+
+            // A torn tail: the last record is complete JSON but lost its newline, so the next append runs into it.
+            string file = Directory.GetFiles(_dir, "tumlog_*.jsonl").Single();
+            File.WriteAllText(file, File.ReadAllText(file).TrimEnd('\r', '\n'));
+            var chain = new PausingChain(new TumLogOptions { StorageDirectory = _dir });
+
+            var verify = Task.Run(() => chain.VerifyChainIntegrityAsync());
+            await chain.ScanStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await chain.AppendEntryAsync(new TumLogEntry { LogId = "joined", EventName = "TEST" }).WaitAsync(TimeSpan.FromSeconds(10));
+
+            chain.Release.SetResult();
+            Assert.False(await verify.WaitAsync(TimeSpan.FromSeconds(10)));   // "seed-2joined" is one malformed line
+            Assert.False(await chain.VerifyChainIntegrityAsync());            // and a plain verify agrees
         }
     }
 }
