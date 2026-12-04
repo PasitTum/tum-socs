@@ -328,6 +328,7 @@ public sealed class SyslogListenerService : BackgroundService
                 var remoteAddress = new SocketAddress(socket.AddressFamily);
                 var cachedIpBytes = new byte[16];
                 int cachedIpLen = 0;
+                long cachedScopeId = 0;
                 IPAddress cachedPeer = IPAddress.None;
 
                 while (!stoppingToken.IsCancellationRequested)
@@ -375,11 +376,13 @@ public sealed class SyslogListenerService : BackgroundService
                         }
                         catch (SocketException ex) when (ex.SocketErrorCode == SocketError.WouldBlock)
                         {
+                            remoteAddress = new SocketAddress(socket.AddressFamily);
                             break;
                         }
                         catch (SocketException ex)
                         {
-                            // e.g. ICMP port-unreachable surfaced on Windows; the socket remains usable.
+                            // e.g. ICMP port-unreachable surfaced on Windows; reset SocketAddress before next receive.
+                            remoteAddress = new SocketAddress(socket.AddressFamily);
                             _logger.LogDebug(ex, "Syslog UDP receive error.");
                             break;
                         }
@@ -396,7 +399,7 @@ public sealed class SyslogListenerService : BackgroundService
                             continue;
                         }
 
-                        var peer = ResolvePeerAddress(remoteAddress, cachedIpBytes, ref cachedIpLen, ref cachedPeer);
+                        var peer = ResolvePeerAddress(remoteAddress, cachedIpBytes, ref cachedIpLen, ref cachedScopeId, ref cachedPeer);
                         if (!TryEnqueueUdp(raw, peer))
                         {
                             RecordDrop("queue full");
@@ -433,9 +436,11 @@ public sealed class SyslogListenerService : BackgroundService
         SocketAddress remoteAddress,
         byte[] cachedIpBytes,
         ref int cachedIpLen,
+        ref long cachedScopeId,
         ref IPAddress cachedPeer)
     {
         ReadOnlySpan<byte> addrSpan = ReadOnlySpan<byte>.Empty;
+        long scopeId = 0;
         var span = remoteAddress.Buffer.Span;
         if (remoteAddress.Family == AddressFamily.InterNetwork && remoteAddress.Size >= 8)
         {
@@ -444,6 +449,10 @@ public sealed class SyslogListenerService : BackgroundService
         else if (remoteAddress.Family == AddressFamily.InterNetworkV6 && remoteAddress.Size >= 24)
         {
             addrSpan = span.Slice(8, 16);
+            if (remoteAddress.Size >= 28)
+            {
+                scopeId = BitConverter.ToUInt32(span.Slice(24, 4));
+            }
         }
 
         if (addrSpan.IsEmpty)
@@ -451,14 +460,15 @@ public sealed class SyslogListenerService : BackgroundService
             return IPAddress.None;
         }
 
-        if (addrSpan.Length == cachedIpLen && addrSpan.SequenceEqual(cachedIpBytes.AsSpan(0, cachedIpLen)))
+        if (addrSpan.Length == cachedIpLen && scopeId == cachedScopeId && addrSpan.SequenceEqual(cachedIpBytes.AsSpan(0, cachedIpLen)))
         {
             return cachedPeer;
         }
 
         addrSpan.CopyTo(cachedIpBytes);
         cachedIpLen = addrSpan.Length;
-        cachedPeer = new IPAddress(addrSpan);
+        cachedScopeId = scopeId;
+        cachedPeer = addrSpan.Length == 16 ? new IPAddress(addrSpan, scopeId) : new IPAddress(addrSpan);
         return cachedPeer;
     }
 
