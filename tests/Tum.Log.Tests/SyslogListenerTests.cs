@@ -1323,6 +1323,62 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Post_Seal_Error_Inside_Real_Pipeline_Preserves_List_Order_When_Resumed()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ts126_real_order_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var canary = new FaultOnceCanaryService();
+                var (service, ledger, _) = CreateRealPipelineService(tempDir, o =>
+                {
+                    o.BindAddress = "127.0.0.1";
+                    o.UdpPort = null;
+                    o.TcpPort = 0;
+                    o.TenantSources = new List<SyslogTenantSource> { new SyslogTenantSource { Cidr = "127.0.0.1/32", TenantId = "acme" } };
+                }, canary);
+
+                await service.StartAsync(CancellationToken.None);
+                try
+                {
+                    using (var tcp = new TcpClient())
+                    {
+                        await tcp.ConnectAsync(service.TcpEndpoint!);
+                        var batch =
+                            "<134>1 2026-12-04T12:00:00Z edge-fw app 1001 - - FIRST CANARY-TS126\n" +
+                            "<134>1 2026-12-04T12:00:00Z edge-fw app 1002 - - SECOND CANARY-TS126\n";
+                        await tcp.GetStream().WriteAsync(Encoding.UTF8.GetBytes(batch));
+                    }
+
+                    var deadline = DateTime.UtcNow.AddSeconds(10);
+                    while (service.IngestedMessages < 2 && DateTime.UtcNow < deadline)
+                    {
+                        await Task.Delay(20);
+                    }
+                }
+                finally
+                {
+                    await service.StopAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(2, service.IngestedMessages);
+                Assert.Equal(0, service.FailedSeals);
+                Assert.Equal(0, service.UnprocessedSealedMessages);
+                Assert.Equal(2, ledger.TotalEntryCount);
+                Assert.True(await ledger.VerifyChainIntegrityAsync());
+
+                // First entry's initial attempt failed; both entries must then succeed in list order (FIRST then SECOND).
+                Assert.Equal(3, canary.Attempts);
+                Assert.Equal(2, canary.Succeeded);
+                Assert.Equal(canary.AttemptedLogIds.Distinct().ToList(), canary.SucceededLogIds);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
         public async Task Persistent_Post_Seal_And_Pre_Seal_Failures_Are_Counted_And_Logged_Separately()
         {
             var pipeline = new SplitFailurePipeline();
@@ -1397,9 +1453,16 @@ namespace Tum.Trust.Security.Tests
                 await stream.WriteAsync(Encoding.UTF8.GetBytes(
                     "<134>1 2026-12-04T12:00:00Z host app 1 - - CANCEL_AFTER_SEAL\n" +
                     "<134>1 2026-12-04T12:00:00Z host app 2 - - SUCCEEDED_IN_SAME_BATCH\n"));
-                await Task.Delay(150);   // guarantee both frames are queued before batch 2 starts
             }
 
+            // Wait for the already-accepted TCP connection handler to finish reading and queueing both frames.
+            var drainQueueDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (service.OpenTcpConnections > 0 && DateTime.UtcNow < drainQueueDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Equal(0, service.OpenTcpConnections);
             pipeline.ReleaseHold.TrySetResult();
             await pipeline.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             var stopping = service.StopAsync(CancellationToken.None);
@@ -1572,10 +1635,14 @@ namespace Tum.Trust.Security.Tests
             private int _attempts;
             private int _succeeded;
             private readonly ConcurrentQueue<string> _observedTenants = new();
+            private readonly ConcurrentQueue<string> _attemptedLogIds = new();
+            private readonly ConcurrentQueue<string> _succeededLogIds = new();
 
             public int Attempts => Volatile.Read(ref _attempts);
             public int Succeeded => Volatile.Read(ref _succeeded);
             public IReadOnlyList<string> ObservedTenants => _observedTenants.ToList();
+            public IReadOnlyList<string> AttemptedLogIds => _attemptedLogIds.ToList();
+            public IReadOnlyList<string> SucceededLogIds => _succeededLogIds.ToList();
 
             public Tum.Siem.Domain.Entities.Detection.CanaryTokenDto Mint(Tum.Siem.Domain.Entities.Detection.MintCanaryTokenRequest request, string? actor) => _token;
             public IReadOnlyList<Tum.Siem.Domain.Entities.Detection.CanaryTokenDto> List() => new[] { _token };
@@ -1587,9 +1654,22 @@ namespace Tum.Trust.Security.Tests
             public Task ReportTriggerAsync(Tum.Siem.Domain.Entities.Detection.CanaryTokenDto token, string channel, string sourceIp, string context, CancellationToken cancellationToken = default)
             {
                 _observedTenants.Enqueue(Tum.Siem.Domain.Entities.Identity.TenantScope.Current ?? "default");
+                // context format from EventIngestionPipeline: "event {sealedEntry.LogId} {sealedEntry.EventName}"
+                var parts = context.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                string? logId = parts.Length >= 2 ? parts[1] : null;
+                if (logId != null)
+                {
+                    _attemptedLogIds.Enqueue(logId);
+                }
+
                 if (Interlocked.Increment(ref _attempts) == 1)
                 {
                     throw new InvalidOperationException("Simulated transient canary dispatch failure after seal.");
+                }
+
+                if (logId != null)
+                {
+                    _succeededLogIds.Enqueue(logId);
                 }
 
                 Interlocked.Increment(ref _succeeded);
