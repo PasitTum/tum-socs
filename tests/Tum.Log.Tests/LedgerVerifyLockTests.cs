@@ -119,6 +119,24 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task A_Bom_Written_Past_The_Head_During_A_Verify_Is_Still_Caught()
+        {
+            var chain = await SeededChainAsync();
+            var verify = Task.Run(() => chain.VerifyChainIntegrityAsync());
+            await chain.ScanStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // The final pass resumes mid-file: a reader that treats these bytes as a preamble would skip them.
+            string file = Directory.GetFiles(_dir, "tumlog_*.jsonl").Single();
+            using (var fs = new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+            {
+                fs.Write([0xEF, 0xBB, 0xBF]);
+            }
+
+            chain.Release.SetResult();
+            Assert.False(await verify.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+
+        [Fact]
         public async Task A_Snapshot_Taken_During_Appends_Reports_The_Verified_Count_And_Newest_Entry()
         {
             var chain = await SeededChainAsync();

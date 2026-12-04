@@ -618,7 +618,12 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 long to = final ? fileEnd : LastLineEnd(frontier[i].Path, from, fileEnd);
                 if (to > from)
                 {
-                    using (var reader = new StreamReader(new LengthLimitedStream(OpenLedgerForRead(frontier[i].Path, from), to - from), Encoding.UTF8))
+                    // A BOM is only a BOM at the start of a file. Resuming mid-file, a reader that skips one would silently drop
+                    // "EF BB BF" written after the head, so those bytes must reach the parser and fail it.
+                    var stream = new LengthLimitedStream(OpenLedgerForRead(frontier[i].Path, from), to - from);
+                    using (var reader = from == 0
+                        ? new StreamReader(stream, Encoding.UTF8)
+                        : new StreamReader(stream, ResumedUtf8, detectEncodingFromByteOrderMarks: false))
                     {
                         string? line;
                         while ((line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)) != null)
@@ -1088,6 +1093,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         }
 
         private static readonly byte[] NewLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine);
+
+        /// <summary>UTF-8 without a preamble, so a reader opened mid-file never strips a BOM-looking prefix.</summary>
+        private static readonly UTF8Encoding ResumedUtf8 = new(encoderShouldEmitUTF8Identifier: false);
 
         /// <summary>
         /// Appends a batch of complete JSONL lines and fsyncs once. Not cancellable: entries in the batch were already
