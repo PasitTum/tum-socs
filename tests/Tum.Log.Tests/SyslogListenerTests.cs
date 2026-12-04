@@ -440,6 +440,32 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Messages_Left_Queued_Past_The_Drain_Deadline_Are_Counted()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            pipeline.Block();
+            await service.StartAsync(CancellationToken.None);
+
+            using (var tcp = new TcpClient())
+            {
+                await tcp.ConnectAsync(service.TcpEndpoint!);
+                var stream = tcp.GetStream();
+                await stream.WriteAsync(Encoding.UTF8.GetBytes($"{NoIp}\n{NoIp}\n{NoIp}\n"));
+                await Task.Delay(300);   // the consumer takes these and waits on the blocked pipeline
+                await stream.WriteAsync(Encoding.UTF8.GetBytes($"{NoIp}\n{NoIp}\n{NoIp}\n"));
+                await Task.Delay(300);   // these stay queued
+            }
+
+            var stopping = service.StopAsync(CancellationToken.None);
+            await Task.Delay(TimeSpan.FromSeconds(6));   // past the 5 s drain deadline
+            pipeline.Unblock();
+            await stopping;
+
+            Assert.True(service.AbortedOnShutdown > 0);
+            Assert.Equal(6, pipeline.Entries.Count + service.AbortedOnShutdown);   // nothing accepted goes uncounted
+        }
+
+        [Fact]
         public void Listener_Is_Registered_Only_When_A_Port_Is_Configured()
         {
             static bool HasListener(Dictionary<string, string?> extra)
