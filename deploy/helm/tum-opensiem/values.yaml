@@ -110,7 +110,7 @@ siemConfig:
   enableThreatDetection: true
   enableMerkleChaining: true
   wormRetentionDays: 90
-  ntpServerHost: "time.navy.mi.th"
+  ntpServerHost: "pool.ntp.org"
   corsOrigins:
     - "https://siem.tum-enterprise.internal"
   # Serve the Swagger/OpenAPI explorer outside Development. Off by default: it publishes the full API surface.

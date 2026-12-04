@@ -279,7 +279,7 @@ public sealed record SystemSettingsDto
     public bool EnableThreatDetection { get; init; } = true;
     public bool EnableMerkleChaining { get; init; } = true;
     public int WormRetentionDays { get; init; } = 90;
-    public string NtpServerHost { get; init; } = "time.navy.mi.th";
+    public string NtpServerHost { get; init; } = "pool.ntp.org";
     public string DefenseMode { get; init; } = nameof(ThreatDefenseMode.AuditOnly);
     public IReadOnlyList<string> CorsOrigins { get; init; } = Array.Empty<string>();
     public DateTimeOffset? UpdatedAtUtc { get; init; }
