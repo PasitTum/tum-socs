@@ -1,6 +1,6 @@
 # Feature Development Workflow
 
-1. **Intake & Commercial Guard (`[COMMERCIAL GUARD]`):** Assign task ID, pain point, user story, acceptance criteria, scope, exclusions, risk class (`R0`–`R3`), target EI-VS DoA level (`GEMINI.md` Rule 7), and visibility tier (`Tier A: Public-OSS`, `Tier B: Commercial/Enterprise Private`, `Tier C: Confidential/Security` per `AGENTS.md`). If ANY commercial/monetizable trigger applies (Multi-Tenant/MSSP, Enterprise Compliance/Legal Hold/Regional Packs, Cloud SaaS/Commercial Connectors, Paid Add-ons, Licensing/Pricing) or tier is uncertain, STOP and ask the Product Owner before coding or opening a public GitHub Issue.
+1. **Intake:** Assign task ID, pain point, user story, acceptance criteria, scope, exclusions, risk class (`R0`–`R3`), and target EI-VS DoA level (`GEMINI.md` Rule 7).
 2. **Discovery:** Inspect actual source/tests at target SHA on `develop` (per `GIT_FLOW.md`); produce evidence-backed impact analysis with `Verified`/`Inferred`/`Unknown` labels.
 3. **Design:** Document data/API changes, threat model, fail-closed security handling, migration/rollback, and exact file scope (confirming zero mocks in production folders).
 4. **Human design gate:** Required before code changes for `R1`–`R3`; mandatory DoA Level 2 escalation for security boundaries, crypto, identity, or WORM ledger.

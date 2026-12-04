@@ -43,11 +43,11 @@ Include `title`, unique `id`, `status`, `level`, `tags` (`attack.*`), `detection
 - **GitHub Issue Scope:** GitHub Issues track **epic-level or community-ready work** (`Bug Report`, `Feature Request`, `Sigma Rule Submission`). Look for `good first issue` or `help wanted` labels for self-contained tasks ready for external contribution.
 - **Public Confidentiality:** Never post private Jira URLs, internal security findings, credentials, tokens, PII, or internal-only governance chatter in public GitHub issues, PRs, or commits. Report security vulnerabilities privately per [SECURITY.md](SECURITY.md).
 
-### Maintainer & Bot Dual-Tracking Flow (`TS` Jira <-> GitHub, 3-Tier Visibility)
+### Maintainer & Bot Dual-Tracking Flow (`TS` Jira <-> GitHub)
 
-- **Tier A (`Public-OSS`):** Public bugs, core fixes, usability/i18n, and community-ready tasks (`help wanted` / `good first issue`) are tracked as sanitized GitHub Issues and closed via PRs (`Fixes #<issue>`).
-- **Tier B (`Commercial / Enterprise Private`) & Tier C (`Confidential / Security`):** Commercial/Enterprise packs, MSSP multi-tenant overrides, curated regional compliance packs, internal subtasks, and EI-VS `DoA Level 2` review gates (`doa:level-2`) stay strictly in internal Jira (`TS`) and the private `TUMOhm/tum-socs-internal` repository — never published to public GitHub Issues or `TUMOhm/tum-socs`.
-- **One-Way Linking & Leakage Gate:** Maintainers and `Jira PM` link **public GitHub Issue/PR URLs inside internal `TS-*` Jira tickets** — never paste private Jira URLs, commercial roadmaps, or NDA markers into public GitHub Issues, PRs, docs, or commits (enforced by `scripts/check-leakage.py`).
+- **Public Issue Tracking:** Public bugs, core fixes, and community-ready tasks (`help wanted` / `good first issue`) are tracked via sanitized GitHub Issues and closed through PRs (`Fixes #<issue>`).
+- **Internal Jira (`TS` Project):** Internal epics, granular implementation subtasks, and EI-VS `DoA Level 2` review gates (`doa:level-2`) are tracked internally in the `TS` Jira project.
+- **One-Way Linking & Hygiene Gate:** Maintainers and `Jira PM` link **public GitHub Issue/PR URLs inside internal `TS-*` Jira tickets** — never paste private tracker URLs or confidential headers into public GitHub Issues, PRs, docs, or commits (checked by `scripts/check-leakage.py`).
 - **Optional Internal Branch Naming:** Internal maintainers and automation bots may use `feature/gh-<issue>-<desc>` / `feature/<short-desc>` or optionally `feature/TS-<id>-<desc>` (and `fix/TS-<id>-<desc>`).
 
 ---

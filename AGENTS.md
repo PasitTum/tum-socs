@@ -101,18 +101,14 @@ All developers and autonomous AI agents operating on `TUMOhm/tum-socs` MUST enfo
 
 All maintainers and autonomous AI agents operating on `TUMOhm/tum-socs` MUST enforce the dual-tracking boundary defined alongside [`GIT_FLOW.md`](GIT_FLOW.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md):
 
-1. **Public vs. Internal Separation (3-Tier Visibility Standard):**
-   - **Tier A (`tier:public-oss` — Public GitHub Issues + PRs):** Public bug reports, stability/performance fixes, core configuration/usability, UI localization, and community Sigma rules/decoders. Maintainers and agents SHOULD open sanitized GitHub Issues for Tier A bugs and Open-Core roadmap items (without private Jira URLs) and close them via `Fixes #<issue>` in PRs targeting `develop`. External/OSS contributors never need Jira access or Jira keys.
-   - **Tier B (`tier:commercial-private` — Internal Jira `TS` & Private `TUMOhm/tum-socs-internal` ONLY):** Monetizable Enterprise/Commercial packs, MSSP multi-tenant overrides/billing, Enterprise Legal Hold/audit packs, curated regional compliance/PII packs, Cloud SaaS orchestration, pricing, and business strategy. **NEVER** open public GitHub Issues or commit specs for Tier B into public `TUMOhm/tum-socs`; track them in internal Jira (`TS`) and private `TUMOhm/tum-socs-internal` (and implement commercial code in a separate private repository).
-   - **Tier C (`tier:confidential-security` — Internal Jira `TS` & `SECURITY.md` ONLY):** Unpatched security vulnerabilities, internal QA/pentest findings, credentials, customer telemetry, and DoA Level 2 governance records.
+1. **Public vs. Internal Separation (No Jira Required for OSS Contributors):**
+   - External/open-source contributors operate strictly in **GitHub** (`Issues` + `Pull Requests` targeting `develop`). They **never** require Jira access or a Jira account, and MUST NOT be required to include Jira keys in branch names, commits, or PR descriptions.
+   - Maintainers and agents SHOULD open sanitized public GitHub Issues for public bugs, stability fixes, and community-ready features, and close them via `Fixes #<issue>` in PRs targeting `develop`.
    - Accepted branch naming for contributors and maintainers: `feature/gh-<issue>-<desc>`, `feature/<short-desc>`, `bugfix/gh-<issue>-<desc>`, `bugfix/<short-desc>`, `fix/gh-<issue>-<desc>`, `fix/<short-desc>`, or `docs/<short-desc>`. Internal maintainers/bots may optionally use `feature/TS-<id>-<desc>`, `bugfix/TS-<id>-<desc>`, or `fix/TS-<id>-<desc>` (`TS` replaces legacy `SCRUM` for SOC tracking).
-2. **Mandatory `[COMMERCIAL GUARD]` Gate (Pre-Implementation & Pre-Publish):**
-   - Before writing code, opening a public GitHub Issue, or opening a PR for any new feature (even if an owner asks to proceed quickly), every agent MUST check 5 triggers: (a) Multi-Tenant / MSSP cross-org quotas or overrides, (b) Enterprise Compliance / Legal Hold / curated regional regulatory or PII packs, (c) Cloud SaaS / Commercial LLM / Enterprise SOAR connectors / HA clustering, (d) any capability packageable as a Paid Add-on / Enterprise Tier, or (e) Licensing / Pricing / Business Strategy.
-   - If ANY trigger matches (or is uncertain), the agent **MUST STOP**, surface a `[COMMERCIAL GUARD]` prompt to the Product Owner asking whether it belongs in public Open-Core (`TUMOhm/tum-socs`) or private Tier B (`TUMOhm/tum-socs-internal` / Jira `TS`), and proceed only on explicit confirmation.
-3. **Issue Granularity:**
-   - Public GitHub Issues cover **Tier A** epic/roadmap items, public bugs, and community-ready tasks (`help wanted` / `good first issue`). Granular internal subtasks and all Tier B/C items stay in internal Jira (`TS`) and `TUMOhm/tum-socs-internal`.
-4. **One-Way Dual-Tracking (`Jira PM` / Maintainers):**
-   - Internal Jira (`TS-*`) tracks internal epics, subtasks, visibility tiers, and EI-VS DoA Level 2 gates (`doa:level-2`).
+2. **Issue Granularity:**
+   - Public GitHub Issues cover public bugs, roadmap epics, and community-ready tasks (`help wanted` / `good first issue`). Granular internal subtasks and internal operational records stay in internal Jira (`TS`).
+3. **One-Way Dual-Tracking (`Jira PM` / Maintainers):**
+   - Internal Jira (`TS-*`) tracks internal epics, subtasks, and EI-VS DoA Level 2 gates (`doa:level-2`).
    - Maintainers and `Jira PM` link **public GitHub Issue/PR URLs inside `TS-*` Jira tickets**. Never insert private Jira URLs into public GitHub Issues, PRs, or commits.
-5. **Confidentiality & Automated Leakage Gate (`scripts/check-leakage.py`):**
-   - Public GitHub Issues, PR descriptions, review replies, commit messages, and public documentation MUST NEVER leak private Jira URLs, commercial/pricing plans, NDA/confidential headers, internal security findings, credentials, PII, or internal-only governance chatter. Enforced in CI by `scripts/check-leakage.py`.
+4. **Confidentiality & Automated Leakage Gate (`scripts/check-leakage.py`):**
+   - Public GitHub Issues, PR descriptions, review replies, commit messages, and public documentation MUST NEVER leak private tracker URLs, internal security findings, credentials, PII, confidential headers, or internal-only governance chatter. Enforced in CI by `scripts/check-leakage.py`.

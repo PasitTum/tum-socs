@@ -55,7 +55,7 @@ qa-evidence/
 **/__pycache__/
 *.pyc
 
-# Internal / commercial / confidential documentation (keep in private repo TUMOhm/tum-socs-internal)
+# Local private / internal notes (not for public repository)
 docs/internal/
 **/*.private.md
 **/*.confidential.md

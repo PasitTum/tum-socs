@@ -17,6 +17,5 @@ Maps workflow Risk Classes (`R0`–`R3`) to Delegation of Authority (DoA) levels
 | CI permissions / secrets / deployment | R3 | Yes | Yes (Level 2) | Security / DevOps | Yes (**Level 2 Mandatory**) |
 | `GEMINI.md` / EI-VS amendments | — | RFC/PR only | Yes (**Level 1**) | CTA / Chairman | Yes (**Level 1 Mandatory**) |
 | Production release / deployment | R3 | Prepare only | Yes | As applicable | Human executes |
-| Tier B Commercial / Enterprise feature into public repo | R3 | `[COMMERCIAL GUARD]` check only | Yes (Product Owner) | Architect + Legal/PM | Yes (**Product Owner + Level 2**) |
 
-Record approver, DoA level, date, task ID, design version, approved files/scope, risk class, visibility tier (`Tier A/B/C`), and conditions. Silence is not approval.
+Record approver, DoA level, date, task ID, design version, approved files/scope, risk class, and conditions. Silence is not approval.
