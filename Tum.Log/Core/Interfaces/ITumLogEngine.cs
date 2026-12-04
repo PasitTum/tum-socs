@@ -3,6 +3,7 @@
 // Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Tum.Trust.Security.Core.Models.Logging;
@@ -23,6 +24,16 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>The processed and persisted log entry with tamper-proof hashes populated.</returns>
         Task<TumLogEntry> LogAsync(TumLogEntry entry, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Starts <see cref="LogAsync"/> for every entry and returns before any is persisted. The entries reach the
+        /// tamper-proof chain in list order, so the chain order is the list order; a failed entry faults only its own task.
+        /// </summary>
+        /// <param name="entries">The log entries to process, in chain order.</param>
+        /// <param name="cancellationToken">A cancellation token.</param>
+        /// <returns>One task per entry, in the same order.</returns>
+        IReadOnlyList<Task<TumLogEntry>> LogMany(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+            => entries.Select(e => LogAsync(e, cancellationToken)).ToList();
 
         /// <summary>
         /// High-level fluent ingestion method for application events.
