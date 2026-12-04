@@ -501,63 +501,68 @@ public sealed class SyslogListenerService : BackgroundService
                 batch.Add(message);
             }
 
-            // IEventIngestionPipeline is scoped; one scope per batch.
-            await using var scope = _scopeFactory.CreateAsyncScope();
-            var pipeline = scope.ServiceProvider.GetRequiredService<IEventIngestionPipeline>();
-
-            drainToken.ThrowIfCancellationRequested();
-            var entries = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>(batch.Count);
-            var peers = new List<IPAddress>(batch.Count);
-            foreach (var message in batch)
+            // Dequeued but not yet handed to the pipeline: counted as aborted if the drain deadline cuts this batch short.
+            int pending = batch.Count;
+            try
             {
-                try
+                // IEventIngestionPipeline is scoped; one scope per batch.
+                await using var scope = _scopeFactory.CreateAsyncScope();
+                var pipeline = scope.ServiceProvider.GetRequiredService<IEventIngestionPipeline>();
+
+                drainToken.ThrowIfCancellationRequested();
+                var entries = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>(batch.Count);
+                var peers = new List<IPAddress>(batch.Count);
+                foreach (var message in batch)
                 {
-                    var decoded = _decoder.Decode(message.Raw);
-                    var entry = decoded.ToTumLogEntry(SourceHint);
-                    if (string.IsNullOrWhiteSpace(decoded.ClientIp))
+                    try
                     {
-                        // No address in the message itself: attribute it to the sending host.
-                        entry.ClientIp = message.Peer.ToString();
+                        var decoded = _decoder.Decode(message.Raw);
+                        var entry = decoded.ToTumLogEntry(SourceHint);
+                        if (string.IsNullOrWhiteSpace(decoded.ClientIp))
+                        {
+                            // No address in the message itself: attribute it to the sending host.
+                            entry.ClientIp = message.Peer.ToString();
+                        }
+
+                        entries.Add(entry);
+                        peers.Add(message.Peer);
                     }
-
-                    entries.Add(entry);
-                    peers.Add(message.Peer);
+                    catch (Exception ex)
+                    {
+                        pending--;   // failed, not aborted
+                        _logger.LogError(ex, "Failed to decode syslog message from {Peer}.", message.Peer);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Failed to decode syslog message from {Peer}.", message.Peer);
-                }
-            }
 
-            // One batch call per run of consecutive same-tenant messages: each run seals with a single fsync (group
-            // commit), and runs go in arrival order, so the order is kept even when tenancy is off and every run lands in
-            // the default ledger. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
-            // ponytail: interleaved tenants mean more, smaller batches; group per tenant only if that cost shows up.
-            int submitted = 0;
-            foreach (var (tenant, indexes) in TenantRuns(entries.Count, i => TenantFor(peers[i])))
-            {
-                if (drainToken.IsCancellationRequested)
+                // One batch call per run of consecutive same-tenant messages: each run seals with a single fsync (group
+                // commit), and runs go in arrival order, so the order is kept even when tenancy is off and every run lands in
+                // the default ledger. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
+                // ponytail: interleaved tenants mean more, smaller batches; group per tenant only if that cost shows up.
+                foreach (var (tenant, indexes) in TenantRuns(entries.Count, i => TenantFor(peers[i])))
                 {
                     // Past the drain deadline: no new submissions; the rest is aborted (and counted) like the queued messages.
-                    Interlocked.Add(ref _abortedOnShutdown, entries.Count - submitted);
-                    break;
-                }
+                    drainToken.ThrowIfCancellationRequested();
+                    pending -= indexes.Count;   // handed to the pipeline: its outcome is the pipeline's, not counted as aborted
 
-                submitted += indexes.Count;
-
-                using var tenantScope = TenantScope.Use(tenant);
-                var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
-                for (int r = 0; r < results.Count; r++)
-                {
-                    if (results[r].Error is { } error)
+                    using var tenantScope = TenantScope.Use(tenant);
+                    var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
+                    for (int r = 0; r < results.Count; r++)
                     {
-                        _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[indexes[r]]);
-                    }
-                    else
-                    {
-                        Interlocked.Increment(ref _ingestedMessages);
+                        if (results[r].Error is { } error)
+                        {
+                            _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[indexes[r]]);
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref _ingestedMessages);
+                        }
                     }
                 }
+            }
+            catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
+            {
+                Interlocked.Add(ref _abortedOnShutdown, pending);
+                throw;
             }
         }
     }
