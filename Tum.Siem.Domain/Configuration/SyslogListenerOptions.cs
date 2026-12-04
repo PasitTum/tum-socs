@@ -29,11 +29,18 @@ public sealed class SyslogListenerOptions
     public int TcpIdleTimeoutSeconds { get; set; } = 300;
 
     /// <summary>
-    /// Messages buffered between the network and the ingestion pipeline. When full, UDP messages are
-    /// dropped and counted; TCP senders are slowed down (backpressure). Bounded by count, not bytes: at the 32 KiB message
-    /// cap a full queue can hold ~650 MB of strings, so raise it with care.
+    /// Maximum messages buffered between the network and the ingestion pipeline (further capped by
+    /// <see cref="MaxQueueBytes"/>). When either limit is reached, UDP messages are dropped and counted;
+    /// TCP senders are slowed down (backpressure).
     /// </summary>
-    public int QueueCapacity { get; set; } = 10_000;
+    public int QueueCapacity { get; set; } = 50_000;
+
+    /// <summary>
+    /// Maximum estimated UTF-16 payload bytes buffered in the queue (default 64 MiB), bounding worst-case
+    /// memory even if every message is at the 32 KiB limit while allowing tens of thousands of typical
+    /// syslog datagrams to ride out brief storage flush stalls.
+    /// </summary>
+    public long MaxQueueBytes { get; set; } = 64L * 1024 * 1024;
 
     /// <summary>
     /// Multi-tenancy: messages from a sender inside <see cref="SyslogTenantSource.Cidr"/> belong to that tenant (most

@@ -6,6 +6,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -27,13 +28,33 @@ using Tum.Log.Infrastructure.Decoders;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Configuration;
+using Tum.Siem.Infrastructure.Detection;
+using Tum.Siem.Infrastructure.Ingestion;
 using Tum.Siem.Infrastructure.Operations.Syslog;
 using Tum.Siem.Server.Extensions;
+using Tum.Trust.Security.Core.Interfaces.Logging;
+using Tum.Trust.Security.Core.Models.Alerts;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Analytics;
+using Tum.Trust.Security.Infrastructure.Logging;
+using Tum.Trust.Security.Infrastructure.Risk;
+using Tum.Trust.Security.Infrastructure.Sigma;
 using Xunit;
 
 namespace Tum.Trust.Security.Tests
 {
+    /// <summary>A real-time UDP throughput test: reported as skipped unless TUM_TEST_SYSLOG_PERF=1.</summary>
+    public sealed class SyslogPerfFactAttribute : FactAttribute
+    {
+        public SyslogPerfFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("TUM_TEST_SYSLOG_PERF") != "1")
+            {
+                Skip = "Sustained 5,000 EPS UDP perf test: set TUM_TEST_SYSLOG_PERF=1 and run in isolation to avoid kernel UDP buffer contention from parallel tests.";
+            }
+        }
+    }
+
     public class SyslogFrameReaderTests
     {
         private const int Max = 1024;
@@ -1009,6 +1030,330 @@ namespace Tum.Trust.Security.Tests
             });
 
             await Assert.ThrowsAsync<InvalidOperationException>(() => service.StartAsync(CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task Parallel_Batch_Decode_Preserves_Arrival_Order_Over_Tcp()
+        {
+            var (service, pipeline) = Create(o => o.UdpPort = null);
+            pipeline.Block();
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                // Queue > ParallelDecodeThreshold (32) messages while the consumer is blocked so they decode as one parallel batch.
+                const int count = 120;
+                using (var tcp = new TcpClient())
+                {
+                    await tcp.ConnectAsync(service.TcpEndpoint!);
+                    var sb = new StringBuilder();
+                    for (int i = 0; i < count; i++)
+                    {
+                        sb.Append($"<134>1 2026-12-04T12:00:00Z host01 app 1001 - - order_check seq={i}\n");
+                    }
+
+                    await tcp.GetStream().WriteAsync(Encoding.UTF8.GetBytes(sb.ToString()));
+                }
+
+                await Task.Delay(200);
+                pipeline.Unblock();
+
+                var entries = await pipeline.WaitForAsync(count);
+                Assert.Equal(count, entries.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    Assert.Contains($"seq={i}", entries[i].PayloadSanitized, StringComparison.Ordinal);
+                }
+            }
+            finally
+            {
+                pipeline.Unblock();
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Udp_Drops_When_Byte_Budget_Is_Exceeded_Even_With_Large_QueueCapacity()
+        {
+            var (service, pipeline) = Create(o =>
+            {
+                o.TcpPort = null;
+                o.QueueCapacity = 50_000;
+                o.MaxQueueBytes = 256;   // fits ~1-2 messages at UTF-16 length * 2
+            });
+            pipeline.Block();
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var udp = new UdpClient();
+                byte[] payload = Encoding.UTF8.GetBytes(NoIp);
+                for (int i = 0; i < 50; i++)
+                {
+                    await udp.SendAsync(payload, payload.Length, service.UdpEndpoint!);
+                }
+
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (service.DroppedMessages == 0 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(20);
+                }
+
+                Assert.True(service.DroppedMessages > 0);
+            }
+            finally
+            {
+                pipeline.Unblock();
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Uncontended_LogMany_Batch_Seals_In_A_Single_Group_Commit_Fsync()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ts123_batch_fsync_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var options = new TumLogOptions
+                {
+                    StorageDirectory = tempDir,
+                    EnableAutoPiiMasking = true,
+                    EnableThreatDetection = true,
+                    EnableMerkleChaining = true
+                };
+                var ledger = new TamperProofLogChain(options);
+                var dispatcher = new LogSinkDispatcher(options, ledger);
+                var engine = new TumLogEngine(storage: ledger, sinkDispatcher: dispatcher, options: options);
+
+                var entries = Enumerable.Range(0, 128).Select(i => new TumLogEntry
+                {
+                    EventName = "SYSLOG.EVENT",
+                    ClientIp = "10.0.0.1",
+                    PayloadSanitized = $"batch group commit check seq={i}",
+                    TimestampUtc = DateTimeOffset.UtcNow
+                }).ToList();
+
+                var sealedEntries = await Task.WhenAll(engine.LogMany(entries));
+
+                Assert.Equal(128, sealedEntries.Length);
+                Assert.Equal(128, ledger.TotalEntryCount);
+                Assert.Equal(1, ledger.SealedBatchCount);
+                Assert.True(await ledger.VerifyChainIntegrityAsync());
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task Syslog_Real_Pipeline_Ingests_Batch_With_Zero_Drops_And_Intact_Worm_Chain()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ts123_real_tcp_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var (service, ledger, _) = CreateRealPipelineService(tempDir, o =>
+                {
+                    o.BindAddress = "127.0.0.1";
+                    o.UdpPort = null;
+                    o.TcpPort = 0;
+                });
+
+                const int totalMessages = 500;
+                await service.StartAsync(CancellationToken.None);
+                try
+                {
+                    using (var tcp = new TcpClient())
+                    {
+                        await tcp.ConnectAsync(service.TcpEndpoint!);
+                        var sb = new StringBuilder(totalMessages * 80);
+                        for (int i = 0; i < totalMessages; i++)
+                        {
+                            sb.Append($"<134>1 2026-12-04T12:00:00Z qa-host app 1001 - - TS123_DETERMINISTIC seq={i}\n");
+                        }
+
+                        await tcp.GetStream().WriteAsync(Encoding.UTF8.GetBytes(sb.ToString()));
+                    }
+
+                    var deadline = DateTime.UtcNow.AddSeconds(15);
+                    while (service.IngestedMessages < totalMessages && DateTime.UtcNow < deadline)
+                    {
+                        await Task.Delay(20);
+                    }
+                }
+                finally
+                {
+                    await service.StopAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(0, service.DroppedMessages);
+                Assert.Equal(0, service.AbortedOnShutdown);
+                Assert.Equal(totalMessages, service.IngestedMessages);
+                Assert.Equal(totalMessages, ledger.TotalEntryCount);
+                Assert.True(await ledger.VerifyChainIntegrityAsync());
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [SyslogPerfFact]
+        [Trait("Category", "SyslogPerf")]
+        public async Task Sustained_Udp_5000_Eps_Ingests_With_Zero_Queue_Drops_And_Intact_Worm_Chain()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ts123_udp_5k_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var (service, ledger, pipeline) = CreateRealPipelineService(tempDir, o =>
+                {
+                    o.BindAddress = "127.0.0.1";
+                    o.UdpPort = 0;
+                });
+
+                var decoder = LogDecoderPipeline.CreateDefault();
+
+                // Warm up JIT before measuring sustained 5,000 EPS over 5 s.
+                await pipeline.IngestBatchAsync(
+                    Enumerable.Range(0, 32)
+                        .Select(i => decoder.Decode($"<134>1 2026-12-04T12:00:00Z qa-host app 1001 - - warmup seq={i}").ToTumLogEntry("syslog"))
+                        .ToList());
+
+                const int totalDatagrams = 25_000;
+                const double durationSeconds = 5.0;
+                var payloads = Enumerable.Range(0, totalDatagrams)
+                    .Select(i => Encoding.UTF8.GetBytes($"<134>1 2026-12-04T12:00:00Z qa-host app 1001 - - TS123UDP seq={i}"))
+                    .ToArray();
+
+                await service.StartAsync(CancellationToken.None);
+                try
+                {
+                    using var udp = new UdpClient();
+                    var sw = Stopwatch.StartNew();
+                    for (int i = 0; i < totalDatagrams; i++)
+                    {
+                        await udp.SendAsync(payloads[i], payloads[i].Length, service.UdpEndpoint!);
+                        if ((i + 1) % 10 == 0)
+                        {
+                            double targetMs = (i + 1) * (durationSeconds * 1000.0 / totalDatagrams);
+                            while (sw.Elapsed.TotalMilliseconds < targetMs)
+                            {
+                                Thread.SpinWait(50);
+                            }
+                        }
+                    }
+
+                    // Give the loopback socket a brief window to deliver the final in-flight datagrams before StopAsync cancels ReceiveUdpAsync.
+                    var receiveDeadline = DateTime.UtcNow.AddSeconds(5);
+                    while (service.IngestedMessages < totalDatagrams && DateTime.UtcNow < receiveDeadline)
+                    {
+                        await Task.Delay(20);
+                    }
+                }
+                finally
+                {
+                    await service.StopAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(0, service.DroppedMessages);
+                Assert.Equal(0, service.AbortedOnShutdown);
+                Assert.Equal(totalDatagrams, service.IngestedMessages);
+                Assert.Equal(totalDatagrams + 32, ledger.TotalEntryCount);
+                Assert.True(await ledger.VerifyChainIntegrityAsync());
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static (SyslogListenerService Service, TamperProofLogChain Ledger, EventIngestionPipeline Pipeline) CreateRealPipelineService(
+            string storageDir,
+            Action<SyslogListenerOptions> configure)
+        {
+            var tumOptions = new TumLogOptions
+            {
+                StorageDirectory = storageDir,
+                EnableAutoPiiMasking = true,
+                EnableThreatDetection = true,
+                EnableMerkleChaining = true,
+                Environment = "Production",
+                ApplicationName = "TUM-OpenSIEM-Core"
+            };
+            var siemOptions = Options.Create(new SiemServerOptions
+            {
+                StorageDirectory = storageDir,
+                RulesDirectory = FindRulesDirectory() ?? "nonexistent_rules",
+                EnableAutoPiiMasking = true,
+                EnableThreatDetection = true,
+                EnableMerkleChaining = true,
+                AlertRiskThreshold = 70.0
+            });
+
+            var pii = new TumPiiSanitizer(tumOptions);
+            var threat = new TumThreatDetector(tumOptions);
+            var outbound = new OutboundLeakDetector(pii, tumOptions);
+            var ledger = new TamperProofLogChain(tumOptions);
+            var dispatcher = new LogSinkDispatcher(tumOptions, ledger);
+            var engine = new TumLogEngine(pii, threat, outbound, ledger, dispatcher, new EndpointRegistry(), tumOptions);
+
+            var sigma = new SigmaRuleEngine();
+            var ruleLoader = new SigmaRuleLoaderService(sigma, siemOptions, NullLogger<SigmaRuleLoaderService>.Instance);
+            ruleLoader.LoadAllRules();
+
+            var pipeline = new EventIngestionPipeline(
+                engine,
+                sigma,
+                new DynamicRiskEngine(),
+                new ThreatAnalyticsEngine(ledger, sigma, options: tumOptions),
+                new NoopAlertDispatcher(),
+                siemOptions,
+                NullLogger<EventIngestionPipeline>.Instance,
+                new SmartSamplingGovernor(),
+                new IdentityRiskScorer(),
+                new BehavioralAnalyzer(lineage: new ProcessLineageTracker()),
+                new CanaryTokenService(siemOptions, NullLogger<CanaryTokenService>.Instance),
+                piiSanitizer: pii);
+
+            var services = new ServiceCollection();
+            services.AddScoped<IEventIngestionPipeline>(_ => pipeline);
+            var provider = services.BuildServiceProvider();
+
+            var options = new SyslogListenerOptions();
+            configure(options);
+            var service = new SyslogListenerService(
+                Options.Create(options),
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                LogDecoderPipeline.CreateDefault(),
+                NullLogger<SyslogListenerService>.Instance);
+
+            return (service, ledger, pipeline);
+        }
+
+        private static string? FindRulesDirectory()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null)
+            {
+                string candidate = Path.Combine(dir.FullName, "rules");
+                if (Directory.Exists(candidate))
+                {
+                    return candidate;
+                }
+
+                dir = dir.Parent;
+            }
+
+            return null;
+        }
+
+        private sealed class NoopAlertDispatcher : IAlertDispatcher
+        {
+            public void RegisterChannel(AlertChannelConfig config) { }
+            public Task<int> DispatchAlertAsync(AlertNotification alert, CancellationToken cancellationToken = default) => Task.FromResult(0);
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
 
         private static async Task<bool> ServerClosedAsync(NetworkStream stream)

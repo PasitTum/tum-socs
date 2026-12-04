@@ -64,18 +64,55 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         }
 
         /// <inheritdoc />
-        public async Task<List<StorageSinkType>> DispatchAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
+        public Task<List<StorageSinkType>> DispatchAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
         {
             if (entry == null)
             {
                 throw new ArgumentNullException(nameof(entry));
             }
 
-            var successfulSinks = new List<StorageSinkType>();
             entry.FailedSinks.Clear();
+            return CompleteDispatchAsync(entry, _storage.AppendEntryAsync(entry, cancellationToken), cancellationToken);
+        }
+
+        /// <inheritdoc />
+        public IReadOnlyList<Task<List<StorageSinkType>>> DispatchMany(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+        {
+            if (entries == null)
+            {
+                throw new ArgumentNullException(nameof(entries));
+            }
+
+            if (entries.Count == 0)
+            {
+                return Array.Empty<Task<List<StorageSinkType>>>();
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i] ?? throw new ArgumentNullException(nameof(entries), "A batch entry is null.");
+                entry.FailedSinks.Clear();
+            }
+
+            var receiptTasks = _storage.AppendEntries(entries, cancellationToken);
+            var results = new Task<List<StorageSinkType>>[entries.Count];
+            for (int i = 0; i < entries.Count; i++)
+            {
+                results[i] = CompleteDispatchAsync(entries[i], receiptTasks[i], cancellationToken);
+            }
+
+            return results;
+        }
+
+        private async Task<List<StorageSinkType>> CompleteDispatchAsync(
+            TumLogEntry entry,
+            Task<TamperProofReceipt> receiptTask,
+            CancellationToken cancellationToken)
+        {
+            var successfulSinks = new List<StorageSinkType>();
 
             // Always write to sovereign local WORM Merkle Chain first
-            var receipt = await _storage.AppendEntryAsync(entry, cancellationToken).ConfigureAwait(false);
+            var receipt = await receiptTask.ConfigureAwait(false);
             entry.TamperProofHash = receipt.EntryHashSha256;
             entry.PreviousEntryHash = receipt.PreviousEntryHashSha256;
             entry.MerkleRoot = receipt.MerkleRootSha256;
