@@ -25,11 +25,13 @@ public sealed class ReplicationTailLogQueryStoreTests
     /// <summary>The columnar store: only the replicated entries, newest first, like ClickHouse.</summary>
     private sealed class Columnar(List<TumLogEntry> replicated, bool down = false) : ILogQueryStore
     {
-        public int Calls { get; private set; }
+        public int Calls => Requests.Count;
+
+        public List<EventQueryRequest> Requests { get; } = [];
 
         public Task<EventQueryResult> QueryAsync(EventQueryRequest request, CancellationToken cancellationToken = default)
         {
-            Calls++;
+            Requests.Add(request);
             if (down)
             {
                 throw new LogStoreUnavailableException("columnar store down");
@@ -65,6 +67,23 @@ public sealed class ReplicationTailLogQueryStoreTests
 
     private static EventQueryRequest Query(string q = "event:AUTH.FAILED", int limit = 100, int offset = 0)
         => new() { Query = q, FromUtc = Now.AddHours(-1), ToUtc = Now, Limit = limit, Offset = offset };
+
+    [Fact]
+    public async Task The_Held_Check_Only_Spans_The_Candidates_Not_The_Whole_Window()
+    {
+        var onPage = Event("z-page", 1);
+        var replicatedOffPage = Event("c-off-page", 30);
+        var fresh = Event("b-fresh", 2);
+        var columnar = new Columnar([onPage, replicatedOffPage]);
+        var store = new ReplicationTailLogQueryStore(columnar, LedgerOf(onPage, fresh, replicatedOffPage), Engine);
+
+        var result = await store.QueryAsync(Query(limit: 1));
+
+        var held = columnar.Requests[1];
+        Assert.Equal(Now.AddSeconds(-30).AddMilliseconds(-1), held.FromUtc);   // oldest candidate, not the 1 h window start
+        Assert.Equal(Now.AddSeconds(-2).AddMilliseconds(1), held.ToUtc);       // newest candidate
+        Assert.Equal(3, result.TotalMatched);                                  // b-fresh found missing, c-off-page found held
+    }
 
     [Fact]
     public async Task An_Event_Sealed_But_Not_Yet_Replicated_Is_On_The_First_Page()
