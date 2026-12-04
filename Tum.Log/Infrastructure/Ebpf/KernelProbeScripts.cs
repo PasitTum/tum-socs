@@ -28,23 +28,24 @@ public static class KernelProbeScripts
     private const int OTrunc = 0x200;
 
     /// <summary>
-    /// str() limit passed as BPFTRACE_MAX_STRLEN (default 64). 200 is bpftrace 0.20's ceiling (strings live on the
-    /// 512-byte BPF stack), so paths keep 199 bytes; a path that reaches it is flagged PathTruncated.
+    /// str() limit passed as BPFTRACE_MAX_STRLEN / BPFTRACE_STRLEN (default 64). 200 is bpftrace's ceiling
+    /// (strings live on the 512-byte BPF stack), so paths keep 199 bytes; a path that reaches it is flagged PathTruncated.
     /// </summary>
     public const int MaxStrLen = 200;
 
     /// <summary>
     /// File syscalls (openat only with O_WRONLY | O_RDWR | O_CREAT | O_TRUNC = 0x243, i.e. opens that can change a file). Paths are the syscall arguments as given (relative paths stay relative).
+    /// Uses arrow syntax (<c>args-&gt;field</c>) so probes compile on both bpftrace 0.17 (Debian 12) and bpftrace &gt;= 0.20.
     /// ponytail: argument paths, not resolved ones; kfunc:security_file_open + path() resolves symlinks/dirfds if needed.
     /// </summary>
     public const string FileScript = """
         BEGIN { printf("ready\n"); }
-        tracepoint:syscalls:sys_enter_openat /pid != $1 && (args.flags & 0x243)/ { printf("O\t%d\t%d\t%d\t%r\t%s\n", pid, uid, args.flags, buf(comm, 16), str(args.filename)); }
-        tracepoint:syscalls:sys_enter_truncate /pid != $1/ { printf("T\t%d\t%d\t0\t%r\t%s\n", pid, uid, buf(comm, 16), str(args.path)); }
-        tracepoint:syscalls:sys_enter_unlinkat /pid != $1/ { printf("U\t%d\t%d\t0\t%r\t%s\n", pid, uid, buf(comm, 16), str(args.pathname)); }
-        tracepoint:syscalls:sys_enter_renameat2 /pid != $1/ { printf("R\t%d\t%d\t%d\t%r\t%s\n", pid, uid, tid, buf(comm, 16), str(args.oldname)); printf("N\t%d\t%d\t%d\t%r\t%s\n", pid, uid, tid, buf(comm, 16), str(args.newname)); }
-        tracepoint:syscalls:sys_enter_fchmodat /pid != $1/ { printf("C\t%d\t%d\t%o\t%r\t%s\n", pid, uid, args.mode, buf(comm, 16), str(args.filename)); }
-        tracepoint:syscalls:sys_enter_fchownat /pid != $1/ { printf("W\t%d\t%d\t%d\t%r\t%s\n", pid, uid, args.user, buf(comm, 16), str(args.filename)); }
+        tracepoint:syscalls:sys_enter_openat /pid != $1 && (args->flags & 0x243)/ { printf("O\t%d\t%d\t%d\t%r\t%s\n", pid, uid, args->flags, buf(comm, 16), str(args->filename)); }
+        tracepoint:syscalls:sys_enter_truncate /pid != $1/ { printf("T\t%d\t%d\t0\t%r\t%s\n", pid, uid, buf(comm, 16), str(args->path)); }
+        tracepoint:syscalls:sys_enter_unlinkat /pid != $1/ { printf("U\t%d\t%d\t0\t%r\t%s\n", pid, uid, buf(comm, 16), str(args->pathname)); }
+        tracepoint:syscalls:sys_enter_renameat2 /pid != $1/ { printf("R\t%d\t%d\t%d\t%r\t%s\n", pid, uid, tid, buf(comm, 16), str(args->oldname)); printf("N\t%d\t%d\t%d\t%r\t%s\n", pid, uid, tid, buf(comm, 16), str(args->newname)); }
+        tracepoint:syscalls:sys_enter_fchmodat /pid != $1/ { printf("C\t%d\t%d\t%o\t%r\t%s\n", pid, uid, args->mode, buf(comm, 16), str(args->filename)); }
+        tracepoint:syscalls:sys_enter_fchownat /pid != $1/ { printf("W\t%d\t%d\t%d\t%r\t%s\n", pid, uid, args->user, buf(comm, 16), str(args->filename)); }
         """;
 
     /// <summary>

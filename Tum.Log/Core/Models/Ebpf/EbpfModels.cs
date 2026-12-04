@@ -37,7 +37,7 @@ public class EbpfSnifferOptions
     public bool AutoStreamToRingBuffer { get; set; } = true;
     public int MaxPayloadSnippetLength { get; set; } = 128;
 
-    /// <summary>Attach real kernel probes on StartAsync (Linux, bpftrace >= 0.20, root or CAP_BPF + CAP_PERFMON).</summary>
+    /// <summary>Attach real kernel probes on StartAsync (Linux, bpftrace >= 0.17, root or CAP_BPF + CAP_PERFMON).</summary>
     public bool EnableKernelProbes { get; set; }
 
     /// <summary>The bpftrace binary.</summary>
