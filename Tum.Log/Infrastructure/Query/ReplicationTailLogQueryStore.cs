@@ -35,16 +35,26 @@ namespace Tum.Trust.Security.Infrastructure.Query
 
         // Log ids the columnar store already answered as held. Replication only adds rows, so a held id stays held and
         // needs no second lookup: once ingest pauses, the unchanged tail costs no ClickHouse query at all (TS-124).
-        // Log ids are unique across tenants, so one set serves all of them; oldest ids are forgotten first.
+        // Keyed by cache scope (the tenant) + log id: callers may supply their own log ids, so an id held in one tenant's
+        // projection says nothing about another's (TS-142). Oldest keys are forgotten first.
         // ponytail: assumes the projection is never emptied while its rows are still in the ledger tail (nothing calls
         // ColumnarLedgerReplicator.ResetProjectionAsync since the purge was removed); if a reset path returns, clear this set.
         private const int KnownHeldCapacity = TailSize * 4;
         private readonly object _knownHeldLock = new();
         private readonly HashSet<string> _knownHeld = new(StringComparer.Ordinal);
         private readonly Queue<string> _knownHeldOrder = new();
+        private readonly Func<string?> _cacheScope;
 
-        public ReplicationTailLogQueryStore(ILogQueryStore columnar, ITamperProofLogStorage ledger, IEventQueryEngine engine)
+        /// <param name="columnar">The columnar store (already routed to the caller's tenant, if any).</param>
+        /// <param name="ledger">The WORM ledger (already routed to the caller's tenant, if any).</param>
+        /// <param name="engine">Evaluates the query over the ledger tail.</param>
+        /// <param name="cacheScope">
+        /// Names the projection the current call reads (the tenant); held ids are remembered per scope. Omit when there
+        /// is a single projection.
+        /// </param>
+        public ReplicationTailLogQueryStore(ILogQueryStore columnar, ITamperProofLogStorage ledger, IEventQueryEngine engine, Func<string?>? cacheScope = null)
         {
+            _cacheScope = cacheScope ?? (static () => null);
             _columnar = columnar ?? throw new ArgumentNullException(nameof(columnar));
             _ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
             _engine = engine ?? throw new ArgumentNullException(nameof(engine));
@@ -87,11 +97,12 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 candidates = candidates.Except(missing).ToList();
             }
 
+            string scope = _cacheScope() ?? string.Empty;
             if (candidates.Count > 0)
             {
                 lock (_knownHeldLock)
                 {
-                    candidates = candidates.Where(e => !_knownHeld.Contains(e.LogId)).ToList();
+                    candidates = candidates.Where(e => !_knownHeld.Contains(HeldKey(scope, e.LogId))).ToList();
                 }
             }
 
@@ -112,7 +123,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 }, cancellationToken).ConfigureAwait(false);
                 var heldIds = new HashSet<string>(held.Items.Select(e => e.LogId), StringComparer.Ordinal);
                 missing.AddRange(candidates.Where(e => !heldIds.Contains(e.LogId)));
-                RememberHeld(heldIds);
+                RememberHeld(heldIds.Select(id => HeldKey(scope, id)));
             }
 
             if (missing.Count == 0)
@@ -145,18 +156,21 @@ namespace Tum.Trust.Security.Infrastructure.Query
             return a > b || (a == b && string.CompareOrdinal(entry.LogId, other.LogId) > 0);
         }
 
-        private void RememberHeld(IEnumerable<string> ids)
+        // Tenant ids are [a-z0-9-] (TenantIds), never '\n', so a key cannot be confused across scopes.
+        private static string HeldKey(string scope, string logId) => scope + "\n" + logId;
+
+        private void RememberHeld(IEnumerable<string> keys)
         {
             lock (_knownHeldLock)
             {
-                foreach (var id in ids)
+                foreach (var key in keys)
                 {
-                    if (!_knownHeld.Add(id))
+                    if (!_knownHeld.Add(key))
                     {
                         continue;
                     }
 
-                    _knownHeldOrder.Enqueue(id);
+                    _knownHeldOrder.Enqueue(key);
                     if (_knownHeldOrder.Count > KnownHeldCapacity)
                     {
                         _knownHeld.Remove(_knownHeldOrder.Dequeue());
