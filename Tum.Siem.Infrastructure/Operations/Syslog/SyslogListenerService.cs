@@ -57,6 +57,7 @@ public sealed class SyslogListenerService : BackgroundService
     private ClientCertificateTrust? _clientTrust;
     private long _droppedMessages;
     private long _ingestedMessages;
+    private long _abortedOnShutdown;
 
     public SyslogListenerService(
         IOptions<SyslogListenerOptions> options,
@@ -157,6 +158,9 @@ public sealed class SyslogListenerService : BackgroundService
     /// <summary>Messages handed to the ingestion pipeline.</summary>
     public long IngestedMessages => Interlocked.Read(ref _ingestedMessages);
 
+    /// <summary>Accepted messages (UDP or TCP) still queued when the shutdown drain deadline passed, and so not ingested.</summary>
+    public long AbortedOnShutdown => Interlocked.Read(ref _abortedOnShutdown);
+
     /// <summary>Binds the sockets before the host reports started, so a port conflict fails start-up loudly.</summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -233,7 +237,16 @@ public sealed class SyslogListenerService : BackgroundService
             }
             catch (OperationCanceledException)
             {
-                _logger.LogWarning("Syslog shutdown drain exceeded {Timeout}s; remaining queued messages were aborted.", ShutdownDrainTimeout.TotalSeconds);
+                long left = 0;
+                while (_queue.Reader.TryRead(out _))
+                {
+                    left++;
+                }
+
+                long aborted = Interlocked.Add(ref _abortedOnShutdown, left);
+                // A batch already handed to the pipeline when the deadline hit may be partly sealed; it is not counted here.
+                _logger.LogWarning("Syslog shutdown drain exceeded {Timeout}s; {Aborted} accepted messages were not ingested.",
+                    ShutdownDrainTimeout.TotalSeconds, aborted);
             }
         }
     }
@@ -520,12 +533,17 @@ public sealed class SyslogListenerService : BackgroundService
             // commit), and runs go in arrival order, so the order is kept even when tenancy is off and every run lands in
             // the default ledger. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
             // ponytail: interleaved tenants mean more, smaller batches; group per tenant only if that cost shows up.
+            int submitted = 0;
             foreach (var (tenant, indexes) in TenantRuns(entries.Count, i => TenantFor(peers[i])))
             {
                 if (drainToken.IsCancellationRequested)
                 {
-                    break;   // past the drain deadline: no new submissions; the rest is aborted like the queued messages
+                    // Past the drain deadline: no new submissions; the rest is aborted (and counted) like the queued messages.
+                    Interlocked.Add(ref _abortedOnShutdown, entries.Count - submitted);
+                    break;
                 }
+
+                submitted += indexes.Count;
 
                 using var tenantScope = TenantScope.Use(tenant);
                 var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
