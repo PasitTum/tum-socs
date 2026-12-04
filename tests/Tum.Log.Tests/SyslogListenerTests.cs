@@ -418,6 +418,37 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Udp_Is_Dropped_When_The_Byte_Budget_Is_Full_Even_With_Count_Room()
+        {
+            // Room for two queued copies by bytes, a thousand by count: the byte budget must be what drops.
+            var (service, pipeline) = Create(o => { o.TcpPort = null; o.QueueCapacity = 1000; o.QueueMaxBytes = NoIp.Length * 2L * 2; });
+            pipeline.Block();
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                using var udp = new UdpClient();
+                byte[] payload = Encoding.UTF8.GetBytes(NoIp);
+                for (int i = 0; i < 50; i++)
+                {
+                    await udp.SendAsync(payload, payload.Length, service.UdpEndpoint!);
+                }
+
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (service.DroppedMessages < 40 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(20);
+                }
+
+                Assert.True(service.DroppedMessages >= 40, $"dropped {service.DroppedMessages}");
+            }
+            finally
+            {
+                pipeline.Unblock();
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
         public async Task Accepted_Messages_Are_Drained_On_Shutdown()
         {
             var (service, pipeline) = Create(o => o.UdpPort = null);

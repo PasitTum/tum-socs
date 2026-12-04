@@ -56,6 +56,7 @@ public sealed class SyslogListenerService : BackgroundService
     private SslStreamCertificateContext? _tlsContext;
     private ClientCertificateTrust? _clientTrust;
     private long _droppedMessages;
+    private long _queuedBytes;   // UTF-16 size of the strings in _queue; bounded by SyslogListenerOptions.QueueMaxBytes
     private long _ingestedMessages;
     private long _abortedOnShutdown;
 
@@ -311,9 +312,18 @@ public sealed class SyslogListenerService : BackgroundService
             }
 
             string raw = SyslogFrameReader.Decode(new ReadOnlySequence<byte>(datagram.Buffer));
-            if (raw.Length > 0 && !_queue.Writer.TryWrite(new SyslogMessage(raw, datagram.RemoteEndPoint.Address)))
+            if (raw.Length > 0)
             {
-                RecordDrop("queue full");
+                long size = QueuedSize(raw);
+                if (!TryReserveQueueBytes(size))
+                {
+                    RecordDrop("queue full");
+                }
+                else if (!_queue.Writer.TryWrite(new SyslogMessage(raw, datagram.RemoteEndPoint.Address)))
+                {
+                    Interlocked.Add(ref _queuedBytes, -size);
+                    RecordDrop("queue full");
+                }
             }
         }
     }
@@ -455,7 +465,7 @@ public sealed class SyslogListenerService : BackgroundService
                     if (!string.IsNullOrEmpty(message))
                     {
                         // Backpressure: a slow pipeline slows the sender instead of dropping its messages.
-                        await _queue.Writer.WriteAsync(new SyslogMessage(message, peer), _drainCts.Token).ConfigureAwait(false);
+                        await EnqueueWithBackpressureAsync(new SyslogMessage(message, peer)).ConfigureAwait(false);
                     }
                 }
 
@@ -470,7 +480,7 @@ public sealed class SyslogListenerService : BackgroundService
                         string tail = SyslogFrameReader.Decode(buffer);
                         if (tail.Length > 0)
                         {
-                            await _queue.Writer.WriteAsync(new SyslogMessage(tail, peer), _drainCts.Token).ConfigureAwait(false);
+                            await EnqueueWithBackpressureAsync(new SyslogMessage(tail, peer)).ConfigureAwait(false);
                         }
                     }
 
@@ -498,6 +508,7 @@ public sealed class SyslogListenerService : BackgroundService
             batch.Clear();
             while (batch.Count < IngestBatchSize && _queue.Reader.TryRead(out var message))
             {
+                Interlocked.Add(ref _queuedBytes, -QueuedSize(message.Raw));
                 batch.Add(message);
             }
 
@@ -683,6 +694,41 @@ public sealed class SyslogListenerService : BackgroundService
         }
 
         return (leaf, intermediates);
+    }
+
+    private static long QueuedSize(string raw) => raw.Length * 2L;
+
+    /// <summary>Claims room for <paramref name="size"/> bytes in the queue's byte budget; on <c>false</c> nothing is claimed.</summary>
+    private bool TryReserveQueueBytes(long size)
+    {
+        if (Interlocked.Add(ref _queuedBytes, size) <= _options.QueueMaxBytes)
+        {
+            return true;
+        }
+
+        Interlocked.Add(ref _queuedBytes, -size);
+        return false;
+    }
+
+    /// <summary>TCP: waits for room in both the count and the byte budget, so a slow pipeline slows the sender.</summary>
+    private async Task EnqueueWithBackpressureAsync(SyslogMessage message)
+    {
+        long size = QueuedSize(message.Raw);
+        // ponytail: 10 ms poll on the byte budget; the count bound already waits without polling.
+        while (!TryReserveQueueBytes(size))
+        {
+            await Task.Delay(10, _drainCts.Token).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await _queue.Writer.WriteAsync(message, _drainCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Add(ref _queuedBytes, -size);
+            throw;
+        }
     }
 
     private void RecordDrop(string reason)
