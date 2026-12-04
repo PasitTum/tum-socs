@@ -102,29 +102,38 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
         ArgumentNullException.ThrowIfNull(entries);
 
         // Start every seal before awaiting any: the ledger then commits the whole batch with one fsync (group commit).
-        // LogAsync reaches the ledger's append queue synchronously, so the chain order is the list order.
-        var sealing = new List<Task<TumLogEntry>?>(entries.Count);
+        // LogMany hands the entries to the ledger in list order, so the chain order is the list order; it masks and inspects
+        // them in parallel first (TS-123). OT observation and routing run in list order before that, on the raw entries.
+        var sealing = new Task<TumLogEntry>?[entries.Count];
         var canaries = entries.Select(e => e == null ? null : FindCanary(e)).ToList();   // raw, before masking
         var routed = new IngestLogResponse?[entries.Count];
+        var toSeal = new List<int>(entries.Count);
         for (int i = 0; i < entries.Count; i++)
         {
             var entry = entries[i];
-            if (entry != null)
+            if (entry == null)
             {
-                ObserveOt(entry);   // every OT event, in order, telemetry samples included, before routing
+                sealing[i] = Task.FromException<TumLogEntry>(new ArgumentNullException(nameof(entries)));
+                continue;
             }
 
-            routed[i] = entry != null && canaries[i] == null ? TryRouteTelemetry(entry) : null;
-            sealing.Add(routed[i] != null
-                ? null
-                : entry == null
-                    ? Task.FromException<TumLogEntry>(new ArgumentNullException(nameof(entries)))
-                    : _engine.LogAsync(entry));
+            ObserveOt(entry);   // every OT event, in order, telemetry samples included, before routing
+            routed[i] = canaries[i] == null ? TryRouteTelemetry(entry) : null;
+            if (routed[i] == null)
+            {
+                toSeal.Add(i);
+            }
+        }
+
+        var started = _engine.LogMany(toSeal.Select(i => entries[i]).ToList());
+        for (int k = 0; k < toSeal.Count; k++)
+        {
+            sealing[toSeal[k]] = started[k];
         }
 
         // Detection and analytics stay sequential and in list order (correlations depend on it).
         var results = new List<IngestBatchResult>(entries.Count);
-        for (int i = 0; i < sealing.Count; i++)
+        for (int i = 0; i < sealing.Length; i++)
         {
             if (routed[i] is { } telemetry)
             {
