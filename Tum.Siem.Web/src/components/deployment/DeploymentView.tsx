@@ -95,7 +95,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = nul
   // Generator Config State
   const [config, setConfig] = useState<DeploymentConfig>({
     tier: 3 as ArchitectureTier,
-    domainName: 'siem.ocsc.go.th',
+    domainName: 'siem.tum-enterprise.internal',
     httpPort: 5200,
     syslogUdpPort: 514,
     syslogTcpPort: 514,
@@ -106,7 +106,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = nul
     enableSmartSamplingSurge: true,
     replicaCount: 6,
     storageSizeGb: 500,
-    ntpServerHost: 'time.navy.mi.th',
+    ntpServerHost: 'pool.ntp.org',
   });
 
   // Bundle & UI State

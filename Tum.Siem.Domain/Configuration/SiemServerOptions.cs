@@ -34,6 +34,6 @@ public sealed class SiemServerOptions
     /// </summary>
     public string? SoarWebhookSigningKey { get; set; }
     public double AlertRiskThreshold { get; set; } = 70.0;
-    public string NtpServerHost { get; set; } = "time.navy.mi.th";
+    public string NtpServerHost { get; set; } = "pool.ntp.org";
     public string[] CorsOrigins { get; set; } = ["http://localhost:5173", "http://localhost:5200"];
 }

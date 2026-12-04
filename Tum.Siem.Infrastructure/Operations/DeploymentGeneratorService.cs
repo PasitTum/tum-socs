@@ -49,6 +49,7 @@ public sealed class DeploymentGeneratorService : IDeploymentGeneratorService
     {
         ValidateSafeScalar(config.DomainName, nameof(config.DomainName));
         ValidateSafeScalar(config.NtpServerHost, nameof(config.NtpServerHost));
+        ValidateSafeScalar(config.TimeZone, nameof(config.TimeZone));
         ValidateSafeScalar(config.ClickHousePassword, nameof(config.ClickHousePassword));
         ValidateSafeScalar(config.ClickHouseMemoryLimit, nameof(config.ClickHouseMemoryLimit));
 
@@ -168,7 +169,7 @@ services:
       - TUM_NTP_SERVER_HOST={c.NtpServerHost}
       - TUM_RISK_THRESHOLD=70.0
       - TUM_DEFENSE_MODE=ActiveMitigation
-      - TZ=Asia/Bangkok
+      - TZ={(string.IsNullOrWhiteSpace(c.TimeZone) ? "UTC" : c.TimeZone.Trim())}
     volumes:
       - tum_worm_storage:/app/tum_logs
       - ./rules:/app/rules:ro
@@ -211,6 +212,7 @@ SIEM_SYSLOG_TCP={c.SyslogTcpPort}
 CLICKHOUSE_PASSWORD={c.ClickHousePassword}
 WORM_RETENTION_DAYS={c.WormRetentionDays}
 NTP_SERVER={c.NtpServerHost}
+TZ={(string.IsNullOrWhiteSpace(c.TimeZone) ? "UTC" : c.TimeZone.Trim())}
 ";
         files.Add(new DeploymentFileDto
         {
@@ -455,7 +457,7 @@ services:
       - TUM_NTP_SERVER_HOST={c.NtpServerHost}
       - TUM_SURGE_GOVERNOR_ENABLED=true
       - TUM_SURGE_THRESHOLD_EPS=10000
-      - TZ=Asia/Bangkok
+      - TZ={(string.IsNullOrWhiteSpace(c.TimeZone) ? "UTC" : c.TimeZone.Trim())}
     volumes:
       - tum_worm_storage:/app/tum_logs
       - ./rules:/app/rules:ro

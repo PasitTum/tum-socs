@@ -64,7 +64,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
   const [draft, setDraft] = useState<UpdateCompliancePolicyPayload>({
     enableAutoPiiMasking: true,
     wormRetentionDays: 90,
-    ntpServerHost: 'time.navy.mi.th',
+    ntpServerHost: 'pool.ntp.org',
     maskThaiNationalId: true,
     maskCreditCard: true,
     maskPhoneNumber: true,
