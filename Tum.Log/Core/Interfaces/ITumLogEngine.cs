@@ -27,9 +27,13 @@ namespace Tum.Trust.Security.Core.Interfaces.Logging
 
         /// <summary>
         /// Starts <see cref="LogAsync"/> for every entry and returns before any is persisted. The entries reach the
-        /// tamper-proof chain in list order, so the chain order is the list order; a failed entry faults only its own task.
+        /// tamper-proof chain in list order, so the chain order is the list order. An entry that fails before persistence
+        /// (masking, inspection) faults only its own task; a failed group commit faults every task whose entry was in it.
         /// </summary>
-        /// <param name="entries">The log entries to process, in chain order.</param>
+        /// <param name="entries">
+        /// The log entries to process, in chain order. Each must be a distinct instance: entries may be prepared in parallel
+        /// and are mutated in place, so one instance at two positions would race with itself.
+        /// </param>
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>One task per entry, in the same order.</returns>
         IReadOnlyList<Task<TumLogEntry>> LogMany(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)

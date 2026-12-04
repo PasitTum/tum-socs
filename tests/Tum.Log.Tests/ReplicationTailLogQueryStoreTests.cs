@@ -135,6 +135,37 @@ public sealed class ReplicationTailLogQueryStoreTests
         Assert.Equal(["logid:b-fresh"], columnar.Requests.Skip(3).Select(r => r.Query)); // only the not-yet-held id is asked again
     }
 
+    /// <summary>Routes to the current tenant's store, like the tenant router in production.</summary>
+    private sealed class PerTenant(Dictionary<string, ILogQueryStore> stores, Func<string> tenant) : ILogQueryStore
+    {
+        public Task<EventQueryResult> QueryAsync(EventQueryRequest request, CancellationToken cancellationToken = default)
+            => stores[tenant()].QueryAsync(request, cancellationToken);
+    }
+
+    [Fact]
+    public async Task An_Id_Held_By_One_Tenant_Does_Not_Hide_Another_Tenants_Unreplicated_Event()
+    {
+        // Callers may supply log ids, so two tenants can use the same one (TS-142).
+        string tenant = "a";
+        var ledger = LedgerOf();
+        var columnar = new PerTenant(new()
+        {
+            ["a"] = new Columnar([Event("z-page-a", 1), Event("x-shared", 30)]),
+            ["b"] = new Columnar([Event("z-page-b", 1)])          // b's x-shared is not replicated yet
+        }, () => tenant);
+        var store = new ReplicationTailLogQueryStore(columnar, ledger, Engine, () => tenant);
+
+        ((Ledger)(object)ledger).Entries = [Event("z-page-a", 1), Event("x-shared", 30)];
+        var a = await store.QueryAsync(Query(limit: 1));          // a's x-shared is looked up and found held
+
+        tenant = "b";
+        ((Ledger)(object)ledger).Entries = [Event("z-page-b", 1), Event("x-shared", 30)];
+        var b = await store.QueryAsync(Query(limit: 1));
+
+        Assert.Equal(2, a.TotalMatched);
+        Assert.Equal(2, b.TotalMatched);                            // b's own x-shared still counts
+    }
+
     [Fact]
     public async Task An_Event_Sealed_But_Not_Yet_Replicated_Is_On_The_First_Page()
     {

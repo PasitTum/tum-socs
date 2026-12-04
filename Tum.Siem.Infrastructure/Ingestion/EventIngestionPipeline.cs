@@ -117,8 +117,18 @@ public sealed class EventIngestionPipeline : IEventIngestionPipeline
                 continue;
             }
 
-            ObserveOt(entry);   // every OT event, in order, telemetry samples included, before routing
-            routed[i] = canaries[i] == null ? TryRouteTelemetry(entry) : null;
+            try
+            {
+                ObserveOt(entry);   // every OT event, in order, telemetry samples included, before routing
+                routed[i] = canaries[i] == null ? TryRouteTelemetry(entry) : null;
+            }
+            catch (Exception ex)
+            {
+                // One bad record (e.g. a timestamp the OT site offset cannot convert) fails only itself; the rest seal (TS-142).
+                sealing[i] = Task.FromException<TumLogEntry>(ex);
+                continue;
+            }
+
             if (routed[i] == null)
             {
                 toSeal.Add(i);

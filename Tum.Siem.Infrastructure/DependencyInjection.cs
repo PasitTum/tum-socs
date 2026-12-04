@@ -202,7 +202,9 @@ public static class DependencyInjection
                     sp.GetRequiredService<ClickHouseSinkAdapter>(),
                     tenant => sp.GetRequiredService<Tum.Siem.Infrastructure.Tenancy.TenantClickHouse>().For(tenant)),
                 sp.GetRequiredService<ITamperProofLogStorage>(),
-                sp.GetRequiredService<IEventQueryEngine>()));
+                sp.GetRequiredService<IEventQueryEngine>(),
+                // Same tenant the ledger and columnar routers resolve, so held ids are remembered per tenant (TS-142).
+                sp.GetService<ITenantContext>() is { } tenants ? () => tenants.TenantId : null));
         }
         else
         {
