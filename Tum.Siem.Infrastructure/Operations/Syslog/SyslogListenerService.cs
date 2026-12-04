@@ -185,13 +185,15 @@ public sealed class SyslogListenerService : BackgroundService
             _udp = new UdpClient(new IPEndPoint(address, udpPort));
             _udp.Client.ReceiveBufferSize = UdpReceiveBufferBytes;
             int actualRcvBuf = _udp.Client.ReceiveBufferSize;
+            // Linux doubles SO_RCVBUF in getsockopt() for kernel bookkeeping overhead (2 * min(requested, rmem_max)).
+            int effectiveRcvBuf = OperatingSystem.IsLinux() ? actualRcvBuf / 2 : actualRcvBuf;
             UdpEndpoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
             _logger.LogInformation("Syslog UDP listener bound to {Endpoint} (SO_RCVBUF={ReceiveBufferBytes} bytes).", UdpEndpoint, actualRcvBuf);
-            if (actualRcvBuf < UdpReceiveBufferBytes)
+            if (effectiveRcvBuf < UdpReceiveBufferBytes)
             {
                 _logger.LogWarning(
                     "Syslog UDP SO_RCVBUF is capped at {Actual} bytes (requested {Requested} bytes); raise net.core.rmem_max on the host if kernel UDP drops occur under bursts.",
-                    actualRcvBuf, UdpReceiveBufferBytes);
+                    effectiveRcvBuf, UdpReceiveBufferBytes);
             }
         }
 
