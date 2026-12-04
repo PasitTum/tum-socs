@@ -49,6 +49,51 @@ public sealed class WebAuditTests
     }
 
     [Fact]
+    public async Task Concurrent_Requests_Are_All_Written_In_Chain_Order()
+    {
+        string dir = CreateTempDir("web_audit_concurrent");
+        try
+        {
+            var options = Options.Create(new SiemServerOptions { StorageDirectory = dir });
+            var svc = new WebAuditService(options, NullLogger<WebAuditService>.Instance);
+
+            var records = await Task.WhenAll(Enumerable.Range(0, 200).Select(i => Task.Run(() => svc.RecordAsync(new WebAuditEventRecord
+            {
+                EventType = "WEB_API_READ",
+                Username = "analyst",
+                HttpMethod = "GET",
+                RequestPath = $"/api/logs/query/{i}",
+                StatusCode = 200,
+                ClientIp = "10.0.0.7",
+                Outcome = WebAuditOutcomes.Success,
+                ActionSummary = $"GET /api/logs/query/{i} -> HTTP 200"
+            }))));
+
+            // Every caller returned after its line was written: the file holds all 200, each linking to the previous line.
+            var lines = File.ReadAllLines(Path.Combine(dir, "web_audit_logs.jsonl"));
+            Assert.Equal(200, lines.Length);
+            var written = lines.Select(l => System.Text.Json.JsonDocument.Parse(l).RootElement).ToList();
+            Assert.Equal(new string('0', 64), written[0].GetProperty("previousHashSha256").GetString());
+            for (int i = 1; i < written.Count; i++)
+            {
+                Assert.Equal(written[i - 1].GetProperty("integrityHashSha256").GetString(), written[i].GetProperty("previousHashSha256").GetString());
+            }
+
+            Assert.Equal(records.Select(r => r.IntegrityHashSha256).OrderBy(h => h), written.Select(w => w.GetProperty("integrityHashSha256").GetString()).OrderBy(h => h));
+
+            // A fresh service re-reads the file and finds the chain intact.
+            var reloaded = new WebAuditService(options, NullLogger<WebAuditService>.Instance);
+            var summary = reloaded.Query(new WebAuditQueryFilter { Limit = 500 });
+            Assert.True(summary.Summary.HashChainValid);
+            Assert.Equal(200, summary.TotalMatched);
+        }
+        finally
+        {
+            CleanupDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task WebAuditService_Should_Chain_Sha256_DetectTampering_MirrorToWorm_And_ExportCsv()
     {
         string dir = CreateTempDir("web_audit_chain");
