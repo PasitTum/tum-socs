@@ -11,12 +11,12 @@ Statutory audit requirements (Thai CCA Sec 26 alignment pattern) forbid bufferin
 
 1. **WORM Ledger First (`TamperProofLogChain`):** Every ingested event is sanitized for PII and synchronously sealed into append-only daily JSONL files with HashVersion `v2` SHA-256 chaining and binary Merkle root **before** downstream sampling or replication.
 2. **Async File-Tailing Projection (`ColumnarLedgerReplicator`):** ClickHouse ingestion tails WORM files using byte offsets + first-line SHA-256 fingerprints (`LedgerFileReader`) and destination-keyed checkpoints (`clickhouse-{hash12}.checkpoint.json`), isolating ingestion availability from ClickHouse downtime.
-3. **Deduplicated Parameterized Query Pushdown (`ILogQueryStore`):** When ClickHouse is configured, `ClickHouseSinkAdapter` executes bound `param_*` queries with `FINAL` on `ReplacingMergeTree` and parses `simple`, `iso`, and `unix_timestamp` formats fail-closed (`LogStoreUnavailableException` -> `HTTP 503`).
+3. **Deduplicated Parameterized Query Pushdown (`ILogQueryStore`):** When ClickHouse is configured, `ClickHouseSinkAdapter` executes bound `param_*` queries on `ReplacingMergeTree`, deduplicated with `FINAL` (count) and `LIMIT 1 BY timestamp, log_id` (page), and parses `simple`, `iso`, and `unix_timestamp` formats fail-closed (`LogStoreUnavailableException` -> `HTTP 503`).
 
 ## Consequences
 
 - **Positive:** Zero log loss if ClickHouse restarts; purge/rotation resets checkpoint cleanly; replayed batches never inflate query counts or produce duplicates; injection-proof parameterized queries.
-- **Trade-off:** `FINAL` trades small read-time merge overhead for strong query deduplication; live multi-hour high-EPS ClickHouse soak telemetry remains to be certified under EI-VS Rule 5.
+- **Trade-off:** `FINAL` trades read-time merge overhead for strong deduplication, so it is kept for the count (sort key only) while the page deduplicates with `LIMIT 1 BY` (TS-124: a `FINAL` page merged the whole window on every query); live multi-hour high-EPS ClickHouse soak telemetry remains to be certified under EI-VS Rule 5.
 
 ## Keyed ledger hashing (hash v3)
 

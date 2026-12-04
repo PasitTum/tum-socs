@@ -577,13 +577,16 @@ ORDER BY (timestamp, log_id);";
             int offset = Math.Max(0, request.Offset);
             string table = $"{_options.Database}.{_options.TableName}";
 
-            // FINAL: a batch re-sent by the replicator after a crash stays visible twice until ReplacingMergeTree
-            // merges it; FINAL collapses rows per (timestamp, log_id) so counts and pages never show duplicates.
+            // A batch re-sent by the replicator after a crash stays visible twice until ReplacingMergeTree merges it. The
+            // count collapses those with FINAL (cheap: it reads only the sort key).
             var (countBody, countSummaryRows) = await SendQueryAsync(
                 $"SELECT count() FROM {table} FINAL WHERE {where} FORMAT TabSeparated", parameters, cancellationToken).ConfigureAwait(false);
-            // log_id breaks timestamp ties so pages are stable across separate queries.
+            // The page collapses them with LIMIT 1 BY instead: a re-sent row is an identical ledger replay, so the page is the
+            // same, but without FINAL ClickHouse reads in sort-key order and stops after the page instead of merging the whole
+            // window (9M rows, 8 concurrent: p95 0.35 s instead of 11.7 s; TS-124). log_id breaks timestamp ties so pages are
+            // stable across separate queries.
             var (rowsBody, _) = await SendQueryAsync(
-                $"SELECT {SelectColumns} FROM {table} FINAL WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT {limit} OFFSET {offset} FORMAT JSONEachRow",
+                $"SELECT {SelectColumns} FROM {table} WHERE {where} ORDER BY timestamp DESC, log_id DESC LIMIT 1 BY timestamp, log_id LIMIT {limit} OFFSET {offset} FORMAT JSONEachRow",
                 parameters, cancellationToken).ConfigureAwait(false);
 
             if (!long.TryParse(countBody.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long totalMatched))

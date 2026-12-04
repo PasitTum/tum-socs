@@ -33,6 +33,16 @@ namespace Tum.Trust.Security.Infrastructure.Query
         private readonly ITamperProofLogStorage _ledger;
         private readonly IEventQueryEngine _engine;
 
+        // Log ids the columnar store already answered as held. Replication only adds rows, so a held id stays held and
+        // needs no second lookup: once ingest pauses, the unchanged tail costs no ClickHouse query at all (TS-124).
+        // Log ids are unique across tenants, so one set serves all of them; oldest ids are forgotten first.
+        // ponytail: assumes the projection is never emptied while its rows are still in the ledger tail (nothing calls
+        // ColumnarLedgerReplicator.ResetProjectionAsync since the purge was removed); if a reset path returns, clear this set.
+        private const int KnownHeldCapacity = TailSize * 4;
+        private readonly object _knownHeldLock = new();
+        private readonly HashSet<string> _knownHeld = new(StringComparer.Ordinal);
+        private readonly Queue<string> _knownHeldOrder = new();
+
         public ReplicationTailLogQueryStore(ILogQueryStore columnar, ITamperProofLogStorage ledger, IEventQueryEngine engine)
         {
             _columnar = columnar ?? throw new ArgumentNullException(nameof(columnar));
@@ -79,6 +89,14 @@ namespace Tum.Trust.Security.Infrastructure.Query
 
             if (candidates.Count > 0)
             {
+                lock (_knownHeldLock)
+                {
+                    candidates = candidates.Where(e => !_knownHeld.Contains(e.LogId)).ToList();
+                }
+            }
+
+            if (candidates.Count > 0)
+            {
                 // Which of the rest does the columnar store already hold (on another page)? Ask by id, within the candidates'
                 // own time span (±1 ms for millisecond rounding) rather than the whole request range: ClickHouse then reads
                 // only the granules of that span instead of scanning the full window again (TS-124).
@@ -94,6 +112,7 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 }, cancellationToken).ConfigureAwait(false);
                 var heldIds = new HashSet<string>(held.Items.Select(e => e.LogId), StringComparer.Ordinal);
                 missing.AddRange(candidates.Where(e => !heldIds.Contains(e.LogId)));
+                RememberHeld(heldIds);
             }
 
             if (missing.Count == 0)
@@ -124,6 +143,26 @@ namespace Tum.Trust.Security.Infrastructure.Query
         {
             long a = ToMilliseconds(entry.TimestampUtc), b = ToMilliseconds(other.TimestampUtc);
             return a > b || (a == b && string.CompareOrdinal(entry.LogId, other.LogId) > 0);
+        }
+
+        private void RememberHeld(IEnumerable<string> ids)
+        {
+            lock (_knownHeldLock)
+            {
+                foreach (var id in ids)
+                {
+                    if (!_knownHeld.Add(id))
+                    {
+                        continue;
+                    }
+
+                    _knownHeldOrder.Enqueue(id);
+                    if (_knownHeldOrder.Count > KnownHeldCapacity)
+                    {
+                        _knownHeld.Remove(_knownHeldOrder.Dequeue());
+                    }
+                }
+            }
         }
 
         private static long ToMilliseconds(DateTimeOffset value) => value.UtcTicks / TimeSpan.TicksPerMillisecond;
