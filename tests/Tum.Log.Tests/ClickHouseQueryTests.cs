@@ -187,7 +187,7 @@ namespace Tum.Trust.Security.Tests
             Assert.EndsWith($" FROM siem.events FINAL WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
 
             string decoded = Uri.UnescapeDataString(rowsUrl);
-            Assert.StartsWith("http://clickhouse:8123/?readonly=1&", decoded);
+            Assert.StartsWith("http://clickhouse:8123/?readonly=1&cancel_http_readonly_queries_on_client_close=1&", decoded);
             Assert.Contains("param_q0=AUTH.%", decoded);
             Assert.Contains("param_q1=401", decoded);
             Assert.Contains("param_r_from=2026-11-28 10:00:00.000", decoded);

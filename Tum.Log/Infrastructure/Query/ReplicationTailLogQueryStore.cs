@@ -115,9 +115,17 @@ namespace Tum.Trust.Security.Infrastructure.Query
             return result;
         }
 
-        /// <summary>True if <paramref name="entry"/> comes before <paramref name="other"/> in result order (newest first, then log id descending).</summary>
+        /// <summary>
+        /// True if <paramref name="entry"/> comes before <paramref name="other"/> in the columnar store's order (newest first,
+        /// then log id descending). Compared at millisecond precision, as stored, so a ledger timestamp's extra ticks cannot
+        /// put an entry ahead of a row it follows within the same millisecond.
+        /// </summary>
         private static bool SortsBefore(TumLogEntry entry, TumLogEntry other)
-            => entry.TimestampUtc > other.TimestampUtc
-               || (entry.TimestampUtc == other.TimestampUtc && string.CompareOrdinal(entry.LogId, other.LogId) > 0);
+        {
+            long a = ToMilliseconds(entry.TimestampUtc), b = ToMilliseconds(other.TimestampUtc);
+            return a > b || (a == b && string.CompareOrdinal(entry.LogId, other.LogId) > 0);
+        }
+
+        private static long ToMilliseconds(DateTimeOffset value) => value.UtcTicks / TimeSpan.TicksPerMillisecond;
     }
 }

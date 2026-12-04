@@ -119,8 +119,8 @@ namespace Tum.Trust.Security.Infrastructure.Adapters.ClickHouse
         private readonly ILogger<ClickHouseSinkAdapter> _logger;
         private bool _isInitialized;
 
-        // TS-124: a crowd of consoles on the same view sends the same query. Identical queries share one ClickHouse
-        // round trip while it runs and for RecentQueryTtl after it starts, so results are at most that old.
+        // TS-124: a crowd of consoles on the same view sends the same query. Identical queries arriving within
+        // RecentQueryTtl of each other share one ClickHouse round trip, so a result is at most that much older than the ask.
         private static readonly TimeSpan RecentQueryTtl = TimeSpan.FromSeconds(1);
         private readonly object _recentLock = new();
         private readonly Dictionary<string, SharedQuery> _recentQueries = new(StringComparer.Ordinal);
@@ -444,9 +444,10 @@ ORDER BY (timestamp, log_id);";
             lock (_recentLock)
             {
                 DateTime now = DateTime.UtcNow;
+                // Join only a query started less than RecentQueryTtl ago, finished or not: a slow query does not hand a later
+                // caller a read that began long before it asked.
                 if (!_recentQueries.TryGetValue(key, out shared!) ||
-                    shared.Result.IsFaulted || shared.Result.IsCanceled ||
-                    (shared.Result.IsCompleted && shared.Expires <= now))
+                    shared.Result.IsFaulted || shared.Result.IsCanceled || shared.Expires <= now)
                 {
                     // Not tied to any one caller's token: one caller giving up must not fail the others.
                     shared = new SharedQuery(now + RecentQueryTtl);
@@ -633,7 +634,10 @@ ORDER BY (timestamp, log_id);";
             ValidateTransportSecurity(_options);
             // readonly=1 also forbids per-query SETTINGS, so query tuning (use_skip_indexes_if_final for the payload
             // index under FINAL) lives in the server-side profile (10-tum-roles.sh), not in the SQL.
-            var url = new StringBuilder(_options.EndpointUri.TrimEnd('/')).Append("/?readonly=1");
+            // cancel_http_readonly_queries_on_client_close: when the adapter cancels a query (its last caller left, or the
+            // 30 s cap), ClickHouse stops it too instead of finishing a scan nobody reads, so MaxConcurrentQueries also
+            // bounds the server (TS-124). Allowed in the URL alongside readonly=1, which still forbids query SETTINGS.
+            var url = new StringBuilder(_options.EndpointUri.TrimEnd('/')).Append("/?readonly=1&cancel_http_readonly_queries_on_client_close=1");
             foreach (var p in parameters)
             {
                 url.Append("&param_").Append(p.Name).Append('=').Append(Uri.EscapeDataString(EscapeParameterValue(p.Value)));
