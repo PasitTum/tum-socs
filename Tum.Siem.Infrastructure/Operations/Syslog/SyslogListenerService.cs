@@ -184,8 +184,17 @@ public sealed class SyslogListenerService : BackgroundService
         {
             _udp = new UdpClient(new IPEndPoint(address, udpPort));
             _udp.Client.ReceiveBufferSize = UdpReceiveBufferBytes;
+            int actualRcvBuf = _udp.Client.ReceiveBufferSize;
+            // Linux doubles SO_RCVBUF in getsockopt() for kernel bookkeeping overhead (2 * min(requested, rmem_max)).
+            int effectiveRcvBuf = OperatingSystem.IsLinux() ? actualRcvBuf / 2 : actualRcvBuf;
             UdpEndpoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
-            _logger.LogInformation("Syslog UDP listener bound to {Endpoint}.", UdpEndpoint);
+            _logger.LogInformation("Syslog UDP listener bound to {Endpoint} (SO_RCVBUF={ReceiveBufferBytes} bytes).", UdpEndpoint, actualRcvBuf);
+            if (effectiveRcvBuf < UdpReceiveBufferBytes)
+            {
+                _logger.LogWarning(
+                    "Syslog UDP SO_RCVBUF is capped at {Actual} bytes (requested {Requested} bytes); raise net.core.rmem_max on the host if kernel UDP drops occur under bursts.",
+                    effectiveRcvBuf, UdpReceiveBufferBytes);
+            }
         }
 
         if (_options.TcpPort is { } tcpPort)
@@ -300,52 +309,167 @@ public sealed class SyslogListenerService : BackgroundService
         base.Dispose();
     }
 
-    private async Task ReceiveUdpAsync(CancellationToken stoppingToken)
+    private Task ReceiveUdpAsync(CancellationToken stoppingToken)
     {
         if (_udp == null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        // Single reusable buffer sized to max IPv4/IPv6 UDP payload (65,507 B) so ReceiveFromAsync never
-        // truncates datagrams and avoids per-packet byte[] allocations under 5,000+ EPS bursts.
+        // Dedicated OS thread + reusable SocketAddress so ThreadPool contention and per-packet IPEndPoint/IPAddress
+        // allocations cannot stall kernel UDP draining during bursts after idle.
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var socket = _udp.Client;
-        var buffer = new byte[65_536];
-        EndPoint anyRemote = socket.AddressFamily == AddressFamily.InterNetworkV6
-            ? new IPEndPoint(IPAddress.IPv6Any, 0)
-            : new IPEndPoint(IPAddress.Any, 0);
-
-        while (!stoppingToken.IsCancellationRequested)
+        var thread = new Thread(() =>
         {
-            SocketReceiveFromResult datagram;
             try
             {
-                datagram = await socket.ReceiveFromAsync(buffer, SocketFlags.None, anyRemote, stoppingToken).ConfigureAwait(false);
+                var buffer = new byte[65_536];
+                var remoteAddress = new SocketAddress(socket.AddressFamily);
+                var cachedIpBytes = new byte[16];
+                int cachedIpLen = 0;
+                long cachedScopeId = 0;
+                IPAddress cachedPeer = IPAddress.None;
+
+                while (!stoppingToken.IsCancellationRequested)
+                {
+                    bool ready;
+                    try
+                    {
+                        ready = socket.Poll(100_000, SelectMode.SelectRead);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+                    catch (SocketException ex) when (stoppingToken.IsCancellationRequested)
+                    {
+                        _ = ex;
+                        return;
+                    }
+                    catch (SocketException ex)
+                    {
+                        _logger.LogDebug(ex, "Syslog UDP poll error.");
+                        continue;
+                    }
+
+                    if (!ready)
+                    {
+                        continue;
+                    }
+
+                    do
+                    {
+                        int received;
+                        try
+                        {
+                            received = socket.ReceiveFrom(buffer, SocketFlags.None, remoteAddress);
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            return;
+                        }
+                        catch (SocketException ex) when (stoppingToken.IsCancellationRequested)
+                        {
+                            _ = ex;
+                            return;
+                        }
+                        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.WouldBlock)
+                        {
+                            remoteAddress = new SocketAddress(socket.AddressFamily);
+                            break;
+                        }
+                        catch (SocketException ex)
+                        {
+                            // e.g. ICMP port-unreachable surfaced on Windows; reset SocketAddress before next receive.
+                            remoteAddress = new SocketAddress(socket.AddressFamily);
+                            _logger.LogDebug(ex, "Syslog UDP receive error.");
+                            break;
+                        }
+
+                        if (received > LogDecoderPipeline.MaxRawLogLength)
+                        {
+                            RecordDrop("oversized datagram");
+                            continue;
+                        }
+
+                        string raw = SyslogFrameReader.Decode(buffer.AsSpan(0, received));
+                        if (raw.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        var peer = ResolvePeerAddress(remoteAddress, cachedIpBytes, ref cachedIpLen, ref cachedScopeId, ref cachedPeer);
+                        if (!TryEnqueueUdp(raw, peer))
+                        {
+                            RecordDrop("queue full");
+                        }
+                    }
+                    while (!stoppingToken.IsCancellationRequested && socket.Available > 0);
+                }
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || stoppingToken.IsCancellationRequested)
             {
+                // Host shutdown.
+            }
+            catch (Exception ex)
+            {
+                done.TrySetException(ex);
                 return;
             }
-            catch (SocketException ex)
+            finally
             {
-                // e.g. ICMP port-unreachable surfaced on Windows; the socket remains usable.
-                _logger.LogDebug(ex, "Syslog UDP receive error.");
-                continue;
+                done.TrySetResult();
             }
+        })
+        {
+            IsBackground = true,
+            Name = "tum-syslog-udp-rx",
+            Priority = ThreadPriority.AboveNormal
+        };
 
-            if (datagram.ReceivedBytes > LogDecoderPipeline.MaxRawLogLength)
-            {
-                RecordDrop("oversized datagram");
-                continue;
-            }
+        thread.Start();
+        return done.Task;
+    }
 
-            string raw = SyslogFrameReader.Decode(buffer.AsSpan(0, datagram.ReceivedBytes));
-            var peer = (datagram.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
-            if (raw.Length > 0 && !TryEnqueueUdp(raw, peer))
+    private static IPAddress ResolvePeerAddress(
+        SocketAddress remoteAddress,
+        byte[] cachedIpBytes,
+        ref int cachedIpLen,
+        ref long cachedScopeId,
+        ref IPAddress cachedPeer)
+    {
+        ReadOnlySpan<byte> addrSpan = ReadOnlySpan<byte>.Empty;
+        long scopeId = 0;
+        var span = remoteAddress.Buffer.Span;
+        if (remoteAddress.Family == AddressFamily.InterNetwork && remoteAddress.Size >= 8)
+        {
+            addrSpan = span.Slice(4, 4);
+        }
+        else if (remoteAddress.Family == AddressFamily.InterNetworkV6 && remoteAddress.Size >= 24)
+        {
+            addrSpan = span.Slice(8, 16);
+            if (remoteAddress.Size >= 28)
             {
-                RecordDrop("queue full");
+                scopeId = BitConverter.ToUInt32(span.Slice(24, 4));
             }
         }
+
+        if (addrSpan.IsEmpty)
+        {
+            return IPAddress.None;
+        }
+
+        if (addrSpan.Length == cachedIpLen && scopeId == cachedScopeId && addrSpan.SequenceEqual(cachedIpBytes.AsSpan(0, cachedIpLen)))
+        {
+            return cachedPeer;
+        }
+
+        addrSpan.CopyTo(cachedIpBytes);
+        cachedIpLen = addrSpan.Length;
+        cachedScopeId = scopeId;
+        cachedPeer = addrSpan.Length == 16 ? new IPAddress(addrSpan, scopeId) : new IPAddress(addrSpan);
+        return cachedPeer;
     }
 
     private async Task AcceptTcpAsync(TcpListener? listener, SslStreamCertificateContext? tlsContext, CancellationToken stoppingToken)
