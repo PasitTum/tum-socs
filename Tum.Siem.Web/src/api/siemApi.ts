@@ -136,7 +136,7 @@ export const siemApi = {
     return serverSide;
   },
 
-  // Dataset Management & Production Clean Reset
+  // Dataset catalog and loading (the WORM ledger has no reset)
   async getDatasetCatalog(): Promise<DatasetCatalogResponse> {
     const res = await fetch(`${API_BASE}/dataset/catalog`, {
       headers: { ...getAuthHeader() },
