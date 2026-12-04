@@ -184,8 +184,15 @@ public sealed class SyslogListenerService : BackgroundService
         {
             _udp = new UdpClient(new IPEndPoint(address, udpPort));
             _udp.Client.ReceiveBufferSize = UdpReceiveBufferBytes;
+            int actualRcvBuf = _udp.Client.ReceiveBufferSize;
             UdpEndpoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
-            _logger.LogInformation("Syslog UDP listener bound to {Endpoint}.", UdpEndpoint);
+            _logger.LogInformation("Syslog UDP listener bound to {Endpoint} (SO_RCVBUF={ReceiveBufferBytes} bytes).", UdpEndpoint, actualRcvBuf);
+            if (actualRcvBuf < UdpReceiveBufferBytes)
+            {
+                _logger.LogWarning(
+                    "Syslog UDP SO_RCVBUF is capped at {Actual} bytes (requested {Requested} bytes); raise net.core.rmem_max on the host if kernel UDP drops occur under bursts.",
+                    actualRcvBuf, UdpReceiveBufferBytes);
+            }
         }
 
         if (_options.TcpPort is { } tcpPort)
@@ -300,52 +307,118 @@ public sealed class SyslogListenerService : BackgroundService
         base.Dispose();
     }
 
-    private async Task ReceiveUdpAsync(CancellationToken stoppingToken)
+    private Task ReceiveUdpAsync(CancellationToken stoppingToken)
     {
         if (_udp == null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        // Single reusable buffer sized to max IPv4/IPv6 UDP payload (65,507 B) so ReceiveFromAsync never
-        // truncates datagrams and avoids per-packet byte[] allocations under 5,000+ EPS bursts.
+        // Dedicated OS thread so ThreadPool work (JIT, GC, Parallel.For decoding, ClickHouse/WORM flushes)
+        // cannot starve UDP socket draining when the container's net.core.rmem_max caps SO_RCVBUF.
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var socket = _udp.Client;
-        var buffer = new byte[65_536];
-        EndPoint anyRemote = socket.AddressFamily == AddressFamily.InterNetworkV6
-            ? new IPEndPoint(IPAddress.IPv6Any, 0)
-            : new IPEndPoint(IPAddress.Any, 0);
-
-        while (!stoppingToken.IsCancellationRequested)
+        var thread = new Thread(() =>
         {
-            SocketReceiveFromResult datagram;
             try
             {
-                datagram = await socket.ReceiveFromAsync(buffer, SocketFlags.None, anyRemote, stoppingToken).ConfigureAwait(false);
+                var buffer = new byte[65_536];
+                EndPoint anyRemote = socket.AddressFamily == AddressFamily.InterNetworkV6
+                    ? new IPEndPoint(IPAddress.IPv6Any, 0)
+                    : new IPEndPoint(IPAddress.Any, 0);
+
+                while (!stoppingToken.IsCancellationRequested)
+                {
+                    bool ready;
+                    try
+                    {
+                        ready = socket.Poll(100_000, SelectMode.SelectRead);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+                    catch (SocketException ex) when (stoppingToken.IsCancellationRequested)
+                    {
+                        _ = ex;
+                        return;
+                    }
+                    catch (SocketException ex)
+                    {
+                        _logger.LogDebug(ex, "Syslog UDP poll error.");
+                        continue;
+                    }
+
+                    if (!ready)
+                    {
+                        continue;
+                    }
+
+                    do
+                    {
+                        int received;
+                        try
+                        {
+                            received = socket.ReceiveFrom(buffer, SocketFlags.None, ref anyRemote);
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            return;
+                        }
+                        catch (SocketException ex) when (stoppingToken.IsCancellationRequested)
+                        {
+                            _ = ex;
+                            return;
+                        }
+                        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.WouldBlock)
+                        {
+                            break;
+                        }
+                        catch (SocketException ex)
+                        {
+                            // e.g. ICMP port-unreachable surfaced on Windows; the socket remains usable.
+                            _logger.LogDebug(ex, "Syslog UDP receive error.");
+                            break;
+                        }
+
+                        if (received > LogDecoderPipeline.MaxRawLogLength)
+                        {
+                            RecordDrop("oversized datagram");
+                            continue;
+                        }
+
+                        string raw = SyslogFrameReader.Decode(buffer.AsSpan(0, received));
+                        var peer = (anyRemote as IPEndPoint)?.Address ?? IPAddress.None;
+                        if (raw.Length > 0 && !TryEnqueueUdp(raw, peer))
+                        {
+                            RecordDrop("queue full");
+                        }
+                    }
+                    while (!stoppingToken.IsCancellationRequested && socket.Available > 0);
+                }
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || stoppingToken.IsCancellationRequested)
             {
+                // Host shutdown.
+            }
+            catch (Exception ex)
+            {
+                done.TrySetException(ex);
                 return;
             }
-            catch (SocketException ex)
+            finally
             {
-                // e.g. ICMP port-unreachable surfaced on Windows; the socket remains usable.
-                _logger.LogDebug(ex, "Syslog UDP receive error.");
-                continue;
+                done.TrySetResult();
             }
+        })
+        {
+            IsBackground = true,
+            Name = "tum-syslog-udp-rx",
+            Priority = ThreadPriority.AboveNormal
+        };
 
-            if (datagram.ReceivedBytes > LogDecoderPipeline.MaxRawLogLength)
-            {
-                RecordDrop("oversized datagram");
-                continue;
-            }
-
-            string raw = SyslogFrameReader.Decode(buffer.AsSpan(0, datagram.ReceivedBytes));
-            var peer = (datagram.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
-            if (raw.Length > 0 && !TryEnqueueUdp(raw, peer))
-            {
-                RecordDrop("queue full");
-            }
-        }
+        thread.Start();
+        return done.Task;
     }
 
     private async Task AcceptTcpAsync(TcpListener? listener, SslStreamCertificateContext? tlsContext, CancellationToken stoppingToken)
