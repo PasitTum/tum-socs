@@ -119,6 +119,23 @@ public sealed class ReplicationTailLogQueryStoreTests
     }
 
     [Fact]
+    public async Task A_Tail_Already_Found_Held_Is_Not_Looked_Up_Again()
+    {
+        var onPage = Event("z-page", 1);
+        var replicatedOffPage = Event("c-off-page", 30);
+        var fresh = Event("b-fresh", 2);
+        var columnar = new Columnar([onPage, replicatedOffPage]);
+        var store = new ReplicationTailLogQueryStore(columnar, LedgerOf(onPage, fresh, replicatedOffPage), Engine);
+
+        var first = await store.QueryAsync(Query(limit: 1));
+        var second = await store.QueryAsync(Query(limit: 1));
+
+        Assert.Equal(3, first.TotalMatched);
+        Assert.Equal(3, second.TotalMatched);                                            // the held and the missing one still count
+        Assert.Equal(["logid:b-fresh"], columnar.Requests.Skip(3).Select(r => r.Query)); // only the not-yet-held id is asked again
+    }
+
+    [Fact]
     public async Task An_Event_Sealed_But_Not_Yet_Replicated_Is_On_The_First_Page()
     {
         var old = Event("a-old", 60);
