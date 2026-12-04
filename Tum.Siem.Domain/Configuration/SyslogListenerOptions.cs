@@ -30,7 +30,8 @@ public sealed class SyslogListenerOptions
 
     /// <summary>
     /// Messages buffered between the network and the ingestion pipeline. When full, UDP messages are
-    /// dropped and counted; TCP senders are slowed down (backpressure).
+    /// dropped and counted; TCP senders are slowed down (backpressure). Bounded by count, not bytes: at the 32 KiB message
+    /// cap a full queue can hold ~650 MB of strings, so raise it with care.
     /// </summary>
     public int QueueCapacity { get; set; } = 10_000;
 

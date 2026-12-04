@@ -31,7 +31,11 @@ namespace Tum.Siem.Infrastructure.Operations.Syslog;
 /// </summary>
 public sealed class SyslogListenerService : BackgroundService
 {
-    private const int IngestBatchSize = 100;
+    // Up to LogsController.MaxBatchSize: the consumer takes whatever is queued, so a backlog seals in fewer, larger group
+    // commits (one fsync each) instead of falling further behind. A 100 cap lost ~8.5% of UDP at 5k EPS (TS-123).
+    private const int IngestBatchSize = 500;
+    // ponytail: fixed; the kernel caps it at net.core.rmem_max, raise that on the host for bursts beyond this.
+    private const int UdpReceiveBufferBytes = 8 * 1024 * 1024;
     private const string SourceHint = "syslog";
     private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
 
@@ -53,6 +57,7 @@ public sealed class SyslogListenerService : BackgroundService
     private ClientCertificateTrust? _clientTrust;
     private long _droppedMessages;
     private long _ingestedMessages;
+    private long _abortedOnShutdown;
 
     public SyslogListenerService(
         IOptions<SyslogListenerOptions> options,
@@ -153,6 +158,9 @@ public sealed class SyslogListenerService : BackgroundService
     /// <summary>Messages handed to the ingestion pipeline.</summary>
     public long IngestedMessages => Interlocked.Read(ref _ingestedMessages);
 
+    /// <summary>Accepted messages (UDP or TCP) still queued when the shutdown drain deadline passed, and so not ingested.</summary>
+    public long AbortedOnShutdown => Interlocked.Read(ref _abortedOnShutdown);
+
     /// <summary>Binds the sockets before the host reports started, so a port conflict fails start-up loudly.</summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -161,6 +169,7 @@ public sealed class SyslogListenerService : BackgroundService
         if (_options.UdpPort is { } udpPort)
         {
             _udp = new UdpClient(new IPEndPoint(address, udpPort));
+            _udp.Client.ReceiveBufferSize = UdpReceiveBufferBytes;
             UdpEndpoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
             _logger.LogInformation("Syslog UDP listener bound to {Endpoint}.", UdpEndpoint);
         }
@@ -228,7 +237,16 @@ public sealed class SyslogListenerService : BackgroundService
             }
             catch (OperationCanceledException)
             {
-                _logger.LogWarning("Syslog shutdown drain exceeded {Timeout}s; remaining queued messages were aborted.", ShutdownDrainTimeout.TotalSeconds);
+                long left = 0;
+                while (_queue.Reader.TryRead(out _))
+                {
+                    left++;
+                }
+
+                long aborted = Interlocked.Add(ref _abortedOnShutdown, left);
+                // A batch already handed to the pipeline when the deadline hit may be partly sealed; it is not counted here.
+                _logger.LogWarning("Syslog shutdown drain exceeded {Timeout}s; {Aborted} accepted messages were not ingested.",
+                    ShutdownDrainTimeout.TotalSeconds, aborted);
             }
         }
     }
@@ -483,58 +501,68 @@ public sealed class SyslogListenerService : BackgroundService
                 batch.Add(message);
             }
 
-            // IEventIngestionPipeline is scoped; one scope per batch.
-            await using var scope = _scopeFactory.CreateAsyncScope();
-            var pipeline = scope.ServiceProvider.GetRequiredService<IEventIngestionPipeline>();
-
-            drainToken.ThrowIfCancellationRequested();
-            var entries = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>(batch.Count);
-            var peers = new List<IPAddress>(batch.Count);
-            foreach (var message in batch)
+            // Dequeued but not yet handed to the pipeline: counted as aborted if the drain deadline cuts this batch short.
+            int pending = batch.Count;
+            try
             {
-                try
-                {
-                    var decoded = _decoder.Decode(message.Raw);
-                    var entry = decoded.ToTumLogEntry(SourceHint);
-                    if (string.IsNullOrWhiteSpace(decoded.ClientIp))
-                    {
-                        // No address in the message itself: attribute it to the sending host.
-                        entry.ClientIp = message.Peer.ToString();
-                    }
+                // IEventIngestionPipeline is scoped; one scope per batch.
+                await using var scope = _scopeFactory.CreateAsyncScope();
+                var pipeline = scope.ServiceProvider.GetRequiredService<IEventIngestionPipeline>();
 
-                    entries.Add(entry);
-                    peers.Add(message.Peer);
-                }
-                catch (Exception ex)
+                drainToken.ThrowIfCancellationRequested();
+                var entries = new List<Tum.Trust.Security.Core.Models.Logging.TumLogEntry>(batch.Count);
+                var peers = new List<IPAddress>(batch.Count);
+                foreach (var message in batch)
                 {
-                    _logger.LogError(ex, "Failed to decode syslog message from {Peer}.", message.Peer);
+                    try
+                    {
+                        var decoded = _decoder.Decode(message.Raw);
+                        var entry = decoded.ToTumLogEntry(SourceHint);
+                        if (string.IsNullOrWhiteSpace(decoded.ClientIp))
+                        {
+                            // No address in the message itself: attribute it to the sending host.
+                            entry.ClientIp = message.Peer.ToString();
+                        }
+
+                        entries.Add(entry);
+                        peers.Add(message.Peer);
+                    }
+                    catch (Exception ex)
+                    {
+                        pending--;   // failed, not aborted
+                        _logger.LogError(ex, "Failed to decode syslog message from {Peer}.", message.Peer);
+                    }
+                }
+
+                // One batch call per run of consecutive same-tenant messages: each run seals with a single fsync (group
+                // commit), and runs go in arrival order, so the order is kept even when tenancy is off and every run lands in
+                // the default ledger. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
+                // ponytail: interleaved tenants mean more, smaller batches; group per tenant only if that cost shows up.
+                foreach (var (tenant, indexes) in TenantRuns(entries.Count, i => TenantFor(peers[i])))
+                {
+                    // Past the drain deadline: no new submissions; the rest is aborted (and counted) like the queued messages.
+                    drainToken.ThrowIfCancellationRequested();
+                    pending -= indexes.Count;   // handed to the pipeline: its outcome is the pipeline's, not counted as aborted
+
+                    using var tenantScope = TenantScope.Use(tenant);
+                    var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
+                    for (int r = 0; r < results.Count; r++)
+                    {
+                        if (results[r].Error is { } error)
+                        {
+                            _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[indexes[r]]);
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref _ingestedMessages);
+                        }
+                    }
                 }
             }
-
-            // One batch call per run of consecutive same-tenant messages: each run seals with a single fsync (group
-            // commit), and runs go in arrival order, so the order is kept even when tenancy is off and every run lands in
-            // the default ledger. Bounded by ShutdownDrainTimeout once stopping begins so stalled storage cannot hang shutdown.
-            // ponytail: interleaved tenants mean more, smaller batches; group per tenant only if that cost shows up.
-            foreach (var (tenant, indexes) in TenantRuns(entries.Count, i => TenantFor(peers[i])))
+            catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
             {
-                if (drainToken.IsCancellationRequested)
-                {
-                    break;   // past the drain deadline: no new submissions; the rest is aborted like the queued messages
-                }
-
-                using var tenantScope = TenantScope.Use(tenant);
-                var results = await pipeline.IngestBatchAsync(indexes.Select(i => entries[i]).ToList(), drainToken).ConfigureAwait(false);
-                for (int r = 0; r < results.Count; r++)
-                {
-                    if (results[r].Error is { } error)
-                    {
-                        _logger.LogError(error, "Failed to ingest syslog message from {Peer}.", peers[indexes[r]]);
-                    }
-                    else
-                    {
-                        Interlocked.Increment(ref _ingestedMessages);
-                    }
-                }
+                Interlocked.Add(ref _abortedOnShutdown, pending);
+                throw;
             }
         }
     }
