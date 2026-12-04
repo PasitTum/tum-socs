@@ -187,7 +187,7 @@ namespace Tum.Trust.Security.Tests
             Assert.EndsWith($" FROM siem.events FINAL WHERE {expectedWhere} ORDER BY timestamp DESC, log_id DESC LIMIT 2 OFFSET 0 FORMAT JSONEachRow", rowsSql);
 
             string decoded = Uri.UnescapeDataString(rowsUrl);
-            Assert.StartsWith("http://clickhouse:8123/?readonly=1&", decoded);
+            Assert.StartsWith("http://clickhouse:8123/?readonly=1&cancel_http_readonly_queries_on_client_close=1&", decoded);
             Assert.Contains("param_q0=AUTH.%", decoded);
             Assert.Contains("param_q1=401", decoded);
             Assert.Contains("param_r_from=2026-11-28 10:00:00.000", decoded);
@@ -334,6 +334,47 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task Identical_Concurrent_Queries_Share_One_ClickHouse_Round_Trip()
+        {
+            var handler = new GatedHandler(RowsBody);
+            var adapter = CreateAdapter(handler);
+            var request = new EventQueryRequest { Query = "event:AUTH.*", FromUtc = DateTimeOffset.UnixEpoch, ToUtc = DateTimeOffset.UnixEpoch.AddDays(1), Limit = 2 };
+
+            var queries = Enumerable.Range(0, 20).Select(_ => adapter.QueryAsync(request)).ToList();
+            handler.Release.SetResult();
+            var results = await Task.WhenAll(queries);
+
+            Assert.Equal(2, handler.Requests);   // one count + one page, not 20 of each
+            Assert.All(results, r => Assert.Equal(new[] { "a1", "a0" }, r.Items.Select(i => i.LogId)));
+
+            // Each caller gets its own copy: changing one (as the replication-tail merge does) leaves the others alone.
+            results[0].Items.Clear();
+            results[0].TotalMatched = 99;
+            Assert.Equal(2, results[1].Items.Count);
+            Assert.Equal(2, results[1].TotalMatched);
+
+            await adapter.QueryAsync(new EventQueryRequest { Query = "event:OTHER", FromUtc = request.FromUtc, ToUtc = request.ToUtc, Limit = 2 });
+            Assert.Equal(4, handler.Requests);   // a different query is not shared
+        }
+
+        [Fact]
+        public async Task A_Failed_Query_Is_Not_Reused()
+        {
+            var handler = new ScriptedHandler(
+                Respond("boom", HttpStatusCode.InternalServerError),
+                Respond("2\n"),
+                Respond(RowsBody));
+            var adapter = CreateAdapter(handler);
+            var request = new EventQueryRequest { Query = "*", FromUtc = DateTimeOffset.UnixEpoch, ToUtc = DateTimeOffset.UnixEpoch.AddDays(1), Limit = 2 };
+
+            await Assert.ThrowsAsync<LogStoreUnavailableException>(() => adapter.QueryAsync(request));
+            var result = await adapter.QueryAsync(request);
+
+            Assert.Equal(2, result.TotalMatched);
+            Assert.Equal(3, handler.Requests.Count);
+        }
+
+        [Fact]
         public async Task Caller_Cancellation_Aborts_A_Pending_Request()
         {
             var handler = new HangingHandler();
@@ -416,6 +457,24 @@ namespace Tum.Trust.Security.Tests
                 string sql = request.Content == null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
                 Requests.Add((request.RequestUri!.AbsoluteUri, sql));
                 return _responses.Dequeue()(request);
+            }
+        }
+
+        /// <summary>Holds every request until <see cref="Release"/>, then answers a count of 2 or <c>rows</c>.</summary>
+        private sealed class GatedHandler(string rows) : HttpMessageHandler
+        {
+            private int _requests;
+
+            public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public int Requests => Volatile.Read(ref _requests);
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref _requests);
+                await Release.Task.WaitAsync(cancellationToken);
+                string sql = await request.Content!.ReadAsStringAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sql.StartsWith("SELECT count()", StringComparison.Ordinal) ? "2\n" : rows) };
             }
         }
 

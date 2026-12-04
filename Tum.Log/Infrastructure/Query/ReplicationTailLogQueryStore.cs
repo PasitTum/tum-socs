@@ -65,18 +65,37 @@ namespace Tum.Trust.Security.Infrastructure.Query
                 return result;
             }
 
-            // Which of them does the columnar store already hold (on another page)? Ask by id, in the same range.
-            var held = await _columnar.QueryAsync(new EventQueryRequest
+            int limit = Math.Clamp(request.Limit, 1, 10_000);
+            var missing = new List<TumLogEntry>();
+            if (request.Offset == 0)
             {
-                Query = string.Join(" OR ", candidates.Select(e => "logid:" + e.LogId)),
-                FromUtc = request.FromUtc,
-                ToUtc = request.ToUtc,
-                Limit = candidates.Count,
-                Offset = 0
-            }, cancellationToken).ConfigureAwait(false);
-            var heldIds = new HashSet<string>(held.Items.Select(e => e.LogId), StringComparer.Ordinal);
+                // A matching tail entry that sorts ahead of the first page's last item belongs on that page. If the page lacks
+                // it, the entry is not replicated yet or newer than the page (a shared ClickHouse result can be up to a second
+                // old); either way it is added without asking the columnar store, so read-your-writes holds (TS-124).
+                TumLogEntry? last = result.Items.Count >= limit ? result.Items[^1] : null;
+                missing.AddRange(candidates.Where(e => last == null || SortsBefore(e, last)));
+                candidates = candidates.Except(missing).ToList();
+            }
 
-            var missing = candidates.Where(e => !heldIds.Contains(e.LogId)).ToList();
+            if (candidates.Count > 0)
+            {
+                // Which of the rest does the columnar store already hold (on another page)? Ask by id, within the candidates'
+                // own time span (±1 ms for millisecond rounding) rather than the whole request range: ClickHouse then reads
+                // only the granules of that span instead of scanning the full window again (TS-124).
+                var oldest = candidates.Min(e => e.TimestampUtc).AddMilliseconds(-1);
+                var newest = candidates.Max(e => e.TimestampUtc).AddMilliseconds(1);
+                var held = await _columnar.QueryAsync(new EventQueryRequest
+                {
+                    Query = string.Join(" OR ", candidates.Select(e => "logid:" + e.LogId)),
+                    FromUtc = request.FromUtc is { } from && from > oldest ? from : oldest,
+                    ToUtc = request.ToUtc is { } to && to < newest ? to : newest,
+                    Limit = candidates.Count,
+                    Offset = 0
+                }, cancellationToken).ConfigureAwait(false);
+                var heldIds = new HashSet<string>(held.Items.Select(e => e.LogId), StringComparer.Ordinal);
+                missing.AddRange(candidates.Where(e => !heldIds.Contains(e.LogId)));
+            }
+
             if (missing.Count == 0)
             {
                 return result;
@@ -85,15 +104,28 @@ namespace Tum.Trust.Security.Infrastructure.Query
             result.TotalMatched += missing.Count;
             if (request.Offset == 0)
             {
-                // Same order as the columnar store: newest first, then log id descending.
+                // Same order as the columnar store: newest first at millisecond precision (as stored), then log id descending.
                 result.Items = result.Items.Concat(missing)
-                    .OrderByDescending(e => e.TimestampUtc)
+                    .OrderByDescending(e => ToMilliseconds(e.TimestampUtc))
                     .ThenByDescending(e => e.LogId, StringComparer.Ordinal)
-                    .Take(Math.Clamp(request.Limit, 1, 10_000))
+                    .Take(limit)
                     .ToList();
             }
 
             return result;
         }
+
+        /// <summary>
+        /// True if <paramref name="entry"/> comes before <paramref name="other"/> in the columnar store's order (newest first,
+        /// then log id descending). Compared at millisecond precision, as stored, so a ledger timestamp's extra ticks cannot
+        /// put an entry ahead of a row it follows within the same millisecond.
+        /// </summary>
+        private static bool SortsBefore(TumLogEntry entry, TumLogEntry other)
+        {
+            long a = ToMilliseconds(entry.TimestampUtc), b = ToMilliseconds(other.TimestampUtc);
+            return a > b || (a == b && string.CompareOrdinal(entry.LogId, other.LogId) > 0);
+        }
+
+        private static long ToMilliseconds(DateTimeOffset value) => value.UtcTicks / TimeSpan.TicksPerMillisecond;
     }
 }
