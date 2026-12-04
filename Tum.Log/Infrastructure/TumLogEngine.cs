@@ -71,6 +71,78 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 throw new ArgumentNullException(nameof(entry));
             }
 
+            Prepare(entry);
+            return await DispatchPreparedAsync(entry, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Below this, a batch is prepared on the calling thread: handing off costs more than it saves.
+        private const int ParallelPrepareThreshold = 32;
+
+        // ponytail: half the cores for masking and inspection, so a burst leaves room for queries and replication;
+        // make it configurable if a dedicated ingest node wants all of them.
+        private static readonly int PrepareParallelism = Math.Max(1, Environment.ProcessorCount / 2);
+
+        /// <inheritdoc />
+        /// <remarks>
+        /// Masking, inspection and endpoint profiling are independent per entry and already run concurrently for concurrent
+        /// requests, so a batch prepares them in parallel; only the hand-off to the sinks stays sequential, in list order
+        /// (TS-123: the single syslog consumer spent most of each batch masking one entry after another).
+        /// </remarks>
+        public IReadOnlyList<Task<TumLogEntry>> LogMany(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+        {
+            if (entries == null)
+            {
+                throw new ArgumentNullException(nameof(entries));
+            }
+
+            var failures = new Exception?[entries.Count];
+            void PrepareAt(int i)
+            {
+                try
+                {
+                    Prepare(entries[i] ?? throw new ArgumentNullException(nameof(entries), "A batch entry is null."));
+                }
+                catch (Exception ex)
+                {
+                    failures[i] = ex;   // fails that entry only, like LogAsync would
+                }
+            }
+
+            if (entries.Count >= ParallelPrepareThreshold && PrepareParallelism > 1)
+            {
+                Parallel.For(0, entries.Count, new ParallelOptions { MaxDegreeOfParallelism = PrepareParallelism }, PrepareAt);
+            }
+            else
+            {
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    PrepareAt(i);
+                }
+            }
+
+            var sealing = new List<Task<TumLogEntry>>(entries.Count);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                sealing.Add(failures[i] is { } failure
+                    ? Task.FromException<TumLogEntry>(failure)
+                    : DispatchPreparedAsync(entries[i], cancellationToken));
+            }
+
+            return sealing;
+        }
+
+        private async Task<TumLogEntry> DispatchPreparedAsync(TumLogEntry entry, CancellationToken cancellationToken)
+        {
+            // 7. Multi-Destination Dispatching (Local WORM, Syslog RFC 5424, OpenSearch, S3)
+            var dispatched = await _sinkDispatcher.DispatchAsync(entry, cancellationToken).ConfigureAwait(false);
+            entry.DispatchedSinks = dispatched;
+
+            return entry;
+        }
+
+        /// <summary>Steps 1-6 of <see cref="LogAsync"/>: everything before the hand-off to the sinks.</summary>
+        private void Prepare(TumLogEntry entry)
+        {
             // 1. Standardize Event Name & Action Taxonomy (ISO 27001 standard length limit)
             entry.EventName = StandardEventAction.Normalize(entry.EventName, _options.MaxEventNameLength);
             if (string.IsNullOrEmpty(entry.StandardAction) || entry.StandardAction == "GENERIC.EVENT")
@@ -229,12 +301,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             {
                 entry.Environment = _options.Environment;
             }
-
-            // 7. Multi-Destination Dispatching (Local WORM, Syslog RFC 5424, OpenSearch, S3)
-            var dispatched = await _sinkDispatcher.DispatchAsync(entry, cancellationToken).ConfigureAwait(false);
-            entry.DispatchedSinks = dispatched;
-
-            return entry;
         }
 
         /// <inheritdoc />
