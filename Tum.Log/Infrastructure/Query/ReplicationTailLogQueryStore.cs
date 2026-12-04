@@ -104,9 +104,9 @@ namespace Tum.Trust.Security.Infrastructure.Query
             result.TotalMatched += missing.Count;
             if (request.Offset == 0)
             {
-                // Same order as the columnar store: newest first, then log id descending.
+                // Same order as the columnar store: newest first at millisecond precision (as stored), then log id descending.
                 result.Items = result.Items.Concat(missing)
-                    .OrderByDescending(e => e.TimestampUtc)
+                    .OrderByDescending(e => ToMilliseconds(e.TimestampUtc))
                     .ThenByDescending(e => e.LogId, StringComparer.Ordinal)
                     .Take(limit)
                     .ToList();
