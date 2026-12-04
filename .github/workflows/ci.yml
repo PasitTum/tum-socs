@@ -345,3 +345,8 @@ jobs:
         run: |
           python scripts/license-hygiene.py --self-test
           python scripts/license-hygiene.py
+
+      - name: Commercial & Internal Leakage Gate
+        run: |
+          python scripts/check-leakage.py --self-test
+          python scripts/check-leakage.py

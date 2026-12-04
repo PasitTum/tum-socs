@@ -54,3 +54,8 @@ tests/staging-e2e/evidence/
 qa-evidence/
 **/__pycache__/
 *.pyc
+
+# Local private / internal notes (not for public repository)
+docs/internal/
+**/*.private.md
+**/*.confidential.md
