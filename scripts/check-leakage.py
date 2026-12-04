@@ -108,7 +108,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
-    if args.self-test:
+    if args.self_test:
         self_test()
         return 0
     files = tracked_files(REPO_ROOT)
