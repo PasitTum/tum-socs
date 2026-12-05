@@ -19,7 +19,7 @@ namespace Tum.Siem.Infrastructure.Tenancy;
 /// ponytail: work outside a request (syslog, agents, background jobs) uses the default tenant; chains stay open for
 /// the process lifetime (fine for tens of tenants; add idle eviction for thousands).
 /// </summary>
-public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCountProvider
+public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCountProvider, ILedgerStorageTargetProvider
 {
     private readonly TamperProofLogChain _default;
     private readonly TumLogOptions _options;
@@ -67,6 +67,8 @@ public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCou
             }
         }
     }
+
+    public ITamperProofLogStorage ResolveCurrentStorage() => Current;
 
     public Task<TamperProofReceipt> AppendEntryAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
         => Current.AppendEntryAsync(entry, cancellationToken);

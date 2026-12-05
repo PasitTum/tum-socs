@@ -361,9 +361,9 @@ export const App: React.FC = () => {
     if (!user || isTelemetryInFlightRef.current) return;
     isTelemetryInFlightRef.current = true;
     const gen = sessionGenerationRef.current;
-    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-      ? AbortSignal.timeout(10000)
-      : undefined;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const { signal } = controller;
 
     try {
       const statusPromise = siemApi.getStatus(signal);
@@ -418,6 +418,7 @@ export const App: React.FC = () => {
 
       setTelemetryError(errors.length > 0 ? errors.join(' | ') : null);
     } finally {
+      clearTimeout(timeoutId);
       isTelemetryInFlightRef.current = false;
     }
   }, [user, canReadRadar, canReadLogs]);

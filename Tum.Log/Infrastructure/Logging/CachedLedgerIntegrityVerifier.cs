@@ -11,6 +11,16 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 namespace Tum.Trust.Security.Infrastructure.Logging
 {
     /// <summary>
+    /// Optional capability for routing wrappers (such as <c>TenantRoutedLedger</c>) to expose the
+    /// concrete <see cref="ITamperProofLogStorage"/> chain for the current tenant before caching or
+    /// starting background verification.
+    /// </summary>
+    public interface ILedgerStorageTargetProvider
+    {
+        ITamperProofLogStorage ResolveCurrentStorage();
+    }
+
+    /// <summary>
     /// Single-flight, bounded-wait, fail-closed integrity verification cache keyed per concrete
     /// <see cref="ITamperProofLogStorage"/> instance so multi-million-event WORM ledgers never block
     /// dashboard or compliance HTTP endpoints.
@@ -18,7 +28,6 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     public sealed class CachedLedgerIntegrityVerifier
     {
         public static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromMinutes(5);
-        public static readonly TimeSpan DefaultStaleGrace = TimeSpan.FromMinutes(10);
         public static readonly TimeSpan DefaultBoundedWait = TimeSpan.FromMilliseconds(250);
 
         private sealed class State
@@ -32,12 +41,10 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         private readonly ConditionalWeakTable<ITamperProofLogStorage, State> _states = new();
         private readonly TimeSpan _cacheTtl;
-        private readonly TimeSpan _staleGrace;
 
-        public CachedLedgerIntegrityVerifier(TimeSpan? cacheTtl = null, TimeSpan? staleGrace = null)
+        public CachedLedgerIntegrityVerifier(TimeSpan? cacheTtl = null)
         {
             _cacheTtl = cacheTtl ?? DefaultCacheTtl;
-            _staleGrace = staleGrace ?? DefaultStaleGrace;
         }
 
         public async Task<bool> GetChainIntegrityAsync(
@@ -47,11 +54,14 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         {
             if (storage == null) throw new ArgumentNullException(nameof(storage));
 
-            var state = _states.GetValue(storage, _ => new State());
+            // Resolve the tenant's concrete ledger before cache lookup or background scan.
+            ITamperProofLogStorage target = storage is ILedgerStorageTargetProvider provider
+                ? provider.ResolveCurrentStorage()
+                : storage;
+
+            var state = _states.GetValue(target, _ => new State());
             DateTimeOffset now = DateTimeOffset.UtcNow;
             Task<bool> task;
-            bool hasObservation = false;
-            bool observedIntact = false;
 
             lock (state.Lock)
             {
@@ -60,15 +70,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                     return state.ChainIntact;
                 }
 
-                if (state.HasSnapshot && (now - state.VerifiedAtUtc) <= _staleGrace)
-                {
-                    hasObservation = true;
-                    observedIntact = state.ChainIntact;
-                }
-
                 if (state.InFlight == null || state.InFlight.IsCompleted)
                 {
-                    state.InFlight = RunVerificationAsync(storage, state);
+                    state.InFlight = RunVerificationAsync(target, state);
                 }
 
                 task = state.InFlight;
@@ -87,23 +91,15 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            lock (state.Lock)
-            {
-                if (state.HasSnapshot && (DateTimeOffset.UtcNow - state.VerifiedAtUtc) <= _staleGrace)
-                {
-                    return state.ChainIntact;
-                }
-            }
-
-            // Fail closed while an initial or expired multi-GB ledger scan is still running.
-            return hasObservation && observedIntact;
+            // Fail closed whenever no fresh cached verdict is available within boundedWait.
+            return false;
         }
 
-        private static async Task<bool> RunVerificationAsync(ITamperProofLogStorage storage, State state)
+        private static async Task<bool> RunVerificationAsync(ITamperProofLogStorage target, State state)
         {
             try
             {
-                bool intact = await Task.Run(() => storage.VerifyChainIntegrityAsync(CancellationToken.None)).ConfigureAwait(false);
+                bool intact = await Task.Run(() => target.VerifyChainIntegrityAsync(CancellationToken.None)).ConfigureAwait(false);
                 lock (state.Lock)
                 {
                     state.HasSnapshot = true;
@@ -114,12 +110,7 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
             catch
             {
-                lock (state.Lock)
-                {
-                    state.HasSnapshot = true;
-                    state.ChainIntact = false;
-                    state.VerifiedAtUtc = DateTimeOffset.UtcNow;
-                }
+                // Do not cache transient scan exceptions as fresh negative verdicts; fail closed for this call.
                 return false;
             }
         }
