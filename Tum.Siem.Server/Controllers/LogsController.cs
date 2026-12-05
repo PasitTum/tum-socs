@@ -95,10 +95,19 @@ public sealed class LogsController : ControllerBase
         for (int i = 0; i < results.Count; i++)
         {
             // The client only sees a generic retry hint, so the cause has to be in the server log (TS-143).
+            // Type and stack only: the message of an error raised before masking may quote raw event data.
             if (results[i].Error is { } error)
             {
-                _logger.LogWarning(error, "Batch item {Index} of {Count} ({Sealed}): {ErrorType}",
-                    i, results.Count, results[i].SealedEntry != null ? "sealed, evaluation failed" : "not sealed", error.GetType().Name);
+                try
+                {
+                    _logger.LogWarning("Batch item {Index} of {Count} ({Sealed}): {ErrorType} (inner {InnerType}) at {StackTrace}",
+                        i, results.Count, results[i].SealedEntry != null ? "sealed, evaluation failed" : "not sealed",
+                        error.GetType().FullName, error.InnerException?.GetType().FullName, error.StackTrace);
+                }
+                catch
+                {
+                    // A failing log provider must not cost the client its per-item receipt.
+                }
             }
         }
 

@@ -66,8 +66,31 @@ public class IngestBatchFailureLoggingTests
         Assert.Equal(2, body.Sealed);
         var entry = Assert.Single(logger.Entries);
         Assert.Equal(LogLevel.Warning, entry.Level);
-        Assert.IsType<IOException>(entry.Error);
         Assert.Contains("Batch item 1 of 3", entry.Message);
         Assert.Contains("not sealed", entry.Message);
+        Assert.Contains("System.IO.IOException", entry.Message);
+        // The exception message may quote unmasked event data: it must not reach the log.
+        Assert.Null(entry.Error);
+        Assert.DoesNotContain("ledger write failed", entry.Message);
+    }
+
+    private sealed class ThrowingLogger : ILogger<LogsController>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => throw new InvalidOperationException("log sink down");
+    }
+
+    [Fact]
+    public async Task A_Failing_Logger_Does_Not_Cost_The_Client_Its_Receipt()
+    {
+        var storage = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Path.Combine(Path.GetTempPath(), "ts143_" + Guid.NewGuid().ToString("N")) });
+        var controller = new LogsController(new OneFailurePipeline(), storage, new NoStore(), new ThrowingLogger());
+
+        var result = Assert.IsType<OkObjectResult>(await controller.IngestBatch(
+            new List<TumLogEntry?> { new() { LogId = "a" }, new() { LogId = "b" } }, CancellationToken.None));
+
+        Assert.Equal(1, Assert.IsType<IngestBatchHttpResponse>(result.Value).Sealed);
     }
 }
