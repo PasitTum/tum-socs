@@ -101,12 +101,16 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             LedgerIntegrityVerdict.TamperDetected => "false (tamper/break detected)",
             _ => "unavailable (verification pending or errored)"
         };
-        string IntegrityGateStatus(bool extraCondition = true) =>
-            chainIntact && extraCondition ? "Pass"
+        string IntegrityGateStatus(bool prerequisitesOk = true) =>
+            !prerequisitesOk ? "Fail"
+            : chainIntact ? "Pass"
             : chainUnavailable ? "Warning"
             : "Fail";
-        IReadOnlyList<TumLogEntry> recentEntries = await _wormStorage
-            .GetRecentEntriesAsync(300, cancellationToken)
+
+        // Bound recent-entry reads so cold tenant-chain construction cannot stall the compliance endpoint
+        // when the background integrity scan is still initializing storage.
+        IReadOnlyList<TumLogEntry> recentEntries = await ReadRecentEntriesBoundedAsync(
+                _wormStorage, 300, CachedLedgerIntegrityVerifier.DefaultBoundedWait, cancellationToken)
             .ConfigureAwait(false);
 
         WebAuditQueryResponse auditSummary = _webAudit.Query(new WebAuditQueryFilter { Limit = 1 });
@@ -451,7 +455,10 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ControlId = id,
             Requirement = requirement,
             Title = "AI activity recorded in a tamper-evident log",
-            Status = merkleOn && aiEvents.Count > 0 ? "Pass" : merkleOn || chainUnavailable ? "Warning" : "Fail",
+            Status = !_tumLogOptions.EnableMerkleChaining ? "Fail"
+                : merkleOn && aiEvents.Count > 0 ? "Pass"
+                : merkleOn || chainUnavailable ? "Warning"
+                : "Fail",
             Evidence = merkleOn
                 ? $"WORM chain intact; {aiEvents.Count} AI.* event(s) in the latest {recentEntries.Count} sealed entries" + (aiEvents.Count == 0 ? " (no AI activity evidenced yet)." : ".")
                 : $"WORM chain not verifiable (intact={chainStateLabel}, Merkle={_tumLogOptions.EnableMerkleChaining})."
@@ -661,7 +668,10 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ControlId = id,
             Requirement = requirement,
             Title = "Security events logged append-only and kept at least 90 days",
-            Status = merkleOn && retentionDays >= 90 ? "Pass" : merkleOn || chainUnavailable ? "Warning" : "Fail",
+            Status = !_tumLogOptions.EnableMerkleChaining ? "Fail"
+                : merkleOn && retentionDays >= 90 ? "Pass"
+                : merkleOn || chainUnavailable ? "Warning"
+                : "Fail",
             Evidence = $"Merkle chaining={_tumLogOptions.EnableMerkleChaining}, chain intact={chainStateLabel}, retention={retentionDays} days (target >= 90)."
         };
 
@@ -850,5 +860,35 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             AverageScorePercent = Math.Round(all.Average(f => f.ScorePercent), 1),
             Frameworks = all
         };
+    }
+
+    private static async Task<IReadOnlyList<TumLogEntry>> ReadRecentEntriesBoundedAsync(
+        ITamperProofLogStorage storage,
+        int count,
+        TimeSpan boundedWait,
+        CancellationToken cancellationToken)
+    {
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        string? targetKey = storage is ILedgerStorageTargetProvider provider ? provider.CurrentTargetKey : null;
+
+        Task<IReadOnlyList<TumLogEntry>> readTask = Task.Run(async () =>
+        {
+            ITamperProofLogStorage target = storage is ILedgerStorageTargetProvider targetProvider && targetKey != null
+                ? targetProvider.ResolveStorageForTarget(targetKey)
+                : storage;
+            return await target.GetRecentEntriesAsync(count, readCts.Token).ConfigureAwait(false);
+        }, cancellationToken);
+
+        Task delayTask = Task.Delay(boundedWait, cancellationToken);
+        Task finished = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
+        if (finished == readTask)
+        {
+            return await readTask.ConfigureAwait(false);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        readCts.Cancel();
+        _ = readTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        return Array.Empty<TumLogEntry>();
     }
 }

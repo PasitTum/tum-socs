@@ -42,7 +42,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
     {
         public static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromMinutes(5);
         public static readonly TimeSpan DefaultBoundedWait = TimeSpan.FromMilliseconds(250);
-        public static readonly TimeSpan DefaultScanTimeout = TimeSpan.FromSeconds(30);
+        // Allow multi-million-event ledger scans to finish and populate the cache while still
+        // bounding truly hung I/O; HTTP callers still return within DefaultBoundedWait (250 ms).
+        public static readonly TimeSpan DefaultScanTimeout = TimeSpan.FromMinutes(10);
 
         private sealed class State
         {

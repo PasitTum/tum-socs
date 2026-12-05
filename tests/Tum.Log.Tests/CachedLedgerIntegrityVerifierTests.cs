@@ -38,9 +38,10 @@ public sealed class CachedLedgerIntegrityVerifierTests
 
         public async Task<bool> VerifyChainIntegrityAsync(CancellationToken cancellationToken = default)
         {
+            var gate = Volatile.Read(ref _gate);
             Interlocked.Increment(ref _verifyCalls);
             _scanStarted.TrySetResult();
-            return await _gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return await gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         public Task<IReadOnlyList<TumLogEntry>> GetRecentEntriesAsync(int count = 100, CancellationToken cancellationToken = default)
@@ -231,6 +232,7 @@ public sealed class CachedLedgerIntegrityVerifierTests
         Assert.Equal(
             LedgerIntegrityVerdict.VerificationUnavailable,
             await verifier.GetChainIntegrityStatusAsync(ledger, TimeSpan.FromMilliseconds(20)));
+        await ledger.ScanStarted.WaitAsync(TimeSpan.FromSeconds(2));
 
         // Wait deterministically for the timed-out background task to clear InFlight so a replacement scan can start
         ledger.ResetGate();
