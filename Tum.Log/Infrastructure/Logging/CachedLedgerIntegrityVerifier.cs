@@ -3,6 +3,7 @@
 // Licensed under the Apache License, Version 2.0. See Tum.Log/LICENSE for license information.
 
 using System;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,24 +12,37 @@ using Tum.Trust.Security.Core.Interfaces.Logging;
 namespace Tum.Trust.Security.Infrastructure.Logging
 {
     /// <summary>
-    /// Optional capability for routing wrappers (such as <c>TenantRoutedLedger</c>) to expose the
-    /// concrete <see cref="ITamperProofLogStorage"/> chain for the current tenant before caching or
-    /// starting background verification.
+    /// Optional capability for routing wrappers (such as <c>TenantRoutedLedger</c>) to expose a
+    /// lightweight key for the current tenant without synchronously constructing the underlying
+    /// <see cref="ITamperProofLogStorage"/> chain on the caller thread, and to resolve that
+    /// tenant's concrete storage inside the background verification task.
     /// </summary>
     public interface ILedgerStorageTargetProvider
     {
-        ITamperProofLogStorage ResolveCurrentStorage();
+        string CurrentTargetKey { get; }
+        ITamperProofLogStorage ResolveStorageForTarget(string targetKey);
+    }
+
+    /// <summary>
+    /// Tri-state outcome of a bounded ledger integrity check so callers can fail closed without
+    /// misreporting a timed-out or errored scan as a confirmed cryptographic break.
+    /// </summary>
+    public enum LedgerIntegrityVerdict
+    {
+        VerifiedIntact = 0,
+        TamperDetected = 1,
+        VerificationUnavailable = 2
     }
 
     /// <summary>
     /// Single-flight, bounded-wait, fail-closed integrity verification cache keyed per concrete
-    /// <see cref="ITamperProofLogStorage"/> instance so multi-million-event WORM ledgers never block
-    /// dashboard or compliance HTTP endpoints.
+    /// tenant target so multi-million-event WORM ledgers never block dashboard or compliance HTTP endpoints.
     /// </summary>
     public sealed class CachedLedgerIntegrityVerifier
     {
         public static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromMinutes(5);
         public static readonly TimeSpan DefaultBoundedWait = TimeSpan.FromMilliseconds(250);
+        public static readonly TimeSpan DefaultScanTimeout = TimeSpan.FromSeconds(30);
 
         private sealed class State
         {
@@ -36,15 +50,17 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             public bool HasSnapshot;
             public bool ChainIntact;
             public DateTimeOffset VerifiedAtUtc;
-            public Task<bool>? InFlight;
+            public Task<LedgerIntegrityVerdict>? InFlight;
         }
 
-        private readonly ConditionalWeakTable<ITamperProofLogStorage, State> _states = new();
+        private readonly ConditionalWeakTable<ITamperProofLogStorage, ConcurrentDictionary<string, State>> _states = new();
         private readonly TimeSpan _cacheTtl;
+        private readonly TimeSpan _scanTimeout;
 
-        public CachedLedgerIntegrityVerifier(TimeSpan? cacheTtl = null)
+        public CachedLedgerIntegrityVerifier(TimeSpan? cacheTtl = null, TimeSpan? scanTimeout = null)
         {
             _cacheTtl = cacheTtl ?? DefaultCacheTtl;
+            _scanTimeout = scanTimeout ?? DefaultScanTimeout;
         }
 
         public async Task<bool> GetChainIntegrityAsync(
@@ -52,27 +68,40 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             TimeSpan? boundedWait = null,
             CancellationToken cancellationToken = default)
         {
+            LedgerIntegrityVerdict verdict = await GetChainIntegrityStatusAsync(storage, boundedWait, cancellationToken)
+                .ConfigureAwait(false);
+            return verdict == LedgerIntegrityVerdict.VerifiedIntact;
+        }
+
+        public async Task<LedgerIntegrityVerdict> GetChainIntegrityStatusAsync(
+            ITamperProofLogStorage storage,
+            TimeSpan? boundedWait = null,
+            CancellationToken cancellationToken = default)
+        {
             if (storage == null) throw new ArgumentNullException(nameof(storage));
 
-            // Resolve the tenant's concrete ledger before cache lookup or background scan.
-            ITamperProofLogStorage target = storage is ILedgerStorageTargetProvider provider
-                ? provider.ResolveCurrentStorage()
-                : storage;
+            // Key by lightweight tenant identifier so cold chain construction stays off the request thread.
+            string targetKey = storage is ILedgerStorageTargetProvider provider
+                ? provider.CurrentTargetKey
+                : string.Empty;
 
-            var state = _states.GetValue(target, _ => new State());
+            var tenantStates = _states.GetValue(storage, _ => new ConcurrentDictionary<string, State>(StringComparer.Ordinal));
+            var state = tenantStates.GetOrAdd(targetKey, _ => new State());
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            Task<bool> task;
+            Task<LedgerIntegrityVerdict> task;
 
             lock (state.Lock)
             {
                 if (state.HasSnapshot && (now - state.VerifiedAtUtc) <= _cacheTtl)
                 {
-                    return state.ChainIntact;
+                    return state.ChainIntact
+                        ? LedgerIntegrityVerdict.VerifiedIntact
+                        : LedgerIntegrityVerdict.TamperDetected;
                 }
 
                 if (state.InFlight == null || state.InFlight.IsCompleted)
                 {
-                    state.InFlight = RunVerificationAsync(target, state);
+                    state.InFlight = RunVerificationAsync(storage, targetKey, state, _scanTimeout);
                 }
 
                 task = state.InFlight;
@@ -92,26 +121,44 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             cancellationToken.ThrowIfCancellationRequested();
 
             // Fail closed whenever no fresh cached verdict is available within boundedWait.
-            return false;
+            return LedgerIntegrityVerdict.VerificationUnavailable;
         }
 
-        private static async Task<bool> RunVerificationAsync(ITamperProofLogStorage target, State state)
+        private static async Task<LedgerIntegrityVerdict> RunVerificationAsync(
+            ITamperProofLogStorage storage,
+            string targetKey,
+            State state,
+            TimeSpan scanTimeout)
         {
             try
             {
-                bool intact = await Task.Run(() => target.VerifyChainIntegrityAsync(CancellationToken.None)).ConfigureAwait(false);
+                using var scanCts = scanTimeout > TimeSpan.Zero
+                    ? new CancellationTokenSource(scanTimeout)
+                    : new CancellationTokenSource();
+
+                bool intact = await Task.Run(async () =>
+                {
+                    ITamperProofLogStorage target = storage is ILedgerStorageTargetProvider provider
+                        ? provider.ResolveStorageForTarget(targetKey)
+                        : storage;
+                    return await target.VerifyChainIntegrityAsync(scanCts.Token).ConfigureAwait(false);
+                }, scanCts.Token).ConfigureAwait(false);
+
                 lock (state.Lock)
                 {
                     state.HasSnapshot = true;
                     state.ChainIntact = intact;
                     state.VerifiedAtUtc = DateTimeOffset.UtcNow;
                 }
-                return intact;
+
+                return intact
+                    ? LedgerIntegrityVerdict.VerifiedIntact
+                    : LedgerIntegrityVerdict.TamperDetected;
             }
             catch
             {
-                // Do not cache transient scan exceptions as fresh negative verdicts; fail closed for this call.
-                return false;
+                // Do not cache transient scan exceptions or timeouts as confirmed integrity breaks.
+                return LedgerIntegrityVerdict.VerificationUnavailable;
             }
         }
     }

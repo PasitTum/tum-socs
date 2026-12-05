@@ -90,9 +90,21 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
         ScaBaselineReport sca = _postureCve.EvaluateScaBaseline();
-        bool chainIntact = await SharedIntegrityVerifier
-            .GetChainIntegrityAsync(_wormStorage, cancellationToken: cancellationToken)
+        LedgerIntegrityVerdict chainVerdict = await SharedIntegrityVerifier
+            .GetChainIntegrityStatusAsync(_wormStorage, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
+        bool chainIntact = chainVerdict == LedgerIntegrityVerdict.VerifiedIntact;
+        bool chainUnavailable = chainVerdict == LedgerIntegrityVerdict.VerificationUnavailable;
+        string chainStateLabel = chainVerdict switch
+        {
+            LedgerIntegrityVerdict.VerifiedIntact => "true",
+            LedgerIntegrityVerdict.TamperDetected => "false (tamper/break detected)",
+            _ => "unavailable (verification pending or errored)"
+        };
+        string IntegrityGateStatus(bool extraCondition = true) =>
+            chainIntact && extraCondition ? "Pass"
+            : chainUnavailable ? "Warning"
+            : "Fail";
         IReadOnlyList<TumLogEntry> recentEntries = await _wormStorage
             .GetRecentEntriesAsync(300, cancellationToken)
             .ConfigureAwait(false);
@@ -211,7 +223,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "Req 10",
                     Title = "Audit Logs Protected from Tampering (WORM + Web Audit)",
                     Status = (merkleOn && auditChainOk && retentionDays >= 90) ? "Pass" : "Warning",
-                    Evidence = $"WORM chain intact={chainIntact}, WebAudit valid={auditChainOk}, retention={retentionDays}d."
+                    Evidence = $"WORM chain intact={chainStateLabel}, WebAudit valid={auditChainOk}, retention={retentionDays}d."
                 },
                 new()
                 {
@@ -251,8 +263,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     ControlId = "GDPR-Art.32",
                     Requirement = "Art. 32",
                     Title = "Security of Processing (Integrity & Confidentiality)",
-                    Status = merkleOn ? "Pass" : "Fail",
-                    Evidence = $"Merkle WORM Chaining={(merkleOn ? "Verified" : "Unverified")}, SCA Score={sca.ComplianceScorePercent:F1}%."
+                    Status = IntegrityGateStatus(_tumLogOptions.EnableMerkleChaining),
+                    Evidence = $"Merkle WORM Chaining={(merkleOn ? "Verified" : chainUnavailable ? "Unavailable (verification pending/errored)" : "Unverified")}, SCA Score={sca.ComplianceScorePercent:F1}%."
                 },
                 new()
                 {
@@ -293,7 +305,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "§164.312(c)",
                     Title = "Mechanism to Authenticate Electronic Data Integrity",
                     Status = fimSummary.TotalMonitoredFiles > 0 && chainIntact ? "Pass" : "Warning",
-                    Evidence = $"WORM SHA-256 chain intact={chainIntact}; {fimSummary.TotalMonitoredFiles} endpoint FIM digests tracked."
+                    Evidence = $"WORM SHA-256 chain intact={chainStateLabel}; {fimSummary.TotalMonitoredFiles} endpoint FIM digests tracked."
                 },
                 new()
                 {
@@ -325,8 +337,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     ControlId = "AU-9",
                     Requirement = "AU",
                     Title = "Protection of Audit Information (WORM Append-Only)",
-                    Status = (merkleOn && auditChainOk) ? "Pass" : "Fail",
-                    Evidence = $"Append-only Merkle ledger verified={chainIntact}; retention={retentionDays} days."
+                    Status = IntegrityGateStatus(_tumLogOptions.EnableMerkleChaining && auditChainOk),
+                    Evidence = $"Append-only Merkle ledger verified={chainStateLabel}; retention={retentionDays} days."
                 },
                 new()
                 {
@@ -439,10 +451,10 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ControlId = id,
             Requirement = requirement,
             Title = "AI activity recorded in a tamper-evident log",
-            Status = merkleOn && aiEvents.Count > 0 ? "Pass" : merkleOn ? "Warning" : "Fail",
+            Status = merkleOn && aiEvents.Count > 0 ? "Pass" : merkleOn || chainUnavailable ? "Warning" : "Fail",
             Evidence = merkleOn
                 ? $"WORM chain intact; {aiEvents.Count} AI.* event(s) in the latest {recentEntries.Count} sealed entries" + (aiEvents.Count == 0 ? " (no AI activity evidenced yet)." : ".")
-                : $"WORM chain not verifiable (intact={chainIntact}, Merkle={_tumLogOptions.EnableMerkleChaining})."
+                : $"WORM chain not verifiable (intact={chainStateLabel}, Merkle={_tumLogOptions.EnableMerkleChaining})."
         };
 
         ComplianceControlCheckDto AiHumanOversight(string id, string requirement) => new()
@@ -486,7 +498,7 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     Requirement = "Breach notification (72 h)",
                     Title = "Evidence trail for a 72-hour breach notification",
                     Status = merkleOn && auditChainOk ? "Pass" : "Warning",
-                    Evidence = $"Sealed WORM timeline (intact={chainIntact}) and web audit trail (valid={auditChainOk}) back the incident timeline; the notification itself is an organizational process."
+                    Evidence = $"Sealed WORM timeline (intact={chainStateLabel}) and web audit trail (valid={auditChainOk}) back the incident timeline; the notification itself is an organizational process."
                 }
             ],
             aiMappedEvents);
@@ -564,8 +576,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     ControlId = "A.5.33",
                     Requirement = "Protection of records",
                     Title = "Tamper-evident, retained security records (CCA Sec 26)",
-                    Status = !chainIntact ? "Fail" : retentionDays >= 90 ? "Pass" : "Warning",
-                    Evidence = $"WORM chain intact={chainIntact}, retention {retentionDays} days (Thai Computer Crime Act Sec 26 requires at least 90)."
+                    Status = !chainIntact ? (chainUnavailable ? "Warning" : "Fail") : retentionDays >= 90 ? "Pass" : "Warning",
+                    Evidence = $"WORM chain intact={chainStateLabel}, retention {retentionDays} days (Thai Computer Crime Act Sec 26 requires at least 90)."
                 },
                 new()
                 {
@@ -580,8 +592,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
                     ControlId = "A.8.15",
                     Requirement = "Logging",
                     Title = "Security event and operator activity logs protected",
-                    Status = chainIntact && auditChainOk ? "Pass" : "Fail",
-                    Evidence = $"Event ledger chain intact={chainIntact}; web activity audit hash chain valid={auditChainOk}."
+                    Status = IntegrityGateStatus(auditChainOk),
+                    Evidence = $"Event ledger chain intact={chainStateLabel}; web activity audit hash chain valid={auditChainOk}."
                 },
                 new()
                 {
@@ -649,8 +661,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ControlId = id,
             Requirement = requirement,
             Title = "Security events logged append-only and kept at least 90 days",
-            Status = merkleOn && retentionDays >= 90 ? "Pass" : merkleOn ? "Warning" : "Fail",
-            Evidence = $"Merkle chaining={_tumLogOptions.EnableMerkleChaining}, chain intact={chainIntact}, retention={retentionDays} days (target >= 90)."
+            Status = merkleOn && retentionDays >= 90 ? "Pass" : merkleOn || chainUnavailable ? "Warning" : "Fail",
+            Evidence = $"Merkle chaining={_tumLogOptions.EnableMerkleChaining}, chain intact={chainStateLabel}, retention={retentionDays} days (target >= 90)."
         };
 
         ComplianceControlCheckDto StdEvidence(string id, string requirement) => new()
@@ -658,8 +670,8 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
             ControlId = id,
             Requirement = requirement,
             Title = "Incident evidence and operator actions are tamper-evident",
-            Status = merkleOn && auditChainOk ? "Pass" : "Fail",
-            Evidence = $"WORM chain verified={merkleOn}; web audit hash chain valid={auditChainOk} ({auditSummary.Summary.TotalEvents} events)."
+            Status = IntegrityGateStatus(_tumLogOptions.EnableMerkleChaining && auditChainOk),
+            Evidence = $"WORM chain verified={(merkleOn ? "true" : chainStateLabel)}; web audit hash chain valid={auditChainOk} ({auditSummary.Summary.TotalEvents} events)."
         };
 
         ComplianceControlCheckDto StdMonitoring(string id, string requirement) => new()
