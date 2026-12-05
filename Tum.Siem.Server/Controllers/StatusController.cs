@@ -50,7 +50,9 @@ public sealed class StatusController : ControllerBase
     /// Checks the operational status, Merkle integrity seal, control-plane backend health, and active rule engine metrics.
     /// </summary>
     private static readonly TimeSpan IntegrityCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MaxStaleIntegrityAge = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan ColdStartVerifyWait = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan BackgroundVerifyTimeout = TimeSpan.FromMinutes(2);
     private static readonly ConditionalWeakTable<ITamperProofLogStorage, IntegrityCacheEntry> IntegrityCache = new();
 
     private sealed record IntegritySnapshot(bool Intact, long VerifiedAtTimestamp);
@@ -69,7 +71,7 @@ public sealed class StatusController : ControllerBase
     public async Task<IActionResult> GetStatus(CancellationToken cancellationToken)
     {
         bool intact = await GetCachedChainIntegrityAsync(cancellationToken);
-        var recent = await _storage.GetRecentEntriesAsync(1);
+        var recent = await _storage.GetRecentEntriesAsync(1, cancellationToken);
         string lastHash = recent.Count > 0 ? recent[0].TamperProofHash : "GENESIS_LEGAL_SEAL";
         string merkleRoot = recent.Count > 0 ? recent[0].MerkleRoot : "GENESIS_MERKLE_ROOT";
 
@@ -113,21 +115,21 @@ public sealed class StatusController : ControllerBase
     {
         var entry = IntegrityCache.GetOrCreateValue(_storage);
         var snapshot = entry.Snapshot;
-        if (snapshot != null && Stopwatch.GetElapsedTime(snapshot.VerifiedAtTimestamp) < IntegrityCacheTtl)
+        TimeSpan? snapshotAge = snapshot != null ? Stopwatch.GetElapsedTime(snapshot.VerifiedAtTimestamp) : null;
+        if (snapshot != null && snapshotAge < IntegrityCacheTtl)
         {
             return snapshot.Intact;
         }
 
         var inFlight = StartOrGetInFlightVerification(entry, _storage);
 
-        // Stale snapshot: return the last verified state immediately while the background refresh runs.
-        if (snapshot != null)
+        // Stale-while-refresh: serve the last verified state within the bounded max-stale window while refreshing.
+        if (snapshot != null && snapshotAge < MaxStaleIntegrityAge)
         {
             return snapshot.Intact;
         }
 
-        // Cold start: wait briefly so fast/small ledgers return the exact state immediately;
-        // if a large multi-GB ledger is still scanning, fail closed (false -> Degraded) without stalling HTTP.
+        // Cold start or stale window exceeded: wait briefly for exact state; fail closed (Degraded) on timeout.
         try
         {
             return await inFlight.WaitAsync(ColdStartVerifyWait, cancellationToken).ConfigureAwait(false);
@@ -142,6 +144,11 @@ public sealed class StatusController : ControllerBase
     {
         lock (entry.Sync)
         {
+            if (entry.Snapshot is { } fresh && Stopwatch.GetElapsedTime(fresh.VerifiedAtTimestamp) < IntegrityCacheTtl)
+            {
+                return Task.FromResult(fresh.Intact);
+            }
+
             if (entry.InFlight is { IsCompleted: false } existing)
             {
                 return existing;
@@ -149,15 +156,16 @@ public sealed class StatusController : ControllerBase
 
             var task = Task.Run(async () =>
             {
+                using var timeoutCts = new CancellationTokenSource(BackgroundVerifyTimeout);
                 try
                 {
-                    bool verified = await storage.VerifyChainIntegrityAsync(CancellationToken.None).ConfigureAwait(false);
+                    bool verified = await storage.VerifyChainIntegrityAsync(timeoutCts.Token).ConfigureAwait(false);
                     entry.Snapshot = new IntegritySnapshot(verified, Stopwatch.GetTimestamp());
                     return verified;
                 }
                 catch
                 {
-                    // Fail closed on verification failure so a broken/unreadable ledger never stays cached as intact.
+                    // Fail closed on verification failure/timeout so an unverified ledger never stays cached as intact.
                     entry.Snapshot = new IntegritySnapshot(false, Stopwatch.GetTimestamp());
                     return false;
                 }
