@@ -4,6 +4,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { complianceApi, type PersonaReport } from '../../api/complianceApi';
+import { formatTimestamp } from '../../utils/dateFormat';
 
 type Persona = 'executive' | 'itops' | 'technical';
 
@@ -197,7 +198,7 @@ export const PersonaReportPanel: React.FC<{ isTh: boolean }> = ({ isTh }) => {
               <tbody>
                 {current.technical.findings.map((f) => (
                   <tr key={f.logId} className="border-t border-[var(--border-hairline)]">
-                    <td className="pr-3">{new Date(f.timestampUtc).toLocaleString()}</td>
+                    <td className="pr-3">{formatTimestamp(f.timestampUtc)}</td>
                     <td className="pr-3">{f.logId.slice(0, 12)}</td>
                     <td className="pr-3">{f.eventName}</td>
                     <td className="pr-3">{f.sigmaRuleIds.join(', ')}</td>

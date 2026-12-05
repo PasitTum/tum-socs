@@ -8,6 +8,7 @@ import { siemApi } from '../../api/siemApi';
 import type { EventQueryResult, TumLogEntry } from '../../types/siem';
 import type { Language } from '../../i18n/translations';
 import { TIME_RANGES, TIME_RANGE_STORAGE_KEY, fromUtcFor, loadTimeRange, type TimeRangeKey } from './timeRange';
+import { formatTimestamp } from '../../utils/dateFormat';
 
 interface LogExplorerViewProps {
   lang?: Language;
@@ -215,10 +216,10 @@ export const LogExplorerView: React.FC<LogExplorerViewProps> = ({
             {bounds?.fromUtc && (
               <option value="__citation" disabled>
                 {bounds.toUtc
-                  ? `${new Date(bounds.fromUtc).toLocaleString()} – ${new Date(bounds.toUtc).toLocaleString()}`
+                  ? `${formatTimestamp(bounds.fromUtc)} – ${formatTimestamp(bounds.toUtc)}`
                   : lang === 'th'
-                    ? `ตั้งแต่ ${new Date(bounds.fromUtc).toLocaleString()}`
-                    : `Since ${new Date(bounds.fromUtc).toLocaleString()}`}
+                    ? `ตั้งแต่ ${formatTimestamp(bounds.fromUtc)}`
+                    : `Since ${formatTimestamp(bounds.fromUtc)}`}
               </option>
             )}
             {TIME_RANGES.map((r) => (

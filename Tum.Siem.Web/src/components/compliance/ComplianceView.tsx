@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { formatTimeOnly, formatTimestamp } from '../../utils/dateFormat';
 import {
   AlertTriangle,
   Download,
@@ -1037,7 +1038,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                           </div>
                         </div>
                         <div className="text-[11px] font-mono text-[var(--ink-muted)]">
-                          Evaluated: {new Date(activeFw.evaluatedAtUtc).toLocaleString()}
+                          Evaluated: {formatTimestamp(activeFw.evaluatedAtUtc)}
                         </div>
                       </div>
 
@@ -1118,7 +1119,7 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({ user = null, lan
                                   </span>
                                 </div>
                                 <span className="font-mono text-[11px] text-[var(--ink-muted)] shrink-0">
-                                  {evt.clientIp} · {new Date(evt.timestampUtc).toLocaleTimeString()}
+                                  {evt.clientIp} · {formatTimeOnly(evt.timestampUtc)}
                                 </span>
                               </div>
                             ))}
