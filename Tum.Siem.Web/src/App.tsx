@@ -131,6 +131,8 @@ export const App: React.FC = () => {
     const logoutId = ++latestLogout.current;
     setRevocationIncomplete(false);
     setSessionExpired(false);
+    setInspectedEvent(null);
+    setIsCommandPaletteOpen(false);
     void siemApi.logout().then((complete) => {
       if (logoutId === latestLogout.current) {
         setRevocationIncomplete(!complete); // an older logout finishing late must not overwrite the newest result
@@ -190,6 +192,8 @@ export const App: React.FC = () => {
       if (gen !== sessionGenerationRef.current) return;
       if (!localStorage.getItem(TOKEN_STORAGE_KEY)) {
         clearAuthSessionStorage();
+        setInspectedEvent(null);
+        setIsCommandPaletteOpen(false);
         setUser(null);
       }
     }
@@ -311,6 +315,8 @@ export const App: React.FC = () => {
       setScanResult(null);
       setSelectedEventForAi(null);
       setSelectedEventForIncident(null);
+      setInspectedEvent(null);
+      setIsCommandPaletteOpen(false);
       setSessionExpired(true);
     };
     window.addEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);

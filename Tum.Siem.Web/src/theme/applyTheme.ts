@@ -33,29 +33,34 @@ const readPreference = (): ThemePreference => {
   }
 };
 
+let memoryDensity: UiDensity | null = null;
+let memoryAccent: { preset: AccentPresetId; customHex: string } | null = null;
+
 const readDensity = (): UiDensity => {
   try {
-    return parseStoredDensity(window.localStorage.getItem(DENSITY_STORAGE_KEY));
+    const stored = window.localStorage.getItem(DENSITY_STORAGE_KEY);
+    return stored ? parseStoredDensity(stored) : (memoryDensity ?? 'comfortable');
   } catch {
-    return 'comfortable';
+    return memoryDensity ?? 'comfortable';
   }
 };
 
 const readAccent = (): { preset: AccentPresetId; customHex: string } => {
   try {
     const rawPreset = window.localStorage.getItem(ACCENT_STORAGE_KEY);
-    const rawHex = normalizeHexColor(window.localStorage.getItem(CUSTOM_ACCENT_HEX_STORAGE_KEY)) ?? '#38bdf8';
+    if (!rawPreset && memoryAccent) return memoryAccent;
+    const rawHex = normalizeHexColor(window.localStorage.getItem(CUSTOM_ACCENT_HEX_STORAGE_KEY)) ?? memoryAccent?.customHex ?? '#38bdf8';
     if (rawPreset === 'custom') return { preset: 'custom', customHex: rawHex };
     const matched = ACCENT_PRESETS.find((p) => p.id === rawPreset);
     return { preset: matched ? matched.id : 'amber', customHex: rawHex };
   } catch {
-    return { preset: 'amber', customHex: '#38bdf8' };
+    return memoryAccent ?? { preset: 'amber', customHex: '#38bdf8' };
   }
 };
 
 const applyAccentTokens = (appliedTheme: string, preset: AccentPresetId, customHex: string) => {
   const root = document.documentElement;
-  if (preset === 'amber') {
+  if (preset === 'amber' || appliedTheme === 'contrast') {
     root.style.removeProperty('--accent-dispatch');
     root.style.removeProperty('--accent-dispatch-hover');
     root.style.removeProperty('--accent-dispatch-ink');
@@ -71,8 +76,9 @@ const applyAccentTokens = (appliedTheme: string, preset: AccentPresetId, customH
   }
 
   const norm = normalizeHexColor(hex) ?? '#d99b26';
-  const hoverHex = adjustHexBrightness(norm, appliedTheme === 'light' ? -18 : 18);
   const ink = contrastInkForHex(norm);
+  // Shift hover toward higher contrast with the chosen ink
+  const hoverHex = adjustHexBrightness(norm, ink === '#141619' ? 14 : -14);
   root.style.setProperty('--accent-dispatch', norm);
   root.style.setProperty('--accent-dispatch-hover', hoverHex);
   root.style.setProperty('--accent-dispatch-ink', ink);
@@ -126,10 +132,11 @@ export function setThemePreference(preference: ThemePreference): void {
 }
 
 export function setUiDensity(density: UiDensity): void {
+  memoryDensity = density;
   try {
     window.localStorage.setItem(DENSITY_STORAGE_KEY, density);
   } catch {
-    // ignore storage errors
+    // ignore storage errors; in-memory preference still applies
   }
   apply(readPreference());
   window.dispatchEvent(new Event(THEME_CHANGED_EVENT));
@@ -146,14 +153,18 @@ export function useUiDensity(): [UiDensity, (density: UiDensity) => void] {
 }
 
 export function setAccentTheme(preset: AccentPresetId, customHex?: string): void {
+  const norm = customHex ? normalizeHexColor(customHex) : null;
+  memoryAccent = {
+    preset,
+    customHex: norm ?? memoryAccent?.customHex ?? '#38bdf8',
+  };
   try {
     window.localStorage.setItem(ACCENT_STORAGE_KEY, preset);
-    if (customHex) {
-      const norm = normalizeHexColor(customHex);
-      if (norm) window.localStorage.setItem(CUSTOM_ACCENT_HEX_STORAGE_KEY, norm);
+    if (norm) {
+      window.localStorage.setItem(CUSTOM_ACCENT_HEX_STORAGE_KEY, norm);
     }
   } catch {
-    // ignore storage errors
+    // ignore storage errors; in-memory preference still applies
   }
   apply(readPreference());
   window.dispatchEvent(new Event(THEME_CHANGED_EVENT));

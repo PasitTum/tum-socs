@@ -38,13 +38,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const t = translations[lang];
   const isTh = lang === 'th';
 
   useEffect(() => {
     if (!isOpen) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const timer = setTimeout(() => inputRef.current?.focus(), 10);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      previousFocus?.focus?.();
+    };
   }, [isOpen]);
 
   const items = useMemo<CommandItem[]>(() => {
@@ -104,6 +109,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const safeActiveIndex = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0;
 
+  useEffect(() => {
+    if (!isOpen) return;
+    itemRefs.current[safeActiveIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [isOpen, safeActiveIndex]);
+
   if (!isOpen) return null;
 
   const handleClose = () => {
@@ -122,7 +132,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setActiveIndex((prev) => (filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0));
-    } else if (e.key === 'Enter' && filtered[safeActiveIndex]) {
+    } else if (e.key === 'Enter' && e.target === inputRef.current && filtered[safeActiveIndex]) {
       e.preventDefault();
       filtered[safeActiveIndex].action();
       setQuery('');
@@ -176,6 +186,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               const active = idx === safeActiveIndex;
               return (
                 <button
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
                   key={item.id}
                   type="button"
                   onMouseEnter={() => setActiveIndex(idx)}

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Briefcase, Cpu, Lock, ShieldAlert, X } from 'lucide-react';
 import type { TumLogEntry } from '../../types/siem';
 import type { Language } from '../../i18n/translations';
@@ -23,14 +23,21 @@ export const EventInvestigationDrawer: React.FC<EventInvestigationDrawerProps> =
   onCreateIncident,
 }) => {
   const isTh = lang === 'th';
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!event) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusTimer = setTimeout(() => closeButtonRef.current?.focus(), 10);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      clearTimeout(focusTimer);
+      document.removeEventListener('keydown', onKey);
+      previousFocus?.focus?.();
+    };
   }, [event, onClose]);
 
   if (!event) return null;
@@ -70,6 +77,7 @@ export const EventInvestigationDrawer: React.FC<EventInvestigationDrawerProps> =
             </h2>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             aria-label="Close drawer"

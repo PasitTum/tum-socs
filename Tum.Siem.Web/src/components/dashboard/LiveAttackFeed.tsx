@@ -18,6 +18,7 @@ interface LiveAttackFeedProps {
 interface EventCluster {
   event: TumLogEntry;
   count: number;
+  piiTotal: number;
 }
 
 export const LiveAttackFeed: React.FC<LiveAttackFeedProps> = ({
@@ -44,7 +45,7 @@ export const LiveAttackFeed: React.FC<LiveAttackFeedProps> = ({
 
   const clusters = useMemo<EventCluster[]>(() => {
     if (!clusterEnabled) {
-      return filteredEvents.map((event) => ({ event, count: 1 }));
+      return filteredEvents.map((event) => ({ event, count: 1, piiTotal: event.piiRedactedCount || 0 }));
     }
     const grouped: EventCluster[] = [];
     for (const ev of filteredEvents) {
@@ -53,11 +54,14 @@ export const LiveAttackFeed: React.FC<LiveAttackFeedProps> = ({
         prev &&
         prev.event.eventName === ev.eventName &&
         prev.event.clientIp === ev.clientIp &&
-        prev.event.severity === ev.severity
+        prev.event.severity === ev.severity &&
+        prev.event.httpMethod === ev.httpMethod &&
+        prev.event.requestPath === ev.requestPath
       ) {
         prev.count += 1;
+        prev.piiTotal += ev.piiRedactedCount || 0;
       } else {
-        grouped.push({ event: ev, count: 1 });
+        grouped.push({ event: ev, count: 1, piiTotal: ev.piiRedactedCount || 0 });
       }
     }
     return grouped;
@@ -140,7 +144,7 @@ export const LiveAttackFeed: React.FC<LiveAttackFeedProps> = ({
             <p className="text-xs text-[var(--ink-muted)] mt-1 max-w-md">{t.simHint}</p>
           </div>
         ) : (
-          clusters.map(({ event: ev, count }) => {
+          clusters.map(({ event: ev, count, piiTotal }) => {
             const isCritical =
               ev.severity === 'Critical' || (ev.securityThreats && ev.securityThreats.length > 0);
             const isWarning = ev.severity === 'Warning';
@@ -183,10 +187,10 @@ export const LiveAttackFeed: React.FC<LiveAttackFeedProps> = ({
                       >
                         {isCritical ? 'CRITICAL' : isWarning ? 'WARNING' : 'WORM'}
                       </span>
-                      {ev.piiRedactedCount > 0 && (
+                      {piiTotal > 0 && (
                         <span className="stamp stamp-verified" title="PII Redacted">
                           <Lock className="w-2.5 h-2.5" />
-                          {ev.piiRedactedCount}
+                          {piiTotal}
                         </span>
                       )}
                     </div>

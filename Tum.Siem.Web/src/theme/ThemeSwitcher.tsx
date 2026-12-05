@@ -90,6 +90,7 @@ export const ThemeSwitcher: React.FC<{ lang: Language; compact?: boolean }> = ({
                 <button
                   key={preset.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setAccent(preset.id)}
                   title={isTh ? preset.labelTh : preset.labelEn}
                   className={`px-2 py-1 rounded-[3px] border text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
@@ -142,6 +143,7 @@ export const ThemeSwitcher: React.FC<{ lang: Language; compact?: boolean }> = ({
                 <button
                   key={d}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setDensity(d)}
                   className={`px-2.5 py-1 rounded-[2px] text-[11px] transition-colors cursor-pointer ${
                     active
