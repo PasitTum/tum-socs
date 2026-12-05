@@ -160,7 +160,10 @@ export function persistOAuth2Session(tokenResponse: OAuth2TokenResponse): void {
   }
 }
 
+let sessionEpoch = 0;
+
 export function clearAuthSessionStorage(notify = false): void {
+  sessionEpoch += 1;
   const hadSession = Boolean(
     localStorage.getItem(TOKEN_STORAGE_KEY) ||
       localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY) ||
@@ -315,6 +318,7 @@ export async function exchangeAuthorizationCode(
 }
 
 export async function refreshOAuth2Token(refreshToken?: string): Promise<OAuth2TokenResponse> {
+  const epochAtStart = sessionEpoch;
   const effectiveRefresh = refreshToken ?? localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
   if (!effectiveRefresh) {
     throw new OidcApiError(401, 'No refresh token available.', 'missing_refresh_token');
@@ -332,6 +336,9 @@ export async function refreshOAuth2Token(refreshToken?: string): Promise<OAuth2T
     body: JSON.stringify(tokenReq),
   });
   const tokenData = await parseJsonResponse<OAuth2TokenResponse>(res);
+  if (sessionEpoch !== epochAtStart) {
+    throw new OidcApiError(401, 'Session cleared during token refresh.', 'session_cleared');
+  }
   persistOAuth2Session(tokenData);
   return tokenData;
 }

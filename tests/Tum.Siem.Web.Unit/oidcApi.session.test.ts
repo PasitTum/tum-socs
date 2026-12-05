@@ -1,12 +1,18 @@
+// Copyright (c) 2026 TUM Trust Security. All rights reserved.
+// Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
+
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   AUTH_EXPIRED_EVENT,
   authorizedFetch,
+  clearAuthSessionStorage,
   REFRESH_TOKEN_STORAGE_KEY,
   TOKEN_STORAGE_KEY,
+  tryRefreshAccessToken,
   USER_STORAGE_KEY,
-} from './oidcApi.ts';
+} from '../../Tum.Siem.Web/src/api/oidcApi.ts';
 
 function createMemoryStorage() {
   const store = new Map<string, string>();
@@ -128,5 +134,33 @@ describe('authorizedFetch and session expiration handling', () => {
     assert.equal(localStorage.getItem(TOKEN_STORAGE_KEY), null);
     assert.equal(localStorage.getItem(USER_STORAGE_KEY), null);
     assert.deepEqual(dispatchedEvents, [AUTH_EXPIRED_EVENT]);
+  });
+
+  it('does not re-persist tokens if logout clears the session while refresh is in flight', async () => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, 'expired-access');
+    localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, 'refresh-1');
+
+    globalThis.fetch = (async (url) => {
+      if (url === '/oauth2/token') {
+        // Simulate logout clearing the session mid-flight
+        clearAuthSessionStorage(false);
+        return new Response(
+          JSON.stringify({
+            access_token: 'late-access',
+            refresh_token: 'late-refresh',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            user: { username: 'admin', role: 'Administrator', permissions: [] },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 401 });
+    }) as typeof fetch;
+
+    const token = await tryRefreshAccessToken();
+    assert.equal(token, null);
+    assert.equal(localStorage.getItem(TOKEN_STORAGE_KEY), null);
+    assert.equal(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY), null);
   });
 });

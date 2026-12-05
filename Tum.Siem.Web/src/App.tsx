@@ -110,7 +110,9 @@ export const App: React.FC = () => {
   const [revocationIncomplete, setRevocationIncomplete] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
   const latestLogout = useRef(0);
+  const sessionGenerationRef = useRef(0);
   const handleLogout = useCallback(() => {
+    sessionGenerationRef.current += 1;
     const logoutId = ++latestLogout.current;
     setRevocationIncomplete(false);
     setSessionExpired(false);
@@ -133,6 +135,7 @@ export const App: React.FC = () => {
 
   const handleLoginSuccess = useCallback(
     (loggedInUser: UserProfile) => {
+      sessionGenerationRef.current += 1;
       setSessionExpired(false);
       setRevocationIncomplete(false);
       setUser(loggedInUser);
@@ -149,22 +152,27 @@ export const App: React.FC = () => {
 
   // Sync live user profile & permissions from /api/auth/me on boot (with OAuth2 refresh fallback)
   const syncCurrentUser = useCallback(async () => {
+    const gen = sessionGenerationRef.current;
     const token = localStorage.getItem(TOKEN_STORAGE_KEY);
     if (!token) return;
     try {
       const freshProfile = await siemApi.getCurrentUser();
+      if (gen !== sessionGenerationRef.current) return;
       setUser(freshProfile);
     } catch {
+      if (gen !== sessionGenerationRef.current) return;
       const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
       if (refreshToken) {
         try {
           const refreshed = await refreshOAuth2Token(refreshToken);
+          if (gen !== sessionGenerationRef.current) return;
           setUser(refreshed.user);
           return;
         } catch {
           // fall through to sign out
         }
       }
+      if (gen !== sessionGenerationRef.current) return;
       if (!localStorage.getItem(TOKEN_STORAGE_KEY)) {
         clearAuthSessionStorage();
         setUser(null);
@@ -273,20 +281,26 @@ export const App: React.FC = () => {
   const [liveEvents, setLiveEvents] = useState<TumLogEntry[]>([]);
   const [chartData, setChartData] = useState<number[]>([]);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<ScanResultData | null>(null);
 
   useEffect(() => {
     const onAuthExpired = () => {
+      sessionGenerationRef.current += 1;
       setUser(null);
       setSummary(null);
       setLiveEvents([]);
       setAttackGraph(null);
       setTelemetryError(null);
+      setStatus(null);
+      setChartData([]);
+      setScanResult(null);
+      setSelectedEventForAi(null);
+      setSelectedEventForIncident(null);
       setSessionExpired(true);
     };
     window.addEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
   }, []);
-  const [scanResult, setScanResult] = useState<ScanResultData | null>(null);
   const [isSimulatorOpen, setIsSimulatorOpen] = useState<boolean>(false);
   const [isDatasetOpen, setIsDatasetOpen] = useState<boolean>(false);
   const [isCyberRangeOpen, setIsCyberRangeOpen] = useState<boolean>(false);
@@ -307,6 +321,7 @@ export const App: React.FC = () => {
 
   const fetchTelemetry = useCallback(async () => {
     if (!user) return;
+    const gen = sessionGenerationRef.current;
     const statusPromise = siemApi.getStatus();
     const summaryPromise = canReadRadar ? siemApi.getDashboardSummary() : Promise.resolve(null);
     const eventsPromise = canReadLogs ? siemApi.getLiveEvents(25) : Promise.resolve(null);
@@ -318,6 +333,7 @@ export const App: React.FC = () => {
       eventsPromise,
       graphPromise,
     ]);
+    if (gen !== sessionGenerationRef.current) return;
 
     const errors: string[] = [];
 
