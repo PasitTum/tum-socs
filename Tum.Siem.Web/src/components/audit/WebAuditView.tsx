@@ -22,6 +22,7 @@ import {
 } from '../../api/auditApi';
 import type { Language } from '../../i18n/translations';
 import type { UserProfile } from '../../types/auth';
+import { formatTimestamp } from '../../utils/dateFormat';
 import { hasPermission, PERMISSIONS } from '../../utils/permissions';
 
 interface WebAuditViewProps {
@@ -61,9 +62,7 @@ function getMethodColor(method: string): string {
 }
 
 function formatLocalTimestamp(iso: string): string {
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
-  return dt.toLocaleString('sv-SE', { hour12: false });
+  return formatTimestamp(iso);
 }
 
 export const WebAuditView: React.FC<WebAuditViewProps> = ({ lang, user }) => {

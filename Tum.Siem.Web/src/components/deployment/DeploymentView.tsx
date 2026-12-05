@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { formatTimeOnly } from '../../utils/dateFormat';
 import {
   Boxes,
   Server,
@@ -958,7 +959,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({ lang, user = nul
                 <div className="flex items-center justify-between">
                   <span className="font-bold">{scaleResult.providerAttribution}</span>
                   <span className="text-[10px] text-[var(--ink-secondary)]">
-                    {new Date(scaleResult.executedAtUtc).toLocaleTimeString()}
+                    {formatTimeOnly(scaleResult.executedAtUtc)}
                   </span>
                 </div>
                 <p className="mt-1">{scaleResult.message}</p>

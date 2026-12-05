@@ -281,6 +281,8 @@ public sealed record SystemSettingsDto
     public int WormRetentionDays { get; init; } = 90;
     public string NtpServerHost { get; init; } = "pool.ntp.org";
     public string DefenseMode { get; init; } = nameof(ThreatDefenseMode.AuditOnly);
+    public string DisplayCalendar { get; init; } = Configuration.DisplayCalendarSystems.DefaultCalendar;
+    public string DisplayTimeZone { get; init; } = Configuration.DisplayCalendarSystems.DefaultTimeZone;
     public IReadOnlyList<string> CorsOrigins { get; init; } = Array.Empty<string>();
     public DateTimeOffset? UpdatedAtUtc { get; init; }
 }
@@ -299,5 +301,7 @@ public sealed record UpdateSystemSettingsRequest
     public int? WormRetentionDays { get; init; }
     public string? NtpServerHost { get; init; }
     public string? DefenseMode { get; init; }
+    public string? DisplayCalendar { get; init; }
+    public string? DisplayTimeZone { get; init; }
     public string[]? CorsOrigins { get; init; }
 }

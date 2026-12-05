@@ -41,6 +41,14 @@ import type { PermissionDefinition, UserProfile } from '../../types/auth';
 import type { Language } from '../../i18n/translations';
 import { getQueryParam, setQueryParam } from '../../utils/router';
 import {
+  COMMON_IANA_TIMEZONES,
+  SUPPORTED_DISPLAY_CALENDARS,
+  formatTimestamp,
+  isValidIanaTimeZone,
+  setDisplayDateSettings,
+  type DisplayCalendar,
+} from '../../utils/dateFormat';
+import {
   ALL_PERMISSION_CODES,
   DEFAULT_ROLE_PRESETS,
   hasAnyPermission,
@@ -288,6 +296,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [wormRetentionDays, setWormRetentionDays] = useState<number>(90);
   const [ntpServerHost, setNtpServerHost] = useState<string>('time.nist.gov');
   const [defenseMode, setDefenseMode] = useState<DefenseMode>('AuditOnly');
+  const [displayCalendar, setDisplayCalendar] = useState<DisplayCalendar>('Gregorian');
+  const [displayTimeZone, setDisplayTimeZone] = useState<string>('UTC');
   const [enableThreatDetection, setEnableThreatDetection] = useState<boolean>(true);
   const [enableMerkleChaining, setEnableMerkleChaining] = useState<boolean>(true);
 
@@ -298,6 +308,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setWormRetentionDays(typeof cfg.wormRetentionDays === 'number' ? cfg.wormRetentionDays : 90);
     setNtpServerHost(cfg.ntpServerHost || 'time.nist.gov');
     setDefenseMode(cfg.defenseMode || 'AuditOnly');
+    const cal = (SUPPORTED_DISPLAY_CALENDARS.find((c) => c.id === cfg.displayCalendar)?.id ?? 'Gregorian') as DisplayCalendar;
+    const tz = cfg.displayTimeZone || 'UTC';
+    setDisplayCalendar(cal);
+    setDisplayTimeZone(tz);
+    setDisplayDateSettings({ displayCalendar: cal, displayTimeZone: tz });
     setEnableThreatDetection(Boolean(cfg.enableThreatDetection));
     setEnableMerkleChaining(Boolean(cfg.enableMerkleChaining));
   }, []);
@@ -636,6 +651,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       return;
     }
+    if (!isValidIanaTimeZone(displayTimeZone)) {
+      setSettingsNotice({
+        type: 'error',
+        text: isTh
+          ? 'รหัสเขตเวลา IANA Timezone ไม่ถูกต้อง (ตัวอย่าง: UTC, Asia/Bangkok, Europe/Berlin)'
+          : 'Invalid IANA timezone identifier (e.g. UTC, Asia/Bangkok, Europe/Berlin).',
+      });
+      return;
+    }
     setSavingSettings(true);
     setSettingsNotice(null);
     try {
@@ -646,6 +670,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         wormRetentionDays: Math.max(90, Number(wormRetentionDays) || 90),
         ntpServerHost: ntpServerHost.trim() || 'time.nist.gov',
         defenseMode,
+        displayCalendar,
+        displayTimeZone: displayTimeZone.trim() || 'UTC',
         enableThreatDetection,
         enableMerkleChaining,
       });
@@ -2020,6 +2046,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     placeholder="time.nist.gov"
                     className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
                   />
+                </div>
+
+                <div>
+                  <label htmlFor="settings-display-calendar" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                    {isTh ? 'ระบบปฏิทิน / ศักราชที่แสดงผล (Display Calendar)' : 'Display Calendar / Year Era'}
+                  </label>
+                  <select
+                    id="settings-display-calendar"
+                    value={displayCalendar}
+                    onChange={(e) => setDisplayCalendar(e.target.value as DisplayCalendar)}
+                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
+                  >
+                    {SUPPORTED_DISPLAY_CALENDARS.map((cal) => (
+                      <option key={cal.id} value={cal.id}>
+                        {isTh ? cal.labelTh : cal.labelEn}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="block text-[10px] text-[var(--ink-muted)] mt-1">
+                    {isTh
+                      ? 'มีผลเฉพาะการแสดงผล UI (WORM Ledger และ API ยังคงใช้ UTC ISO-8601 เสมอ)'
+                      : 'UI display only — WORM ledger & API contracts remain Gregorian UTC ISO-8601.'}
+                  </span>
+                </div>
+
+                <div>
+                  <label htmlFor="settings-display-timezone" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                    {isTh ? 'เขตเวลาขององค์กร (IANA Display Timezone)' : 'Organization Display Timezone (IANA)'}
+                  </label>
+                  <input
+                    id="settings-display-timezone"
+                    type="text"
+                    list="tum-iana-timezones"
+                    value={displayTimeZone}
+                    onChange={(e) => setDisplayTimeZone(e.target.value)}
+                    placeholder="UTC"
+                    className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] font-tabular text-xs text-[var(--ink-primary)] focus:outline-none"
+                  />
+                  <datalist id="tum-iana-timezones">
+                    {COMMON_IANA_TIMEZONES.map((tz) => (
+                      <option key={tz} value={tz} />
+                    ))}
+                  </datalist>
+                  <span className="block text-[10px] text-[var(--ink-muted)] mt-1 font-tabular">
+                    {isTh ? 'ตัวอย่างการแสดงผล:' : 'Preview:'}{' '}
+                    {formatTimestamp(new Date(), {
+                      locale: lang,
+                      calendar: displayCalendar,
+                      timeZone: isValidIanaTimeZone(displayTimeZone) ? displayTimeZone : 'UTC',
+                      includeTimeZoneName: true,
+                    })}
+                  </span>
                 </div>
               </div>
 
