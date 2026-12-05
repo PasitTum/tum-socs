@@ -56,10 +56,10 @@ public sealed class StatusController : ControllerBase
     /// <summary>
     /// Checks the operational status, Merkle integrity seal, control-plane backend health, and active rule engine metrics.
     /// </summary>
-    private static readonly TimeSpan IntegrityCacheTtl = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan MaxStaleIntegrityAge = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan ColdStartVerifyWait = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan BackgroundVerifyTimeout = TimeSpan.FromMinutes(2);
+    private TimeSpan IntegrityCacheTtl => TimeSpan.FromSeconds(Math.Clamp(_options.StatusIntegrityCacheTtlSeconds, 1, 86_400));
+    private TimeSpan MaxStaleIntegrityAge => TimeSpan.FromSeconds(Math.Clamp(_options.StatusMaxStaleIntegrityAgeSeconds, (int)IntegrityCacheTtl.TotalSeconds, 86_400));
+    private TimeSpan ColdStartVerifyWait => TimeSpan.FromSeconds(Math.Clamp(_options.StatusColdStartVerifyWaitSeconds, 1, 60));
+    private TimeSpan BackgroundVerifyTimeout => TimeSpan.FromSeconds(Math.Clamp(_options.StatusBackgroundVerifyTimeoutSeconds, 5, 3_600));
     private static readonly ConditionalWeakTable<ITamperProofLogStorage, ConcurrentDictionary<string, IntegrityCacheEntry>> IntegrityCache = new();
 
     private sealed record IntegritySnapshot(bool Intact, long VerifiedAtTimestamp);
@@ -131,7 +131,7 @@ public sealed class StatusController : ControllerBase
             return snapshot.Intact;
         }
 
-        var inFlight = StartOrGetInFlightVerification(entry, _storage, tenantId);
+        var inFlight = StartOrGetInFlightVerification(entry, _storage, tenantId, IntegrityCacheTtl, BackgroundVerifyTimeout);
 
         // Re-read after StartOrGetInFlightVerification in case another caller just completed a fresh snapshot.
         snapshot = entry.Snapshot;
@@ -154,11 +154,16 @@ public sealed class StatusController : ControllerBase
         }
     }
 
-    private static Task<bool> StartOrGetInFlightVerification(IntegrityCacheEntry entry, ITamperProofLogStorage storage, string tenantId)
+    private static Task<bool> StartOrGetInFlightVerification(
+        IntegrityCacheEntry entry,
+        ITamperProofLogStorage storage,
+        string tenantId,
+        TimeSpan cacheTtl,
+        TimeSpan backgroundTimeout)
     {
         lock (entry.Sync)
         {
-            if (entry.Snapshot is { } fresh && Stopwatch.GetElapsedTime(fresh.VerifiedAtTimestamp) < IntegrityCacheTtl)
+            if (entry.Snapshot is { } fresh && Stopwatch.GetElapsedTime(fresh.VerifiedAtTimestamp) < cacheTtl)
             {
                 return Task.FromResult(fresh.Intact);
             }
@@ -171,7 +176,7 @@ public sealed class StatusController : ControllerBase
             var task = Task.Run(async () =>
             {
                 using var tenantScope = TenantScope.Use(tenantId);
-                using var timeoutCts = new CancellationTokenSource(BackgroundVerifyTimeout);
+                using var timeoutCts = new CancellationTokenSource(backgroundTimeout);
                 try
                 {
                     bool verified = await storage.VerifyChainIntegrityAsync(timeoutCts.Token).ConfigureAwait(false);

@@ -5,12 +5,14 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Query;
 using Tum.Siem.Application.Contracts.Ingestion;
 using Tum.Siem.Application.Ports.Ingestion;
 using Tum.Siem.Domain.Authorization;
+using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Server.DTOs.Requests;
 
 namespace Tum.Siem.Server.Controllers;
@@ -25,6 +27,7 @@ public sealed class LogsController : ControllerBase
     private readonly ITamperProofLogStorage _storage;
     private readonly ILogQueryStore _queryStore;
     private readonly ILogger<LogsController> _logger;
+    private readonly SiemServerOptions _options;
 
     /// <summary>Time window searched when a log query gives no <c>fromUtc</c>.</summary>
     public static readonly TimeSpan DefaultQueryWindow = TimeSpan.FromHours(24);
@@ -33,13 +36,18 @@ public sealed class LogsController : ControllerBase
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
         ILogQueryStore queryStore,
-        ILogger<LogsController>? logger = null)
+        ILogger<LogsController>? logger = null,
+        IOptions<SiemServerOptions>? options = null)
     {
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _queryStore = queryStore ?? throw new ArgumentNullException(nameof(queryStore));
         _logger = logger ?? NullLogger<LogsController>.Instance;
+        _options = options?.Value ?? new SiemServerOptions();
     }
+
+    private int EffectiveMaxBatchSize => Math.Clamp(_options.MaxIngestBatchSize, 1, 5_000);
+    private TimeSpan EffectiveDefaultQueryWindow => TimeSpan.FromHours(Math.Clamp(_options.DefaultLogQueryWindowHours, 1, 8_760));
 
     /// <summary>
     /// Ingests a raw security telemetry event through WORM chaining, PII sanitization, and Sigma correlation.
@@ -81,12 +89,13 @@ public sealed class LogsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> IngestBatch([FromBody] List<TumLogEntry?>? entries, CancellationToken cancellationToken)
     {
-        if (entries is not { Count: > 0 } || entries.Count > MaxBatchSize || entries.Any(e => e == null))
+        int maxBatch = EffectiveMaxBatchSize;
+        if (entries is not { Count: > 0 } || entries.Count > maxBatch || entries.Any(e => e == null))
         {
             return BadRequest(new ProblemDetails
             {
                 Title = "Invalid Batch",
-                Detail = $"Send a JSON array of 1 to {MaxBatchSize} log entries (no nulls).",
+                Detail = $"Send a JSON array of 1 to {maxBatch} log entries (no nulls).",
                 Status = StatusCodes.Status400BadRequest
             });
         }
@@ -143,12 +152,13 @@ public sealed class LogsController : ControllerBase
         // Default end: now, rounded up to the whole second, so consoles polling the same view in the same second send the
         // identical query and share one ClickHouse round trip (TS-124). An explicit toUtc is used as given.
         DateTimeOffset to = (request.ToUtc ?? CeilingToSecond(DateTimeOffset.UtcNow)).ToUniversalTime();   // one time basis for checks and maths
-        if (request.FromUtc is null && to - DateTimeOffset.MinValue < DefaultQueryWindow)
+        TimeSpan defaultWindow = EffectiveDefaultQueryWindow;
+        if (request.FromUtc is null && to - DateTimeOffset.MinValue < defaultWindow)
         {
             return InvalidTimeRange("toUtc is too early to apply the default search window; pass fromUtc.");
         }
 
-        DateTimeOffset from = request.FromUtc ?? to - DefaultQueryWindow;
+        DateTimeOffset from = request.FromUtc ?? to - defaultWindow;
         if (from > to)
         {
             return InvalidTimeRange("fromUtc must be earlier than or equal to toUtc (default: now).");
