@@ -107,12 +107,13 @@ public static class DisplayCalendarSystems
 
         DateTimeOffset local = TimeZoneInfo.ConvertTime(utcTimestamp, tz);
         CultureInfo culture = CreateCalendarCulture(resolvedCalendar);
+        string pattern = resolvedCalendar == Japanese ? "gg yyyy-MM-dd HH:mm:ss" : "yyyy-MM-dd HH:mm:ss";
 
         string offsetSign = local.Offset >= TimeSpan.Zero ? "+" : "-";
         TimeSpan absOffset = local.Offset.Duration();
         string offsetStr = $"{offsetSign}{absOffset.Hours:00}:{absOffset.Minutes:00}";
 
-        return $"{local.DateTime.ToString("yyyy-MM-dd HH:mm:ss", culture)} ({resolvedTzId}, UTC{offsetStr})";
+        return $"{local.DateTime.ToString(pattern, culture)} ({resolvedTzId}, UTC{offsetStr})";
     }
 
     private static CultureInfo CreateCalendarCulture(string canonicalCalendar)

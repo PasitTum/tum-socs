@@ -68,17 +68,12 @@ public sealed class OtDriftDetector : IOtDriftMonitor, IOtDriftObserver
         int shiftStart = c.GetValue("Siem:Ot:ShiftStartHour", 8);
         int shiftEnd = c.GetValue("Siem:Ot:ShiftEndHour", 18);
 
-        string? configuredTz = c["Siem:Ot:SiteTimeZone"];
-        if (string.IsNullOrWhiteSpace(configuredTz))
+        string? otSiteTz = c["Siem:Ot:SiteTimeZone"];
+        if (!string.IsNullOrWhiteSpace(otSiteTz))
         {
-            configuredTz = c["Siem:DisplayTimeZone"];
-        }
-
-        if (!string.IsNullOrWhiteSpace(configuredTz))
-        {
-            if (!DisplayCalendarSystems.TryResolveTimeZone(configuredTz, out _, out var tz))
+            if (!DisplayCalendarSystems.TryResolveTimeZone(otSiteTz, out _, out var tz))
             {
-                throw new InvalidOperationException($"Configured OT site timezone '{configuredTz}' is not a valid IANA or system timezone ID.");
+                throw new InvalidOperationException($"Configured OT site timezone '{otSiteTz}' is not a valid IANA or system timezone ID.");
             }
 
             return new OtDriftDetector(authorizedIps, shiftStart, shiftEnd, siteTimeZone: tz);
@@ -91,6 +86,17 @@ public sealed class OtDriftDetector : IOtDriftMonitor, IOtDriftObserver
                 shiftStart,
                 shiftEnd,
                 siteUtcOffset: TimeSpan.FromHours(c.GetValue("Siem:Ot:SiteUtcOffsetHours", 0.0)));
+        }
+
+        string? displayTz = c["Siem:DisplayTimeZone"];
+        if (!string.IsNullOrWhiteSpace(displayTz))
+        {
+            if (!DisplayCalendarSystems.TryResolveTimeZone(displayTz, out _, out var tz))
+            {
+                throw new InvalidOperationException($"Configured OT site timezone '{displayTz}' is not a valid IANA or system timezone ID.");
+            }
+
+            return new OtDriftDetector(authorizedIps, shiftStart, shiftEnd, siteTimeZone: tz);
         }
 
         return new OtDriftDetector(authorizedIps, shiftStart, shiftEnd, siteTimeZone: TimeZoneInfo.Utc);

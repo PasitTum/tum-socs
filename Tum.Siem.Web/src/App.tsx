@@ -184,17 +184,19 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!user) return;
+    const gen = sessionGenerationRef.current;
     const syncTimer = setTimeout(() => {
       void syncCurrentUser();
       if (hasPermission(user, PERMISSIONS.SETTINGS_READ)) {
         void operationsApi
           .getSystemSettings()
-          .then((cfg) =>
+          .then((cfg) => {
+            if (gen !== sessionGenerationRef.current) return;
             setDisplayDateSettings({
               displayCalendar: cfg.displayCalendar,
               displayTimeZone: cfg.displayTimeZone,
-            })
-          )
+            });
+          })
           .catch(() => {});
       }
     }, 0);

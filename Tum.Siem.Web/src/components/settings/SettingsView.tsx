@@ -2049,10 +2049,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                  <label htmlFor="settings-display-calendar" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
                     {isTh ? 'ระบบปฏิทิน / ศักราชที่แสดงผล (Display Calendar)' : 'Display Calendar / Year Era'}
                   </label>
                   <select
+                    id="settings-display-calendar"
                     value={displayCalendar}
                     onChange={(e) => setDisplayCalendar(e.target.value as DisplayCalendar)}
                     className="w-full px-3 py-2 bg-[var(--bg-well)] border border-[var(--border-strong)] focus:border-[var(--accent-dispatch)] rounded-[3px] text-xs text-[var(--ink-primary)] focus:outline-none"
@@ -2071,10 +2072,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-[var(--ink-secondary)] mb-1">
+                  <label htmlFor="settings-display-timezone" className="block text-[11px] text-[var(--ink-secondary)] mb-1">
                     {isTh ? 'เขตเวลาขององค์กร (IANA Display Timezone)' : 'Organization Display Timezone (IANA)'}
                   </label>
                   <input
+                    id="settings-display-timezone"
                     type="text"
                     list="tum-iana-timezones"
                     value={displayTimeZone}
