@@ -401,38 +401,23 @@ namespace Tum.Trust.Security.Infrastructure.Logging
 
         /// <inheritdoc />
         public async Task<bool> VerifyChainIntegrityAsync(CancellationToken cancellationToken = default)
-        {
-            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                return await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                _lock.Release();
-            }
-        }
+            => (await VerifyLedgerAsync(onEntry: null, stopOnFirstBreak: true, cancellationToken).ConfigureAwait(false)).Intact;
 
         /// <inheritdoc />
         public async Task<LedgerVerificationSnapshot> VerifyChainWithRecentEntriesAsync(int recentCount, CancellationToken cancellationToken = default)
         {
-            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            TumLogEntry[] recent = Array.Empty<TumLogEntry>();
+            var result = await VerifyLedgerAsync(onEntry: null, stopOnFirstBreak: true, cancellationToken, underLock: () =>
             {
-                bool intact = await VerifyChainIntegrityCoreAsync(cancellationToken).ConfigureAwait(false);
-                // Detached copies: the snapshot must keep describing the verified state even if a caller re-appends
-                // one of these entry objects later (append mutates hash fields in place).
-                var recent = RecentEntriesLocked(recentCount)
+                // Taken with the final check, so they describe the verified state. Detached copies: the snapshot must keep
+                // describing it even if a caller re-appends one of these entry objects later (append mutates hash fields).
+                recent = RecentEntriesLocked(recentCount)
                     .Select(e => JsonSerializer.Deserialize(
                         JsonSerializer.Serialize(e, TumLogJsonSerializerContext.Default.TumLogEntry),
                         TumLogJsonSerializerContext.Default.TumLogEntry)!)
                     .ToArray();
-                return new LedgerVerificationSnapshot(intact, recent, _totalEntryCount);
-            }
-            finally
-            {
-                _lock.Release();
-            }
+            }).ConfigureAwait(false);
+            return new LedgerVerificationSnapshot(result.Intact, recent, result.EntryCount);
         }
 
         /// <inheritdoc />
@@ -466,41 +451,102 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         /// <inheritdoc />
         public async Task<string> ExportComplianceAuditLogAsync(DateTimeOffset fromUtc, DateTimeOffset toUtc, CancellationToken cancellationToken = default)
         {
+            // One pass over the ledger files: verifies the whole chain and collects the requested range.
+            // Reading from disk (not the recent window) keeps the export complete for any period.
+            var filtered = new List<TumLogEntry>();
+            var entryHashes = new List<string>();
+            var result = await VerifyLedgerAsync(
+                e =>
+                {
+                    if (e.TimestampUtc >= fromUtc && e.TimestampUtc <= toUtc)
+                    {
+                        filtered.Add(e);
+                        entryHashes.Add(e.TamperProofHash);
+                    }
+                },
+                stopOnFirstBreak: false,
+                cancellationToken).ConfigureAwait(false);
+
+            string globalMerkleRoot = ComputeBinaryMerkleRoot(entryHashes);
+
+            var bundle = new TumAuditExportBundle
+            {
+                AuditCertification = "TUM-TRUST-SECURITY-COMPLIANCE-CCA2560-SEC26",
+                ComplianceStandard = "Thai Computer Crime Act B.E. 2560 Section 26 & PDPA B.E. 2562",
+                GeneratedUtc = DateTimeOffset.UtcNow,
+                NtpSynchronizedWith = "UNSYNCHRONIZED (Local UTC)",
+                TotalEntriesAudited = filtered.Count,
+                ChainHeadHash = result.Head,
+                GlobalMerkleRoot = globalMerkleRoot,
+                ChainIntegrityVerified = result.Intact,
+                Entries = filtered
+            };
+
+            return JsonSerializer.Serialize(bundle, TumLogIndentedJsonSerializerContext.Default.TumAuditExportBundle);
+        }
+
+        private readonly record struct LedgerVerification(bool Intact, string Head, long EntryCount);
+
+        /// <summary>Bytes left for the final pass, which runs under the append lock (~4 MiB is ~5k entries, milliseconds).</summary>
+        internal const long FinalVerifyPassBytes = 4L * 1024 * 1024;
+
+        /// <summary>Unlocked passes before the final one runs under the lock anyway (bounds a verify under heavy ingest).</summary>
+        private const int MaxUnlockedVerifyPasses = 8;
+
+        /// <summary>
+        /// Verifies the whole chain on disk without holding the append lock for the bulk of the scan (TS-141: a locked
+        /// scan of a few million entries stopped every append for minutes). Ledger files are append-only, and a batch's
+        /// bytes exist only once its fsync has returned under the lock, so the file lengths seen under the lock are a
+        /// durable frontier: each unlocked pass reads up to one, and the next resumes where it stopped. Once the tail
+        /// left is small, a final pass reads it under the lock and checks the entry count and head against the live
+        /// chain, as a fully locked scan would. Anything written past the head (appended junk, a rollback that failed)
+        /// is inside that final frontier, so it is still caught.
+        /// </summary>
+        /// <param name="onEntry">Called for every entry that parses, whether or not the chain is intact at that point.</param>
+        /// <param name="stopOnFirstBreak">Stop scanning as soon as the chain is known to be broken (pure verification).</param>
+        /// <param name="cancellationToken">A cancellation token.</param>
+        /// <param name="underLock">Runs with the final check, under the lock, so it sees exactly the verified state.</param>
+        private async Task<LedgerVerification> VerifyLedgerAsync(
+            Action<TumLogEntry>? onEntry,
+            bool stopOnFirstBreak,
+            CancellationToken cancellationToken,
+            Action? underLock = null)
+        {
+            var cursor = new LedgerScanCursor(!_startupCorruptionDetected);
+            long lastPassBytes = long.MaxValue;
+            for (int pass = 0;
+                 pass < MaxUnlockedVerifyPasses && lastPassBytes > FinalVerifyPassBytes && (cursor.Intact || !stopOnFirstBreak);
+                 pass++)
+            {
+                List<(string Path, long Length)> frontier;
+                await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    frontier = DurableFrontierLocked();
+                }
+                finally
+                {
+                    _lock.Release();
+                }
+
+                lastPassBytes = await ScanLedgerAsync(cursor, frontier, final: false, onEntry, stopOnFirstBreak, cancellationToken).ConfigureAwait(false);
+            }
+
             await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                // One pass over the ledger files: verifies the whole chain and collects the requested range.
-                // Reading from disk (not the recent window) keeps the export complete for any period.
-                var filtered = new List<TumLogEntry>();
-                var entryHashes = new List<string>();
-                bool chainIntact = await ScanLedgerAsync(
-                    e =>
-                    {
-                        if (e.TimestampUtc >= fromUtc && e.TimestampUtc <= toUtc)
-                        {
-                            filtered.Add(e);
-                            entryHashes.Add(e.TamperProofHash);
-                        }
-                    },
-                    stopOnFirstBreak: false,
-                    cancellationToken).ConfigureAwait(false);
-
-                string globalMerkleRoot = ComputeBinaryMerkleRoot(entryHashes);
-
-                var bundle = new TumAuditExportBundle
+                if (cursor.Intact || !stopOnFirstBreak)
                 {
-                    AuditCertification = "TUM-TRUST-SECURITY-COMPLIANCE-CCA2560-SEC26",
-                    ComplianceStandard = "Thai Computer Crime Act B.E. 2560 Section 26 & PDPA B.E. 2562",
-                    GeneratedUtc = DateTimeOffset.UtcNow,
-                    NtpSynchronizedWith = "UNSYNCHRONIZED (Local UTC)",
-                    TotalEntriesAudited = filtered.Count,
-                    ChainHeadHash = _lastBlockHash,
-                    GlobalMerkleRoot = globalMerkleRoot,
-                    ChainIntegrityVerified = chainIntact,
-                    Entries = filtered
-                };
+                    await ScanLedgerAsync(cursor, DurableFrontierLocked(), final: true, onEntry, stopOnFirstBreak, cancellationToken).ConfigureAwait(false);
+                }
 
-                return JsonSerializer.Serialize(bundle, TumLogIndentedJsonSerializerContext.Default.TumAuditExportBundle);
+                underLock?.Invoke();
+
+                // Lines missing from disk (truncation or deleted files) show up as a count or head mismatch.
+                bool intact = cursor.Intact
+                    && cursor.EntryCount == _totalEntryCount
+                    && (cursor.EntryCount == 0 || string.Equals(cursor.ExpectedPrev, _lastBlockHash, StringComparison.Ordinal));
+                return new LedgerVerification(intact, _lastBlockHash, _totalEntryCount);
             }
             finally
             {
@@ -508,95 +554,208 @@ namespace Tum.Trust.Security.Infrastructure.Logging
             }
         }
 
-        private Task<bool> VerifyChainIntegrityCoreAsync(CancellationToken cancellationToken)
-            => ScanLedgerAsync(onEntry: null, stopOnFirstBreak: true, cancellationToken);
+        /// <summary>Ledger files in chain order with their lengths. Caller holds <see cref="_lock"/>, so no batch is mid-write.</summary>
+        private List<(string Path, long Length)> DurableFrontierLocked()
+            => GetLedgerFilesInOrder().Select(f => (f, new FileInfo(f).Length)).ToList();
+
+        /// <summary>Where a verification has got to, carried from one pass to the next.</summary>
+        private sealed class LedgerScanCursor(bool intact)
+        {
+            public bool Intact = intact;
+            public readonly List<string> Files = new();   // files reached so far, in chain order
+            public readonly List<long> Consumed = new();   // bytes already read from each of Files
+            public string ExpectedPrev = GenesisHash;
+            public string RollingMerkle = GenesisHash;
+            public long EntryCount;
+            public bool KeyedSeen;
+        }
 
         /// <summary>
-        /// Streams every ledger file in order, re-deriving each entry hash, the previous-hash link and the
-        /// rolling Merkle root. Memory use is one line at a time regardless of ledger size.
+        /// Streams the ledger from the cursor up to <paramref name="frontier"/>, re-deriving each entry hash, the
+        /// previous-hash link and the rolling Merkle root. Memory use is one line at a time regardless of ledger size.
         /// </summary>
-        /// <param name="onEntry">Called for every entry that parses, whether or not the chain is intact at that point.</param>
-        /// <param name="stopOnFirstBreak">Return as soon as the chain is known to be broken (pure verification).</param>
-        /// <param name="cancellationToken">A cancellation token.</param>
-        /// <returns><c>true</c> if the chain on disk is unbroken and matches what this instance appended.</returns>
-        private async Task<bool> ScanLedgerAsync(
+        /// <param name="final">The pass under the lock: reads to the end of every file, an unterminated last record included.</param>
+        /// <returns>Bytes read in this pass.</returns>
+        private async Task<long> ScanLedgerAsync(
+            LedgerScanCursor cursor,
+            IReadOnlyList<(string Path, long Length)> frontier,
+            bool final,
             Action<TumLogEntry>? onEntry,
             bool stopOnFirstBreak,
             CancellationToken cancellationToken)
         {
-            string expectedPrev = GenesisHash;
-            string rollingMerkle = GenesisHash;
-            long diskEntryCount = 0;
-            bool intact = !_startupCorruptionDetected;
-            bool keyedSeen = false;
-
-            if (!intact && stopOnFirstBreak)
+            // Files are only ever appended to or added: one that vanished, was renamed or got shorter than what an earlier
+            // pass already read was tampered with. Checked for every file on every pass, the final one included.
+            // ponytail: bytes rewritten in place behind the cursor, at the same length, are not seen by this verify (nor were
+            // they by the old single locked scan once it had read past them); the next verify reads them again and catches it.
+            for (int i = 0; i < cursor.Files.Count; i++)
             {
-                return false;
-            }
-
-            foreach (string file in GetLedgerFilesInOrder())
-            {
-                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                using var reader = new StreamReader(fs, Encoding.UTF8);
-
-                string? line;
-                while ((line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)) != null)
+                if (i >= frontier.Count
+                    || !string.Equals(frontier[i].Path, cursor.Files[i], StringComparison.Ordinal)
+                    || frontier[i].Length < cursor.Consumed[i])
                 {
-                    if (string.IsNullOrWhiteSpace(line))
-                    {
-                        continue;
-                    }
-
-                    var entry = TryParse(line);
-                    if (entry == null)
-                    {
-                        intact = false;
-                    }
-                    else
-                    {
-                        onEntry?.Invoke(entry);
-                        diskEntryCount++;
-
-                        rollingMerkle = ComputeMerkleNode(rollingMerkle, entry.TamperProofHash);
-                        if (!IsLinkedEntry(entry, expectedPrev, rollingMerkle))
-                        {
-                            intact = false;
-                        }
-
-                        // No downgrade after keyed hashing started: otherwise an attacker without the key could rewrite
-                        // the tail as unkeyed v2 entries and recompute a "valid" plain-SHA-256 chain.
-                        if (entry.HashVersion == KeyedHashVersion)
-                        {
-                            keyedSeen = true;
-                        }
-                        else if (keyedSeen)
-                        {
-                            intact = false;
-                        }
-
-                        expectedPrev = entry.TamperProofHash;
-                    }
-
-                    if (!intact && stopOnFirstBreak)
-                    {
-                        return false;
-                    }
+                    cursor.Intact = false;
+                    return 0;
                 }
             }
 
-            // Lines missing from disk (truncation or deleted files) show up as a count or head mismatch.
-            if (diskEntryCount != _totalEntryCount)
+            long read = 0;
+            for (int i = 0; i < frontier.Count; i++)
             {
-                return false;
+                if (i == cursor.Files.Count)
+                {
+                    cursor.Files.Add(frontier[i].Path);
+                    cursor.Consumed.Add(0);
+                }
+
+                long from = cursor.Consumed[i];
+                long fileEnd = frontier[i].Length;
+
+                // An unlocked pass reads whole lines only. A record without its newline (a torn write left by a crash) must
+                // not be taken as complete: a later append would make it "record1record2\n", one malformed line, and a
+                // pass split at the frontier would otherwise accept both halves. Leave it for the next pass and stop here,
+                // since reading later files first would put their entries ahead of it in the chain.
+                long to = final ? fileEnd : LastLineEnd(frontier[i].Path, from, fileEnd);
+                if (to > from)
+                {
+                    // A BOM is only a BOM at the start of a file. Resuming mid-file, a reader that skips one would silently drop
+                    // "EF BB BF" written after the head, so those bytes must reach the parser and fail it.
+                    var stream = new LengthLimitedStream(OpenLedgerForRead(frontier[i].Path, from), to - from);
+                    using (var reader = from == 0
+                        ? new StreamReader(stream, Encoding.UTF8)
+                        : new StreamReader(stream, ResumedUtf8, detectEncodingFromByteOrderMarks: false))
+                    {
+                        string? line;
+                        while ((line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)) != null)
+                        {
+                            if (string.IsNullOrWhiteSpace(line))
+                            {
+                                continue;
+                            }
+
+                            CheckLine(cursor, line, onEntry);
+                            if (!cursor.Intact && stopOnFirstBreak)
+                            {
+                                return read;
+                            }
+                        }
+                    }
+                    read += to - from;
+                    cursor.Consumed[i] = to;
+                }
+
+                if (to < fileEnd)
+                {
+                    break;
+                }
             }
 
-            if (diskEntryCount > 0 && !string.Equals(expectedPrev, _lastBlockHash, StringComparison.Ordinal))
+            return read;
+        }
+
+        /// <summary>The offset just past the last newline in [<paramref name="from"/>, <paramref name="to"/>), or <paramref name="from"/> if there is none.</summary>
+        private static long LastLineEnd(string path, long from, long to)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.RandomAccess);
+            var buffer = new byte[64 * 1024];
+            for (long end = to; end > from;)
             {
-                return false;
+                int n = (int)Math.Min(buffer.Length, end - from);
+                fs.Seek(end - n, SeekOrigin.Begin);
+                fs.ReadExactly(buffer, 0, n);
+                int at = Array.LastIndexOf(buffer, (byte)'\n', n - 1, n);
+                if (at >= 0)
+                {
+                    return end - n + at + 1;
+                }
+
+                end -= n;
             }
 
-            return intact;
+            return from;
+        }
+
+        private void CheckLine(LedgerScanCursor cursor, string line, Action<TumLogEntry>? onEntry)
+        {
+            var entry = TryParse(line);
+            if (entry == null)
+            {
+                cursor.Intact = false;
+                return;
+            }
+
+            onEntry?.Invoke(entry);
+            cursor.EntryCount++;
+
+            cursor.RollingMerkle = ComputeMerkleNode(cursor.RollingMerkle, entry.TamperProofHash);
+            if (!IsLinkedEntry(entry, cursor.ExpectedPrev, cursor.RollingMerkle))
+            {
+                cursor.Intact = false;
+            }
+
+            // No downgrade after keyed hashing started: otherwise an attacker without the key could rewrite
+            // the tail as unkeyed v2 entries and recompute a "valid" plain-SHA-256 chain.
+            if (entry.HashVersion == KeyedHashVersion)
+            {
+                cursor.KeyedSeen = true;
+            }
+            else if (cursor.KeyedSeen)
+            {
+                cursor.Intact = false;
+            }
+
+            cursor.ExpectedPrev = entry.TamperProofHash;
+        }
+
+        /// <summary>Opens a ledger file for reading, positioned at <paramref name="offset"/>. Overridable so tests can pause a verify mid-scan.</summary>
+        protected virtual Stream OpenLedgerForRead(string path, long offset)
+        {
+            var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            fs.Seek(offset, SeekOrigin.Begin);
+            return fs;
+        }
+
+        /// <summary>Reads at most <paramref name="length"/> bytes of <paramref name="inner"/>: a verify pass stops at its frontier.</summary>
+        private sealed class LengthLimitedStream(Stream inner, long length) : Stream
+        {
+            private long _remaining = length;
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+            public override int Read(byte[] buffer, int offset, int count) => Took(inner.Read(buffer, offset, Clamp(count)));
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                => Took(await inner.ReadAsync(buffer[..Clamp(buffer.Length)], cancellationToken).ConfigureAwait(false));
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+                => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    inner.Dispose();
+                }
+
+                base.Dispose(disposing);
+            }
+
+            private int Clamp(int count) => (int)Math.Min(count, _remaining);
+
+            private int Took(int read)
+            {
+                _remaining -= read;
+                return read;
+            }
         }
 
         /// <summary>
@@ -934,6 +1093,9 @@ namespace Tum.Trust.Security.Infrastructure.Logging
         }
 
         private static readonly byte[] NewLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine);
+
+        /// <summary>UTF-8 without a preamble, so a reader opened mid-file never strips a BOM-looking prefix.</summary>
+        private static readonly UTF8Encoding ResumedUtf8 = new(encoderShouldEmitUTF8Identifier: false);
 
         /// <summary>
         /// Appends a batch of complete JSONL lines and fsyncs once. Not cancellable: entries in the batch were already
