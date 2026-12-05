@@ -355,60 +355,72 @@ export const App: React.FC = () => {
     message: '',
   });
 
+  const isTelemetryInFlightRef = useRef(false);
+
   const fetchTelemetry = useCallback(async () => {
-    if (!user) return;
+    if (!user || isTelemetryInFlightRef.current) return;
+    isTelemetryInFlightRef.current = true;
     const gen = sessionGenerationRef.current;
-    const statusPromise = siemApi.getStatus();
-    const summaryPromise = canReadRadar ? siemApi.getDashboardSummary() : Promise.resolve(null);
-    const eventsPromise = canReadLogs ? siemApi.getLiveEvents(25) : Promise.resolve(null);
-    const graphPromise = canReadRadar ? siemApi.getAttackGraph(50) : Promise.resolve(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const { signal } = controller;
 
-    const [statusRes, summaryRes, eventsRes, graphRes] = await Promise.allSettled([
-      statusPromise,
-      summaryPromise,
-      eventsPromise,
-      graphPromise,
-    ]);
-    if (gen !== sessionGenerationRef.current) return;
+    try {
+      const statusPromise = siemApi.getStatus(signal);
+      const summaryPromise = canReadRadar ? siemApi.getDashboardSummary(signal) : Promise.resolve(null);
+      const eventsPromise = canReadLogs ? siemApi.getLiveEvents(25, signal) : Promise.resolve(null);
+      const graphPromise = canReadRadar ? siemApi.getAttackGraph(50, signal) : Promise.resolve(null);
 
-    const errors: string[] = [];
+      const [statusRes, summaryRes, eventsRes, graphRes] = await Promise.allSettled([
+        statusPromise,
+        summaryPromise,
+        eventsPromise,
+        graphPromise,
+      ]);
+      if (gen !== sessionGenerationRef.current) return;
 
-    if (statusRes.status === 'fulfilled') {
-      setStatus(statusRes.value);
-    } else {
-      setStatus(null);
-      errors.push(`status: ${statusRes.reason instanceof Error ? statusRes.reason.message : 'failed'}`);
-    }
+      const errors: string[] = [];
 
-    if (canReadRadar) {
-      if (summaryRes.status === 'fulfilled' && summaryRes.value) {
-        setSummary(summaryRes.value);
-        const riskPoint = computeObservedRiskIndex(summaryRes.value);
-        setChartData((prev) => [...prev.slice(-29), riskPoint]);
-      } else if (summaryRes.status === 'rejected') {
-        setSummary(null);
-        errors.push(`summary: ${summaryRes.reason instanceof Error ? summaryRes.reason.message : 'failed'}`);
+      if (statusRes.status === 'fulfilled') {
+        setStatus(statusRes.value);
+      } else {
+        setStatus(null);
+        errors.push(`status: ${statusRes.reason instanceof Error ? statusRes.reason.message : 'failed'}`);
       }
-    }
 
-    if (canReadLogs) {
-      if (eventsRes.status === 'fulfilled' && eventsRes.value) {
-        setLiveEvents(eventsRes.value);
-      } else if (eventsRes.status === 'rejected') {
-        errors.push(`events: ${eventsRes.reason instanceof Error ? eventsRes.reason.message : 'failed'}`);
+      if (canReadRadar) {
+        if (summaryRes.status === 'fulfilled' && summaryRes.value) {
+          setSummary(summaryRes.value);
+          const riskPoint = computeObservedRiskIndex(summaryRes.value);
+          setChartData((prev) => [...prev.slice(-29), riskPoint]);
+        } else if (summaryRes.status === 'rejected') {
+          setSummary(null);
+          errors.push(`summary: ${summaryRes.reason instanceof Error ? summaryRes.reason.message : 'failed'}`);
+        }
       }
-    }
 
-    if (canReadRadar) {
-      if (graphRes.status === 'fulfilled' && graphRes.value) {
-        setAttackGraph(graphRes.value);
-      } else if (graphRes.status === 'rejected') {
-        setAttackGraph(null);
-        errors.push(`attack-graph: ${graphRes.reason instanceof Error ? graphRes.reason.message : 'failed'}`);
+      if (canReadLogs) {
+        if (eventsRes.status === 'fulfilled' && eventsRes.value) {
+          setLiveEvents(eventsRes.value);
+        } else if (eventsRes.status === 'rejected') {
+          errors.push(`events: ${eventsRes.reason instanceof Error ? eventsRes.reason.message : 'failed'}`);
+        }
       }
-    }
 
-    setTelemetryError(errors.length > 0 ? errors.join(' | ') : null);
+      if (canReadRadar) {
+        if (graphRes.status === 'fulfilled' && graphRes.value) {
+          setAttackGraph(graphRes.value);
+        } else if (graphRes.status === 'rejected') {
+          setAttackGraph(null);
+          errors.push(`attack-graph: ${graphRes.reason instanceof Error ? graphRes.reason.message : 'failed'}`);
+        }
+      }
+
+      setTelemetryError(errors.length > 0 ? errors.join(' | ') : null);
+    } finally {
+      clearTimeout(timeoutId);
+      isTelemetryInFlightRef.current = false;
+    }
   }, [user, canReadRadar, canReadLogs]);
 
   useEffect(() => {

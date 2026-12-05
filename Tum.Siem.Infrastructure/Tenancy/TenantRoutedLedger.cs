@@ -19,7 +19,7 @@ namespace Tum.Siem.Infrastructure.Tenancy;
 /// ponytail: work outside a request (syslog, agents, background jobs) uses the default tenant; chains stay open for
 /// the process lifetime (fine for tens of tenants; add idle eviction for thousands).
 /// </summary>
-public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCountProvider
+public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCountProvider, ILedgerStorageTargetProvider
 {
     private readonly TamperProofLogChain _default;
     private readonly TumLogOptions _options;
@@ -38,33 +38,35 @@ public sealed class TenantRoutedLedger : ITamperProofLogStorage, ILedgerEntryCou
     public bool CurrentIsDefault => (_tenants?.TenantId ?? TenantIds.Default) == TenantIds.Default;
 
     /// <summary>The chain for the current tenant. An invalid id fails closed instead of becoming a path.</summary>
-    public TamperProofLogChain Current
+    public TamperProofLogChain Current => GetChainForTenant(_tenants?.TenantId ?? TenantIds.Default);
+
+    public string CurrentTargetKey => _tenants?.TenantId ?? TenantIds.Default;
+
+    public ITamperProofLogStorage ResolveStorageForTarget(string targetKey) => GetChainForTenant(targetKey);
+
+    private TamperProofLogChain GetChainForTenant(string tenant)
     {
-        get
+        if (tenant == TenantIds.Default)
         {
-            string tenant = _tenants?.TenantId ?? TenantIds.Default;
-            if (tenant == TenantIds.Default)
-            {
-                return _default;
-            }
+            return _default;
+        }
 
-            if (!TenantIds.IsValid(tenant))
-            {
-                throw new InvalidOperationException($"Invalid tenant id '{tenant}'.");
-            }
+        if (!TenantIds.IsValid(tenant))
+        {
+            throw new InvalidOperationException($"Invalid tenant id '{tenant}'.");
+        }
 
-            var chain = _chains.GetOrAdd(tenant, t => new Lazy<TamperProofLogChain>(
-                () => new TamperProofLogChain(_options.WithStorageDirectory(TenantDirectory(_options.StorageDirectory, t)))));
-            try
-            {
-                return chain.Value;
-            }
-            catch
-            {
-                // Lazy caches the exception: drop exactly this entry so the next call retries once storage recovers.
-                _chains.TryRemove(new KeyValuePair<string, Lazy<TamperProofLogChain>>(tenant, chain));
-                throw;
-            }
+        var chain = _chains.GetOrAdd(tenant, t => new Lazy<TamperProofLogChain>(
+            () => new TamperProofLogChain(_options.WithStorageDirectory(TenantDirectory(_options.StorageDirectory, t)))));
+        try
+        {
+            return chain.Value;
+        }
+        catch
+        {
+            // Lazy caches the exception: drop exactly this entry so the next call retries once storage recovers.
+            _chains.TryRemove(new KeyValuePair<string, Lazy<TamperProofLogChain>>(tenant, chain));
+            throw;
         }
     }
 

@@ -235,6 +235,32 @@ export async function tryRefreshAccessToken(): Promise<string | null> {
  * token refresh and retries once; if still unauthorized, clears session storage and emits
  * AUTH_EXPIRED_EVENT so the UI transitions cleanly back to Login.
  */
+function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
 export async function authorizedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const epochAtRequest = sessionEpoch;
   const headers = new Headers(init.headers);
@@ -248,7 +274,10 @@ export async function authorizedFetch(input: RequestInfo | URL, init: RequestIni
     return res;
   }
 
-  const nextToken = await tryRefreshAccessToken();
+  const nextToken = await awaitWithAbortSignal(tryRefreshAccessToken(), init.signal);
+  if (init.signal?.aborted) {
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  }
   if (!nextToken) {
     if (sessionEpoch === epochAtRequest) {
       notifySessionExpired();

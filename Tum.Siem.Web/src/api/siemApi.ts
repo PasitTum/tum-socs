@@ -152,18 +152,18 @@ export const siemApi = {
   },
 
   // SIEM Core Endpoints
-  async getStatus(): Promise<SystemStatus> {
-    const res = await authorizedFetch(`${API_BASE}/status`);
+  async getStatus(signal?: AbortSignal): Promise<SystemStatus> {
+    const res = await authorizedFetch(`${API_BASE}/status`, { signal });
     return handleResponse<SystemStatus>(res);
   },
 
-  async getDashboardSummary(): Promise<ThreatDashboardSummary> {
-    const res = await authorizedFetch(`${API_BASE}/dashboard/summary`);
+  async getDashboardSummary(signal?: AbortSignal): Promise<ThreatDashboardSummary> {
+    const res = await authorizedFetch(`${API_BASE}/dashboard/summary`, { signal });
     return handleResponse<ThreatDashboardSummary>(res);
   },
 
-  async getAttackGraph(limit = 50): Promise<AttackGraphData> {
-    const res = await authorizedFetch(`${API_BASE}/dashboard/attack-graph?limit=${limit}`);
+  async getAttackGraph(limit = 50, signal?: AbortSignal): Promise<AttackGraphData> {
+    const res = await authorizedFetch(`${API_BASE}/dashboard/attack-graph?limit=${limit}`, { signal });
     return handleResponse<AttackGraphData>(res);
   },
 
@@ -172,8 +172,8 @@ export const siemApi = {
     return handleResponse<ComplianceAuditSummary>(res);
   },
 
-  async getLiveEvents(limit = 30): Promise<TumLogEntry[]> {
-    const res = await authorizedFetch(`${API_BASE}/logs/live?limit=${limit}`);
+  async getLiveEvents(limit = 30, signal?: AbortSignal): Promise<TumLogEntry[]> {
+    const res = await authorizedFetch(`${API_BASE}/logs/live?limit=${limit}`, { signal });
     return handleResponse<TumLogEntry[]>(res);
   },
 
