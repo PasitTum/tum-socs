@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Pasit Boonpanase and Patchanon Wongtangton. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
+import { authorizedFetch, notifySessionExpired } from './oidcApi';
+
 const API_BASE = '/api';
 
 export class ApiError extends Error {
@@ -24,10 +26,7 @@ function getAuthHeader(): Record<string, string> {
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
-    localStorage.removeItem('tum_siem_token');
-    localStorage.removeItem('tum_siem_refresh_token');
-    localStorage.removeItem('tum_siem_id_token');
-    localStorage.removeItem('tum_siem_user');
+    notifySessionExpired();
   }
 
   if (!res.ok) {
@@ -513,7 +512,7 @@ function canonicalSeverity(sev: string): string {
 export const operationsApi = {
   // --- Users & RBAC ---
   async getUsers(): Promise<UserAccountItem[]> {
-    const res = await fetch(`${API_BASE}/users`, {
+    const res = await authorizedFetch(`${API_BASE}/users`, {
       headers: { ...getAuthHeader() },
     });
     const data = await handleResponse<unknown>(res);
@@ -526,7 +525,7 @@ export const operationsApi = {
   },
 
   async createUser(req: CreateUserRequest): Promise<UserAccountItem> {
-    const res = await fetch(`${API_BASE}/users`, {
+    const res = await authorizedFetch(`${API_BASE}/users`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(req),
@@ -537,7 +536,7 @@ export const operationsApi = {
   },
 
   async updateUser(username: string, req: UpdateUserRequest): Promise<UserAccountItem> {
-    const res = await fetch(`${API_BASE}/users/${encodeURIComponent(username)}`, {
+    const res = await authorizedFetch(`${API_BASE}/users/${encodeURIComponent(username)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(req),
@@ -548,7 +547,7 @@ export const operationsApi = {
   },
 
   async deleteUser(username: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/users/${encodeURIComponent(username)}`, {
+    const res = await authorizedFetch(`${API_BASE}/users/${encodeURIComponent(username)}`, {
       method: 'DELETE',
       headers: { ...getAuthHeader() },
     });
@@ -556,14 +555,14 @@ export const operationsApi = {
   },
 
   async getPermissionGroups(): Promise<PermissionGroupItem[]> {
-    const res = await fetch(`${API_BASE}/users/groups`, {
+    const res = await authorizedFetch(`${API_BASE}/users/groups`, {
       headers: { ...getAuthHeader() },
     });
     return handleResponse<PermissionGroupItem[]>(res);
   },
 
   async createPermissionGroup(payload: UpsertPermissionGroupRequest): Promise<PermissionGroupItem> {
-    const res = await fetch(`${API_BASE}/users/groups`, {
+    const res = await authorizedFetch(`${API_BASE}/users/groups`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(payload),
@@ -575,7 +574,7 @@ export const operationsApi = {
     groupId: string,
     payload: UpsertPermissionGroupRequest
   ): Promise<PermissionGroupItem> {
-    const res = await fetch(`${API_BASE}/users/groups/${encodeURIComponent(groupId)}`, {
+    const res = await authorizedFetch(`${API_BASE}/users/groups/${encodeURIComponent(groupId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(payload),
@@ -584,7 +583,7 @@ export const operationsApi = {
   },
 
   async addUserToPermissionGroup(groupId: string, username: string): Promise<PermissionGroupItem> {
-    const res = await fetch(
+    const res = await authorizedFetch(
       `${API_BASE}/users/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(username)}`,
       {
         method: 'POST',
@@ -595,7 +594,7 @@ export const operationsApi = {
   },
 
   async removeUserFromPermissionGroup(groupId: string, username: string): Promise<PermissionGroupItem> {
-    const res = await fetch(
+    const res = await authorizedFetch(
       `${API_BASE}/users/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(username)}`,
       {
         method: 'DELETE',
@@ -606,7 +605,7 @@ export const operationsApi = {
   },
 
   async deletePermissionGroup(groupId: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/users/groups/${encodeURIComponent(groupId)}`, {
+    const res = await authorizedFetch(`${API_BASE}/users/groups/${encodeURIComponent(groupId)}`, {
       method: 'DELETE',
       headers: { ...getAuthHeader() },
     });
@@ -615,7 +614,7 @@ export const operationsApi = {
 
   // --- Alert Channels ---
   async getAlertChannels(): Promise<AlertChannelItem[]> {
-    const res = await fetch(`${API_BASE}/alerts/channels`, {
+    const res = await authorizedFetch(`${API_BASE}/alerts/channels`, {
       headers: { ...getAuthHeader() },
     });
     const data = await handleResponse<unknown>(res);
@@ -628,7 +627,7 @@ export const operationsApi = {
   },
 
   async createAlertChannel(req: CreateAlertChannelRequest): Promise<AlertChannelItem> {
-    const res = await fetch(`${API_BASE}/alerts/channels`, {
+    const res = await authorizedFetch(`${API_BASE}/alerts/channels`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify({
@@ -653,7 +652,7 @@ export const operationsApi = {
     if (req.minRiskScore !== undefined) payload.minRiskScore = req.minRiskScore;
     else if (req.minSeverity !== undefined) payload.minRiskScore = severityToRiskScore(req.minSeverity);
 
-    const res = await fetch(`${API_BASE}/alerts/channels/${encodeURIComponent(id)}`, {
+    const res = await authorizedFetch(`${API_BASE}/alerts/channels/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(payload),
@@ -664,7 +663,7 @@ export const operationsApi = {
   },
 
   async deleteAlertChannel(id: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/alerts/channels/${encodeURIComponent(id)}`, {
+    const res = await authorizedFetch(`${API_BASE}/alerts/channels/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: { ...getAuthHeader() },
     });
@@ -672,7 +671,7 @@ export const operationsApi = {
   },
 
   async testAlertChannel(id: string): Promise<TestAlertChannelResult> {
-    const res = await fetch(`${API_BASE}/alerts/channels/${encodeURIComponent(id)}/test`, {
+    const res = await authorizedFetch(`${API_BASE}/alerts/channels/${encodeURIComponent(id)}/test`, {
       method: 'POST',
       headers: { ...getAuthHeader() },
     });
@@ -688,14 +687,14 @@ export const operationsApi = {
 
   // --- System Settings ---
   async getSystemSettings(): Promise<SystemSettingsConfig> {
-    const res = await fetch(`${API_BASE}/settings/system`, {
+    const res = await authorizedFetch(`${API_BASE}/settings/system`, {
       headers: { ...getAuthHeader() },
     });
     return handleResponse<SystemSettingsConfig>(res);
   },
 
   async updateSystemSettings(req: SystemSettingsConfig): Promise<SystemSettingsConfig> {
-    const res = await fetch(`${API_BASE}/settings/system`, {
+    const res = await authorizedFetch(`${API_BASE}/settings/system`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(req),
@@ -705,7 +704,7 @@ export const operationsApi = {
 
   // --- Detection Rules Toggle & Log Sandbox ---
   async toggleSigmaRule(ruleId: string, enabled: boolean): Promise<ToggleSigmaRuleResult> {
-    const res = await fetch(`${API_BASE}/sigma/rules/${encodeURIComponent(ruleId)}/toggle`, {
+    const res = await authorizedFetch(`${API_BASE}/sigma/rules/${encodeURIComponent(ruleId)}/toggle`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify({ enabled }),
@@ -714,7 +713,7 @@ export const operationsApi = {
   },
 
   async testSigmaRules(req: SigmaRuleTestRequest): Promise<SigmaRuleTestResult> {
-    const res = await fetch(`${API_BASE}/sigma/rules/test`, {
+    const res = await authorizedFetch(`${API_BASE}/sigma/rules/test`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(req),
@@ -760,7 +759,7 @@ export const operationsApi = {
 
   // --- Endpoint Agent Fleet ---
   async getAgents(): Promise<AgentsFleetSummary> {
-    const res = await fetch(`${API_BASE}/agents`, {
+    const res = await authorizedFetch(`${API_BASE}/agents`, {
       headers: { ...getAuthHeader() },
     });
     const data = await handleResponse<unknown>(res);
@@ -802,7 +801,7 @@ export const operationsApi = {
   },
 
   async enrollAgent(req: EnrollAgentRequest): Promise<EnrollAgentResult> {
-    const res = await fetch(`${API_BASE}/agents/enroll`, {
+    const res = await authorizedFetch(`${API_BASE}/agents/enroll`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(req),
@@ -832,7 +831,7 @@ export const operationsApi = {
   },
 
   async deleteAgent(agentId: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/agents/${encodeURIComponent(agentId)}`, {
+    const res = await authorizedFetch(`${API_BASE}/agents/${encodeURIComponent(agentId)}`, {
       method: 'DELETE',
       headers: { ...getAuthHeader() },
     });
@@ -842,7 +841,7 @@ export const operationsApi = {
   // --- Security Incidents ---
   async getIncidents(status?: string): Promise<IncidentsListResult> {
     const qs = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
-    const res = await fetch(`${API_BASE}/incidents${qs}`, {
+    const res = await authorizedFetch(`${API_BASE}/incidents${qs}`, {
       headers: { ...getAuthHeader() },
     });
     const data = await handleResponse<unknown>(res);
@@ -883,7 +882,7 @@ export const operationsApi = {
   },
 
   async createIncident(req: CreateIncidentRequest): Promise<IncidentItem> {
-    const res = await fetch(`${API_BASE}/incidents`, {
+    const res = await authorizedFetch(`${API_BASE}/incidents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify({
@@ -910,7 +909,7 @@ export const operationsApi = {
       payload.appendNote = req.appendNote.trim();
     }
 
-    const res = await fetch(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {
+    const res = await authorizedFetch(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
       body: JSON.stringify(payload),
@@ -921,7 +920,7 @@ export const operationsApi = {
   },
 
   async deleteIncident(incidentId: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {
+    const res = await authorizedFetch(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {
       method: 'DELETE',
       headers: { ...getAuthHeader() },
     });
@@ -929,7 +928,7 @@ export const operationsApi = {
   },
 
   async getNotificationDraft(incidentId: string, form: NotificationForm): Promise<NotificationDraft> {
-    const res = await fetch(
+    const res = await authorizedFetch(
       `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/notification-draft?form=${form}`,
       { headers: { ...getAuthHeader() } }
     );

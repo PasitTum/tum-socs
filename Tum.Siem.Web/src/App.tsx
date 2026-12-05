@@ -36,6 +36,7 @@ import { GuidedTour, TOUR_STORAGE_KEY } from './components/common/GuidedTour';
 import { LoginPage } from './components/auth/LoginPage';
 import { siemApi } from './api/siemApi';
 import {
+  AUTH_EXPIRED_EVENT,
   clearAuthSessionStorage,
   REFRESH_TOKEN_STORAGE_KEY,
   refreshOAuth2Token,
@@ -107,10 +108,14 @@ export const App: React.FC = () => {
   };
 
   const [revocationIncomplete, setRevocationIncomplete] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const latestLogout = useRef(0);
+  const sessionGenerationRef = useRef(0);
   const handleLogout = useCallback(() => {
+    sessionGenerationRef.current += 1;
     const logoutId = ++latestLogout.current;
     setRevocationIncomplete(false);
+    setSessionExpired(false);
     void siemApi.logout().then((complete) => {
       if (logoutId === latestLogout.current) {
         setRevocationIncomplete(!complete); // an older logout finishing late must not overwrite the newest result
@@ -130,6 +135,9 @@ export const App: React.FC = () => {
 
   const handleLoginSuccess = useCallback(
     (loggedInUser: UserProfile) => {
+      sessionGenerationRef.current += 1;
+      setSessionExpired(false);
+      setRevocationIncomplete(false);
       setUser(loggedInUser);
       if (!canAccessTab(loggedInUser, activeTab)) {
         const fallbackTab = getFirstAllowedTab(loggedInUser);
@@ -144,22 +152,27 @@ export const App: React.FC = () => {
 
   // Sync live user profile & permissions from /api/auth/me on boot (with OAuth2 refresh fallback)
   const syncCurrentUser = useCallback(async () => {
+    const gen = sessionGenerationRef.current;
     const token = localStorage.getItem(TOKEN_STORAGE_KEY);
     if (!token) return;
     try {
       const freshProfile = await siemApi.getCurrentUser();
+      if (gen !== sessionGenerationRef.current) return;
       setUser(freshProfile);
     } catch {
+      if (gen !== sessionGenerationRef.current) return;
       const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
       if (refreshToken) {
         try {
           const refreshed = await refreshOAuth2Token(refreshToken);
+          if (gen !== sessionGenerationRef.current) return;
           setUser(refreshed.user);
           return;
         } catch {
           // fall through to sign out
         }
       }
+      if (gen !== sessionGenerationRef.current) return;
       if (!localStorage.getItem(TOKEN_STORAGE_KEY)) {
         clearAuthSessionStorage();
         setUser(null);
@@ -269,6 +282,25 @@ export const App: React.FC = () => {
   const [chartData, setChartData] = useState<number[]>([]);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<ScanResultData | null>(null);
+
+  useEffect(() => {
+    const onAuthExpired = () => {
+      sessionGenerationRef.current += 1;
+      setUser(null);
+      setSummary(null);
+      setLiveEvents([]);
+      setAttackGraph(null);
+      setTelemetryError(null);
+      setStatus(null);
+      setChartData([]);
+      setScanResult(null);
+      setSelectedEventForAi(null);
+      setSelectedEventForIncident(null);
+      setSessionExpired(true);
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
+  }, []);
   const [isSimulatorOpen, setIsSimulatorOpen] = useState<boolean>(false);
   const [isDatasetOpen, setIsDatasetOpen] = useState<boolean>(false);
   const [isCyberRangeOpen, setIsCyberRangeOpen] = useState<boolean>(false);
@@ -289,6 +321,7 @@ export const App: React.FC = () => {
 
   const fetchTelemetry = useCallback(async () => {
     if (!user) return;
+    const gen = sessionGenerationRef.current;
     const statusPromise = siemApi.getStatus();
     const summaryPromise = canReadRadar ? siemApi.getDashboardSummary() : Promise.resolve(null);
     const eventsPromise = canReadLogs ? siemApi.getLiveEvents(25) : Promise.resolve(null);
@@ -300,6 +333,7 @@ export const App: React.FC = () => {
       eventsPromise,
       graphPromise,
     ]);
+    if (gen !== sessionGenerationRef.current) return;
 
     const errors: string[] = [];
 
@@ -430,6 +464,13 @@ export const App: React.FC = () => {
   if (!user) {
     return (
       <>
+        {sessionExpired && (
+          <div role="alert" className="bg-amber-500/15 border-b border-amber-500/40 text-amber-200 text-sm px-4 py-2 text-center">
+            {lang === 'th'
+              ? 'เซสชันหมดอายุหรือไม่ถูกต้องแล้ว กรุณาเข้าสู่ระบบใหม่อีกครั้ง'
+              : 'Your session has expired or is no longer valid. Please sign in again.'}
+          </div>
+        )}
         {revocationIncomplete && (
           <div role="alert" className="bg-amber-500/15 border-b border-amber-500/40 text-amber-200 text-sm px-4 py-2 text-center">
             {lang === 'th'
