@@ -6,7 +6,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseStoredPreference, resolveTheme } from './theme.ts';
+import {
+  ACCENT_PRESETS,
+  contrastInkForHex,
+  normalizeHexColor,
+  parseStoredDensity,
+  parseStoredPreference,
+  resolveTheme,
+} from './theme.ts';
 
 const css = readFileSync(new URL('../index.css', import.meta.url), 'utf8');
 
@@ -78,4 +85,15 @@ test('system follows the OS; unknown stored values fall back to dark', () => {
   assert.equal(parseStoredPreference('light'), 'light');
   assert.equal(parseStoredPreference('neon'), 'dark');
   assert.equal(parseStoredPreference(null), 'dark');
+});
+
+test('accent presets satisfy 4.5:1 ink contrast and density/hex helpers normalize cleanly', () => {
+  for (const preset of ACCENT_PRESETS) {
+    assert.ok(ratio(preset.darkHex, contrastInkForHex(preset.darkHex)) >= 4.5, `${preset.id} darkHex contrast`);
+    assert.ok(ratio(preset.lightHex, contrastInkForHex(preset.lightHex)) >= 4.5, `${preset.id} lightHex contrast`);
+  }
+  assert.equal(normalizeHexColor(' #38BDF8 '), '#38bdf8');
+  assert.equal(normalizeHexColor('not-a-hex'), null);
+  assert.equal(parseStoredDensity('compact'), 'compact');
+  assert.equal(parseStoredDensity('weird'), 'comfortable');
 });

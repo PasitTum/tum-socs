@@ -4,11 +4,21 @@
 
 import { useEffect, useState } from 'react';
 import {
+  ACCENT_PRESETS,
+  ACCENT_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  DENSITY_STORAGE_KEY,
   THEME_CHANGED_EVENT,
   THEME_STORAGE_KEY,
+  adjustHexBrightness,
+  contrastInkForHex,
+  normalizeHexColor,
+  parseStoredDensity,
   parseStoredPreference,
   resolveTheme,
+  type AccentPresetId,
   type ThemePreference,
+  type UiDensity,
 } from './theme';
 
 // One long-lived MediaQueryList: a listener on an unreferenced list can be garbage-collected with it.
@@ -23,11 +33,62 @@ const readPreference = (): ThemePreference => {
   }
 };
 
-/** Sets <html data-theme> (the token set) and data-theme-preference (what was picked). */
+const readDensity = (): UiDensity => {
+  try {
+    return parseStoredDensity(window.localStorage.getItem(DENSITY_STORAGE_KEY));
+  } catch {
+    return 'comfortable';
+  }
+};
+
+const readAccent = (): { preset: AccentPresetId; customHex: string } => {
+  try {
+    const rawPreset = window.localStorage.getItem(ACCENT_STORAGE_KEY);
+    const rawHex = normalizeHexColor(window.localStorage.getItem(CUSTOM_ACCENT_HEX_STORAGE_KEY)) ?? '#38bdf8';
+    if (rawPreset === 'custom') return { preset: 'custom', customHex: rawHex };
+    const matched = ACCENT_PRESETS.find((p) => p.id === rawPreset);
+    return { preset: matched ? matched.id : 'amber', customHex: rawHex };
+  } catch {
+    return { preset: 'amber', customHex: '#38bdf8' };
+  }
+};
+
+const applyAccentTokens = (appliedTheme: string, preset: AccentPresetId, customHex: string) => {
+  const root = document.documentElement;
+  if (preset === 'amber') {
+    root.style.removeProperty('--accent-dispatch');
+    root.style.removeProperty('--accent-dispatch-hover');
+    root.style.removeProperty('--accent-dispatch-ink');
+    root.style.removeProperty('--accent-dispatch-tint');
+    root.style.removeProperty('--accent-dispatch-border');
+    return;
+  }
+
+  let hex = customHex;
+  if (preset !== 'custom') {
+    const found = ACCENT_PRESETS.find((p) => p.id === preset);
+    hex = found ? (appliedTheme === 'light' ? found.lightHex : found.darkHex) : '#d99b26';
+  }
+
+  const norm = normalizeHexColor(hex) ?? '#d99b26';
+  const hoverHex = adjustHexBrightness(norm, appliedTheme === 'light' ? -18 : 18);
+  const ink = contrastInkForHex(norm);
+  root.style.setProperty('--accent-dispatch', norm);
+  root.style.setProperty('--accent-dispatch-hover', hoverHex);
+  root.style.setProperty('--accent-dispatch-ink', ink);
+  root.style.setProperty('--accent-dispatch-tint', withAlpha(norm, 0.14));
+  root.style.setProperty('--accent-dispatch-border', withAlpha(norm, 0.36));
+};
+
+/** Sets <html data-theme>, data-theme-preference, data-density, and custom accent tokens. */
 const apply = (preference: ThemePreference) => {
   const root = document.documentElement;
-  root.dataset.theme = resolveTheme(preference, lightQuery()?.matches ?? false);
+  const resolved = resolveTheme(preference, lightQuery()?.matches ?? false);
+  root.dataset.theme = resolved;
   root.dataset.themePreference = preference;
+  root.dataset.density = readDensity();
+  const accent = readAccent();
+  applyAccentTokens(resolved, accent.preset, accent.customHex);
 };
 
 /** Applies the stored theme before the first render and keeps "system" in step with the OS setting. */
@@ -41,7 +102,12 @@ export function initTheme(): void {
   });
   // Another tab changed the preference.
   window.addEventListener('storage', (e) => {
-    if (e.key === THEME_STORAGE_KEY) {
+    if (
+      e.key === THEME_STORAGE_KEY ||
+      e.key === DENSITY_STORAGE_KEY ||
+      e.key === ACCENT_STORAGE_KEY ||
+      e.key === CUSTOM_ACCENT_HEX_STORAGE_KEY
+    ) {
       apply(readPreference());
       window.dispatchEvent(new Event(THEME_CHANGED_EVENT));
     }
@@ -57,6 +123,50 @@ export function setThemePreference(preference: ThemePreference): void {
 
   apply(preference);
   window.dispatchEvent(new Event(THEME_CHANGED_EVENT));
+}
+
+export function setUiDensity(density: UiDensity): void {
+  try {
+    window.localStorage.setItem(DENSITY_STORAGE_KEY, density);
+  } catch {
+    // ignore storage errors
+  }
+  apply(readPreference());
+  window.dispatchEvent(new Event(THEME_CHANGED_EVENT));
+}
+
+export function useUiDensity(): [UiDensity, (density: UiDensity) => void] {
+  const [density, setDensity] = useState<UiDensity>(readDensity);
+  useEffect(() => {
+    const sync = () => setDensity(readDensity());
+    window.addEventListener(THEME_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(THEME_CHANGED_EVENT, sync);
+  }, []);
+  return [density, setUiDensity];
+}
+
+export function setAccentTheme(preset: AccentPresetId, customHex?: string): void {
+  try {
+    window.localStorage.setItem(ACCENT_STORAGE_KEY, preset);
+    if (customHex) {
+      const norm = normalizeHexColor(customHex);
+      if (norm) window.localStorage.setItem(CUSTOM_ACCENT_HEX_STORAGE_KEY, norm);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  apply(readPreference());
+  window.dispatchEvent(new Event(THEME_CHANGED_EVENT));
+}
+
+export function useAccentTheme(): [{ preset: AccentPresetId; customHex: string }, (preset: AccentPresetId, customHex?: string) => void] {
+  const [accent, setAccent] = useState(readAccent);
+  useEffect(() => {
+    const sync = () => setAccent(readAccent());
+    window.addEventListener(THEME_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(THEME_CHANGED_EVENT, sync);
+  }, []);
+  return [accent, setAccentTheme];
 }
 
 /** The current preference, updated when it changes anywhere (switcher, other tab, OS for "system"). */

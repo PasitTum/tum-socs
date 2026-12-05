@@ -14,6 +14,7 @@ import {
   ChevronDown,
   Wrench,
   Compass,
+  Search,
 } from 'lucide-react';
 import type { ActiveTab } from './Sidebar';
 import type { SystemStatus } from '../../types/siem';
@@ -38,6 +39,7 @@ interface HeaderProps {
   lang: Language;
   onLanguageChange: (lang: Language) => void;
   onToggleMobileMenu?: () => void;
+  onOpenCommandPalette?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -56,6 +58,7 @@ export const Header: React.FC<HeaderProps> = ({
   lang,
   onLanguageChange,
   onToggleMobileMenu,
+  onOpenCommandPalette,
 }) => {
   const [currentTime, setCurrentTime] = useState<string>(
     () => new Date().toISOString().substring(11, 19) + ' UTC'
@@ -143,6 +146,20 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Right: Calm Operator Controls */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            aria-label={lang === 'th' ? 'ค้นหาคำสั่ง (Ctrl+K)' : 'Command Palette (Ctrl+K)'}
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[3px] text-xs bg-[var(--bg-well)] hover:bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+          >
+            <Search className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden lg:inline">{lang === 'th' ? 'ค้นหา...' : 'Jump...'}</span>
+            <kbd className="px-1 py-0.5 text-[10px] font-mono bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-[2px]">
+              Ctrl+K
+            </kbd>
+          </button>
+        )}
         <span className="hidden xl:inline-block text-xs font-tabular text-[var(--ink-muted)] mr-1">
           {currentTime}
         </span>
