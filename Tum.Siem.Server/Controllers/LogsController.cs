@@ -4,6 +4,7 @@
 
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
 using Tum.Trust.Security.Core.Models.Query;
@@ -23,6 +24,7 @@ public sealed class LogsController : ControllerBase
     private readonly IEventIngestionPipeline _pipeline;
     private readonly ITamperProofLogStorage _storage;
     private readonly ILogQueryStore _queryStore;
+    private readonly ILogger<LogsController> _logger;
 
     /// <summary>Time window searched when a log query gives no <c>fromUtc</c>.</summary>
     public static readonly TimeSpan DefaultQueryWindow = TimeSpan.FromHours(24);
@@ -30,11 +32,13 @@ public sealed class LogsController : ControllerBase
     public LogsController(
         IEventIngestionPipeline pipeline,
         ITamperProofLogStorage storage,
-        ILogQueryStore queryStore)
+        ILogQueryStore queryStore,
+        ILogger<LogsController>? logger = null)
     {
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _queryStore = queryStore ?? throw new ArgumentNullException(nameof(queryStore));
+        _logger = logger ?? NullLogger<LogsController>.Instance;
     }
 
     /// <summary>
@@ -88,6 +92,16 @@ public sealed class LogsController : ControllerBase
         }
 
         var results = await _pipeline.IngestBatchAsync(entries!, cancellationToken);
+        for (int i = 0; i < results.Count; i++)
+        {
+            // The client only sees a generic retry hint, so the cause has to be in the server log (TS-143).
+            if (results[i].Error is { } error)
+            {
+                _logger.LogWarning(error, "Batch item {Index} of {Count} ({Sealed}): {ErrorType}",
+                    i, results.Count, results[i].SealedEntry != null ? "sealed, evaluation failed" : "not sealed", error.GetType().Name);
+            }
+        }
+
         var items = results.Select((r, i) => new IngestBatchHttpItem
         {
             Index = i,
