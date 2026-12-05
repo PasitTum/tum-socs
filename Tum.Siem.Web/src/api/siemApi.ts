@@ -27,8 +27,10 @@ import type {
   UserProfile,
 } from '../types/auth';
 import {
+  authorizedFetch,
   clearAuthSessionStorage,
   loginWithOAuth2Pkce,
+  notifySessionExpired,
   OidcApiError,
   REFRESH_TOKEN_STORAGE_KEY,
   revokeOAuth2Token,
@@ -49,7 +51,7 @@ function getAuthHeader(): Record<string, string> {
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
-    clearAuthSessionStorage();
+    notifySessionExpired();
   }
 
   if (!res.ok) {
@@ -102,9 +104,7 @@ export const siemApi = {
   },
 
   async getCurrentUser(): Promise<UserProfile> {
-    const res = await fetch(`${API_BASE}/auth/me`, {
-      headers: { ...getAuthHeader() },
-    });
+    const res = await authorizedFetch(`${API_BASE}/auth/me`);
     const profile = await handleResponse<UserProfile>(res);
     localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(profile));
     return profile;
@@ -162,30 +162,22 @@ export const siemApi = {
   },
 
   async getDashboardSummary(): Promise<ThreatDashboardSummary> {
-    const res = await fetch(`${API_BASE}/dashboard/summary`, {
-      headers: { ...getAuthHeader() },
-    });
+    const res = await authorizedFetch(`${API_BASE}/dashboard/summary`);
     return handleResponse<ThreatDashboardSummary>(res);
   },
 
   async getAttackGraph(limit = 50): Promise<AttackGraphData> {
-    const res = await fetch(`${API_BASE}/dashboard/attack-graph?limit=${limit}`, {
-      headers: { ...getAuthHeader() },
-    });
+    const res = await authorizedFetch(`${API_BASE}/dashboard/attack-graph?limit=${limit}`);
     return handleResponse<AttackGraphData>(res);
   },
 
   async getComplianceReport(): Promise<ComplianceAuditSummary> {
-    const res = await fetch(`${API_BASE}/dashboard/compliance`, {
-      headers: { ...getAuthHeader() },
-    });
+    const res = await authorizedFetch(`${API_BASE}/dashboard/compliance`);
     return handleResponse<ComplianceAuditSummary>(res);
   },
 
   async getLiveEvents(limit = 30): Promise<TumLogEntry[]> {
-    const res = await fetch(`${API_BASE}/logs/live?limit=${limit}`, {
-      headers: { ...getAuthHeader() },
-    });
+    const res = await authorizedFetch(`${API_BASE}/logs/live?limit=${limit}`);
     return handleResponse<TumLogEntry[]>(res);
   },
 
@@ -249,16 +241,10 @@ export const siemApi = {
       formData.append('files', file, file.name);
     }
 
-    const res = await fetch(`${API_BASE}/sigma/rules/upload`, {
+    const res = await authorizedFetch(`${API_BASE}/sigma/rules/upload`, {
       method: 'POST',
-      headers: { ...getAuthHeader() },
       body: formData,
     });
-
-    if (res.status === 401) {
-      localStorage.removeItem('tum_siem_token');
-      localStorage.removeItem('tum_siem_user');
-    }
 
     if (res.status === 400) {
       try {

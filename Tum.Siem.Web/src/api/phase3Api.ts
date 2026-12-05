@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 import type { IngestLogResponse } from '../types/siem';
+import { notifySessionExpired } from './oidcApi';
 
 const API_BASE = '/api';
 
@@ -25,8 +26,7 @@ function getAuthHeader(): Record<string, string> {
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
-    localStorage.removeItem('tum_siem_token');
-    localStorage.removeItem('tum_siem_user');
+    notifySessionExpired();
   }
 
   if (!res.ok) {

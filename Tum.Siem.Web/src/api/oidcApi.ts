@@ -21,6 +21,7 @@ export const TOKEN_STORAGE_KEY = 'tum_siem_token';
 export const REFRESH_TOKEN_STORAGE_KEY = 'tum_siem_refresh_token';
 export const ID_TOKEN_STORAGE_KEY = 'tum_siem_id_token';
 export const USER_STORAGE_KEY = 'tum_siem_user';
+export const AUTH_EXPIRED_EVENT = 'tum-siem:auth-expired';
 export const PKCE_VERIFIER_SESSION_KEY = 'tum_siem_pkce_verifier';
 export const PKCE_STATE_SESSION_KEY = 'tum_siem_pkce_state';
 
@@ -106,10 +107,7 @@ export async function generatePkcePair(): Promise<PkcePair> {
 
 async function parseJsonResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
-    localStorage.removeItem(ID_TOKEN_STORAGE_KEY);
-    localStorage.removeItem(USER_STORAGE_KEY);
+    clearAuthSessionStorage(true);
   }
 
   if (!res.ok) {
@@ -162,11 +160,86 @@ export function persistOAuth2Session(tokenResponse: OAuth2TokenResponse): void {
   }
 }
 
-export function clearAuthSessionStorage(): void {
+export function clearAuthSessionStorage(notify = false): void {
+  const hadSession = Boolean(
+    localStorage.getItem(TOKEN_STORAGE_KEY) ||
+      localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY) ||
+      localStorage.getItem(ID_TOKEN_STORAGE_KEY) ||
+      localStorage.getItem(USER_STORAGE_KEY)
+  );
   localStorage.removeItem(TOKEN_STORAGE_KEY);
   localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
   localStorage.removeItem(ID_TOKEN_STORAGE_KEY);
   localStorage.removeItem(USER_STORAGE_KEY);
+  if (notify && hadSession && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+  }
+}
+
+export function notifySessionExpired(): void {
+  clearAuthSessionStorage(true);
+}
+
+let activeRefreshPromise: Promise<string | null> | null = null;
+
+/**
+ * Attempts a single deduplicated OAuth2 refresh-token renewal across concurrent 401 callers.
+ * Returns the new access token on success, or null when no refresh token exists or renewal fails.
+ */
+export async function tryRefreshAccessToken(): Promise<string | null> {
+  if (activeRefreshPromise) {
+    return activeRefreshPromise;
+  }
+
+  const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
+  if (!refreshToken) {
+    return null;
+  }
+
+  activeRefreshPromise = (async () => {
+    try {
+      const refreshed = await refreshOAuth2Token(refreshToken);
+      return refreshed.access_token || null;
+    } catch {
+      return null;
+    } finally {
+      activeRefreshPromise = null;
+    }
+  })();
+
+  return activeRefreshPromise;
+}
+
+/**
+ * Performs a fetch with the stored Bearer token. On HTTP 401, attempts one deduplicated
+ * token refresh and retries once; if still unauthorized, clears session storage and emits
+ * AUTH_EXPIRED_EVENT so the UI transitions cleanly back to Login.
+ */
+export async function authorizedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(input, { ...init, headers });
+  if (res.status !== 401) {
+    return res;
+  }
+
+  const nextToken = await tryRefreshAccessToken();
+  if (!nextToken) {
+    notifySessionExpired();
+    return res;
+  }
+
+  const retryHeaders = new Headers(init.headers);
+  retryHeaders.set('Authorization', `Bearer ${nextToken}`);
+  const retryRes = await fetch(input, { ...init, headers: retryHeaders });
+  if (retryRes.status === 401) {
+    notifySessionExpired();
+  }
+  return retryRes;
 }
 
 export async function loginWithOAuth2Pkce(
