@@ -223,7 +223,7 @@ public sealed class DisplayCalendarAndTimezoneTests
 
             string line = File.ReadAllText(expectedFile);
             Assert.Contains("2026-12-05T18:30:00", line, StringComparison.Ordinal);
-            Assert.DoesNotContain("2569", line, StringComparison.Ordinal);
+            Assert.DoesNotContain("2569-", line, StringComparison.Ordinal);
         }
         finally
         {

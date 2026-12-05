@@ -253,3 +253,14 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* SOC Compact Triage Density */
+:root[data-density='compact'] table th,
+:root[data-density='compact'] table td {
+  padding-top: 0.3rem;
+  padding-bottom: 0.3rem;
+}
+
+:root[data-density='compact'] .dispatch-surface {
+  --density-pad: 0.65rem;
+}

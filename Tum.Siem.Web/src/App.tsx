@@ -6,10 +6,12 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ShieldAlert, ArrowLeft, LogOut } from 'lucide-react';
 import { Sidebar, type ActiveTab } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
+import { CommandPalette } from './components/layout/CommandPalette';
 import { MobileBottomNav } from './components/layout/MobileBottomNav';
 import { MetricCards } from './components/dashboard/MetricCards';
 import { RealtimeChart } from './components/dashboard/RealtimeChart';
 import { LiveAttackFeed } from './components/dashboard/LiveAttackFeed';
+import { EventInvestigationDrawer } from './components/dashboard/EventInvestigationDrawer';
 import { AttackGraphView } from './components/dashboard/AttackGraphView';
 import { ThreatHuntingView } from './components/hunting/ThreatHuntingView';
 import { MitreMatrixView } from './components/mitre/MitreMatrixView';
@@ -111,6 +113,19 @@ export const App: React.FC = () => {
 
   const [revocationIncomplete, setRevocationIncomplete] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [inspectedEvent, setInspectedEvent] = useState<TumLogEntry | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const latestLogout = useRef(0);
   const sessionGenerationRef = useRef(0);
   const handleLogout = useCallback(() => {
@@ -118,6 +133,8 @@ export const App: React.FC = () => {
     const logoutId = ++latestLogout.current;
     setRevocationIncomplete(false);
     setSessionExpired(false);
+    setInspectedEvent(null);
+    setIsCommandPaletteOpen(false);
     void siemApi.logout().then((complete) => {
       if (logoutId === latestLogout.current) {
         setRevocationIncomplete(!complete); // an older logout finishing late must not overwrite the newest result
@@ -177,6 +194,8 @@ export const App: React.FC = () => {
       if (gen !== sessionGenerationRef.current) return;
       if (!localStorage.getItem(TOKEN_STORAGE_KEY)) {
         clearAuthSessionStorage();
+        setInspectedEvent(null);
+        setIsCommandPaletteOpen(false);
         setUser(null);
       }
     }
@@ -311,6 +330,8 @@ export const App: React.FC = () => {
       setScanResult(null);
       setSelectedEventForAi(null);
       setSelectedEventForIncident(null);
+      setInspectedEvent(null);
+      setIsCommandPaletteOpen(false);
       setSessionExpired(true);
     };
     window.addEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
@@ -543,6 +564,7 @@ export const App: React.FC = () => {
           lang={lang}
           onLanguageChange={handleLanguageChange}
           onToggleMobileMenu={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
+          onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
         />
 
         <main className="flex-1 min-w-0 px-3 sm:px-6 py-4 sm:py-5 pb-24 lg:pb-8 max-w-[1680px] w-full mx-auto">
@@ -644,6 +666,7 @@ export const App: React.FC = () => {
                         lang={lang}
                         onAnalyzeEvent={canAnalyzeAi ? handleAnalyzeEventWithAi : undefined}
                         onCreateIncident={canWriteIncidents ? handleCreateIncidentFromLog : undefined}
+                        onInspectEvent={setInspectedEvent}
                       />
                     </div>
                     <div className="xl:col-span-5 min-w-0 space-y-5">
@@ -788,6 +811,23 @@ export const App: React.FC = () => {
         demoTools={demoTools}
         user={user}
         lang={lang}
+      />
+
+      <CommandPalette
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        onSelectTab={handleTabChange}
+        onTriggerScan={handleTriggerScan}
+        user={user}
+        lang={lang}
+      />
+
+      <EventInvestigationDrawer
+        event={inspectedEvent}
+        lang={lang}
+        onClose={() => setInspectedEvent(null)}
+        onAnalyzeEvent={canAnalyzeAi ? handleAnalyzeEventWithAi : undefined}
+        onCreateIncident={canWriteIncidents ? handleCreateIncidentFromLog : undefined}
       />
     </div>
   );

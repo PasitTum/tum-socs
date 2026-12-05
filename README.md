@@ -100,6 +100,10 @@ Protect console and API boundaries with PBKDF2-SHA256 credentials, OAuth 2.0 PKC
 </tr>
 </table>
 
+### SOC-First Web Console (`Tum.Siem.Web`)
+
+Bilingual Thai/English operations console built for 24/7 triage: 5-domain grouped navigation, `Ctrl+K` / `Cmd+K` Command Palette, consecutive-event clustering (`×N` burst grouping) with a slide-over Event Investigation Drawer, and WCAG-verified `Dark`, `Light`, `High Contrast` (AAA), and `System` modes with customizable accent presets and `Compact` triage density.
+
 ---
 
 ## Verified Baseline (`develop`)
@@ -108,7 +112,7 @@ TUM-OpenSIEM strictly distinguishes verified runtime behavior from opt-in or in-
 
 | Component / Area | Status | Verified Reality & Engineering Scope |
 | :--- | :--- | :--- |
-| **4-Layer Clean Architecture & SDK** | `IMPLEMENTED` | Strict `Server -> Infrastructure -> Application -> Domain` layering verified by `CleanArchitectureTests`, standalone `Tum.Log` SDK, `Tum.Siem.Agent`, and `Tum.Siem.Web` (React 19). |
+| **4-Layer Clean Architecture & SDK** | `IMPLEMENTED` | Strict `Server -> Infrastructure -> Application -> Domain` layering verified by `CleanArchitectureTests`, standalone `Tum.Log` SDK, `Tum.Siem.Agent`, and `Tum.Siem.Web` (React 19, grouped 5-domain console, `Ctrl+K` palette, clustered feed, investigation drawer, and WCAG-checked custom accent/density themes). |
 | **WORM Ledger, Syslog & Decoders** | `IMPLEMENTED` | Append-only SHA-256 Merkle chain, PII boundary redaction, UDP/TCP Syslog listener, 5 structured parsers, and offline `ledger scrub-raw-pii` CLI. *(Third-party legal certification not yet performed.)* |
 | **Sigma, Hunting, RBAC & OIDC** | `IMPLEMENTED` | 22 baseline Sigma rules (with correlation) + sandbox, 15-tactic MITRE hunting, OAuth 2.0 PKCE/RS256 OIDC + IdP SSO, and 35 granular RBAC permissions in single-instance scope. |
 | **ClickHouse Storage & Pushdown** | `PARTIAL` | Parameterized `ReplacingMergeTree FINAL` query pushdown & background replicator unit/integration-tested; sustained multi-hour live ClickHouse disk soak remains uncertified. |
