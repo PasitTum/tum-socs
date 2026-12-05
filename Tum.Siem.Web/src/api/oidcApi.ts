@@ -144,6 +144,7 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
 }
 
 export function persistOAuth2Session(tokenResponse: OAuth2TokenResponse): void {
+  expiryNotified = false;
   localStorage.setItem(TOKEN_STORAGE_KEY, tokenResponse.access_token);
   if (tokenResponse.refresh_token) {
     localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, tokenResponse.refresh_token);
@@ -161,20 +162,16 @@ export function persistOAuth2Session(tokenResponse: OAuth2TokenResponse): void {
 }
 
 let sessionEpoch = 0;
+let expiryNotified = false;
 
 export function clearAuthSessionStorage(notify = false): void {
   sessionEpoch += 1;
-  const hadSession = Boolean(
-    localStorage.getItem(TOKEN_STORAGE_KEY) ||
-      localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY) ||
-      localStorage.getItem(ID_TOKEN_STORAGE_KEY) ||
-      localStorage.getItem(USER_STORAGE_KEY)
-  );
   localStorage.removeItem(TOKEN_STORAGE_KEY);
   localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
   localStorage.removeItem(ID_TOKEN_STORAGE_KEY);
   localStorage.removeItem(USER_STORAGE_KEY);
-  if (notify && hadSession && typeof window !== 'undefined') {
+  if (notify && !expiryNotified && typeof window !== 'undefined') {
+    expiryNotified = true;
     window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
   }
 }
@@ -185,8 +182,16 @@ export function notifySessionExpired(): void {
 
 let activeRefreshPromise: Promise<string | null> | null = null;
 
+async function withCrossTabRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request('tum-siem-oauth2-refresh', fn);
+  }
+  return fn();
+}
+
 /**
- * Attempts a single deduplicated OAuth2 refresh-token renewal across concurrent 401 callers.
+ * Attempts a single deduplicated OAuth2 refresh-token renewal across concurrent 401 callers
+ * (and across same-origin tabs via Web Locks when available).
  * Returns the new access token on success, or null when no refresh token exists or renewal fails.
  */
 export async function tryRefreshAccessToken(): Promise<string | null> {
@@ -194,15 +199,27 @@ export async function tryRefreshAccessToken(): Promise<string | null> {
     return activeRefreshPromise;
   }
 
-  const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
-  if (!refreshToken) {
+  const initialAccessToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+  const initialRefreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
+  if (!initialRefreshToken) {
     return null;
   }
 
   activeRefreshPromise = (async () => {
     try {
-      const refreshed = await refreshOAuth2Token(refreshToken);
-      return refreshed.access_token || null;
+      return await withCrossTabRefreshLock(async () => {
+        const currentRefreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
+        const currentAccessToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+        if (!currentRefreshToken) {
+          return null;
+        }
+        // Another tab already rotated the token while we waited for the lock.
+        if (currentRefreshToken !== initialRefreshToken || (currentAccessToken && currentAccessToken !== initialAccessToken)) {
+          return currentAccessToken || null;
+        }
+        const refreshed = await refreshOAuth2Token(currentRefreshToken);
+        return refreshed.access_token || null;
+      });
     } catch {
       return null;
     } finally {
@@ -219,6 +236,7 @@ export async function tryRefreshAccessToken(): Promise<string | null> {
  * AUTH_EXPIRED_EVENT so the UI transitions cleanly back to Login.
  */
 export async function authorizedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const epochAtRequest = sessionEpoch;
   const headers = new Headers(init.headers);
   const token = localStorage.getItem(TOKEN_STORAGE_KEY);
   if (token && !headers.has('Authorization')) {
@@ -232,14 +250,16 @@ export async function authorizedFetch(input: RequestInfo | URL, init: RequestIni
 
   const nextToken = await tryRefreshAccessToken();
   if (!nextToken) {
-    notifySessionExpired();
+    if (sessionEpoch === epochAtRequest) {
+      notifySessionExpired();
+    }
     return res;
   }
 
   const retryHeaders = new Headers(init.headers);
   retryHeaders.set('Authorization', `Bearer ${nextToken}`);
   const retryRes = await fetch(input, { ...init, headers: retryHeaders });
-  if (retryRes.status === 401) {
+  if (retryRes.status === 401 && sessionEpoch === epochAtRequest) {
     notifySessionExpired();
   }
   return retryRes;
@@ -335,6 +355,9 @@ export async function refreshOAuth2Token(refreshToken?: string): Promise<OAuth2T
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(tokenReq),
   });
+  if (sessionEpoch !== epochAtStart) {
+    throw new OidcApiError(401, 'Session cleared during token refresh.', 'session_cleared');
+  }
   const tokenData = await parseJsonResponse<OAuth2TokenResponse>(res);
   if (sessionEpoch !== epochAtStart) {
     throw new OidcApiError(401, 'Session cleared during token refresh.', 'session_cleared');
@@ -496,17 +519,15 @@ export async function getOidcProviders(): Promise<OidcProvidersResponse> {
 }
 
 export async function getOidcConfig(): Promise<OidcConfig> {
-  const res = await fetch('/api/auth/oidc/config', {
-    headers: { ...getAuthHeader() },
-  });
+  const res = await authorizedFetch('/api/auth/oidc/config');
   const raw = await parseJsonResponse<BackendExternalOidcConfigDto>(res);
   return mapBackendConfigToUi(raw);
 }
 
 export async function updateOidcConfig(payload: UpdateOidcConfigRequest): Promise<OidcConfig> {
-  const res = await fetch('/api/auth/oidc/config', {
+  const res = await authorizedFetch('/api/auth/oidc/config', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(mapUiConfigToBackend(payload)),
   });
   const raw = await parseJsonResponse<BackendExternalOidcConfigDto>(res);
@@ -516,13 +537,13 @@ export async function updateOidcConfig(payload: UpdateOidcConfigRequest): Promis
 export async function testOidcDiscovery(
   payload?: Partial<UpdateOidcConfigRequest>
 ): Promise<OidcDiscoveryTestResult> {
-  const headers: Record<string, string> = { ...getAuthHeader() };
+  const headers: Record<string, string> = {};
   let body: string | undefined;
   if (payload) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(mapUiConfigToBackend(payload));
   }
-  const res = await fetch('/api/auth/oidc/test', {
+  const res = await authorizedFetch('/api/auth/oidc/test', {
     method: 'POST',
     headers,
     body,
@@ -531,9 +552,7 @@ export async function testOidcDiscovery(
 }
 
 export async function getPermissionCatalog(): Promise<PermissionCatalogResponse> {
-  const res = await fetch('/api/users/permissions', {
-    headers: { ...getAuthHeader() },
-  });
+  const res = await authorizedFetch('/api/users/permissions');
   return parseJsonResponse<PermissionCatalogResponse>(res);
 }
 
