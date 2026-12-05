@@ -437,6 +437,20 @@ ORDER BY (timestamp, log_id);";
                 throw new LogStoreUnavailableException("ClickHouse log store is disabled.");
             }
 
+            if (!_isInitialized)
+            {
+                // A query can arrive before the replicator has created the table (the hunt worker's first pass at
+                // start-up, TS-147); ClickHouse would answer 404. Creating it here is idempotent (IF NOT EXISTS).
+                try
+                {
+                    await InitializeAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    throw new LogStoreUnavailableException("ClickHouse schema is not ready.", ex);
+                }
+            }
+
             string key = string.Join('\u001f', request.Query, request.FromUtc?.UtcTicks, request.ToUtc?.UtcTicks, request.Category,
                 request.Limit, request.Offset);
 

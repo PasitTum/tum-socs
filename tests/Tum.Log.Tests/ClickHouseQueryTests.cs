@@ -145,13 +145,14 @@ namespace Tum.Trust.Security.Tests
             "{\"log_id\":\"a1\",\"timestamp\":\"2026-11-28 10:15:30.123\",\"event_name\":\"AUTH.FAIL\",\"category\":\"SecurityThreat\",\"severity\":\"Critical\",\"application_name\":\"sshd\",\"environment\":\"Production\",\"user_id\":\"root\",\"client_ip\":\"203.0.113.9\",\"request_path\":null,\"http_method\":null,\"status_code\":null,\"execution_duration_ms\":0,\"payload_sanitized\":\"Failed password for root\",\"pii_redacted_count\":0,\"tamper_proof_hash\":\"h1\",\"previous_entry_hash\":\"h0\",\"merkle_root\":\"m1\",\"correlation_id\":\"c1\",\"standard_action\":\"AUTH.FAIL\",\"defense_mode\":\"AuditOnly\",\"compliance_flags\":0}\n" +
             "{\"log_id\":\"a0\",\"timestamp\":\"2026-11-28 10:15:29.000\",\"event_name\":\"AUTH.FAIL\",\"category\":\"SecurityThreat\",\"severity\":\"Warning\",\"application_name\":\"nginx\",\"environment\":\"Production\",\"user_id\":null,\"client_ip\":\"198.51.100.4\",\"request_path\":\"/login\",\"http_method\":\"POST\",\"status_code\":401,\"execution_duration_ms\":1.5,\"payload_sanitized\":\"POST /login 401\",\"pii_redacted_count\":0,\"tamper_proof_hash\":\"h0\",\"previous_entry_hash\":\"g\",\"merkle_root\":\"m0\",\"correlation_id\":\"c0\",\"standard_action\":\"HTTP.REQUEST\",\"defense_mode\":\"AuditOnly\",\"compliance_flags\":0}\n";
 
-        private static ClickHouseSinkAdapter CreateAdapter(HttpMessageHandler handler, bool enabled = true, ILogger<ClickHouseSinkAdapter>? logger = null)
+        private static ClickHouseSinkAdapter CreateAdapter(HttpMessageHandler handler, bool enabled = true, ILogger<ClickHouseSinkAdapter>? logger = null, bool autoCreateSchema = false)
             => new(new ClickHouseSinkOptions
             {
                 EndpointUri = "http://clickhouse:8123/",
                 Database = "siem",
                 TableName = "events",
                 IsEnabled = enabled,
+                AutoCreateSchema = autoCreateSchema,
                 CustomHttpMessageHandler = handler
             }, logger: logger);
 
@@ -324,6 +325,34 @@ namespace Tum.Trust.Security.Tests
                 () => CreateAdapter(handler).QueryAsync(new EventQueryRequest { Query = "*" }));
         }
 
+        // Query tests above cover the SQL only (autoCreateSchema: false); these two cover schema creation (TS-147).
+        [Fact]
+        public async Task First_Query_Creates_The_Schema_Before_Reading_And_Later_Queries_Do_Not()
+        {
+            // The hunt worker's first pass can run before the replicator has created the table.
+            var ok = Respond(string.Empty);
+            var handler = new ScriptedHandler(ok, ok, ok, ok, Respond("0\n"), Respond(string.Empty), Respond("0\n"), Respond(string.Empty));
+            var adapter = CreateAdapter(handler, autoCreateSchema: true);
+
+            await adapter.QueryAsync(new EventQueryRequest { Query = "method:POST" });
+            await adapter.QueryAsync(new EventQueryRequest { Query = "user:alice" });
+
+            Assert.Equal(8, handler.Requests.Count);
+            Assert.StartsWith("CREATE DATABASE IF NOT EXISTS siem", handler.Requests[0].Sql);
+            Assert.Contains("CREATE TABLE IF NOT EXISTS siem.events", handler.Requests[1].Sql);
+            Assert.All(handler.Requests.Skip(4), r => Assert.StartsWith("SELECT ", r.Sql));
+        }
+
+        [Fact]
+        public async Task A_Schema_That_Cannot_Be_Created_Is_A_Store_Error_And_Nothing_Is_Read()
+        {
+            var handler = new ScriptedHandler(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("boom") });
+
+            await Assert.ThrowsAsync<LogStoreUnavailableException>(
+                () => CreateAdapter(handler, autoCreateSchema: true).QueryAsync(new EventQueryRequest { Query = "*" }));
+            Assert.DoesNotContain(handler.Requests, r => r.Sql.StartsWith("SELECT ", StringComparison.Ordinal));
+        }
+
         [Fact]
         public async Task QueryAsync_Throws_LogStoreUnavailable_When_Disabled()
         {
@@ -419,6 +448,7 @@ namespace Tum.Trust.Security.Tests
                 TableName = "events",
                 Username = "siem_reader",
                 Password = "secret",
+                AutoCreateSchema = false,   // transport only; schema creation has its own tests
                 CustomHttpMessageHandler = handler
             });
 
