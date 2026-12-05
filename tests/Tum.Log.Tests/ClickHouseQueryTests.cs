@@ -354,6 +354,28 @@ namespace Tum.Trust.Security.Tests
         }
 
         [Fact]
+        public async Task A_Schema_Request_That_Times_Out_Is_A_Store_Error_Not_A_Cancellation()
+        {
+            // HttpClient reports its own timeout as TaskCanceledException; the hunt worker stops on a bare cancellation.
+            var handler = new ScriptedHandler(_ => throw new TaskCanceledException("HttpClient.Timeout elapsed"));
+
+            await Assert.ThrowsAsync<LogStoreUnavailableException>(
+                () => CreateAdapter(handler, autoCreateSchema: true).QueryAsync(new EventQueryRequest { Query = "*" }));
+        }
+
+        [Fact]
+        public async Task Caller_Cancellation_During_Schema_Creation_Stays_A_Cancellation()
+        {
+            var handler = new HangingHandler();
+            using var cts = new CancellationTokenSource();
+            var query = CreateAdapter(handler, autoCreateSchema: true).QueryAsync(new EventQueryRequest { Query = "*" }, cts.Token);
+            await handler.Started.Task;
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => query);
+        }
+
+        [Fact]
         public async Task QueryAsync_Throws_LogStoreUnavailable_When_Disabled()
         {
             var handler = new ScriptedHandler();

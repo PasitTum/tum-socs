@@ -445,7 +445,8 @@ ORDER BY (timestamp, log_id);";
                 {
                     await InitializeAsync(cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                // Only the caller's own cancellation passes through: HttpClient reports its timeout as a cancellation too.
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                 {
                     throw new LogStoreUnavailableException("ClickHouse schema is not ready.", ex);
                 }
