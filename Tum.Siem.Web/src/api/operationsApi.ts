@@ -200,6 +200,8 @@ export interface SystemSettingsConfig {
   wormRetentionDays: number;
   ntpServerHost: string;
   defenseMode: DefenseMode;
+  displayCalendar?: string;
+  displayTimeZone?: string;
   enableAutoPiiMasking?: boolean;
   enableThreatDetection: boolean;
   enableMerkleChaining: boolean;

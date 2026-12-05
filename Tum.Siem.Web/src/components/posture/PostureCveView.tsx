@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { formatTimestamp } from '../../utils/dateFormat';
 import {
   ShieldCheck,
   Bug,
@@ -373,7 +374,7 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
             {scaReport && (
               <span className="text-[11px] font-tabular text-[var(--ink-muted)]">
                 {lang === 'th' ? 'ประเมินล่าสุด:' : 'Evaluated:'}{' '}
-                {new Date(scaReport.evaluatedAtUtc).toLocaleString()}
+                {formatTimestamp(scaReport.evaluatedAtUtc)}
               </span>
             )}
           </div>
@@ -563,7 +564,7 @@ export const PostureCveView: React.FC<PostureCveViewProps> = ({ lang, status, us
                   {lang === 'th' ? 'แหล่งข้อมูล:' : 'Source:'} <strong className="text-[var(--ink-primary)]">{cveResult.dataSource}</strong>
                 </span>
                 <span>
-                  {new Date(cveResult.scannedAtUtc).toLocaleString()}
+                  {formatTimestamp(cveResult.scannedAtUtc)}
                 </span>
               </div>
 

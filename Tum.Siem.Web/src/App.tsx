@@ -35,6 +35,8 @@ import { CyberNotificationModal, type NotificationState } from './components/com
 import { GuidedTour, TOUR_STORAGE_KEY } from './components/common/GuidedTour';
 import { LoginPage } from './components/auth/LoginPage';
 import { siemApi } from './api/siemApi';
+import { operationsApi } from './api/operationsApi';
+import { setDisplayDateSettings } from './utils/dateFormat';
 import {
   clearAuthSessionStorage,
   REFRESH_TOKEN_STORAGE_KEY,
@@ -171,6 +173,17 @@ export const App: React.FC = () => {
     if (!user) return;
     const syncTimer = setTimeout(() => {
       void syncCurrentUser();
+      if (hasPermission(user, PERMISSIONS.SETTINGS_READ)) {
+        void operationsApi
+          .getSystemSettings()
+          .then((cfg) =>
+            setDisplayDateSettings({
+              displayCalendar: cfg.displayCalendar,
+              displayTimeZone: cfg.displayTimeZone,
+            })
+          )
+          .catch(() => {});
+      }
     }, 0);
     return () => clearTimeout(syncTimer);
     // Sync once when transitioning into an authenticated session

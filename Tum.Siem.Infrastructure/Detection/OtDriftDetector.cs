@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Net;
 using Microsoft.Extensions.Configuration;
 using Tum.Siem.Application.Ports.Detection;
+using Tum.Siem.Domain.Configuration;
 using Tum.Siem.Domain.Entities.Detection;
 using Tum.Trust.Security.Core.Models.Logging;
 
@@ -42,8 +43,14 @@ public sealed class OtDriftDetector : IOtDriftMonitor, IOtDriftObserver
     private readonly int _shiftStartHour;
     private readonly int _shiftEndHour;
     private readonly TimeSpan _siteOffset;
+    private readonly TimeZoneInfo? _siteTimeZone;
 
-    public OtDriftDetector(IEnumerable<string>? authorizedControllerIps = null, int shiftStartHour = 8, int shiftEndHour = 18, TimeSpan? siteUtcOffset = null)
+    public OtDriftDetector(
+        IEnumerable<string>? authorizedControllerIps = null,
+        int shiftStartHour = 8,
+        int shiftEndHour = 18,
+        TimeSpan? siteUtcOffset = null,
+        TimeZoneInfo? siteTimeZone = null)
     {
         _authorized = (authorizedControllerIps ?? []).Select(s => IPAddress.TryParse(s.Trim(), out var ip)
             ? Normalize(ip)
@@ -51,13 +58,43 @@ public sealed class OtDriftDetector : IOtDriftMonitor, IOtDriftObserver
         _shiftStartHour = shiftStartHour;
         _shiftEndHour = shiftEndHour;
         _siteOffset = siteUtcOffset ?? TimeSpan.Zero;
+        _siteTimeZone = siteTimeZone ?? (siteUtcOffset.HasValue ? null : TimeZoneInfo.Utc);
     }
 
-    /// <summary>Reads <c>Siem:Ot:AuthorizedControllerIps</c>, <c>ShiftStartHour</c>, <c>ShiftEndHour</c>, <c>SiteUtcOffsetHours</c>.</summary>
-    public static OtDriftDetector FromConfiguration(IConfiguration c) => new(
-        c.GetSection("Siem:Ot:AuthorizedControllerIps").Get<string[]>(),
-        c.GetValue("Siem:Ot:ShiftStartHour", 8), c.GetValue("Siem:Ot:ShiftEndHour", 18),
-        TimeSpan.FromHours(c.GetValue("Siem:Ot:SiteUtcOffsetHours", 7.0)));
+    /// <summary>Reads <c>Siem:Ot:AuthorizedControllerIps</c>, <c>ShiftStartHour</c>, <c>ShiftEndHour</c>, <c>SiteTimeZone</c> (or <c>Siem:DisplayTimeZone</c> / legacy <c>SiteUtcOffsetHours</c>).</summary>
+    public static OtDriftDetector FromConfiguration(IConfiguration c)
+    {
+        var authorizedIps = c.GetSection("Siem:Ot:AuthorizedControllerIps").Get<string[]>();
+        int shiftStart = c.GetValue("Siem:Ot:ShiftStartHour", 8);
+        int shiftEnd = c.GetValue("Siem:Ot:ShiftEndHour", 18);
+
+        string? configuredTz = c["Siem:Ot:SiteTimeZone"];
+        if (string.IsNullOrWhiteSpace(configuredTz))
+        {
+            configuredTz = c["Siem:DisplayTimeZone"];
+        }
+
+        if (!string.IsNullOrWhiteSpace(configuredTz))
+        {
+            if (!DisplayCalendarSystems.TryResolveTimeZone(configuredTz, out _, out var tz))
+            {
+                throw new InvalidOperationException($"Configured OT site timezone '{configuredTz}' is not a valid IANA or system timezone ID.");
+            }
+
+            return new OtDriftDetector(authorizedIps, shiftStart, shiftEnd, siteTimeZone: tz);
+        }
+
+        if (c.GetSection("Siem:Ot:SiteUtcOffsetHours").Exists())
+        {
+            return new OtDriftDetector(
+                authorizedIps,
+                shiftStart,
+                shiftEnd,
+                siteUtcOffset: TimeSpan.FromHours(c.GetValue("Siem:Ot:SiteUtcOffsetHours", 0.0)));
+        }
+
+        return new OtDriftDetector(authorizedIps, shiftStart, shiftEnd, siteTimeZone: TimeZoneInfo.Utc);
+    }
 
     private enum OtKind { Write, Setpoint, Door, Sample }
 
@@ -250,7 +287,9 @@ public sealed class OtDriftDetector : IOtDriftMonitor, IOtDriftObserver
 
     private bool IsOffShift(DateTimeOffset at)
     {
-        int hour = at.ToOffset(_siteOffset).Hour;
+        int hour = _siteTimeZone != null
+            ? TimeZoneInfo.ConvertTime(at, _siteTimeZone).Hour
+            : at.ToOffset(_siteOffset).Hour;
         return _shiftStartHour <= _shiftEndHour
             ? hour < _shiftStartHour || hour >= _shiftEndHour
             : hour < _shiftStartHour && hour >= _shiftEndHour;   // a shift across midnight

@@ -3,6 +3,7 @@
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later). See LICENSE in the project root for license information.
 
 import React, { useState } from 'react';
+import { formatTimestamp } from '../../utils/dateFormat';
 import { TOKEN_STORAGE_KEY } from '../../api/oidcApi';
 
 interface SigmaBacktestResult {
@@ -108,7 +109,7 @@ export const SigmaBacktestPanel: React.FC<SigmaBacktestPanelProps> = ({ isTh }) 
             <ul className="dispatch-well divide-y divide-[var(--border-hairline)]">
               {result.samples.map((s, i) => (
                 <li key={`${s.logId}-${i}`} className="px-3 py-1.5 font-tabular flex flex-wrap gap-2">
-                  <span className="text-[var(--ink-muted)]">{new Date(s.timestampUtc).toLocaleString()}</span>
+                  <span className="text-[var(--ink-muted)]">{formatTimestamp(s.timestampUtc)}</span>
                   <span>{s.eventName}</span>
                   <span className="text-[var(--ink-secondary)]">{s.clientIp}</span>
                   <a href={`/explorer?${new URLSearchParams({ q: s.clientIp ? `event:${s.eventName} AND ip:${s.clientIp}` : `event:${s.eventName}`, at: s.timestampUtc, logid: s.logId })}`} className="text-[var(--accent-dispatch)]">
