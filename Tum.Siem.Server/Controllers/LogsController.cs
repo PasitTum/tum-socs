@@ -92,11 +92,13 @@ public sealed class LogsController : ControllerBase
         }
 
         var results = await _pipeline.IngestBatchAsync(entries!, cancellationToken);
+        var logged = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
         for (int i = 0; i < results.Count; i++)
         {
             // The client only sees a generic retry hint, so the cause has to be in the server log (TS-143).
             // Type and stack only: the message of an error raised before masking may quote raw event data.
-            if (results[i].Error is { } error)
+            // Once per error: entries deferred behind a failed evaluation share its exception.
+            if (results[i].Error is { } error && logged.Add(error))
             {
                 try
                 {

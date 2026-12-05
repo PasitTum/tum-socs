@@ -74,6 +74,31 @@ public class IngestBatchFailureLoggingTests
         Assert.DoesNotContain("ledger write failed", entry.Message);
     }
 
+    private sealed class SharedFailurePipeline : IEventIngestionPipeline
+    {
+        public Task<IngestLogResponse> IngestAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<IngestBatchResult>> IngestBatchAsync(IReadOnlyList<TumLogEntry> entries, CancellationToken cancellationToken = default)
+        {
+            var halted = new InvalidOperationException("evaluation failed");   // deferred entries share the first failure
+            return Task.FromResult<IReadOnlyList<IngestBatchResult>>(entries
+                .Select(e => new IngestBatchResult(null, halted) { SealedEntry = e }).ToList());
+        }
+    }
+
+    [Fact]
+    public async Task A_Failure_Shared_By_Deferred_Items_Is_Logged_Once()
+    {
+        var logger = new ListLogger();
+        var storage = new TamperProofLogChain(new TumLogOptions { StorageDirectory = Path.Combine(Path.GetTempPath(), "ts143_" + Guid.NewGuid().ToString("N")) });
+        var controller = new LogsController(new SharedFailurePipeline(), storage, new NoStore(), logger);
+
+        await controller.IngestBatch(new List<TumLogEntry?> { new() { LogId = "a" }, new() { LogId = "b" }, new() { LogId = "c" } }, CancellationToken.None);
+
+        Assert.Single(logger.Entries);
+    }
+
     private sealed class ThrowingLogger : ILogger<LogsController>
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
