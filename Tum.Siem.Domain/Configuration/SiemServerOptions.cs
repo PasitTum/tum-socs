@@ -38,4 +38,22 @@ public sealed class SiemServerOptions
     public string DisplayCalendar { get; set; } = DisplayCalendarSystems.DefaultCalendar;
     public string DisplayTimeZone { get; set; } = DisplayCalendarSystems.DefaultTimeZone;
     public string[] CorsOrigins { get; set; } = ["http://localhost:5173", "http://localhost:5200"];
+
+    /// <summary>TTL (seconds) for cached WORM chain verification on <c>GET /api/status</c> (min 1s, default 300s).</summary>
+    public int StatusIntegrityCacheTtlSeconds { get; set; } = 300;
+
+    /// <summary>Upper bound (seconds) on serving a stale WORM integrity snapshot while refreshing (min TTL, default 600s).</summary>
+    public int StatusMaxStaleIntegrityAgeSeconds { get; set; } = 600;
+
+    /// <summary>Cold-start wait budget (seconds) on <c>GET /api/status</c> before failing closed to Degraded (min 1s, default 3s).</summary>
+    public int StatusColdStartVerifyWaitSeconds { get; set; } = 3;
+
+    /// <summary>Deadline (seconds) for detached background WORM verification triggered by <c>GET /api/status</c> (min 5s, default 120s).</summary>
+    public int StatusBackgroundVerifyTimeoutSeconds { get; set; } = 120;
+
+    /// <summary>Default lookback window (hours) for <c>GET /api/logs/query</c> when <c>fromUtc</c> is omitted (1..8760, default 24h).</summary>
+    public int DefaultLogQueryWindowHours { get; set; } = 24;
+
+    /// <summary>Maximum number of log entries accepted per <c>POST /api/logs/ingest/batch</c> request (1..5000, default 500).</summary>
+    public int MaxIngestBatchSize { get; set; } = 500;
 }
