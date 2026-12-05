@@ -49,15 +49,17 @@ public sealed class StatusController : ControllerBase
     /// <summary>
     /// Checks the operational status, Merkle integrity seal, control-plane backend health, and active rule engine metrics.
     /// </summary>
-    private static readonly TimeSpan IntegrityCacheTtl = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan IntegrityCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan ColdStartVerifyWait = TimeSpan.FromSeconds(3);
     private static readonly ConditionalWeakTable<ITamperProofLogStorage, IntegrityCacheEntry> IntegrityCache = new();
 
     private sealed record IntegritySnapshot(bool Intact, long VerifiedAtTimestamp);
 
     private sealed class IntegrityCacheEntry
     {
-        public readonly SemaphoreSlim Gate = new(1, 1);
+        public readonly object Sync = new();
         public volatile IntegritySnapshot? Snapshot;
+        public Task<bool>? InFlight;
     }
 
     [AllowAnonymous]
@@ -116,22 +118,52 @@ public sealed class StatusController : ControllerBase
             return snapshot.Intact;
         }
 
-        await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var inFlight = StartOrGetInFlightVerification(entry, _storage);
+
+        // Stale snapshot: return the last verified state immediately while the background refresh runs.
+        if (snapshot != null)
+        {
+            return snapshot.Intact;
+        }
+
+        // Cold start: wait briefly so fast/small ledgers return the exact state immediately;
+        // if a large multi-GB ledger is still scanning, fail closed (false -> Degraded) without stalling HTTP.
         try
         {
-            snapshot = entry.Snapshot;
-            if (snapshot != null && Stopwatch.GetElapsedTime(snapshot.VerifiedAtTimestamp) < IntegrityCacheTtl)
+            return await inFlight.WaitAsync(ColdStartVerifyWait, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    private static Task<bool> StartOrGetInFlightVerification(IntegrityCacheEntry entry, ITamperProofLogStorage storage)
+    {
+        lock (entry.Sync)
+        {
+            if (entry.InFlight is { IsCompleted: false } existing)
             {
-                return snapshot.Intact;
+                return existing;
             }
 
-            bool verified = await _storage.VerifyChainIntegrityAsync(cancellationToken).ConfigureAwait(false);
-            entry.Snapshot = new IntegritySnapshot(verified, Stopwatch.GetTimestamp());
-            return verified;
-        }
-        finally
-        {
-            entry.Gate.Release();
+            var task = Task.Run(async () =>
+            {
+                try
+                {
+                    bool verified = await storage.VerifyChainIntegrityAsync(CancellationToken.None).ConfigureAwait(false);
+                    entry.Snapshot = new IntegritySnapshot(verified, Stopwatch.GetTimestamp());
+                    return verified;
+                }
+                catch
+                {
+                    // Fail closed on verification failure so a broken/unreadable ledger never stays cached as intact.
+                    entry.Snapshot = new IntegritySnapshot(false, Stopwatch.GetTimestamp());
+                    return false;
+                }
+            });
+            entry.InFlight = task;
+            return task;
         }
     }
 }

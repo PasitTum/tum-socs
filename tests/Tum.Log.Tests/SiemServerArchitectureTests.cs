@@ -198,6 +198,57 @@ detection:
         }
 
         [Fact]
+        public async Task StatusController_Should_Fail_Closed_Without_Blocking_When_ColdStart_Verify_Exceeds_Grace_Window()
+        {
+            var verifyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var slowStorage = new ControllableVerifyStubStorage(() => verifyTcs.Task);
+            var controller = new StatusController(slowStorage, new SigmaRuleEngine(), new TumLogOptions(), Options.Create(new SiemServerOptions()));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var firstResult = Assert.IsType<OkObjectResult>(await controller.GetStatus(CancellationToken.None));
+            sw.Stop();
+            var firstStatus = Assert.IsType<SystemStatusResponse>(firstResult.Value);
+
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"Expected bounded return, took {sw.Elapsed}");
+            Assert.Equal("Degraded", firstStatus.Status);
+            Assert.False(firstStatus.ChainIntact);
+
+            verifyTcs.SetResult(true);
+            await Task.Delay(100);
+
+            var secondResult = Assert.IsType<OkObjectResult>(await controller.GetStatus(CancellationToken.None));
+            var secondStatus = Assert.IsType<SystemStatusResponse>(secondResult.Value);
+            Assert.Equal("Operational", secondStatus.Status);
+            Assert.True(secondStatus.ChainIntact);
+        }
+
+        [Fact]
+        public async Task StatusController_Should_Fail_Closed_When_Verify_Throws()
+        {
+            var throwingStorage = new ControllableVerifyStubStorage(() => Task.FromException<bool>(new IOException("disk read error")));
+            var controller = new StatusController(throwingStorage, new SigmaRuleEngine(), new TumLogOptions(), Options.Create(new SiemServerOptions()));
+
+            var okResult = Assert.IsType<OkObjectResult>(await controller.GetStatus(CancellationToken.None));
+            var status = Assert.IsType<SystemStatusResponse>(okResult.Value);
+
+            Assert.Equal("Degraded", status.Status);
+            Assert.False(status.ChainIntact);
+        }
+
+        private sealed class ControllableVerifyStubStorage(Func<Task<bool>> verifyFunc)
+            : Tum.Trust.Security.Core.Interfaces.Logging.ITamperProofLogStorage
+        {
+            public Task<TamperProofReceipt> AppendEntryAsync(TumLogEntry entry, CancellationToken cancellationToken = default)
+                => throw new NotImplementedException();
+            public Task<bool> VerifyChainIntegrityAsync(CancellationToken cancellationToken = default)
+                => verifyFunc();
+            public Task<IReadOnlyList<TumLogEntry>> GetRecentEntriesAsync(int count = 100, CancellationToken cancellationToken = default)
+                => Task.FromResult<IReadOnlyList<TumLogEntry>>(Array.Empty<TumLogEntry>());
+            public Task<string> ExportComplianceAuditLogAsync(DateTimeOffset fromUtc, DateTimeOffset toUtc, CancellationToken cancellationToken = default)
+                => Task.FromResult(string.Empty);
+        }
+
+        [Fact]
         public async Task GlobalExceptionMiddleware_Should_Not_Leak_Raw_Exception_Message_In_Production()
         {
             var env = new TestHostEnvironment { EnvironmentName = "Production" };
