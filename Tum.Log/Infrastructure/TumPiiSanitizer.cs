@@ -68,6 +68,20 @@ namespace Tum.Trust.Security.Infrastructure.Logging
                 return (input, new List<PiiDetectionResult>());
             }
 
+            try
+            {
+                return SanitizeOnce(input);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // The timeout is wall-clock: a GC pause or a busy CPU can push an ordinary match past it (TS-143,
+                // about 1 in 1.5M under load). Retry once; input that really backtracks times out again and fails closed.
+                return SanitizeOnce(input);
+            }
+        }
+
+        private (string SanitizedText, List<PiiDetectionResult> Detections) SanitizeOnce(string input)
+        {
             var detections = new List<PiiDetectionResult>();
             List<string>? emailMasks = null;
             // Pass 1 on the original text (secret boundaries intact), pass 2 on its canonical form for
