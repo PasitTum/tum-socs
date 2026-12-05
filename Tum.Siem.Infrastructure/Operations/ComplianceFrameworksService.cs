@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Tum.Trust.Security.Core.Interfaces.Logging;
 using Tum.Trust.Security.Core.Models.Logging;
+using Tum.Trust.Security.Infrastructure.Logging;
 using Tum.Siem.Application.Contracts.Operations;
 using Tum.Siem.Application.Ports.Audit;
 using Tum.Siem.Application.Ports.Endpoint;
@@ -30,6 +31,7 @@ namespace Tum.Siem.Infrastructure.Operations;
 /// </summary>
 public sealed class ComplianceFrameworksService : IComplianceFrameworksService
 {
+    private static readonly CachedLedgerIntegrityVerifier SharedIntegrityVerifier = new();
     private readonly TumLogOptions _tumLogOptions;
     private readonly ITamperProofLogStorage _wormStorage;
     private readonly ISigmaRuleEngine _sigmaEngine;
@@ -88,7 +90,9 @@ public sealed class ComplianceFrameworksService : IComplianceFrameworksService
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
         ScaBaselineReport sca = _postureCve.EvaluateScaBaseline();
-        bool chainIntact = await _wormStorage.VerifyChainIntegrityAsync(cancellationToken).ConfigureAwait(false);
+        bool chainIntact = await SharedIntegrityVerifier
+            .GetChainIntegrityAsync(_wormStorage, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
         IReadOnlyList<TumLogEntry> recentEntries = await _wormStorage
             .GetRecentEntriesAsync(300, cancellationToken)
             .ConfigureAwait(false);
